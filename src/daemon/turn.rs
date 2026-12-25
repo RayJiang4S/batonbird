@@ -1,0 +1,2534 @@
+//! Per-conversation serialization locks, turn execution, and collab failure wakeup.
+use super::{
+    engines::{
+        self, ActiveEngine, CodexTurnSpec, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL,
+        DEFAULT_GROK_EFFORT, DEFAULT_GROK_MODEL, EngineTurnOutput, GrokTurnSpec,
+    },
+    slash::{effective_engine_for_route, sibling_lane_keys},
+};
+use crate::{
+    collab::{
+        AdmitError, AdmittedTurn, CollabLedger, EscalationReason, OutboundDirective,
+        OwnerCollabCommand, PeerAdmitRequest, format_budget_warning, format_peer_envelope,
+        normalize_for_loop_detect, parse_owner_collab_command,
+    },
+    daemon_config::{CompiledRoute, DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
+    desktop_pull::{DEFAULT_OFFLINE_NOTICE_DELAY, DesktopHub, DesktopQueueItem},
+    discord::{ReservedFollowup, ReservedHomeSegment, ReservedReply},
+    discord_projection::{
+        FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, post_collab_with_flags,
+        post_followup_with_flags, post_with_flags, split_reply_owned,
+    },
+    lane_runtime::{
+        AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, TURN_MARKER_MAX_KEEP,
+        TURN_MARKER_RETENTION_SECS, apply_collab_directive, build_collab_escalation_components,
+        build_prompt, discord_jump_url, download_attachments, extract_deterministic_summary,
+        failure_notice, format_bridge_receipt, format_escalation_notice,
+        format_failure_wakeup_notice, format_home_collab_header, format_quote_block_named,
+        leading_terminal_prefix, parse_collab_handoff, peer_display_label,
+        prune_turn_phase_markers, reserve_turn_phase, run_agy_turn, save_watermark,
+        strip_peer_bot_mentions, verify_authoritative_matches, verify_peer_target, wire_text,
+    },
+    live_trace::now_epoch_secs,
+    presentation::{
+        CodeAttachment, RenderContext, RenderEngine, render_for_discord_rich,
+        suppress_embeds_for_text,
+    },
+    preview::DiscordPreview,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64 as Id,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+type ConvSlot = Arc<(Mutex<bool>, Condvar)>;
+
+/// Global per-`(runtime_kind, conversation_id)` mutex table preventing two lanes
+/// that share one conversation UUID (e.g. `batonbird-solo` + `batonbird-collab`)
+/// from launching overlapping CLI processes that deadlock on session locks.
+#[derive(Default)]
+pub struct ConversationLocks {
+    locks: Mutex<BTreeMap<(String, String), ConvSlot>>,
+}
+
+pub struct ConversationLockGuard {
+    slot: ConvSlot,
+}
+
+impl Drop for ConversationLockGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut held) = lock.lock() {
+            *held = false;
+            cvar.notify_one();
+        }
+    }
+}
+
+impl ConversationLocks {
+    pub fn lock(&self, runtime_kind: &str, conversation_id: &str) -> ConversationLockGuard {
+        let key = (runtime_kind.to_owned(), conversation_id.to_owned());
+        let slot = {
+            let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))),
+            )
+        };
+        let (lock, cvar) = &*slot;
+        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *held {
+            held = cvar.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held = true;
+        drop(held);
+        ConversationLockGuard { slot }
+    }
+}
+
+pub(crate) struct HomeTarget {
+    pub(crate) channel: Id,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) watermark: Arc<AtomicU64>,
+}
+
+pub(crate) struct LaneContext {
+    pub(crate) daemon: Arc<ValidatedDaemon>,
+    pub(crate) route: CompiledRoute,
+    pub(crate) api: Arc<DiscordPreview>,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) watermark: Arc<AtomicU64>,
+    pub(crate) home: Option<HomeTarget>,
+    pub(crate) collab_ledger: Option<Arc<Mutex<CollabLedger>>>,
+    pub(crate) desktop_hub: Option<Arc<DesktopHub>>,
+    pub(crate) conv_locks: Arc<ConversationLocks>,
+    pub(crate) overrides: Arc<super::slash::RuntimeOverridesStore>,
+    pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
+    pub(crate) active_cancelled: Arc<AtomicBool>,
+    pub(crate) live: Arc<AtomicBool>,
+}
+
+struct ActiveResetGuard<'a>(&'a AtomicBool);
+
+impl Drop for ActiveResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn bump_watermark(wm: &AtomicU64, state_dir: &Path, id: Id) {
+    let prev = wm.fetch_max(id.get(), Ordering::AcqRel);
+    if id.get() > prev {
+        let _ = save_watermark(state_dir, id.get());
+    }
+}
+
+pub(crate) fn notify_collab_held_failure(
+    ctx: &LaneContext,
+    msg: &InboundMessage,
+    initiator_bot: Option<u64>,
+    reason: &str,
+    jump_url: Option<&str>,
+    chain_root: u64,
+) -> bool {
+    if ctx.route.collab.is_none() || super::STOPPING.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(peer_bot) = initiator_bot else {
+        return false;
+    };
+    if !matches!(
+        reserve_turn_phase(&ctx.state_dir, msg.id, "held-wakeup-sent"),
+        Ok(true)
+    ) {
+        return false;
+    }
+    let home_ch = ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel);
+    let text = format_failure_wakeup_notice(Some(peer_bot), reason, home_ch, jump_url, false);
+    let flags = if suppress_embeds_for_text(&text) {
+        FLAG_SUPPRESS_EMBEDS
+    } else {
+        0
+    };
+    let Some(rid) = ctx.api.post_collab_interactive(
+        msg.channel,
+        msg.id,
+        &text,
+        flags,
+        Some(peer_bot),
+        &json!([]),
+    ) else {
+        return false;
+    };
+    if let Some(ledger_mutex) = &ctx.collab_ledger
+        && let Ok(mut ledger) = ledger_mutex.lock()
+    {
+        let _ = ledger.record_outbound(msg.channel.get(), rid.get(), chain_root, 0, true);
+    }
+    bump_watermark(&ctx.watermark, &ctx.state_dir, rid);
+    let _ = super::emit(json!({
+        "held_wakeup_sent": msg.id,
+        "lane": ctx.route.spec.lane_key,
+        "channel": msg.channel,
+        "reply": rid,
+        "stage": reason,
+    }));
+    true
+}
+
+fn extract_headless_common(
+    route: &CompiledRoute,
+) -> Option<(&Path, &[PathBuf], Option<&Path>, bool)> {
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::Agy {
+            cwd,
+            add_dirs,
+            system_prompt_file,
+            sandbox,
+            ..
+        } => Some((
+            cwd.as_path(),
+            add_dirs.as_slice(),
+            system_prompt_file.as_deref(),
+            *sandbox,
+        )),
+        DaemonRuntimeSpec::Codex { cwd, .. } => Some((cwd.as_path(), &[], None, false)),
+        DaemonRuntimeSpec::DesktopPull { .. } => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_headless_engine_turn(
+    ctx: &LaneContext,
+    msg_id: Id,
+    channel: Id,
+    prompt: &str,
+    progress_tx: Option<std::sync::mpsc::SyncSender<crate::live_trace::LiveEvent>>,
+    running: &dyn Fn() -> bool,
+    on_first_step: impl FnMut(),
+) -> Result<(EngineTurnOutput, RenderEngine)> {
+    let guild = ctx.daemon.config.guild;
+    let owner = ctx.daemon.config.owner;
+    let bot_id = ctx.route.bot.bot;
+    let (cwd, add_dirs, system_prompt_file, sandbox) =
+        extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
+    let restricted = crate::collab::is_restricted_shared_domain(&ctx.route.spec.trust_domain)
+        || matches!(
+            ctx.route.spec.surface,
+            RouteSurfaceSpec::SharedLocked { .. }
+        );
+
+    // Serialize all turns for this bot across sibling lanes and cross-engine switches.
+    let _bot_guard = ctx.conv_locks.lock("bot", &ctx.route.bot.actor_key);
+    let ov = ctx.overrides.get(&ctx.route.spec.lane_key);
+    let active_engine = effective_engine_for_route(&ctx.route, ov.as_ref());
+    let siblings = sibling_lane_keys(&ctx.daemon, &ctx.route);
+    let last_active = ov.as_ref().and_then(|o| o.last_active_engine);
+
+    let configured_agy_conv = match &ctx.route.spec.runtime {
+        DaemonRuntimeSpec::Agy { conversation, .. } => Some(conversation.as_str()),
+        _ => None,
+    };
+    let configured_codex_sid = match &ctx.route.spec.runtime {
+        DaemonRuntimeSpec::Codex { session_id, .. } => session_id.as_deref(),
+        _ => None,
+    };
+    let existing_sid: Option<String> = ov
+        .as_ref()
+        .and_then(|o| o.engine_sessions.get(active_engine.as_str()).cloned())
+        .or_else(|| match active_engine {
+            ActiveEngine::Agy => configured_agy_conv.map(str::to_owned),
+            ActiveEngine::Codex => configured_codex_sid.map(str::to_owned),
+            ActiveEngine::Grok => None,
+        });
+
+    let effective_prompt = engines::build_handoff_prompt(
+        &ctx.daemon.config.state_dir,
+        &ctx.route.bot.actor_key,
+        active_engine,
+        existing_sid.is_none(),
+        last_active,
+        system_prompt_file,
+        prompt,
+    )?;
+
+    let out = match active_engine {
+        ActiveEngine::Agy => {
+            let DaemonRuntimeSpec::Agy {
+                executable,
+                conversation,
+                profile,
+                worker,
+                models,
+                ..
+            } = &ctx.route.spec.runtime
+            else {
+                return Err("runtime_unsupported");
+            };
+            let dynamic_models = ctx.model_catalog.all_agy_raw_ids();
+            let agy_ov = ov
+                .as_ref()
+                .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy));
+            let spec = AgyTurnSpec {
+                guild,
+                owner,
+                bot: bot_id,
+                channel,
+                profile: *profile,
+                worker: *worker,
+                conversation: existing_sid.as_deref().unwrap_or(conversation.as_str()),
+                models,
+                executable,
+                cwd,
+                state_dir: &ctx.state_dir,
+                add_dirs,
+                system_prompt_file,
+                sandbox,
+                model_override: agy_ov.and_then(|o| o.model.as_deref()),
+                planner_override: agy_ov.and_then(|o| o.planner.as_deref()),
+                effort_override: agy_ov.and_then(|o| o.effort.as_deref()),
+                dynamic_models: &dynamic_models,
+            };
+            let text = run_agy_turn(
+                &spec,
+                msg_id,
+                &effective_prompt,
+                progress_tx,
+                running,
+                on_first_step,
+            )?;
+            EngineTurnOutput {
+                text,
+                session_id: Some(spec.conversation.to_owned()),
+            }
+        }
+        ActiveEngine::Codex => {
+            let (cfg_exe, cfg_home, def_m, def_e, def_f) = match &ctx.route.spec.runtime {
+                DaemonRuntimeSpec::Codex {
+                    executable,
+                    codex_home,
+                    model,
+                    effort,
+                    fast,
+                    ..
+                } => (
+                    Some(executable.as_path()),
+                    Some(codex_home.as_path()),
+                    model.as_str(),
+                    effort.as_str(),
+                    *fast,
+                ),
+                _ => (None, None, DEFAULT_CODEX_MODEL, DEFAULT_CODEX_EFFORT, false),
+            };
+            let exe = engines::resolve_codex_executable(cfg_exe);
+            let model = ov
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .unwrap_or(def_m);
+            let effort = ov
+                .as_ref()
+                .and_then(|o| o.effort.as_deref())
+                .unwrap_or(def_e);
+            let fast = !restricted && ov.as_ref().and_then(|o| o.fast).unwrap_or(def_f);
+            let spec = CodexTurnSpec {
+                executable: &exe,
+                cwd,
+                state_dir: &ctx.state_dir,
+                add_dirs,
+                codex_home: cfg_home,
+                model,
+                effort,
+                fast,
+                sandbox,
+                restricted,
+                session_id: existing_sid.as_deref(),
+                fork_session: false,
+            };
+            engines::run_codex_turn(
+                &spec,
+                &effective_prompt,
+                progress_tx,
+                running,
+                on_first_step,
+            )?
+        }
+        ActiveEngine::Grok => {
+            let exe = engines::resolve_grok_executable(None);
+            let model = ov
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .unwrap_or(DEFAULT_GROK_MODEL);
+            let effort = ov
+                .as_ref()
+                .and_then(|o| o.effort.as_deref())
+                .unwrap_or(DEFAULT_GROK_EFFORT);
+            let spec = GrokTurnSpec {
+                executable: &exe,
+                cwd,
+                state_dir: &ctx.state_dir,
+                add_dirs,
+                model,
+                effort,
+                sandbox,
+                restricted,
+                session_id: existing_sid.as_deref(),
+                fork_session: false,
+            };
+            engines::run_grok_turn(
+                &spec,
+                &effective_prompt,
+                progress_tx,
+                running,
+                on_first_step,
+            )?
+        }
+    };
+
+    let _ =
+        ctx.overrides
+            .record_engine_session(&siblings, active_engine, out.session_id.as_deref());
+    engines::record_handoff_turn(
+        &ctx.daemon.config.state_dir,
+        &ctx.route.bot.actor_key,
+        active_engine,
+        prompt,
+        &out.text,
+    );
+    Ok((out, active_engine.render_engine()))
+}
+
+/// Execute a local sentinel wakeup turn on a headless solo lane (AGY / Codex / Grok).
+/// Serializes on `conv_locks` so it never races with live Discord traffic,
+/// and posts the formatted reply to the bot's solo channel unless empty/silent.
+pub(crate) fn execute_local_notify_agy(
+    ctx: &LaneContext,
+    notify_id: u64,
+    from: &str,
+    text: &str,
+    silent: bool,
+) -> Result<()> {
+    let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
+    let channel = ctx.route.spec.channel;
+    let synth_id = Id::new(notify_id.max(1)).ok_or("notify_id")?;
+
+    ctx.active_cancelled.store(false, Ordering::Release);
+    let _reset = ActiveResetGuard(&ctx.active_cancelled);
+
+    let note = if from == "jobs-panel" {
+        "-# 🔧 来自 `/jobs` 一键排查派发".to_owned()
+    } else {
+        format!("-# 🔔 来自 {from} 后台哨兵唤醒")
+    };
+    let progress = ProgressHandle::start_standalone_with_stop(
+        Arc::clone(&ctx.api),
+        channel,
+        synth_id,
+        Some(cwd.to_path_buf()),
+        Some(note),
+        Some(ctx.route.spec.lane_key.clone()),
+    );
+    let prompt = format!(
+        "[LOCAL_NOTIFY | from={from}]\n（提示：以下为本机哨兵唤醒通知，请直接处理并输出精简结果；若无需向 Discord 发送消息请仅回复 `NO_REPLY`。）\n\n{text}"
+    );
+    let lane_key = ctx.route.spec.lane_key.clone();
+    let run_result = run_headless_engine_turn(
+        ctx,
+        synth_id,
+        channel,
+        &prompt,
+        progress.sender(),
+        &|| {
+            ctx.live.load(Ordering::Acquire)
+                && !super::STOPPING.load(Ordering::Acquire)
+                && !ctx.active_cancelled.load(Ordering::Acquire)
+        },
+        || {
+            let _ = super::emit(json!({"local_notify_first_step": notify_id, "lane": lane_key}));
+        },
+    );
+    let progress_card = progress.finish(run_result.is_ok());
+    if let Some((card, ref summary)) = progress_card {
+        let _ =
+            ctx.api
+                .trace_patch_with_components(channel, synth_id, card, summary, Some(&json!([])));
+    }
+    let (out, render_engine) = run_result?;
+    let trimmed = out.text.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NO_REPLY")
+        || trimmed.eq_ignore_ascii_case("SILENT")
+    {
+        return Ok(());
+    }
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let rendered = render_for_discord_rich(
+        trimmed,
+        &RenderContext {
+            engine: render_engine,
+            workspace_root: Some(cwd),
+            home_dir: home_dir.as_deref(),
+        },
+    );
+    let parts = split_reply_owned(&rendered.text).map_err(|_| "split_reply_failed")?;
+    let base_flags = if silent {
+        FLAG_SUPPRESS_NOTIFICATIONS
+    } else {
+        0
+    };
+    for (idx, part) in parts.iter().enumerate() {
+        let seg_flags = base_flags
+            | if suppress_embeds_for_text(part) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        let seg_att: &[CodeAttachment] = if idx == 0 { &rendered.attachments } else { &[] };
+        let sent = ctx
+            .api
+            .send_standalone_segment(channel, part, seg_flags, None, seg_att)
+            .ok_or("discord_send_failed")?;
+        bump_watermark(&ctx.watermark, &ctx.state_dir, sent);
+    }
+    Ok(())
+}
+
+/// Execute a local structured peer-bus turn on a headless solo lane, keeping
+/// 100% foreground transparency (`LiveTraceCard` + `⏹ 停止` + full reply) and
+/// returning `(reply_text, first_sent_msg_id)` for automatic `handback`/`escalate`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_peer_bus_headless(
+    ctx: &LaneContext,
+    msg_id: u64,
+    from_label: &str,
+    intent_label: &str,
+    thread_id: &str,
+    hop: Option<(u32, u32)>,
+    prompt: &str,
+    silent: bool,
+) -> Result<(String, Option<Id>)> {
+    let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
+    let channel = ctx.route.spec.channel;
+    let synth_id = Id::new(msg_id.max(1)).ok_or("peer_bus_msg_id")?;
+
+    ctx.active_cancelled.store(false, Ordering::Release);
+    let _reset = ActiveResetGuard(&ctx.active_cancelled);
+
+    let _ = thread_id;
+    let _ = hop;
+    let header_note = format!("-# 来自 {from_label} {intent_label}");
+    let progress = ProgressHandle::start_standalone_with_stop(
+        Arc::clone(&ctx.api),
+        channel,
+        synth_id,
+        Some(cwd.to_path_buf()),
+        Some(header_note.clone()),
+        Some(ctx.route.spec.lane_key.clone()),
+    );
+    let lane_key = ctx.route.spec.lane_key.clone();
+    let run_result = run_headless_engine_turn(
+        ctx,
+        synth_id,
+        channel,
+        prompt,
+        progress.sender(),
+        &|| {
+            ctx.live.load(Ordering::Acquire)
+                && !super::STOPPING.load(Ordering::Acquire)
+                && !ctx.active_cancelled.load(Ordering::Acquire)
+        },
+        || {
+            let _ = super::emit(json!({"peer_bus_first_step": msg_id, "lane": lane_key}));
+        },
+    );
+    let progress_card = progress.finish(run_result.is_ok());
+    if let Some((card, ref summary)) = progress_card {
+        let _ =
+            ctx.api
+                .trace_patch_with_components(channel, synth_id, card, summary, Some(&json!([])));
+    }
+    let (out, render_engine) = run_result?;
+    let trimmed = out.text.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NO_REPLY")
+        || trimmed.eq_ignore_ascii_case("SILENT")
+    {
+        return Ok((trimmed.to_owned(), None));
+    }
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let full_text = format!("{header_note}\n\n{trimmed}");
+    let rendered = render_for_discord_rich(
+        &full_text,
+        &RenderContext {
+            engine: render_engine,
+            workspace_root: Some(cwd),
+            home_dir: home_dir.as_deref(),
+        },
+    );
+    let parts = split_reply_owned(&rendered.text).map_err(|_| "split_reply_failed")?;
+    let base_flags = if silent {
+        FLAG_SUPPRESS_NOTIFICATIONS
+    } else {
+        0
+    };
+    let mut first_sent_id: Option<Id> = None;
+    for (idx, part) in parts.iter().enumerate() {
+        let seg_flags = base_flags
+            | if suppress_embeds_for_text(part) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        let seg_att: &[CodeAttachment] = if idx == 0 { &rendered.attachments } else { &[] };
+        let sent = ctx
+            .api
+            .send_standalone_segment(channel, part, seg_flags, None, seg_att)
+            .ok_or("discord_send_failed")?;
+        if first_sent_id.is_none() {
+            first_sent_id = Some(sent);
+        }
+        bump_watermark(&ctx.watermark, &ctx.state_dir, sent);
+    }
+    Ok((trimmed.to_owned(), first_sent_id))
+}
+
+pub(crate) fn execute_lane_turn(ctx: &LaneContext, msg: InboundMessage) -> Result<()> {
+    let initiator_bot = match &msg.origin {
+        InboundOrigin::CollabPeer { bot_id, .. } => Some(bot_id.get()),
+        _ => None,
+    };
+    let chain_root = msg.reference_id.map(Id::get).unwrap_or(msg.id.get());
+    let res = execute_lane_turn_inner(ctx, msg.clone());
+    if let Err(reason) = res
+        && initiator_bot.is_some()
+        && ctx.route.collab.is_some()
+    {
+        notify_collab_held_failure(ctx, &msg, initiator_bot, reason, None, chain_root);
+    }
+    res
+}
+
+fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()> {
+    let guild = ctx.daemon.config.guild;
+    let owner = ctx.daemon.config.owner;
+    let bot_id = ctx.route.bot.bot;
+    let active = || {
+        ctx.live.load(Ordering::Acquire)
+            && !super::STOPPING.load(Ordering::Acquire)
+            && ctx.daemon.check_daemon_legacy_guard().is_ok()
+    };
+    let collab_route = ctx.route.collab.as_ref();
+    let is_collab = collab_route.is_some();
+    let route_to_home = collab_route.is_some_and(|r| r.deliver_to_home) && ctx.home.is_some();
+    if !active() || !super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route) {
+        return Err("validation");
+    }
+    if route_to_home
+        && let Some(home) = &ctx.home
+        && !ctx
+            .api
+            .check_gateway_scope(guild.get(), home.channel.get(), owner.get(), bot_id.get())
+    {
+        return Err("validation");
+    }
+    let peer_sender = match &msg.origin {
+        InboundOrigin::CollabPeer {
+            actor_key,
+            bot_id,
+            is_notify,
+        } => Some((actor_key.clone(), *bot_id, *is_notify)),
+        _ => None,
+    };
+    let (sender_id, sender_is_bot, shared_require_mention) = match &msg.origin {
+        InboundOrigin::CollabPeer { bot_id, .. } => (*bot_id, true, false),
+        InboundOrigin::SharedHuman {
+            sender_id,
+            require_mention,
+        } => (*sender_id, false, *require_mention),
+        InboundOrigin::SoloOwner | InboundOrigin::CollabOwner => (owner, false, false),
+    };
+    let authoritative = if sender_is_bot {
+        ctx.api
+            .fetch_verified_peer_message(guild, msg.channel, sender_id, msg.id)
+    } else {
+        ctx.api
+            .fetch_verified_message(guild, msg.channel, sender_id, msg.id)
+    }
+    .ok_or("validation")?;
+    if !verify_authoritative_matches(&authoritative, &msg) || !active() {
+        return Err("validation");
+    }
+    if (sender_is_bot || shared_require_mention)
+        && !verify_peer_target(
+            &ctx.api,
+            msg.channel,
+            bot_id,
+            &authoritative,
+            msg.reference_id,
+        )
+    {
+        if sender_is_bot {
+            return Err("validation");
+        }
+        return Ok(());
+    }
+
+    let mark =
+        |phase: &str| reserve_turn_phase(&ctx.state_dir, msg.id, phase).map_err(|_| "record");
+    if !mark("entered")? {
+        return Ok(());
+    }
+    bump_watermark(&ctx.watermark, &ctx.state_dir, msg.id);
+
+    if matches!(msg.origin, InboundOrigin::SoloOwner)
+        && let Some(ledger_mutex) = &ctx.collab_ledger
+        && let Ok(mut ledger) = ledger_mutex.lock()
+    {
+        let _ = ledger.refresh_auto_turns_from_solo_owner();
+    }
+
+    let initiator_bot = peer_sender.as_ref().map(|(_, bid, _)| bid.get());
+    let is_desktop_pull = matches!(
+        ctx.route.spec.runtime,
+        DaemonRuntimeSpec::DesktopPull { .. }
+    );
+    let Some(admission) = admit_collab_inbound(
+        ctx,
+        collab_route,
+        &msg,
+        &peer_sender,
+        initiator_bot,
+        is_desktop_pull,
+    )?
+    else {
+        return Ok(());
+    };
+    let admitted_turn = admission.admitted_turn;
+    let one_way_wakeup = admission.one_way_wakeup;
+
+    if is_desktop_pull {
+        return enqueue_desktop_pull_turn(
+            ctx,
+            collab_route,
+            &msg,
+            &authoritative,
+            &peer_sender,
+            sender_id,
+            sender_is_bot,
+            is_collab,
+            route_to_home,
+            admitted_turn.as_ref(),
+            one_way_wakeup,
+            &mark,
+        );
+    }
+
+    let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
+
+    let _ = super::emit(json!({
+        "started": msg.id,
+        "lane": ctx.route.spec.lane_key,
+        "bot": ctx.route.bot.actor_key,
+        "channel": msg.channel,
+    }));
+
+    let quote_block = msg.reference_id.and_then(|ref_id| {
+        let inline = authoritative
+            .get("referenced_message")
+            .filter(|v| {
+                v.is_object()
+                    && v["id"].as_str() == Some(ref_id.to_string().as_str())
+                    && v["channel_id"].as_str() == Some(msg.channel.to_string().as_str())
+            })
+            .cloned();
+        let quote = inline.or_else(|| ctx.api.fetch_message_optional(msg.channel, ref_id))?;
+        let bot_label = ctx
+            .route
+            .bot
+            .display_name
+            .as_deref()
+            .or(Some(ctx.route.bot.actor_key.as_str()));
+        Some(format_quote_block_named(&quote, owner, bot_id, bot_label))
+    });
+    let downloaded = download_attachments(&ctx.state_dir, msg.id, &msg.attachments);
+    let base_prompt = build_prompt(&msg.content, quote_block.as_deref(), &downloaded);
+    let prompt = match (collab_route, &peer_sender, &admitted_turn) {
+        (Some(_route), Some((actor_key, bid, _)), Some(admitted)) => {
+            let env = format_peer_envelope(
+                actor_key,
+                bid.get(),
+                admitted.hop,
+                admitted.effective_max_hops,
+                admitted.chain_root,
+                &base_prompt,
+            );
+            let hint = if admitted.can_handoff_to_bot {
+                format!(
+                    "（协作协议：若需对方继续处理，请在首行以 @{actor_key} 开头；若已完成或仅同步结论，请在首行以 [完结] 或 [通知] 开头。）"
+                )
+            } else {
+                "（协作协议：本轮已达自动协作上限，请直接给出收束结论，勿继续 @ 对方；系统会自动交由主人决策。）".to_owned()
+            };
+            if let Some(warn) = format_budget_warning(admitted.remaining_budget) {
+                format!("{env}\n\n{hint}\n{warn}")
+            } else {
+                format!("{env}\n\n{hint}")
+            }
+        }
+        (Some(route), None, None) => {
+            let peers = route
+                .peers
+                .keys()
+                .map(|k| format!("@{k}"))
+                .collect::<Vec<_>>()
+                .join(" / ");
+            format!(
+                "[协作频道 #{ch}]\n{base_prompt}\n\n（协作协议：如需唤起白名单同行 Bot（{peers}）继续协作，请在首行以对方 @标识 开头；普通回复或收束可正常回复，或以 [完结] / [通知] 开头。）",
+                ch = msg.channel
+            )
+        }
+        _ => base_prompt,
+    };
+
+    ctx.active_cancelled.store(false, Ordering::Release);
+    let _reset = ActiveResetGuard(&ctx.active_cancelled);
+    let bridge_url = discord_jump_url(guild, msg.channel, msg.id);
+    let sender_label = match (collab_route, &peer_sender) {
+        (Some(route), Some((actor_key, _, _))) => peer_display_label(
+            actor_key,
+            route.peer_names.get(actor_key).map(String::as_str),
+        ),
+        _ => "Owner".to_owned(),
+    };
+    let trace_channel = if route_to_home {
+        ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel)
+    } else {
+        msg.channel
+    };
+    let progress = if route_to_home {
+        let note = format!("-# 📥 来自 {sender_label} 协作派单 · [桥接原帖]({bridge_url})");
+        ProgressHandle::start_standalone_with_stop(
+            Arc::clone(&ctx.api),
+            trace_channel,
+            msg.id,
+            Some(cwd.to_path_buf()),
+            Some(note),
+            Some(ctx.route.spec.lane_key.clone()),
+        )
+    } else {
+        ProgressHandle::start_with_stop(
+            Arc::clone(&ctx.api),
+            trace_channel,
+            msg.id,
+            Some(cwd.to_path_buf()),
+            Some(ctx.route.spec.lane_key.clone()),
+        )
+    };
+
+    let lane_key = ctx.route.spec.lane_key.clone();
+    let engine_res = run_headless_engine_turn(
+        ctx,
+        msg.id,
+        msg.channel,
+        &prompt,
+        progress.sender(),
+        &|| {
+            ctx.live.load(Ordering::Acquire)
+                && !super::STOPPING.load(Ordering::Acquire)
+                && !ctx.active_cancelled.load(Ordering::Acquire)
+        },
+        || {
+            let _ = super::emit(json!({"first_step": msg.id, "lane": lane_key}));
+        },
+    );
+    let progress_card = progress.finish(engine_res.is_ok());
+    let (run_result, render_engine) = match engine_res {
+        Ok((out, re)) => (Ok(out.text), re),
+        Err(e) => (
+            Err(e),
+            effective_engine_for_route(
+                &ctx.route,
+                ctx.overrides.get(&ctx.route.spec.lane_key).as_ref(),
+            )
+            .render_engine(),
+        ),
+    };
+
+    if ctx.active_cancelled.load(Ordering::Acquire) {
+        let _ = mark("braked");
+        if let Some((card, ref summary)) = progress_card {
+            let _ = ctx.api.trace_patch_with_components(
+                trace_channel,
+                msg.id,
+                card,
+                summary,
+                Some(&json!([])),
+            );
+        }
+        if let Some(ledger_mutex) = &ctx.collab_ledger
+            && let Ok(mut ledger) = ledger_mutex.lock()
+        {
+            let chain_root = admitted_turn
+                .as_ref()
+                .map(|t| t.chain_root)
+                .unwrap_or(msg.id.get());
+            let _ = ledger.mark_chain_escalated(
+                msg.channel.get(),
+                chain_root,
+                EscalationReason::OwnerBrake,
+                true,
+            );
+        }
+        if sender_is_bot && active() {
+            let home_ch = ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel);
+            let esc_text = format_escalation_notice(
+                initiator_bot,
+                &EscalationReason::OwnerBrake,
+                home_ch,
+                None,
+                "主人触发 🟥 急刹中断当前执行",
+            );
+            let esc_flags = if suppress_embeds_for_text(&esc_text) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+            let esc_req = post_collab_with_flags(
+                msg.channel.get(),
+                msg.id.get(),
+                &esc_text,
+                esc_flags,
+                initiator_bot,
+            );
+            let _ = ReservedReply {
+                bot: bot_id,
+                guild,
+                channel: msg.channel,
+                sender: sender_id,
+                original: msg.id,
+                question: &msg.content,
+                answer: &esc_text,
+            }
+            .deliver_collab_with_options(
+                &ctx.api,
+                &json!({"bot": bot_id.get(), "request": esc_req}),
+                sender_is_bot,
+                esc_flags,
+                initiator_bot,
+                &[],
+                || {
+                    active()
+                        && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)
+                        && active()
+                },
+            );
+        }
+        return super::emit(json!({
+            "collab_interrupted": msg.id,
+            "lane": ctx.route.spec.lane_key,
+            "channel": msg.channel,
+        }));
+    }
+
+    let failure = run_result.as_ref().err().copied();
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+
+    if route_to_home {
+        return deliver_collab_to_home(
+            ctx,
+            collab_route,
+            &msg,
+            cwd,
+            render_engine,
+            home_dir.as_deref(),
+            &sender_label,
+            &bridge_url,
+            initiator_bot,
+            sender_id,
+            sender_is_bot,
+            admitted_turn.as_ref(),
+            progress_card,
+            trace_channel,
+            run_result,
+            failure,
+            &mark,
+            &active,
+        );
+    }
+
+    deliver_inline_turn(
+        ctx,
+        collab_route,
+        &msg,
+        cwd,
+        render_engine,
+        home_dir.as_deref(),
+        initiator_bot,
+        sender_id,
+        sender_is_bot,
+        is_collab,
+        admitted_turn.as_ref(),
+        progress_card,
+        trace_channel,
+        run_result,
+        failure,
+        &mark,
+        &active,
+    )
+}
+
+struct CollabAdmission {
+    admitted_turn: Option<AdmittedTurn>,
+    one_way_wakeup: bool,
+}
+
+fn admit_collab_inbound(
+    ctx: &LaneContext,
+    collab_route: Option<&crate::lane_runtime::CollabRoute>,
+    msg: &InboundMessage,
+    peer_sender: &Option<(String, Id, bool)>,
+    initiator_bot: Option<u64>,
+    is_desktop_pull: bool,
+) -> Result<Option<CollabAdmission>> {
+    let mut admitted_turn: Option<AdmittedTurn> = None;
+    let mut one_way_wakeup = false;
+    if let Some(route) = collab_route {
+        let mut inbound_escalation: Option<(u64, EscalationReason)> = None;
+        {
+            let ledger_mutex = ctx.collab_ledger.as_ref().ok_or("record")?;
+            let mut ledger = ledger_mutex.lock().map_err(|_| "record")?;
+            match &peer_sender {
+                None => {
+                    let cmd = parse_owner_collab_command(&msg.content);
+                    let extra = ledger
+                        .apply_owner_command(
+                            msg.channel.get(),
+                            msg.id.get(),
+                            msg.reference_id.map(Id::get),
+                            cmd,
+                        )
+                        .map_err(|_| "record")?;
+                    if cmd == OwnerCollabCommand::HardClose {
+                        ctx.active_cancelled.store(true, Ordering::Release);
+                        let _ = super::emit(json!({
+                            "collab_owner_closed": msg.id,
+                            "lane": ctx.route.spec.lane_key,
+                            "channel": msg.channel,
+                        }));
+                        return Ok(None);
+                    }
+                    if extra > 0 {
+                        let _ = super::emit(json!({
+                            "collab_owner_resumed": msg.id,
+                            "lane": ctx.route.spec.lane_key,
+                            "channel": msg.channel,
+                            "extra_turns": extra,
+                        }));
+                    }
+                }
+                Some((actor_key, _, is_notify)) => {
+                    let inbound_hash = normalize_for_loop_detect(&msg.content);
+                    let admitted = ledger
+                        .admit_peer_turn(PeerAdmitRequest {
+                            surface: &route.surface,
+                            msg_id: msg.id.get(),
+                            reply_to: msg.reference_id.map(Id::get),
+                            is_notify: *is_notify,
+                            limits: route.limits,
+                            sender_actor: Some(actor_key.as_str()),
+                            receiver_actor: Some(route.self_actor.actor_key.as_str()),
+                            normalized_content_hash: (!inbound_hash.is_empty())
+                                .then_some(inbound_hash.as_str()),
+                            now_epoch: now_epoch_secs(),
+                            per_chain_auto_turns: false,
+                        })
+                        .map_err(|_| "record")?;
+                    match admitted {
+                        Ok(turn) => admitted_turn = Some(turn),
+                        Err(AdmitError::NotifyTerminal) if is_desktop_pull && *is_notify => {
+                            // Wake the desktop coordinator once for `[完结]` / `[升级人工]` / `[失败通知]`,
+                            // while keeping the chain closed so no auto-loop can start.
+                            one_way_wakeup = true;
+                        }
+                        Err(AdmitError::NotifyTerminal | AdmitError::Duplicate) => {
+                            let _ = super::emit(json!({
+                                "collab_ignored": msg.id,
+                                "lane": ctx.route.spec.lane_key,
+                                "channel": msg.channel,
+                            }));
+                            return Ok(None);
+                        }
+                        Err(AdmitError::BrakeActive) => {
+                            let _ = super::emit(json!({
+                                "collab_braked": msg.id,
+                                "lane": ctx.route.spec.lane_key,
+                                "channel": msg.channel,
+                            }));
+                            return Ok(None);
+                        }
+                        Err(AdmitError::EscalatedToHuman { chain_root, .. }) => {
+                            let _ = super::emit(json!({
+                                "collab_escalated_frozen": msg.id,
+                                "lane": ctx.route.spec.lane_key,
+                                "chain_root": chain_root,
+                                "channel": msg.channel,
+                            }));
+                            return Ok(None);
+                        }
+                        Err(AdmitError::HopLimitExceeded { hop, max_hops }) => {
+                            let root = msg.reference_id.map(Id::get).unwrap_or(msg.id.get());
+                            let reason = EscalationReason::HopLimitReached { hop, max_hops };
+                            let _ = ledger.mark_chain_escalated(
+                                msg.channel.get(),
+                                root,
+                                reason.clone(),
+                                true,
+                            );
+                            inbound_escalation = Some((root, reason));
+                        }
+                        Err(AdmitError::AutoTurnLimitExceeded { turns, max_turns }) => {
+                            let root = msg.reference_id.map(Id::get).unwrap_or(msg.id.get());
+                            let reason =
+                                EscalationReason::AutoTurnLimitReached { turns, max_turns };
+                            let _ = ledger.mark_chain_escalated(
+                                msg.channel.get(),
+                                root,
+                                reason.clone(),
+                                true,
+                            );
+                            inbound_escalation = Some((root, reason));
+                        }
+                        Err(AdmitError::HighFrequencyLoop {
+                            chain_root,
+                            count,
+                            window_secs,
+                        }) => {
+                            let reason = EscalationReason::HighFrequencyLoop { count, window_secs };
+                            let _ = ledger.mark_chain_escalated(
+                                msg.channel.get(),
+                                chain_root,
+                                reason.clone(),
+                                true,
+                            );
+                            inbound_escalation = Some((chain_root, reason));
+                        }
+                        Err(AdmitError::RepeatedOutput {
+                            chain_root,
+                            actor_key,
+                            repeats,
+                        }) => {
+                            let reason = EscalationReason::RepeatedOutput { actor_key, repeats };
+                            let _ = ledger.mark_chain_escalated(
+                                msg.channel.get(),
+                                chain_root,
+                                reason.clone(),
+                                true,
+                            );
+                            inbound_escalation = Some((chain_root, reason));
+                        }
+                        Err(_) => {
+                            let _ = super::emit(json!({
+                                "collab_rejected": msg.id,
+                                "lane": ctx.route.spec.lane_key,
+                                "channel": msg.channel,
+                            }));
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((chain_root, esc_reason)) = inbound_escalation {
+            let home_ch = ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel);
+            let esc_text = format_escalation_notice(
+                initiator_bot,
+                &esc_reason,
+                home_ch,
+                None,
+                "入站消息触发护栏熔断",
+            );
+            let esc_flags = if suppress_embeds_for_text(&esc_text) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+            let comps = build_collab_escalation_components(chain_root, false);
+            if let Some(rid) = ctx.api.post_collab_interactive(
+                msg.channel,
+                msg.id,
+                &esc_text,
+                esc_flags,
+                initiator_bot,
+                &comps,
+            ) {
+                if let Some(ledger_mutex) = &ctx.collab_ledger
+                    && let Ok(mut ledger) = ledger_mutex.lock()
+                {
+                    let _ =
+                        ledger.record_outbound(msg.channel.get(), rid.get(), chain_root, 0, false);
+                }
+                bump_watermark(&ctx.watermark, &ctx.state_dir, rid);
+            }
+            let _ = super::emit(json!({
+                "collab_escalated": msg.id,
+                "lane": ctx.route.spec.lane_key,
+                "chain_root": chain_root,
+                "channel": msg.channel,
+                "reason": esc_reason.summary_zh(),
+            }));
+            return Ok(None);
+        }
+    }
+    Ok(Some(CollabAdmission {
+        admitted_turn,
+        one_way_wakeup,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enqueue_desktop_pull_turn(
+    ctx: &LaneContext,
+    collab_route: Option<&crate::lane_runtime::CollabRoute>,
+    msg: &InboundMessage,
+    authoritative: &Value,
+    peer_sender: &Option<(String, Id, bool)>,
+    sender_id: Id,
+    sender_is_bot: bool,
+    is_collab: bool,
+    route_to_home: bool,
+    admitted_turn: Option<&AdmittedTurn>,
+    one_way_wakeup: bool,
+    mark: &dyn Fn(&str) -> Result<bool>,
+) -> Result<()> {
+    let guild = ctx.daemon.config.guild;
+    let owner = ctx.daemon.config.owner;
+    let bot_id = ctx.route.bot.bot;
+    if let DaemonRuntimeSpec::DesktopPull {
+        transcript_path,
+        workspace_root,
+        offline_notice_delay_secs,
+        ..
+    } = &ctx.route.spec.runtime
+    {
+        let hub = ctx.desktop_hub.as_ref().ok_or("desktop_hub_missing")?;
+        let quote_block = msg.reference_id.and_then(|ref_id| {
+            let inline = authoritative
+                .get("referenced_message")
+                .filter(|v| {
+                    v.is_object()
+                        && v["id"].as_str() == Some(ref_id.to_string().as_str())
+                        && v["channel_id"].as_str() == Some(msg.channel.to_string().as_str())
+                })
+                .cloned();
+            let quote = inline.or_else(|| ctx.api.fetch_message_optional(msg.channel, ref_id))?;
+            let bot_label = ctx
+                .route
+                .bot
+                .display_name
+                .as_deref()
+                .or(Some(ctx.route.bot.actor_key.as_str()));
+            Some(format_quote_block_named(&quote, owner, bot_id, bot_label))
+        });
+        let downloaded = download_attachments(&ctx.state_dir, msg.id, &msg.attachments);
+        let base_prompt = build_prompt(&msg.content, quote_block.as_deref(), &downloaded);
+        let prompt = match (collab_route, &peer_sender, &admitted_turn) {
+            (Some(_route), Some((actor_key, bid, _)), Some(admitted)) => {
+                let env = format_peer_envelope(
+                    actor_key,
+                    bid.get(),
+                    admitted.hop,
+                    admitted.effective_max_hops,
+                    admitted.chain_root,
+                    &base_prompt,
+                );
+                let hint = if admitted.can_handoff_to_bot {
+                    format!(
+                        "（协作协议：若需对方继续处理，请在首行以 @{actor_key} 开头；若已完成或仅同步结论，请在首行以 [完结] 或 [通知] 开头。）"
+                    )
+                } else {
+                    "（协作协议：本轮已达自动协作上限，请直接给出收束结论，勿继续 @ 对方；系统会自动交由主人决策。）".to_owned()
+                };
+                if let Some(warn) = format_budget_warning(admitted.remaining_budget) {
+                    format!("{env}\n\n{hint}\n{warn}")
+                } else {
+                    format!("{env}\n\n{hint}")
+                }
+            }
+            (Some(_route), Some((actor_key, bid, _)), None) if one_way_wakeup => {
+                format!(
+                    "[PEER_DISCORD | from={actor_key}(bot={bid}) | one_way_wakeup=true]\n（提示：此消息为单向终结/升级/失败唤醒，链路已关闭，请勿自动回环续聊。）\n\n{base_prompt}"
+                )
+            }
+            _ => base_prompt,
+        };
+        let sender_label = match (collab_route, &peer_sender) {
+            (Some(route), Some((actor_key, _, _))) => peer_display_label(
+                actor_key,
+                route.peer_names.get(actor_key).map(String::as_str),
+            ),
+            _ if sender_id != owner => authoritative
+                .pointer("/author/global_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    authoritative
+                        .pointer("/author/username")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("user:{sender_id}")),
+            _ => "Owner".to_owned(),
+        };
+        let bridge_url = discord_jump_url(guild, msg.channel, msg.id);
+        let trace_channel = if route_to_home {
+            ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel)
+        } else if one_way_wakeup {
+            ctx.home
+                .as_ref()
+                .map(|h| h.channel)
+                .or_else(|| {
+                    ctx.daemon.routes.iter().find_map(|r| {
+                        (r.bot.actor_key == ctx.route.bot.actor_key
+                            && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo))
+                        .then_some(r.spec.channel)
+                    })
+                })
+                .unwrap_or(msg.channel)
+        } else {
+            msg.channel
+        };
+        let header_note = if route_to_home {
+            Some(format!(
+                "-# 📥 来自 {sender_label} 协作派单 · [桥接原帖]({bridge_url})"
+            ))
+        } else if one_way_wakeup {
+            Some(format!(
+                "-# 📥 来自 {sender_label} 协作回执处理 · [桥接原帖]({bridge_url})"
+            ))
+        } else {
+            None
+        };
+        let alias = match &ctx.route.spec.surface {
+            RouteSurfaceSpec::PrivateSolo => "solo".to_owned(),
+            RouteSurfaceSpec::PrivateCollab { .. } => "collab".to_owned(),
+            RouteSurfaceSpec::SharedLocked { .. } => "shared".to_owned(),
+        };
+        let (hop, effective_max_hops, chain_root) = admitted_turn
+            .as_ref()
+            .map(|t| (t.hop, t.effective_max_hops, t.chain_root))
+            .unwrap_or((0, 0, msg.id.get()));
+        let item = DesktopQueueItem {
+            seq: 0,
+            bot: ctx.route.bot.actor_key.clone(),
+            lane_key: ctx.route.spec.lane_key.clone(),
+            guild: guild.get(),
+            channel: msg.channel.get(),
+            channel_alias: Some(alias),
+            msg_id: msg.id.get(),
+            sender_id: sender_id.get(),
+            sender_label,
+            sender_is_bot,
+            sender_actor: peer_sender.as_ref().map(|(k, _, _)| k.clone()),
+            content: msg.content.clone(),
+            prompt,
+            reference_id: msg.reference_id.map(Id::get),
+            received_epoch: now_epoch_secs(),
+            is_collab,
+            deliver_to_home: route_to_home,
+            one_way_wakeup,
+            hop,
+            effective_max_hops,
+            chain_root,
+            trace_channel: trace_channel.get(),
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let delay = offline_notice_delay_secs
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_OFFLINE_NOTICE_DELAY);
+        hub.enqueue_inbound(
+            item,
+            Arc::clone(&ctx.api),
+            transcript_path.clone(),
+            workspace_root.clone(),
+            header_note,
+            delay,
+        )?;
+        let _ = mark("queued");
+        let _ = prune_turn_phase_markers(
+            &ctx.state_dir,
+            std::time::SystemTime::now(),
+            Duration::from_secs(TURN_MARKER_RETENTION_SECS),
+            TURN_MARKER_MAX_KEEP,
+        );
+        return super::emit(json!({
+            "desktop_queued": msg.id,
+            "lane": ctx.route.spec.lane_key,
+            "bot": ctx.route.bot.actor_key,
+            "one_way_wakeup": one_way_wakeup,
+        }));
+    }
+    Err("runtime_unsupported")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_collab_to_home(
+    ctx: &LaneContext,
+    collab_route: Option<&crate::lane_runtime::CollabRoute>,
+    msg: &InboundMessage,
+    cwd: &Path,
+    render_engine: RenderEngine,
+    home_dir: Option<&Path>,
+    sender_label: &str,
+    bridge_url: &str,
+    initiator_bot: Option<u64>,
+    sender_id: Id,
+    sender_is_bot: bool,
+    admitted_turn: Option<&AdmittedTurn>,
+    progress_card: Option<(Id, String)>,
+    trace_channel: Id,
+    run_result: Result<String>,
+    failure: Option<&'static str>,
+    mark: &dyn Fn(&str) -> Result<bool>,
+    active: &dyn Fn() -> bool,
+) -> Result<()> {
+    let guild = ctx.daemon.config.guild;
+    let owner = ctx.daemon.config.owner;
+    let bot_id = ctx.route.bot.bot;
+    let route = collab_route.ok_or("validation")?;
+    let home = ctx.home.as_ref().ok_or("validation")?;
+    let hop_badge = admitted_turn
+        .as_ref()
+        .map(|t| (t.hop, t.effective_max_hops));
+    let home_header = format_home_collab_header(sender_label, bridge_url, hop_badge);
+    let (
+        home_parts,
+        home_attachments,
+        target_peer,
+        directive,
+        terminal_prefix,
+        summary_text,
+        out_closed,
+        out_silent,
+        out_mention_bot,
+        escalation,
+    ) = match run_result {
+        Ok(body) => {
+            let rendered = render_for_discord_rich(
+                &body,
+                &RenderContext {
+                    engine: render_engine,
+                    workspace_root: Some(cwd),
+                    home_dir,
+                },
+            );
+            let formatted = rendered.text;
+            let (target_peer, is_terminal_label) = parse_collab_handoff(&formatted, route);
+            let terminal_prefix = leading_terminal_prefix(&formatted);
+            let out_hash = normalize_for_loop_detect(&formatted);
+            let (mut directive, outcome_esc) = {
+                let mut ledger = ctx
+                    .collab_ledger
+                    .as_ref()
+                    .ok_or("record")?
+                    .lock()
+                    .map_err(|_| "record")?;
+                let d = ledger.plan_outbound(
+                    &route.surface,
+                    &route.self_actor,
+                    target_peer,
+                    admitted_turn,
+                    is_terminal_label,
+                    &route.policy,
+                );
+                let chain_root = admitted_turn
+                    .as_ref()
+                    .map(|t| t.chain_root)
+                    .unwrap_or(msg.id.get());
+                let peer_key = target_peer
+                    .filter(|_| !is_terminal_label && !d.cap_reached)
+                    .map(|p| p.actor_key.as_str());
+                let esc = ledger
+                    .record_outbound_outcome(
+                        msg.channel.get(),
+                        chain_root,
+                        &route.self_actor.actor_key,
+                        peer_key,
+                        (!out_hash.is_empty()).then_some(out_hash.as_str()),
+                        false,
+                        now_epoch_secs(),
+                    )
+                    .ok()
+                    .flatten();
+                (d, esc)
+            };
+            let escalation = outcome_esc.or_else(|| {
+                if directive.cap_reached {
+                    let (hop, max_hops) = admitted_turn
+                        .as_ref()
+                        .map(|t| (t.hop, t.effective_max_hops))
+                        .unwrap_or((route.limits.max_hops, route.limits.max_hops));
+                    Some(EscalationReason::HopLimitReached { hop, max_hops })
+                } else {
+                    None
+                }
+            });
+            if escalation.is_some() {
+                directive.mention_bot = initiator_bot;
+                directive.silent = false;
+                directive.cap_reached = true;
+                directive.append_notice = Some(crate::collab::CAP_REACHED_NOTICE);
+                if let Some(ledger_mutex) = &ctx.collab_ledger
+                    && let Ok(mut ledger) = ledger_mutex.lock()
+                {
+                    let chain_root = admitted_turn
+                        .as_ref()
+                        .map(|t| t.chain_root)
+                        .unwrap_or(msg.id.get());
+                    if let Some(ref r) = escalation {
+                        let _ = ledger.mark_chain_escalated(
+                            msg.channel.get(),
+                            chain_root,
+                            r.clone(),
+                            true,
+                        );
+                    }
+                }
+            }
+            let safe_body = strip_peer_bot_mentions(&formatted, route);
+            let mut full_home = format!("{home_header}\n\n{}", safe_body.trim());
+            if directive.cap_reached
+                && let Some(notice) = directive.append_notice
+                && !full_home.contains("[已达协作跳数上限")
+            {
+                full_home.push_str("\n\n");
+                full_home.push_str(notice);
+            }
+            let summary_text = extract_deterministic_summary(&formatted, 140);
+            let (parts, attachments) = match split_reply_owned(wire_text(&full_home)) {
+                Ok(parts) => (parts, rendered.attachments),
+                Err(_) => {
+                    mark("oversize")?;
+                    (
+                        vec![format!(
+                            "{home_header}\n\n本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                        )],
+                        Vec::new(),
+                    )
+                }
+            };
+            let closed = is_terminal_label || directive.cap_reached;
+            let silent = directive.silent;
+            let mention = directive.mention_bot;
+            (
+                parts,
+                attachments,
+                target_peer,
+                directive,
+                terminal_prefix,
+                summary_text,
+                closed,
+                silent,
+                mention,
+                escalation,
+            )
+        }
+        Err(reason) => {
+            mark("uncertain")?;
+            super::emit(
+                json!({"failed": msg.id, "lane": ctx.route.spec.lane_key, "stage": reason}),
+            )?;
+            let chain_root = admitted_turn
+                .as_ref()
+                .map(|t| t.chain_root)
+                .unwrap_or(msg.id.get());
+            let err_esc = ctx
+                .collab_ledger
+                .as_ref()
+                .and_then(|m| m.lock().ok())
+                .and_then(|mut ledger| {
+                    let esc = ledger
+                        .record_outbound_outcome(
+                            msg.channel.get(),
+                            chain_root,
+                            &route.self_actor.actor_key,
+                            None,
+                            None,
+                            true,
+                            now_epoch_secs(),
+                        )
+                        .ok()
+                        .flatten();
+                    if let Some(ref r) = esc {
+                        let _ = ledger.mark_chain_escalated(
+                            msg.channel.get(),
+                            chain_root,
+                            r.clone(),
+                            true,
+                        );
+                    }
+                    esc
+                });
+            let directive = OutboundDirective {
+                mention_bot: initiator_bot,
+                silent: false,
+                cap_reached: err_esc.is_some(),
+                append_notice: None,
+            };
+            (
+                vec![format!("{home_header}\n\n{}", failure_notice(reason))],
+                Vec::new(),
+                None,
+                directive,
+                None,
+                String::new(),
+                err_esc.is_some(),
+                false,
+                initiator_bot,
+                err_esc,
+            )
+        }
+    };
+
+    let mut first_home_id: Option<Id> = None;
+    // Anchor follow-up readback at the home channel's actual latest watermark (>= msg.id)
+    // so prior solo traffic in `home.channel` cannot overflow the 10-row `after` window.
+    let mut prev_home_id: Id =
+        Id::new(home.watermark.load(Ordering::Acquire).max(msg.id.get())).unwrap_or(msg.id);
+    let mut any_readback = false;
+    let home_parts_count = home_parts.len();
+    let base_flags = if out_silent {
+        FLAG_SUPPRESS_NOTIFICATIONS
+    } else {
+        0
+    };
+    for (idx, part_text) in home_parts.iter().enumerate() {
+        if !active() || !mark(&format!("home-part-{idx}-posting"))? {
+            if let Some((card, ref summary)) = progress_card {
+                let _ = ctx.api.trace_patch_with_components(
+                    trace_channel,
+                    msg.id,
+                    card,
+                    summary,
+                    Some(&json!([])),
+                );
+            }
+            return Err("inactive");
+        }
+        let seg_flags = base_flags
+            | if suppress_embeds_for_text(part_text) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        let seg_attachments: &[CodeAttachment] = if idx == 0 {
+            home_attachments.as_slice()
+        } else {
+            &[]
+        };
+        let req = post_followup_with_flags(home.channel.get(), part_text, seg_flags);
+        let receipt = match (ReservedHomeSegment {
+            bot: bot_id,
+            guild,
+            source_channel: msg.channel,
+            home_channel: home.channel,
+            sender: sender_id,
+            original: msg.id,
+            after_id: prev_home_id,
+            part_index: idx,
+            question: &msg.content,
+            answer: part_text,
+        }
+        .deliver_with_options(
+            &ctx.api,
+            &json!({"bot": bot_id.get(), "request": req}),
+            sender_is_bot,
+            seg_flags,
+            seg_attachments,
+            || {
+                active()
+                    && ctx.api.check_gateway_scope(
+                        guild.get(),
+                        home.channel.get(),
+                        owner.get(),
+                        bot_id.get(),
+                    )
+                    && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)
+                    && active()
+            },
+        )) {
+            Ok(v) => v,
+            Err(reason) => {
+                let _ = mark("home-unconfirmed");
+                if let Some((card, ref summary)) = progress_card {
+                    let _ = ctx.api.trace_patch_with_components(
+                        trace_channel,
+                        msg.id,
+                        card,
+                        summary,
+                        Some(&json!([])),
+                    );
+                }
+                let partial_url =
+                    first_home_id.map(|hid| discord_jump_url(guild, home.channel, hid));
+                let chain_root = admitted_turn
+                    .as_ref()
+                    .map(|t| t.chain_root)
+                    .unwrap_or(msg.id.get());
+                notify_collab_held_failure(
+                    ctx,
+                    msg,
+                    initiator_bot,
+                    reason,
+                    partial_url.as_deref(),
+                    chain_root,
+                );
+                return Err(reason);
+            }
+        };
+        let _ = mark(&format!("home-part-{idx}-sent"));
+        let hid: Id = receipt["receipt"]["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("receipt_id")?;
+        if idx == 0 {
+            first_home_id = Some(hid);
+        }
+        prev_home_id = hid;
+        if receipt["readback"] == true {
+            any_readback = true;
+        }
+    }
+    if let Some((card, ref summary)) = progress_card {
+        let _ = ctx.api.trace_patch_with_components(
+            trace_channel,
+            msg.id,
+            card,
+            summary,
+            Some(&json!([])),
+        );
+    }
+    bump_watermark(&home.watermark, &home.state_dir, prev_home_id);
+    let jump_url = first_home_id.map(|hid| discord_jump_url(guild, home.channel, hid));
+    let bridge_mention_bot =
+        if failure.is_none() && escalation.is_none() && terminal_prefix == Some("[完结]") {
+            initiator_bot
+        } else {
+            out_mention_bot
+        };
+    let bridge_text = if let Some(reason) = failure {
+        format_failure_wakeup_notice(
+            initiator_bot,
+            reason,
+            home.channel,
+            jump_url.as_deref(),
+            escalation.is_some(),
+        )
+    } else if let Some(ref esc_reason) = escalation {
+        format_escalation_notice(
+            initiator_bot,
+            esc_reason,
+            home.channel,
+            jump_url.as_deref(),
+            &summary_text,
+        )
+    } else {
+        format_bridge_receipt(
+            home.channel,
+            jump_url.as_deref(),
+            target_peer,
+            &directive,
+            hop_badge,
+            terminal_prefix,
+            &summary_text,
+            None,
+            initiator_bot,
+        )
+    };
+    if !active() || !mark("posting")? {
+        return Err("inactive");
+    }
+    let bridge_flags = base_flags
+        | if suppress_embeds_for_text(&bridge_text) {
+            FLAG_SUPPRESS_EMBEDS
+        } else {
+            0
+        };
+    let rid: Id = if failure.is_none() && escalation.is_some() {
+        let chain_root = admitted_turn
+            .as_ref()
+            .map(|t| t.chain_root)
+            .unwrap_or(msg.id.get());
+        let comps = build_collab_escalation_components(chain_root, false);
+        ctx.api
+            .post_collab_interactive(
+                msg.channel,
+                msg.id,
+                &bridge_text,
+                bridge_flags,
+                bridge_mention_bot,
+                &comps,
+            )
+            .ok_or("unconfirmed")?
+    } else {
+        let bridge_req = post_collab_with_flags(
+            msg.channel.get(),
+            msg.id.get(),
+            &bridge_text,
+            bridge_flags,
+            bridge_mention_bot,
+        );
+        let bridge_receipt = ReservedReply {
+            bot: bot_id,
+            guild,
+            channel: msg.channel,
+            sender: sender_id,
+            original: msg.id,
+            question: &msg.content,
+            answer: &bridge_text,
+        }
+        .deliver_collab_with_options(
+            &ctx.api,
+            &json!({"bot": bot_id.get(), "request": bridge_req}),
+            sender_is_bot,
+            bridge_flags,
+            bridge_mention_bot,
+            &[],
+            || {
+                active()
+                    && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)
+                    && active()
+            },
+        )?;
+        if bridge_receipt["readback"] == true {
+            any_readback = true;
+        }
+        bridge_receipt["receipt"]["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("receipt_id")?
+    };
+    let _ = mark("part-0-sent");
+    if let Some(ledger_mutex) = &ctx.collab_ledger
+        && let Ok(mut ledger) = ledger_mutex.lock()
+    {
+        let (chain_root, out_hop) = match &admitted_turn {
+            Some(admitted) => (admitted.chain_root, admitted.hop),
+            None => (msg.id.get(), 0),
+        };
+        let _ = ledger.record_outbound(
+            msg.channel.get(),
+            rid.get(),
+            chain_root,
+            out_hop,
+            out_closed,
+        );
+    }
+    if let Some(reason) = failure {
+        mark("notice-sent")?;
+        return super::emit(json!({
+            "notice_sent": msg.id,
+            "lane": ctx.route.spec.lane_key,
+            "home_reply": first_home_id,
+            "home_parts": home_parts_count,
+            "reply": rid,
+            "deliver_to_home": true,
+            "stage": reason,
+        }));
+    }
+    mark("sent")?;
+    bump_watermark(&ctx.watermark, &ctx.state_dir, rid);
+    let _ = prune_turn_phase_markers(
+        &ctx.state_dir,
+        std::time::SystemTime::now(),
+        Duration::from_secs(TURN_MARKER_RETENTION_SECS),
+        TURN_MARKER_MAX_KEEP,
+    );
+    super::emit(json!({
+        "sent": msg.id,
+        "lane": ctx.route.spec.lane_key,
+        "bot": ctx.route.bot.actor_key,
+        "home_reply": first_home_id,
+        "home_parts": home_parts_count,
+        "reply": rid,
+        "readback": any_readback,
+        "deliver_to_home": true,
+        "silent": out_silent,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_inline_turn(
+    ctx: &LaneContext,
+    collab_route: Option<&crate::lane_runtime::CollabRoute>,
+    msg: &InboundMessage,
+    cwd: &Path,
+    render_engine: RenderEngine,
+    home_dir: Option<&Path>,
+    initiator_bot: Option<u64>,
+    sender_id: Id,
+    sender_is_bot: bool,
+    is_collab: bool,
+    admitted_turn: Option<&AdmittedTurn>,
+    progress_card: Option<(Id, String)>,
+    trace_channel: Id,
+    run_result: Result<String>,
+    failure: Option<&'static str>,
+    mark: &dyn Fn(&str) -> Result<bool>,
+    active: &dyn Fn() -> bool,
+) -> Result<()> {
+    let guild = ctx.daemon.config.guild;
+    let bot_id = ctx.route.bot.bot;
+    // Inline delivery (solo routes or collab routes with deliver_to_home == false).
+    let mut collab_directive: Option<(OutboundDirective, bool)> = None;
+    let (deliver_parts, deliver_attachments) = match run_result {
+        Ok(body) => {
+            let rendered = render_for_discord_rich(
+                &body,
+                &RenderContext {
+                    engine: render_engine,
+                    workspace_root: Some(cwd),
+                    home_dir,
+                },
+            );
+            let formatted = rendered.text;
+            let final_text = if let Some(route) = collab_route {
+                let (target_peer, is_terminal_label) = parse_collab_handoff(&formatted, route);
+                let directive = ctx
+                    .collab_ledger
+                    .as_ref()
+                    .ok_or("record")?
+                    .lock()
+                    .map_err(|_| "record")?
+                    .plan_outbound(
+                        &route.surface,
+                        &route.self_actor,
+                        target_peer,
+                        admitted_turn,
+                        is_terminal_label,
+                        &route.policy,
+                    );
+                let hop_badge = admitted_turn
+                    .as_ref()
+                    .map(|t| (t.hop, t.effective_max_hops));
+                let directed =
+                    apply_collab_directive(&formatted, target_peer, &directive, route, hop_badge);
+                collab_directive = Some((directive, is_terminal_label));
+                directed
+            } else {
+                wire_text(&formatted).to_owned()
+            };
+            match split_reply_owned(wire_text(&final_text)) {
+                Ok(parts) => (parts, rendered.attachments),
+                Err(_) => {
+                    mark("oversize")?;
+                    (
+                        vec![
+                            "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                                .to_owned(),
+                        ],
+                        Vec::new(),
+                    )
+                }
+            }
+        }
+        Err(reason) => {
+            mark("uncertain")?;
+            super::emit(
+                json!({"failed": msg.id, "lane": ctx.route.spec.lane_key, "stage": reason}),
+            )?;
+            if let Some(route) = collab_route {
+                let chain_root = admitted_turn
+                    .as_ref()
+                    .map(|t| t.chain_root)
+                    .unwrap_or(msg.id.get());
+                let escalated = ctx
+                    .collab_ledger
+                    .as_ref()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|mut ledger| {
+                        let esc = ledger
+                            .record_outbound_outcome(
+                                msg.channel.get(),
+                                chain_root,
+                                &route.self_actor.actor_key,
+                                None,
+                                None,
+                                true,
+                                now_epoch_secs(),
+                            )
+                            .ok()
+                            .flatten();
+                        if let Some(ref r) = esc {
+                            let _ = ledger.mark_chain_escalated(
+                                msg.channel.get(),
+                                chain_root,
+                                r.clone(),
+                                true,
+                            );
+                        }
+                        esc
+                    })
+                    .is_some();
+                collab_directive = Some((
+                    OutboundDirective {
+                        mention_bot: initiator_bot,
+                        silent: false,
+                        cap_reached: escalated,
+                        append_notice: None,
+                    },
+                    escalated,
+                ));
+                (
+                    vec![format_failure_wakeup_notice(
+                        initiator_bot,
+                        reason,
+                        msg.channel,
+                        None,
+                        escalated,
+                    )],
+                    Vec::new(),
+                )
+            } else {
+                (vec![failure_notice(reason).to_owned()], Vec::new())
+            }
+        }
+    };
+    let (out_silent, out_mention_bot, out_closed) = collab_directive
+        .as_ref()
+        .map(|(d, term)| {
+            (
+                d.silent,
+                d.mention_bot,
+                *term || d.cap_reached || failure.is_some(),
+            )
+        })
+        .unwrap_or((false, None, failure.is_some()));
+    let base_flags = if out_silent {
+        FLAG_SUPPRESS_NOTIFICATIONS
+    } else {
+        0
+    };
+
+    let mut first_reply_id: Option<Id> = None;
+    let mut prev_reply_id: Option<Id> = None;
+    let mut any_readback = false;
+    let total_parts = deliver_parts.len();
+    for (idx, part_text) in deliver_parts.iter().enumerate() {
+        if !active() {
+            if let Some((card, ref summary)) = progress_card {
+                let _ = ctx.api.trace_patch_with_components(
+                    trace_channel,
+                    msg.id,
+                    card,
+                    summary,
+                    Some(&json!([])),
+                );
+            }
+            return Err("inactive");
+        }
+        let seg_flags = base_flags
+            | if suppress_embeds_for_text(part_text) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        let part_res = if idx == 0 {
+            if !mark("posting")? {
+                return Err("inactive");
+            }
+            if is_collab {
+                let req = post_collab_with_flags(
+                    msg.channel.get(),
+                    msg.id.get(),
+                    part_text,
+                    seg_flags,
+                    out_mention_bot,
+                );
+                ReservedReply {
+                    bot: bot_id,
+                    guild,
+                    channel: msg.channel,
+                    sender: sender_id,
+                    original: msg.id,
+                    question: &msg.content,
+                    answer: part_text,
+                }
+                .deliver_collab_with_options(
+                    &ctx.api,
+                    &json!({"bot": bot_id.get(), "request": req}),
+                    sender_is_bot,
+                    seg_flags,
+                    out_mention_bot,
+                    &deliver_attachments,
+                    || {
+                        active()
+                            && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)
+                            && active()
+                    },
+                )
+            } else {
+                let req = post_with_flags(msg.channel.get(), msg.id.get(), part_text, seg_flags);
+                ReservedReply {
+                    bot: bot_id,
+                    guild,
+                    channel: msg.channel,
+                    sender: sender_id,
+                    original: msg.id,
+                    question: &msg.content,
+                    answer: part_text,
+                }
+                .deliver_rich_with_options(
+                    &ctx.api,
+                    &json!({"bot": bot_id.get(), "request": req}),
+                    seg_flags,
+                    &deliver_attachments,
+                    || {
+                        active()
+                            && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)
+                            && active()
+                    },
+                )
+            }
+        } else {
+            let prev = prev_reply_id.ok_or("inactive")?;
+            if !mark(&format!("part-{idx}-posting"))? {
+                return Err("inactive");
+            }
+            if is_collab {
+                let req = post_followup_with_flags(msg.channel.get(), part_text, seg_flags);
+                ReservedFollowup {
+                    bot: bot_id,
+                    guild,
+                    channel: msg.channel,
+                    sender: sender_id,
+                    original: msg.id,
+                    prev_reply: prev,
+                    part_index: idx,
+                    question: &msg.content,
+                    answer: part_text,
+                }
+                .deliver_with_flags(
+                    &ctx.api,
+                    &json!({"bot": bot_id.get(), "request": req}),
+                    sender_is_bot,
+                    seg_flags,
+                    || {
+                        active()
+                            && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)
+                            && active()
+                    },
+                )
+            } else {
+                let req = post_followup_with_flags(msg.channel.get(), part_text, seg_flags);
+                ReservedFollowup {
+                    bot: bot_id,
+                    guild,
+                    channel: msg.channel,
+                    sender: sender_id,
+                    original: msg.id,
+                    prev_reply: prev,
+                    part_index: idx,
+                    question: &msg.content,
+                    answer: part_text,
+                }
+                .deliver_with_flags(
+                    &ctx.api,
+                    &json!({"bot": bot_id.get(), "request": req}),
+                    false,
+                    seg_flags,
+                    || {
+                        active()
+                            && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)
+                            && active()
+                    },
+                )
+            }
+        };
+        let receipt = match part_res {
+            Ok(v) => v,
+            Err(reason) => {
+                let _ = mark("unconfirmed");
+                if let Some((card, ref summary)) = progress_card {
+                    let _ = ctx.api.trace_patch_with_components(
+                        trace_channel,
+                        msg.id,
+                        card,
+                        summary,
+                        Some(&json!([])),
+                    );
+                }
+                return Err(reason);
+            }
+        };
+        let _ = mark(&format!("part-{idx}-sent"));
+        let rid: Id = receipt["receipt"]["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("receipt_id")?;
+        if idx == 0 {
+            first_reply_id = Some(rid);
+        }
+        prev_reply_id = Some(rid);
+        if receipt["readback"] == true {
+            any_readback = true;
+        }
+    }
+    if let Some((card, ref summary)) = progress_card {
+        let _ = ctx.api.trace_patch_with_components(
+            trace_channel,
+            msg.id,
+            card,
+            summary,
+            Some(&json!([])),
+        );
+    }
+    if is_collab
+        && let Some(ledger_mutex) = &ctx.collab_ledger
+        && let Ok(mut ledger) = ledger_mutex.lock()
+    {
+        let (chain_root, out_hop) = match &admitted_turn {
+            Some(admitted) => (admitted.chain_root, admitted.hop),
+            None => (msg.id.get(), 0),
+        };
+        if let Some(first) = first_reply_id {
+            let _ = ledger.record_outbound(
+                msg.channel.get(),
+                first.get(),
+                chain_root,
+                out_hop,
+                out_closed,
+            );
+        }
+        if let Some(last) = prev_reply_id
+            && Some(last) != first_reply_id
+        {
+            let _ = ledger.record_outbound(
+                msg.channel.get(),
+                last.get(),
+                chain_root,
+                out_hop,
+                out_closed,
+            );
+        }
+    }
+    if let Some(reason) = failure {
+        mark("notice-sent")?;
+        return super::emit(json!({
+            "notice_sent": msg.id,
+            "lane": ctx.route.spec.lane_key,
+            "reply": first_reply_id,
+            "stage": reason,
+        }));
+    }
+    mark("sent")?;
+    if let Some(last) = prev_reply_id {
+        bump_watermark(&ctx.watermark, &ctx.state_dir, last);
+    }
+    let _ = prune_turn_phase_markers(
+        &ctx.state_dir,
+        std::time::SystemTime::now(),
+        Duration::from_secs(TURN_MARKER_RETENTION_SECS),
+        TURN_MARKER_MAX_KEEP,
+    );
+    super::emit(json!({
+        "sent": msg.id,
+        "lane": ctx.route.spec.lane_key,
+        "bot": ctx.route.bot.actor_key,
+        "reply": first_reply_id,
+        "parts": total_parts,
+        "readback": any_readback,
+        "collab": is_collab,
+        "silent": out_silent,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lane_runtime::{build_agy_resume_args, load_system_prompt_prefix};
+    use std::fs;
+
+    #[test]
+    fn dual_bot_agy_args_include_add_dirs_and_prepend_system_prompt() {
+        let dir = std::env::temp_dir().join(format!("batonbird-daemon-agy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let prompt_file = dir.join("SYSTEM_RULES.md");
+        fs::write(&prompt_file, "  系统守则：保持只读核对。 \n").unwrap();
+        let add1 = dir.join("obsidian");
+        fs::create_dir_all(&add1).unwrap();
+        let models = vec![
+            "gemini-pro-orchestrator-neon".to_owned(),
+            "gemini-4-neon-high".to_owned(),
+        ];
+        let spec = AgyTurnSpec {
+            guild: Id::new(3).unwrap(),
+            owner: Id::new(1).unwrap(),
+            bot: Id::new(20).unwrap(),
+            channel: Id::new(200).unwrap(),
+            profile: Id::new(8).unwrap(),
+            worker: Id::new(9).unwrap(),
+            conversation: "22222222-3333-4444-5555-666666666666",
+            models: &models,
+            executable: Path::new("/usr/bin/true"),
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: std::slice::from_ref(&add1),
+            system_prompt_file: Some(&prompt_file),
+            sandbox: false,
+            model_override: None,
+            planner_override: None,
+            effort_override: None,
+            dynamic_models: &[],
+        };
+        let (args, _, _) = build_agy_resume_args(&spec).unwrap();
+        let pos = args.iter().position(|a| a == "--add-dir").unwrap();
+        assert_eq!(args[pos + 1], add1.to_string_lossy());
+        assert_eq!(
+            load_system_prompt_prefix(Some(&prompt_file)).unwrap(),
+            Some("系统守则：保持只读核对。".to_owned())
+        );
+        assert_eq!(
+            load_system_prompt_prefix(Some(&dir.join("missing.md"))).unwrap_err(),
+            "system_prompt_missing"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_locks_serialize_same_uuid_and_parallelize_distinct_uuids() {
+        use std::sync::atomic::AtomicUsize;
+        use std::thread;
+
+        let locks = Arc::new(ConversationLocks::default());
+        let active_same = Arc::new(AtomicUsize::new(0));
+        let max_same = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let l = Arc::clone(&locks);
+            let a = Arc::clone(&active_same);
+            let m = Arc::clone(&max_same);
+            handles.push(thread::spawn(move || {
+                let _g = l.lock("agy", "uuid-shared");
+                let cur = a.fetch_add(1, Ordering::AcqRel) + 1;
+                m.fetch_max(cur, Ordering::AcqRel);
+                thread::sleep(Duration::from_millis(40));
+                a.fetch_sub(1, Ordering::AcqRel);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_same.load(Ordering::Acquire), 1);
+
+        // Distinct conversation UUIDs run concurrently without blocking each other.
+        let both_entered = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut distinct = Vec::new();
+        for uuid in ["uuid-a", "uuid-b"] {
+            let l = Arc::clone(&locks);
+            let b = Arc::clone(&both_entered);
+            distinct.push(thread::spawn(move || {
+                let _g = l.lock("agy", uuid);
+                let (lock, cvar) = &*b;
+                let mut g = lock.lock().unwrap();
+                *g += 1;
+                cvar.notify_all();
+                let (g2, res) = cvar
+                    .wait_timeout_while(g, Duration::from_secs(2), |n| *n < 2)
+                    .unwrap();
+                assert!(!res.timed_out(), "distinct UUIDs should not serialize");
+                drop(g2);
+            }));
+        }
+        for h in distinct {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn collab_held_failure_wakes_initiator_once_without_loop() {
+        use crate::{daemon_config::DaemonConfig, preview::PreviewHttp};
+        use std::io::Read;
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+
+        struct CapturePost(Arc<Mutex<Vec<(String, String, Value)>>>);
+        impl Middleware for CapturePost {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                let mut bytes = Vec::new();
+                req.into_body().into_reader().read_to_end(&mut bytes)?;
+                if path == "/api/v10/users/@me" {
+                    let body = json!({"id":"2","bot":true}).to_string();
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(body.into_bytes()))?);
+                }
+                let payload: Value = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                self.0.lock().unwrap().push((method, path, payload));
+                let ack = json!({"id":"900","channel_id":"500"}).to_string();
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(ack.into_bytes()))?)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("batonbird-held-wake-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let api = Arc::new(
+            DiscordPreview::connect(
+                PreviewHttp::fixture(CapturePost(Arc::clone(&posts))),
+                Id::new(2).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let cfg = DaemonConfig::from_json_bytes(
+            &serde_json::to_vec(&json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "state_dir": dir.join("state"),
+                "bots": [
+                    {"actor_key":"batonbird","bot":2,"keychain_service":"s","keychain_account":"b"},
+                    {"actor_key":"lead-main","bot":40,"keychain_service":"s","keychain_account":"a"}
+                ],
+                "routes": [
+                    {
+                        "lane_key":"batonbird-solo",
+                        "channel":100,
+                        "bot_actor":"batonbird",
+                        "surface":{"kind":"private_solo"},
+                        "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
+                    },
+                    {
+                        "lane_key":"batonbird-collab",
+                        "channel":500,
+                        "bot_actor":"batonbird",
+                        "surface":{"kind":"private_collab","peers":["lead-main"]},
+                        "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let daemon = Arc::new(ValidatedDaemon::compile(cfg).unwrap());
+        let route = daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "batonbird-collab")
+            .cloned()
+            .unwrap();
+        let ctx = LaneContext {
+            daemon,
+            route,
+            api,
+            state_dir: dir.clone(),
+            watermark: Arc::new(AtomicU64::new(500)),
+            home: Some(HomeTarget {
+                channel: Id::new(100).unwrap(),
+                state_dir: dir.clone(),
+                watermark: Arc::new(AtomicU64::new(100)),
+            }),
+            collab_ledger: None,
+            desktop_hub: None,
+            conv_locks: Arc::new(ConversationLocks::default()),
+            overrides: Arc::new(crate::daemon::slash::RuntimeOverridesStore::open(&dir)),
+            model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(1200),
+                None,
+            )),
+            active_cancelled: Arc::new(AtomicBool::new(false)),
+            live: Arc::new(AtomicBool::new(true)),
+        };
+        let msg = InboundMessage {
+            channel: Id::new(500).unwrap(),
+            id: Id::new(700).unwrap(),
+            content: "<@2> test".to_owned(),
+            msg_type: 0,
+            reference_id: None,
+            attachments: Vec::new(),
+            origin: InboundOrigin::CollabPeer {
+                actor_key: "lead-main".to_owned(),
+                bot_id: Id::new(40).unwrap(),
+                is_notify: false,
+            },
+        };
+        assert!(notify_collab_held_failure(
+            &ctx,
+            &msg,
+            Some(40),
+            "receipt_no_pair",
+            Some("https://discord.com/channels/3/100/800"),
+            700,
+        ));
+        // Duplicate call is suppressed by `held-wakeup-sent` marker.
+        assert!(!notify_collab_held_failure(
+            &ctx,
+            &msg,
+            Some(40),
+            "receipt_no_pair",
+            None,
+            700,
+        ));
+        let sent = posts.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0, "POST");
+        assert_eq!(sent[0].1, "/api/v10/channels/500/messages");
+        let content = sent[0].2["content"].as_str().unwrap();
+        assert!(content.starts_with("<@40> [失败通知]"));
+        assert!(content.contains("receipt_no_pair"));
+        assert_eq!(sent[0].2["allowed_mentions"]["users"], json!(["40"]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conversation_locks_serialize_same_bot_across_engines() {
+        let locks = Arc::new(ConversationLocks::default());
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let l = Arc::clone(&locks);
+            let a = Arc::clone(&active);
+            let m = Arc::clone(&max_seen);
+            handles.push(std::thread::spawn(move || {
+                let _g = l.lock("bot", "batonbird");
+                let cur = a.fetch_add(1, Ordering::AcqRel) + 1;
+                m.fetch_max(cur, Ordering::AcqRel);
+                std::thread::sleep(Duration::from_millis(20));
+                a.fetch_sub(1, Ordering::AcqRel);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(max_seen.load(Ordering::Acquire), 1);
+    }
+}

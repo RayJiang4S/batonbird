@@ -1,0 +1,980 @@
+//! Multi-bot Gateway pool, `serve()` lifecycle, and interactive Discord button dispatch.
+use super::{
+    model_catalog::ModelCatalogStore,
+    slash::{
+        QuotaStore, RuntimeOverridesStore, SlashContext, build_guild_command_defs,
+        handle_component_interaction, handle_slash_interaction, parse_slash_interaction,
+    },
+    telemetry::DaemonTelemetry,
+};
+use crate::{
+    collab::{CollabLedger, OWNER_RESUME_BONUS_TURNS, OwnerCollabCommand},
+    daemon_config::{
+        BotSpec, CompiledRoute, DaemonRuntimeSpec, LaneMode, LanePool, RouteSurfaceSpec,
+        ValidatedDaemon,
+    },
+    desktop_pull::{DesktopHub, DesktopQueue, spawn_ipc_server, wake_ipc_server},
+    discord::Reader,
+    lane_runtime::{
+        ButtonAction, CollabRoute, EXTERNAL_VOLUME_PROBE_TIMEOUT, InboundMessage, Result,
+        build_collab_escalation_components, ensure_private_dir, load_keychain_token,
+        load_watermark, parse_button_interaction, parse_owner_brake_reaction,
+        probe_external_volume_dir, save_watermark, select_collab_inbound, select_shared_inbound,
+        select_solo_inbound,
+    },
+    multi_gateway::PollOutcome,
+    preview::{DiscordPreview, PreviewHttp},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs::OpenOptions,
+    num::NonZeroU64 as Id,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use ureq::http::HeaderValue;
+
+struct BotGatewaySpec {
+    bot: BotSpec,
+    header: HeaderValue,
+    api: Arc<DiscordPreview>,
+    live_routes: Vec<CompiledRoute>,
+    collab_routes: Vec<CollabRoute>,
+    watermarks: BTreeMap<String, Arc<AtomicU64>>,
+    cancellers: BTreeMap<String, Arc<AtomicBool>>,
+    desktop_hub: Option<Arc<DesktopHub>>,
+    overrides: Arc<RuntimeOverridesStore>,
+    quota_store: Arc<QuotaStore>,
+    model_catalog: Arc<ModelCatalogStore>,
+    clones: Arc<super::clone::CloneRegistry>,
+    conv_locks: Arc<super::turn::ConversationLocks>,
+    live: Arc<AtomicBool>,
+    socket_path: PathBuf,
+}
+
+pub(crate) fn serve(config_path: &Path) -> Result<()> {
+    super::install_signal_handlers();
+    let daemon = Arc::new(super::check::load_and_compile(config_path)?);
+    daemon.check_daemon_legacy_guard()?;
+    super::check::verify_active_executables(&daemon)?;
+    let probes = daemon.collect_external_volume_probes();
+    for path in &probes {
+        probe_external_volume_dir(path, EXTERNAL_VOLUME_PROBE_TIMEOUT)?;
+    }
+
+    ensure_private_dir(&daemon.config.state_dir)?;
+    let lock_path = daemon.config.state_dir.join("daemon.lock");
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .map_err(|_| "lock")?;
+    lock.try_lock().map_err(|_| "busy")?;
+
+    let collab_ledger = {
+        let dir = daemon.config.state_dir.join("collab-ledger");
+        ensure_private_dir(&dir)?;
+        Some(Arc::new(Mutex::new(
+            CollabLedger::open(&dir).map_err(|_| "collab_ledger")?,
+        )))
+    };
+
+    let live = Arc::new(AtomicBool::new(true));
+    let mut clients: BTreeMap<String, (HeaderValue, Arc<DiscordPreview>)> = BTreeMap::new();
+    for bot in daemon.enabled_bots() {
+        let has_live_route = daemon
+            .routes
+            .iter()
+            .any(|r| r.spec.mode.is_live() && r.bot.actor_key == bot.actor_key);
+        if !has_live_route {
+            continue;
+        }
+        let token = load_keychain_token(&bot.keychain_service, &bot.keychain_account)?;
+        let mut header =
+            HeaderValue::from_str(&format!("Bot {token}")).map_err(|_| "credential")?;
+        header.set_sensitive(true);
+        let api = Arc::new(
+            DiscordPreview::connect(
+                PreviewHttp::new(header.clone()).ok_or("header")?,
+                bot.bot,
+                |_| false,
+            )
+            .ok_or("identity")?,
+        );
+        clients.insert(bot.actor_key.clone(), (header, api));
+    }
+
+    let lanes_root = daemon.config.state_dir.join("lanes");
+    ensure_private_dir(&lanes_root)?;
+    let mut lane_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut lane_watermarks: BTreeMap<String, Arc<AtomicU64>> = BTreeMap::new();
+    let mut lane_cancels: BTreeMap<String, Arc<AtomicBool>> = BTreeMap::new();
+    let mut bot_homes: BTreeMap<String, (Id, PathBuf, Arc<AtomicU64>)> = BTreeMap::new();
+
+    for route in &daemon.routes {
+        if !route.spec.mode.is_live() {
+            continue;
+        }
+        let (_, api) = clients.get(&route.bot.actor_key).ok_or("identity")?;
+        if !super::check::check_route_scope(&daemon, api, route) {
+            return match route.spec.surface {
+                RouteSurfaceSpec::PrivateCollab { .. } => Err("collab_scope"),
+                _ => Err("scope"),
+            };
+        }
+        let dir = lanes_root.join(&route.spec.lane_key);
+        ensure_private_dir(&dir)?;
+        let floor = match load_watermark(&dir) {
+            Some(f) => f,
+            None => {
+                let head = api
+                    .channel_head_id(route.spec.channel)
+                    .unwrap_or(route.spec.channel.get());
+                save_watermark(&dir, head)?;
+                head
+            }
+        };
+        let wm = Arc::new(AtomicU64::new(floor));
+        if matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo) {
+            bot_homes.insert(
+                route.bot.actor_key.clone(),
+                (route.spec.channel, dir.clone(), Arc::clone(&wm)),
+            );
+        }
+        lane_dirs.insert(route.spec.lane_key.clone(), dir);
+        lane_watermarks.insert(route.spec.lane_key.clone(), wm);
+        lane_cancels.insert(
+            route.spec.lane_key.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+    }
+
+    let mut desktop_queues: BTreeMap<String, DesktopQueue> = BTreeMap::new();
+    for route in &daemon.routes {
+        if route.spec.mode != LaneMode::Active {
+            continue;
+        }
+        if let DaemonRuntimeSpec::DesktopPull { queue_dir, .. } = &route.spec.runtime
+            && !desktop_queues.contains_key(&route.bot.actor_key)
+        {
+            desktop_queues.insert(route.bot.actor_key.clone(), DesktopQueue::open(queue_dir)?);
+        }
+    }
+    for lp in daemon.enabled_local_peers() {
+        if !desktop_queues.contains_key(&lp.actor_key) {
+            desktop_queues.insert(lp.actor_key.clone(), DesktopQueue::open(&lp.queue_dir)?);
+        }
+    }
+    let desktop_hub =
+        (!desktop_queues.is_empty()).then(|| Arc::new(DesktopHub::new(desktop_queues)));
+
+    let conv_locks = Arc::new(super::turn::ConversationLocks::default());
+    let clones = Arc::new(super::clone::CloneRegistry::open(&daemon.config.state_dir)?);
+    let overrides = Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir));
+    let quota_store = Arc::new(QuotaStore::from_daemon(&daemon));
+    let model_catalog = Arc::new(ModelCatalogStore::from_daemon(&daemon));
+    let warmup_catalog = Arc::clone(&model_catalog);
+    let warmup_quota = Arc::clone(&quota_store);
+    let _ = thread::Builder::new()
+        .name("startup-warmup".to_owned())
+        .spawn(move || {
+            warmup_catalog.refresh_all_if_stale();
+            let _ = warmup_quota.get_or_refresh();
+        });
+    let mut lane_contexts: BTreeMap<String, Arc<super::turn::LaneContext>> = BTreeMap::new();
+    for route in &daemon.routes {
+        if route.spec.mode != LaneMode::Active {
+            continue;
+        }
+        let (_, api) = clients.get(&route.bot.actor_key).ok_or("identity")?;
+        let home = if route.collab.as_ref().is_some_and(|c| c.deliver_to_home) {
+            bot_homes
+                .get(&route.bot.actor_key)
+                .map(|(ch, dir, wm)| super::turn::HomeTarget {
+                    channel: *ch,
+                    state_dir: dir.clone(),
+                    watermark: Arc::clone(wm),
+                })
+        } else {
+            None
+        };
+        let ctx = Arc::new(super::turn::LaneContext {
+            daemon: Arc::clone(&daemon),
+            route: route.clone(),
+            api: Arc::clone(api),
+            state_dir: lane_dirs[&route.spec.lane_key].clone(),
+            watermark: Arc::clone(&lane_watermarks[&route.spec.lane_key]),
+            home,
+            collab_ledger: collab_ledger.clone(),
+            desktop_hub: desktop_hub.clone(),
+            conv_locks: Arc::clone(&conv_locks),
+            overrides: Arc::clone(&overrides),
+            model_catalog: Arc::clone(&model_catalog),
+            active_cancelled: Arc::clone(&lane_cancels[&route.spec.lane_key]),
+            live: Arc::clone(&live),
+        });
+        lane_contexts.insert(route.spec.lane_key.clone(), ctx);
+    }
+
+    let telemetry = Arc::new(super::telemetry::DaemonTelemetry::new(&daemon));
+    let sock_path = daemon.resolved_desktop_socket();
+    let ipc_stopping = Arc::new(AtomicBool::new(false));
+    let ipc_clients: BTreeMap<String, Arc<DiscordPreview>> = clients
+        .iter()
+        .map(|(k, (_, api))| (k.clone(), Arc::clone(api)))
+        .collect();
+    let watchdog_clients = ipc_clients.clone();
+    let trace_registry = Arc::new(super::trace_observer::ActiveTraceRegistry::open(
+        &daemon.config.state_dir,
+    )?);
+    super::trace_observer::install_global_registry(Arc::clone(&trace_registry));
+    let adopted_desktop = super::trace_observer::reconcile_startup_traces(
+        &daemon,
+        &clones,
+        &ipc_clients,
+        &trace_registry,
+    );
+    let observer_handles = super::trace_observer::spawn_passive_observers(
+        &daemon,
+        &ipc_clients,
+        desktop_hub.clone(),
+        Arc::clone(&trace_registry),
+        adopted_desktop,
+        Arc::clone(&ipc_stopping),
+    );
+    let ipc_ctx = Arc::new(super::desktop_ipc::DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: desktop_hub.clone(),
+        telemetry: Arc::clone(&telemetry),
+        socket_path: sock_path.clone(),
+        clients: ipc_clients,
+        homes: bot_homes.clone(),
+        lane_contexts: lane_contexts.clone(),
+        collab_ledger: collab_ledger.clone(),
+        clones: Arc::clone(&clones),
+        conv_locks: Arc::clone(&conv_locks),
+        overrides: Arc::clone(&overrides),
+        model_catalog: Arc::clone(&model_catalog),
+        explicit_handbacks: Arc::new(super::peer_bus::ExplicitHandbackTracker::default()),
+        live: Arc::clone(&live),
+        stopping: Arc::clone(&ipc_stopping),
+    });
+    let ipc_handle = spawn_ipc_server(
+        sock_path.clone(),
+        Arc::clone(&ipc_stopping),
+        Arc::new(move |req| super::desktop_ipc::handle_desktop_ipc(&ipc_ctx, req)),
+    )?;
+    let watchdog_handle = super::watchdog::spawn_watchdog(super::watchdog::WatchdogContext {
+        daemon: Arc::clone(&daemon),
+        hub: desktop_hub.clone(),
+        telemetry: Arc::clone(&telemetry),
+        quota_store: Arc::clone(&quota_store),
+        clients: watchdog_clients,
+        stopping: Arc::clone(&ipc_stopping),
+    });
+
+    let active_keys: Vec<String> = lane_contexts.keys().cloned().collect();
+    let contexts_for_pool = lane_contexts.clone();
+    let telemetry_for_pool = Arc::clone(&telemetry);
+    let pool = Arc::new(LanePool::spawn(active_keys, 16, move |lane_key| {
+        let ctx = Arc::clone(&contexts_for_pool[lane_key]);
+        let tel = Arc::clone(&telemetry_for_pool);
+        Box::new(move |msg: InboundMessage| {
+            let lane_key = &ctx.route.spec.lane_key;
+            tel.dec_lane_queued(lane_key);
+            let _guard = tel.lanes.get(lane_key).map(|l| {
+                l.in_flight.store(true, Ordering::Release);
+                super::telemetry::LaneInFlightGuard(l)
+            });
+            let id = msg.id;
+            let res = super::turn::execute_lane_turn(&ctx, msg);
+            tel.record_turn_result(lane_key, res.is_ok());
+            if let Err(reason) = res {
+                let _ = super::emit(json!({
+                    "held": id,
+                    "lane": ctx.route.spec.lane_key,
+                    "bot": ctx.route.bot.actor_key,
+                    "stage": reason,
+                }));
+            }
+        })
+    }));
+
+    let mut gw_handles = Vec::new();
+    for (actor_key, (header, api)) in clients {
+        let bot = daemon.bots[&actor_key].clone();
+        let live_routes: Vec<CompiledRoute> = daemon
+            .routes
+            .iter()
+            .filter(|r| r.spec.mode.is_live() && r.bot.actor_key == actor_key)
+            .cloned()
+            .collect();
+        let collab_routes: Vec<CollabRoute> = live_routes
+            .iter()
+            .filter_map(|r| r.collab.clone())
+            .collect();
+        let mut watermarks = BTreeMap::new();
+        let cancellers = lane_cancels.clone();
+        for r in &live_routes {
+            watermarks.insert(
+                r.spec.lane_key.clone(),
+                Arc::clone(&lane_watermarks[&r.spec.lane_key]),
+            );
+        }
+        let spec = BotGatewaySpec {
+            bot,
+            header,
+            api,
+            live_routes,
+            collab_routes,
+            watermarks,
+            cancellers,
+            desktop_hub: desktop_hub.clone(),
+            overrides: Arc::clone(&overrides),
+            quota_store: Arc::clone(&quota_store),
+            model_catalog: Arc::clone(&model_catalog),
+            clones: Arc::clone(&clones),
+            conv_locks: Arc::clone(&conv_locks),
+            live: Arc::clone(&live),
+            socket_path: sock_path.clone(),
+        };
+        let d_ref = Arc::clone(&daemon);
+        let pool_ref = Arc::clone(&pool);
+        let ledger_ref = collab_ledger.clone();
+        let tel_ref = Arc::clone(&telemetry);
+        let handle = thread::Builder::new()
+            .name(format!("gw-{actor_key}"))
+            .spawn(move || run_bot_gateway(spec, d_ref, pool_ref, ledger_ref, tel_ref))
+            .map_err(|_| "gateway_thread")?;
+        gw_handles.push(handle);
+    }
+
+    let _ = super::emit(json!({
+        "serving": true,
+        "mode": "daemon",
+        "bots": gw_handles.len(),
+        "active_lanes": lane_contexts.len(),
+        "socket": sock_path,
+    }));
+
+    while !super::STOPPING.load(Ordering::Acquire) {
+        if daemon.check_daemon_legacy_guard().is_err() {
+            super::STOPPING.store(true, Ordering::Release);
+            let _ = super::emit(json!({"stopping": "legacy_conflict"}));
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    live.store(false, Ordering::Release);
+    ipc_stopping.store(true, Ordering::Release);
+    if let Some(ref hub) = desktop_hub {
+        hub.shutdown_waiters();
+    }
+    wake_ipc_server(&sock_path);
+    let _ = ipc_handle.join();
+    if let Some(wh) = watchdog_handle {
+        let _ = wh.join();
+    }
+    for oh in observer_handles {
+        let _ = oh.join();
+    }
+    for h in gw_handles {
+        let _ = h.join();
+    }
+    if let Ok(owned_pool) = Arc::try_unwrap(pool) {
+        owned_pool.shutdown();
+    }
+    Ok(())
+}
+
+fn run_bot_gateway(
+    spec: BotGatewaySpec,
+    daemon: Arc<ValidatedDaemon>,
+    pool: Arc<LanePool<InboundMessage>>,
+    collab_ledger: Option<Arc<Mutex<CollabLedger>>>,
+    telemetry: Arc<DaemonTelemetry>,
+) {
+    let backoffs = [2u64, 5, 10, 20, 30];
+    let mut attempt = 0usize;
+    let mut commands_synced = false;
+    let scopes_ok = || {
+        spec.live_routes
+            .iter()
+            .all(|r| super::check::check_route_scope(&daemon, &spec.api, r))
+    };
+    while !super::STOPPING.load(Ordering::Acquire) {
+        if daemon.check_daemon_legacy_guard().is_err() {
+            super::STOPPING.store(true, Ordering::Release);
+            break;
+        }
+        let open_res = Reader::open(
+            spec.bot.bot.get(),
+            &spec.header,
+            Instant::now() + Duration::from_secs(25),
+            |_| {
+                Ok(!super::STOPPING.load(Ordering::Acquire)
+                    && daemon.check_daemon_legacy_guard().is_ok()
+                    && scopes_ok())
+            },
+        );
+        let mut reader = match open_res {
+            Ok(r) => r,
+            Err(_) => {
+                telemetry.set_bot_online(&spec.bot.actor_key, false);
+                telemetry.inc_bot_reconnects(&spec.bot.actor_key);
+                let wait = backoffs[attempt.min(backoffs.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                let _ = super::emit(json!({
+                    "reconnecting": true,
+                    "bot": spec.bot.actor_key,
+                    "backoff_secs": wait,
+                }));
+                super::sleep_interruptible(Duration::from_secs(wait));
+                continue;
+            }
+        };
+        let connected_at = Instant::now();
+        telemetry.set_bot_online(&spec.bot.actor_key, true);
+        if !commands_synced {
+            let defs = build_guild_command_defs(&spec.bot.slash_commands);
+            let ok = spec.api.sync_guild_commands(daemon.config.guild, &defs);
+            commands_synced = ok;
+            let _ = super::emit(json!({
+                "slash_commands_synced": spec.bot.actor_key,
+                "count": defs.len(),
+                "ok": ok,
+            }));
+        }
+        let _ = super::emit(json!({
+            "bot_online": spec.bot.actor_key,
+            "routes": spec.live_routes.len(),
+        }));
+        let dispatch = |frame: &Value| {
+            if let Some(parsed) =
+                parse_slash_interaction(frame, daemon.config.guild, daemon.config.owner)
+            {
+                let slash_ctx = SlashContext {
+                    daemon: &daemon,
+                    api: &spec.api,
+                    live_routes: &spec.live_routes,
+                    cancellers: &spec.cancellers,
+                    collab_ledger: collab_ledger.as_ref(),
+                    desktop_hub: spec.desktop_hub.as_ref(),
+                    telemetry: &telemetry,
+                    overrides: &spec.overrides,
+                    quota_store: &spec.quota_store,
+                    model_catalog: &spec.model_catalog,
+                    clones: Some(&spec.clones),
+                    socket_path: &spec.socket_path,
+                };
+                handle_slash_interaction(&slash_ctx, parsed);
+                return;
+            }
+            if let Some(parsed) =
+                parse_button_interaction(frame, daemon.config.guild, daemon.config.owner)
+            {
+                if !parsed.is_owner {
+                    let _ = spec.api.respond_interaction_ephemeral(
+                        &parsed.interaction_id,
+                        &parsed.token,
+                        "仅限主人操作此按钮。",
+                    );
+                    return;
+                }
+                match parsed.action {
+                    ButtonAction::StopTurn { lane_key, msg_id } => {
+                        if let Some(flag) = spec.cancellers.get(&lane_key) {
+                            flag.store(true, Ordering::Release);
+                        } else {
+                            spec.clones.cancel(&lane_key);
+                        }
+                        let _ = spec.api.respond_interaction_update_clear(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                            "-# ⏹ 主人已点击停止，正在安全中断…",
+                        );
+                        let _ = super::emit(json!({
+                            "owner_button_stop": msg_id,
+                            "lane": lane_key,
+                            "bot": spec.bot.actor_key,
+                        }));
+                    }
+                    ButtonAction::CollabResume { chain_root } => {
+                        if let Some(m) = &collab_ledger
+                            && let Ok(mut ledger) = m.lock()
+                        {
+                            let _ = ledger.apply_owner_command(
+                                parsed.channel_id,
+                                parsed.message_id,
+                                Some(chain_root),
+                                OwnerCollabCommand::ResumeGrant {
+                                    extra_turns: OWNER_RESUME_BONUS_TURNS,
+                                },
+                            );
+                            let _ = ledger.apply_owner_command(
+                                super::peer_bus::LOCAL_BUS_SURFACE_ID,
+                                parsed.message_id,
+                                Some(chain_root),
+                                OwnerCollabCommand::ResumeGrant {
+                                    extra_turns: OWNER_RESUME_BONUS_TURNS,
+                                },
+                            );
+                        }
+                        let updated = format!(
+                            "{}\n-# ▶️ 主人已放行 +{OWNER_RESUME_BONUS_TURNS} 轮。",
+                            parsed.original_content.trim_end()
+                        );
+                        let _ = spec.api.respond_interaction_update(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                            Some(&updated),
+                            &build_collab_escalation_components(chain_root, true),
+                        );
+                        let _ = super::emit(json!({
+                            "owner_button_resume": chain_root,
+                            "channel": parsed.channel_id,
+                            "bot": spec.bot.actor_key,
+                        }));
+                    }
+                    ButtonAction::CollabClose { chain_root } => {
+                        if let Some(m) = &collab_ledger
+                            && let Ok(mut ledger) = m.lock()
+                        {
+                            let _ = ledger.apply_owner_command(
+                                parsed.channel_id,
+                                parsed.message_id,
+                                Some(chain_root),
+                                OwnerCollabCommand::HardClose,
+                            );
+                            let _ = ledger.apply_owner_command(
+                                super::peer_bus::LOCAL_BUS_SURFACE_ID,
+                                parsed.message_id,
+                                Some(chain_root),
+                                OwnerCollabCommand::HardClose,
+                            );
+                        }
+                        for r in &spec.live_routes {
+                            if r.spec.channel.get() == parsed.channel_id
+                                && let Some(flag) = spec.cancellers.get(&r.spec.lane_key)
+                            {
+                                flag.store(true, Ordering::Release);
+                            }
+                        }
+                        let updated = format!(
+                            "{}\n-# ⏹ 主人已结案关闭此协作链。",
+                            parsed.original_content.trim_end()
+                        );
+                        let _ = spec.api.respond_interaction_update(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                            Some(&updated),
+                            &build_collab_escalation_components(chain_root, true),
+                        );
+                        let _ = super::emit(json!({
+                            "owner_button_close": chain_root,
+                            "channel": parsed.channel_id,
+                            "bot": spec.bot.actor_key,
+                        }));
+                    }
+                    ButtonAction::QuotaView { .. }
+                    | ButtonAction::QuotaRefresh { .. }
+                    | ButtonAction::ModelSelect { .. }
+                    | ButtonAction::ModelEngine { .. }
+                    | ButtonAction::ModelEffort { .. }
+                    | ButtonAction::ModelReset { .. }
+                    | ButtonAction::ModelFastToggle { .. }
+                    | ButtonAction::JobsOwner { .. }
+                    | ButtonAction::JobsView { .. }
+                    | ButtonAction::JobsRefresh { .. }
+                    | ButtonAction::JobsDispatch { .. } => {
+                        let slash_ctx = SlashContext {
+                            daemon: &daemon,
+                            api: &spec.api,
+                            live_routes: &spec.live_routes,
+                            cancellers: &spec.cancellers,
+                            collab_ledger: collab_ledger.as_ref(),
+                            desktop_hub: spec.desktop_hub.as_ref(),
+                            telemetry: &telemetry,
+                            overrides: &spec.overrides,
+                            quota_store: &spec.quota_store,
+                            model_catalog: &spec.model_catalog,
+                            clones: Some(&spec.clones),
+                            socket_path: &spec.socket_path,
+                        };
+                        handle_component_interaction(&slash_ctx, parsed);
+                    }
+                }
+                return;
+            }
+            if let Some((ch, msg_id)) = parse_owner_brake_reaction(
+                frame,
+                daemon.config.guild,
+                daemon.config.owner,
+                &spec.collab_routes,
+            ) {
+                let triggered = collab_ledger
+                    .as_ref()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|mut l| l.trigger_owner_brake(ch.get(), msg_id.get(), "🟥").ok())
+                    .unwrap_or(false);
+                if triggered {
+                    for r in &spec.live_routes {
+                        if r.spec.channel == ch
+                            && let Some(flag) = spec.cancellers.get(&r.spec.lane_key)
+                        {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
+                    let _ = super::emit(json!({
+                        "owner_brake": ch,
+                        "message": msg_id,
+                        "bot": spec.bot.actor_key,
+                    }));
+                }
+                return;
+            }
+            for r in &spec.live_routes {
+                let floor = spec.watermarks[&r.spec.lane_key]
+                    .load(Ordering::Acquire)
+                    .max(r.spec.channel.get());
+                let matched = match &r.collab {
+                    Some(cr) => select_collab_inbound(frame, cr, floor),
+                    None => match &r.spec.surface {
+                        RouteSurfaceSpec::PrivateSolo => select_solo_inbound(
+                            frame,
+                            daemon.config.guild,
+                            r.spec.channel,
+                            daemon.config.owner,
+                            floor,
+                        ),
+                        RouteSurfaceSpec::SharedLocked {
+                            allowed_senders,
+                            require_mention,
+                        } => select_shared_inbound(
+                            frame,
+                            daemon.config.guild,
+                            r.spec.channel,
+                            spec.bot.bot,
+                            allowed_senders,
+                            *require_mention,
+                            floor,
+                        ),
+                        RouteSurfaceSpec::PrivateCollab { .. } => None,
+                    },
+                };
+                if let Some(event) = matched {
+                    if r.spec.mode == LaneMode::Shadow {
+                        let _ = super::emit(json!({
+                            "shadow_observed": event.id,
+                            "lane": r.spec.lane_key,
+                            "bot": spec.bot.actor_key,
+                        }));
+                    } else {
+                        telemetry.inc_lane_queued(&r.spec.lane_key);
+                        if pool.dispatch(&r.spec.lane_key, event).is_err() {
+                            telemetry.dec_lane_queued(&r.spec.lane_key);
+                            let _ = super::emit(json!({
+                                "lane_dropped": r.spec.lane_key,
+                                "bot": spec.bot.actor_key,
+                            }));
+                        }
+                    }
+                    return;
+                }
+            }
+            if let Some((rec, event)) = super::clone::select_clone_thread_inbound(
+                frame,
+                &spec.clones,
+                daemon.config.guild,
+                daemon.config.owner,
+                &spec.bot.actor_key,
+            ) {
+                if let Some(m) = &collab_ledger
+                    && let Ok(mut ledger) = m.lock()
+                {
+                    let _ = ledger.refresh_auto_turns_from_solo_owner();
+                }
+                if rec.desktop_actor.is_some()
+                    && let Some(ref hub) = spec.desktop_hub
+                {
+                    super::clone::spawn_owner_clone_desktop_proxy_turn(
+                        Arc::clone(&daemon),
+                        Arc::clone(&spec.clones),
+                        Arc::clone(&spec.api),
+                        Arc::clone(hub),
+                        rec,
+                        event,
+                    );
+                } else {
+                    super::clone::spawn_owner_clone_turn(
+                        Arc::clone(&daemon),
+                        Arc::clone(&spec.clones),
+                        Arc::clone(&spec.api),
+                        Arc::clone(&spec.conv_locks),
+                        Arc::clone(&spec.overrides),
+                        Arc::clone(&spec.model_catalog),
+                        Arc::clone(&spec.live),
+                        rec,
+                        event,
+                    );
+                }
+            }
+        };
+        let mut healthy = false;
+        while !super::STOPPING.load(Ordering::Acquire) {
+            if daemon.check_daemon_legacy_guard().is_err() {
+                super::STOPPING.store(true, Ordering::Release);
+                break;
+            }
+            if connected_at.elapsed() >= Duration::from_secs(60) {
+                healthy = true;
+            }
+            match reader.poll(Instant::now() + Duration::from_secs(15), |_| {
+                Ok(!super::STOPPING.load(Ordering::Acquire)
+                    && daemon.check_daemon_legacy_guard().is_ok()
+                    && scopes_ok())
+            }) {
+                Ok(PollOutcome::Idle | PollOutcome::Control) => (),
+                Ok(PollOutcome::Dispatch { frame, .. }) => dispatch(&frame),
+                Ok(PollOutcome::Restored { frames, .. }) => {
+                    for (_, frame) in frames {
+                        dispatch(&frame);
+                    }
+                }
+                Ok(PollOutcome::Unrecoverable { .. }) | Err(_) => break,
+            }
+        }
+        telemetry.set_bot_online(&spec.bot.actor_key, false);
+        if healthy {
+            attempt = 0;
+        }
+        if !super::STOPPING.load(Ordering::Acquire) {
+            telemetry.inc_bot_reconnects(&spec.bot.actor_key);
+            let wait = backoffs[attempt.min(backoffs.len() - 1)];
+            attempt = attempt.saturating_add(1);
+            super::sleep_interruptible(Duration::from_secs(wait));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop_pull::{DesktopIpcRequest, ipc_call};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn dual_bot_lane_pool_runs_concurrently_without_slow_lane_blocking_fast_lane() {
+        let done = Arc::new(Mutex::new(Vec::<String>::new()));
+        let done_ref = Arc::clone(&done);
+        let pool = LanePool::spawn(
+            vec!["batonbird-solo".to_owned(), "lead-ops-solo".to_owned()],
+            8,
+            move |lane| {
+                let name = lane.to_owned();
+                let log = Arc::clone(&done_ref);
+                Box::new(move |delay_ms: u64| {
+                    if delay_ms > 0 {
+                        thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    log.lock().unwrap().push(name.clone());
+                })
+            },
+        );
+        pool.dispatch("batonbird-solo", 300).unwrap();
+        pool.dispatch("lead-ops-solo", 0).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if done.lock().unwrap().iter().any(|s| s == "lead-ops-solo") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(done.lock().unwrap().as_slice(), &["lead-ops-solo"]);
+        pool.shutdown();
+        assert_eq!(
+            done.lock().unwrap().as_slice(),
+            &["lead-ops-solo", "batonbird-solo"]
+        );
+    }
+
+    #[test]
+    fn status_cli_parser_and_human_formatter_and_ipc_roundtrip() {
+        let a_default = vec!["status".to_owned()];
+        let (_, json_default, stats_default) =
+            super::super::cli::parse_cli_status_args(&a_default).unwrap();
+        assert!(!json_default);
+        assert!(!stats_default);
+
+        let a_json = vec![
+            "status".to_owned(),
+            "--socket".to_owned(),
+            "/tmp/bb-test.sock".to_owned(),
+            "--json".to_owned(),
+            "--stats".to_owned(),
+        ];
+        let (sock_arg, json_flag, stats_flag) =
+            super::super::cli::parse_cli_status_args(&a_json).unwrap();
+        assert_eq!(sock_arg, PathBuf::from("/tmp/bb-test.sock"));
+        assert!(json_flag);
+        assert!(stats_flag);
+
+        let a_bad = vec!["status".to_owned(), "--bogus".to_owned()];
+        assert_eq!(
+            super::super::cli::parse_cli_status_args(&a_bad).unwrap_err(),
+            "unknown_flag"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-daemon-status-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("status.sock");
+        let qdir = dir.join("q");
+        let cfg = crate::daemon_config::DaemonConfig::from_json_bytes(
+            &serde_json::to_vec(&json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "state_dir": dir.join("state"),
+                "desktop_socket": sock,
+                "bots": [
+                    {"actor_key": "lead-main", "bot": 40, "keychain_service": "svc", "keychain_account": "lead-main"},
+                    {"actor_key": "family", "bot": 30, "keychain_service": "svc", "keychain_account": "fam"}
+                ],
+                "routes": [
+                    {
+                        "lane_key": "lead-main-solo",
+                        "channel": 100,
+                        "bot_actor": "lead-main",
+                        "surface": {"kind": "private_solo"},
+                        "runtime": {
+                            "kind": "desktop_pull",
+                            "queue_dir": qdir,
+                            "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                        }
+                    },
+                    {
+                        "lane_key": "family-budget",
+                        "channel": 500,
+                        "bot_actor": "family",
+                        "trust_domain": "family_restricted",
+                        "surface": {
+                            "kind": "shared_locked",
+                            "allowed_senders": [1, 99],
+                            "require_mention": true
+                        },
+                        "runtime": {
+                            "kind": "agy",
+                            "cwd": dir,
+                            "executable": "/usr/bin/true",
+                            "conversation": "33333333-4444-5555-6666-777777777777",
+                            "profile": 10,
+                            "worker": 11,
+                            "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+                            "sandbox": true
+                        }
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let daemon = Arc::new(ValidatedDaemon::compile(cfg).unwrap());
+        let telemetry = Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon));
+        telemetry.set_bot_online("lead-main", true);
+        telemetry.set_bot_online("family", true);
+        telemetry.inc_lane_queued("family-budget");
+
+        let mut queues = BTreeMap::new();
+        queues.insert("lead-main".to_owned(), DesktopQueue::open(&qdir).unwrap());
+        let hub = Arc::new(DesktopHub::new(queues));
+
+        let stopping = Arc::new(AtomicBool::new(false));
+        let d_srv = Arc::clone(&daemon);
+        let t_srv = Arc::clone(&telemetry);
+        let h_srv = Arc::clone(&hub);
+        let s_srv = sock.clone();
+        let srv = spawn_ipc_server(
+            sock.clone(),
+            Arc::clone(&stopping),
+            Arc::new(move |req| match req {
+                DesktopIpcRequest::Status => t_srv.snapshot(&d_srv, Some(&h_srv), &s_srv),
+                _ => json!({"ok": false, "error": "unsupported"}),
+            }),
+        )
+        .unwrap();
+
+        let resp = ipc_call(&sock, &DesktopIpcRequest::Status).unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["healthy"], true);
+        assert_eq!(resp["idle"], false);
+        assert_eq!(resp["legacy_guard_ok"], true);
+        assert_eq!(resp["desktop"][0]["bot"], "lead-main");
+        assert_eq!(resp["desktop"][0]["waiter_online"], false);
+
+        let human = super::super::cli::format_status_human(&resp);
+        assert!(human.contains("[HEALTHY]"));
+        assert!(human.contains("state=BUSY"));
+        assert!(human.contains("lead-main: online"));
+        assert!(human.contains("family-budget (family):"));
+        assert!(human.contains("[require_mention,sandbox]"));
+        assert!(human.contains("consumer=offline"));
+
+        telemetry.dec_lane_queued("family-budget");
+        let resp_idle = ipc_call(&sock, &DesktopIpcRequest::Status).unwrap();
+        assert_eq!(resp_idle["idle"], true);
+        assert!(super::super::cli::format_status_human(&resp_idle).contains("state=IDLE"));
+
+        stopping.store(true, Ordering::Release);
+        wake_ipc_server(&sock);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_check_accepts_active_codex_runtime_route() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-daemon-slot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("codex.json");
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [{"actor_key": "vic", "bot": 20, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "vic-solo",
+                "channel": 200,
+                "bot_actor": "vic",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "codex",
+                    "cwd": dir,
+                    "executable": "/usr/bin/true",
+                    "codex_home": dir,
+                    "model": "gpt-6.3-astra",
+                    "effort": "high",
+                    "fast": false
+                }
+            }]
+        });
+        fs::write(&p, serde_json::to_vec(&doc).unwrap()).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        let res = super::super::check::offline_check(&p).unwrap();
+        assert_eq!(res["daemon_offline_check"], true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

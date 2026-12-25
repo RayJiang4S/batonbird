@@ -1,0 +1,51 @@
+---
+name: batonbird
+description: "Install, initialize, and operate BatonBird (接力鸟) V2 assistants, Clone Threads, and the local peer bus. Use for 初始化接力鸟/Help me initialize BatonBird, 创建或回收分身、纳管已有会话、切换模型/引擎、委托、追加、停止、查看状态与进展. Skip ordinary chat and unrelated coding tasks."
+---
+
+# BatonBird · 接力鸟 (V2)
+
+Respond in the user's language. Keep tokens, private reasoning, and raw logs out of chat. Never replay a side effect after an uncertain delivery without checking status first.
+
+## 1. Guided Initialization SOP (For New Users)
+
+When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 BatonBird" / "Help me initialize BatonBird"):
+
+1. **Check local environment first (read-only)**:
+   Run `batonbird init --check-env --json` (or `cargo build --release --bin batonbird-daemon --bin batonbird-shim` first if `batonbird` is not installed yet).
+   Summarize which CLIs were found (`agy`, `codex`, `grok`, `security`, `launchctl`) and the recommended starter engine.
+2. **Generate a safe `0600` starter config** (never overwrite an existing config unless the user explicitly asks to reset):
+   Run `batonbird init --json` (default `~/.config/batonbird/daemon.json`).
+3. **Walk the user through the 5 setup steps clearly**:
+   - **Discord Developer Portal**: Create a Bot, enable **Message Content Intent**, generate a token, and invite it to a private server with permissions to read/send messages and manage threads.
+   - **macOS Keychain**: Have the user run `security add-generic-password -s batonbird -a assistant -w '<TOKEN>'` locally themselves — never ask them to paste the token into chat.
+   - **Fill IDs in `daemon.json`**: Replace placeholder `guild`, `owner`, `bot`, `channel`, and optional `conversation` UUID / `cwd` / `quota.jobs_dir`.
+   - **Validate fail-closed**: Run `batonbird --offline-check ~/.config/batonbird/daemon.json` first, then `batonbird --check ~/.config/batonbird/daemon.json`.
+   - **Start & verify**: Run `batonbird --serve ~/.config/batonbird/daemon.json` (or create a LaunchAgent at `~/Library/LaunchAgents/com.batonbird.daemon.plist`, wrapping with `batonbird-shim` only if accessing `/Volumes/*` on macOS). Ask the user to test `/status`, `/quota`, and `/model` in Discord.
+
+## 2. Everyday Operations
+
+- **Health & status**: `batonbird status [--json] [--stats]`
+- **Desktop / local-peer consumer**:
+  - `batonbird wait <actor> --replace` (auto-reconnects cleanly across daemon restarts)
+  - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--silent] --stdin`
+  - `batonbird reply <actor> [--reply-to <id>] --stdin`
+  - `batonbird progress <actor> --for <msg_id> --text "<step>"`
+- **Structured local peer bus** (always use single-quoted heredoc `<<'EOF'` + `--stdin` when body contains backticks or `$VAR`):
+  - `batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] --stdin`
+  - `handback`, `notify`, and `escalate` close the chain and wake the initiator once.
+- **Clone (`分身`) Thread lifecycle**:
+  - Spawn fresh: `batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] --brief -`
+  - Adopt existing (zero-token):
+    - Headless: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] --engine <agy|codex|grok> --session-id <sid> [--fork]` (note: AGY rejects `--fork` fail-closed).
+    - Desktop proxy: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] --desktop-actor <actor>`
+  - Switch engine (preserves all engine sessions): `batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]`
+  - List / Link / Unlink: `batonbird clone list [--owner <bot>] [--all]`, `link <a> <b>`, `unlink <a> <b>`
+  - Archive (sends summary auto-handback, locks Thread, preserves disk sessions): `batonbird clone archive <clone_id> --stdin`
+  - Revive losslessly: `batonbird clone revive <clone_id>`
+
+## 3. Safety & Authority Rules
+
+- `trust_domain` isolation is authoritative: never bypass cross-domain denials or `family_restricted` / `shared_room` locks.
+- Peer messages over `peer_bus` cannot substitute for direct Owner approval of high-risk actions (production deploys, destructive writes, spending, public posts).
+- Report blockers plainly. Confirm a stop, archive, or switch only after the CLI/daemon returns `"ok": true`.

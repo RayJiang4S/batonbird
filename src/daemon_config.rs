@@ -1,0 +1,1638 @@
+//! Declarative multi-bot configuration, legacy `center.json` upgrade,
+//! permanent `family_restricted`/`shared_room` hard lock, per-route legacy
+//! conflict interlock, and per-lane serial actor scheduling for
+//! `batonbird-daemon` (Phase 2.0).
+use crate::{
+    collab::{ActorKind, ActorRef, is_restricted_shared_domain},
+    lane_runtime::{
+        CollabChannelConfig, CollabPeerConfig, CollabRoute, Result, bot_token_ref_matches_self,
+        build_collab_route, default_actor_key, default_deliver_to_home, default_max_auto_turns,
+        default_max_hops, default_trust_domain,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    num::NonZeroU64 as Id,
+    path::{Component, Path, PathBuf},
+    sync::mpsc,
+    thread,
+};
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlashCommandKind {
+    Status,
+    Model,
+    Quota,
+    Stop,
+    Jobs,
+}
+
+pub fn default_slash_commands() -> Vec<SlashCommandKind> {
+    vec![
+        SlashCommandKind::Status,
+        SlashCommandKind::Model,
+        SlashCommandKind::Quota,
+        SlashCommandKind::Stop,
+    ]
+}
+
+fn default_quota_cache_ttl_secs() -> u64 {
+    60
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaConfig {
+    #[serde(default)]
+    pub agy_executable: Option<PathBuf>,
+    #[serde(default)]
+    pub grok_executable: Option<PathBuf>,
+    #[serde(default)]
+    pub grok_cache_path: Option<PathBuf>,
+    #[serde(default)]
+    pub codex_cache_path: Option<PathBuf>,
+    #[serde(default)]
+    pub jobs_dir: Option<PathBuf>,
+    #[serde(default = "default_quota_cache_ttl_secs")]
+    pub cache_ttl_secs: u64,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            agy_executable: None,
+            grok_executable: None,
+            grok_cache_path: None,
+            codex_cache_path: None,
+            jobs_dir: None,
+            cache_ttl_secs: default_quota_cache_ttl_secs(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotSpec {
+    pub actor_key: String,
+    pub bot: Id,
+    pub keychain_service: String,
+    pub keychain_account: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default = "default_slash_commands")]
+    pub slash_commands: Vec<SlashCommandKind>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaneMode {
+    #[default]
+    Active,
+    Shadow,
+    Disabled,
+}
+
+impl LaneMode {
+    pub fn is_live(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RouteSurfaceSpec {
+    PrivateSolo,
+    PrivateCollab {
+        #[serde(default)]
+        peers: Vec<String>,
+        #[serde(default)]
+        external_peers: Vec<CollabPeerConfig>,
+        #[serde(default = "default_max_hops")]
+        max_hops: u32,
+        #[serde(default = "default_max_auto_turns")]
+        max_auto_turns: u32,
+        #[serde(default = "default_deliver_to_home")]
+        deliver_to_home: bool,
+        #[serde(default)]
+        escalation_channel_id: Option<Id>,
+    },
+    SharedLocked {
+        allowed_senders: Vec<Id>,
+        #[serde(default)]
+        require_mention: bool,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DaemonRuntimeSpec {
+    Agy {
+        cwd: PathBuf,
+        executable: PathBuf,
+        conversation: String,
+        profile: Id,
+        worker: Id,
+        models: Vec<String>,
+        #[serde(default)]
+        add_dirs: Vec<PathBuf>,
+        #[serde(default)]
+        system_prompt_file: Option<PathBuf>,
+        #[serde(default)]
+        sandbox: bool,
+    },
+    /// Reserved P2.1 slot (e.g. `lead-ops` headless Codex App Server).
+    Codex {
+        cwd: PathBuf,
+        executable: PathBuf,
+        codex_home: PathBuf,
+        #[serde(default)]
+        session_id: Option<String>,
+        model: String,
+        effort: String,
+        #[serde(default)]
+        fast: bool,
+    },
+    /// Phase 2.2 desktop-pinned pull listener (e.g. `lead-main`).
+    DesktopPull {
+        queue_dir: PathBuf,
+        conversation: String,
+        #[serde(default)]
+        transcript_path: Option<PathBuf>,
+        #[serde(default)]
+        workspace_root: Option<PathBuf>,
+        #[serde(default)]
+        offline_notice_delay_secs: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSpec {
+    pub lane_key: String,
+    pub channel: Id,
+    pub bot_actor: String,
+    #[serde(default = "default_trust_domain")]
+    pub trust_domain: String,
+    #[serde(default)]
+    pub mode: LaneMode,
+    pub surface: RouteSurfaceSpec,
+    pub runtime: DaemonRuntimeSpec,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalPeerSpec {
+    pub actor_key: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default = "default_trust_domain")]
+    pub trust_domain: String,
+    pub queue_dir: PathBuf,
+    #[serde(default)]
+    pub transcript_path: Option<PathBuf>,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerBusConfig {
+    #[serde(default)]
+    pub allow_cross_domain: Vec<[String; 2]>,
+    #[serde(default = "default_max_hops")]
+    pub max_hops: u32,
+    #[serde(default = "default_max_auto_turns")]
+    pub max_auto_turns: u32,
+}
+
+impl Default for PeerBusConfig {
+    fn default() -> Self {
+        Self {
+            allow_cross_domain: Vec::new(),
+            max_hops: default_max_hops(),
+            max_auto_turns: default_max_auto_turns(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonConfig {
+    pub version: u32,
+    pub guild: Id,
+    pub owner: Id,
+    pub state_dir: PathBuf,
+    pub legacy_config: Option<PathBuf>,
+    #[serde(default)]
+    pub probe_external_volumes: Vec<PathBuf>,
+    #[serde(default)]
+    pub desktop_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub quota: QuotaConfig,
+    #[serde(default)]
+    pub peer_bus: PeerBusConfig,
+    #[serde(default)]
+    pub local_peers: Vec<LocalPeerSpec>,
+    pub bots: Vec<BotSpec>,
+    pub routes: Vec<RouteSpec>,
+}
+
+/// Legacy single-bot `center.json` format, upgraded deterministically into
+/// `DaemonConfig` (`version: 1`) without requiring manual migration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyCenterConfig {
+    bot: Id,
+    guild: Id,
+    owner: Id,
+    channel: Id,
+    #[serde(default = "default_actor_key")]
+    actor_key: String,
+    keychain_service: String,
+    keychain_account: String,
+    legacy_config: Option<PathBuf>,
+    state_dir: PathBuf,
+    cwd: PathBuf,
+    executable: PathBuf,
+    conversation: String,
+    profile: Id,
+    worker: Id,
+    models: Vec<String>,
+    #[serde(default)]
+    probe_external_volumes: Vec<PathBuf>,
+    #[serde(default)]
+    collab_channels: Vec<CollabChannelConfig>,
+}
+
+impl DaemonConfig {
+    /// Parse either a native multi-bot `DaemonConfig` (`version` or `bots`
+    /// present) or a legacy single-bot `center.json` (auto-upgraded).
+    pub fn from_json_bytes(raw: &[u8]) -> Result<Self> {
+        let value: Value = serde_json::from_slice(raw).map_err(|_| "config_schema")?;
+        let Some(obj) = value.as_object() else {
+            return Err("config_schema");
+        };
+        if obj.contains_key("version") || obj.contains_key("bots") {
+            return serde_json::from_value(value).map_err(|_| "config_schema");
+        }
+        let legacy: LegacyCenterConfig =
+            serde_json::from_value(value).map_err(|_| "config_schema")?;
+        Ok(legacy.into_daemon_config())
+    }
+}
+
+impl LegacyCenterConfig {
+    fn into_daemon_config(self) -> DaemonConfig {
+        let base_runtime = DaemonRuntimeSpec::Agy {
+            cwd: self.cwd,
+            executable: self.executable,
+            conversation: self.conversation,
+            profile: self.profile,
+            worker: self.worker,
+            models: self.models,
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+        };
+        let mut routes = vec![RouteSpec {
+            lane_key: format!("{}-solo", self.actor_key),
+            channel: self.channel,
+            bot_actor: self.actor_key.clone(),
+            trust_domain: default_trust_domain(),
+            mode: LaneMode::Active,
+            surface: RouteSurfaceSpec::PrivateSolo,
+            runtime: base_runtime.clone(),
+        }];
+        for cc in self.collab_channels {
+            routes.push(RouteSpec {
+                lane_key: format!("{}-collab-{}", self.actor_key, cc.channel),
+                channel: cc.channel,
+                bot_actor: self.actor_key.clone(),
+                trust_domain: cc.trust_domain,
+                mode: LaneMode::Active,
+                surface: RouteSurfaceSpec::PrivateCollab {
+                    peers: Vec::new(),
+                    external_peers: cc.peers,
+                    max_hops: cc.max_hops,
+                    max_auto_turns: cc.max_auto_turns,
+                    deliver_to_home: cc.deliver_to_home,
+                    escalation_channel_id: cc.escalation_channel_id,
+                },
+                runtime: base_runtime.clone(),
+            });
+        }
+        DaemonConfig {
+            version: 1,
+            guild: self.guild,
+            owner: self.owner,
+            state_dir: self.state_dir,
+            legacy_config: self.legacy_config,
+            probe_external_volumes: self.probe_external_volumes,
+            desktop_socket: None,
+            quota: QuotaConfig::default(),
+            peer_bus: PeerBusConfig::default(),
+            local_peers: Vec::new(),
+            bots: vec![BotSpec {
+                actor_key: self.actor_key,
+                bot: self.bot,
+                keychain_service: self.keychain_service,
+                keychain_account: self.keychain_account,
+                enabled: true,
+                display_name: None,
+                slash_commands: default_slash_commands(),
+            }],
+            routes,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledRoute {
+    pub spec: RouteSpec,
+    pub bot: BotSpec,
+    pub collab: Option<CollabRoute>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ValidatedDaemon {
+    pub config: DaemonConfig,
+    pub bots: BTreeMap<String, BotSpec>,
+    pub local_peers: BTreeMap<String, LocalPeerSpec>,
+    pub routes: Vec<CompiledRoute>,
+}
+
+impl ValidatedDaemon {
+    pub fn compile(cfg: DaemonConfig) -> Result<Self> {
+        if cfg.version != 1 || cfg.bots.is_empty() || cfg.routes.is_empty() {
+            return Err("daemon_config");
+        }
+        let mut bots = BTreeMap::new();
+        let mut bot_ids = BTreeSet::new();
+        for bot in &cfg.bots {
+            let probe = ActorRef {
+                kind: ActorKind::Root,
+                actor_key: bot.actor_key.clone(),
+                transport_bot_id: bot.bot.get(),
+                parent_actor: None,
+                trust_domain: default_trust_domain(),
+            };
+            if !probe.valid()
+                || bot.bot == cfg.owner
+                || bot.bot == cfg.guild
+                || bot.keychain_service.trim().is_empty()
+                || bot.keychain_account.trim().is_empty()
+                || !bot_ids.insert(bot.bot.get())
+                || bots.insert(bot.actor_key.clone(), bot.clone()).is_some()
+            {
+                return Err("daemon_bot_config");
+            }
+            let mut seen_cmds = BTreeSet::new();
+            for cmd in &bot.slash_commands {
+                if !seen_cmds.insert(*cmd) {
+                    return Err("daemon_bot_config");
+                }
+            }
+        }
+
+        if cfg.quota.cache_ttl_secs == 0 {
+            return Err("daemon_quota_config");
+        }
+        if !(1..=20).contains(&cfg.peer_bus.max_hops)
+            || !(1..=24).contains(&cfg.peer_bus.max_auto_turns)
+        {
+            return Err("daemon_peer_bus_config");
+        }
+        for pair in &cfg.peer_bus.allow_cross_domain {
+            if pair[0].trim().is_empty()
+                || pair[1].trim().is_empty()
+                || is_restricted_shared_domain(&pair[0])
+                || is_restricted_shared_domain(&pair[1])
+            {
+                return Err("daemon_peer_bus_config");
+            }
+        }
+        let mut local_peers = BTreeMap::new();
+        for lp in &cfg.local_peers {
+            let probe = ActorRef {
+                kind: ActorKind::Clone,
+                actor_key: lp.actor_key.clone(),
+                transport_bot_id: 1,
+                parent_actor: Some("owner".to_owned()),
+                trust_domain: lp.trust_domain.clone(),
+            };
+            if !probe.valid()
+                || lp.trust_domain.trim().is_empty()
+                || bots.contains_key(&lp.actor_key)
+                || !valid_abs_no_parent(&lp.queue_dir)
+                || lp
+                    .transcript_path
+                    .as_deref()
+                    .is_some_and(|p| !valid_abs_no_parent(p))
+                || lp
+                    .workspace_root
+                    .as_deref()
+                    .is_some_and(|p| !valid_abs_no_parent(p))
+            {
+                return Err("daemon_local_peer_config");
+            }
+            if is_restricted_shared_domain(&lp.trust_domain) {
+                return Err("restricted_local_peer_forbidden");
+            }
+            if local_peers
+                .insert(lp.actor_key.clone(), lp.clone())
+                .is_some()
+            {
+                return Err("daemon_local_peer_config");
+            }
+        }
+        for opt_path in [
+            cfg.quota.agy_executable.as_deref(),
+            cfg.quota.grok_executable.as_deref(),
+            cfg.quota.grok_cache_path.as_deref(),
+            cfg.quota.codex_cache_path.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !valid_abs_no_parent(opt_path) {
+                return Err("daemon_quota_config");
+            }
+        }
+
+        if let Some(sock) = &cfg.desktop_socket
+            && !valid_abs_no_parent(sock)
+        {
+            return Err("daemon_socket_invalid");
+        }
+        let mut seen_lanes = BTreeSet::new();
+        let mut seen_bot_channel = BTreeSet::new();
+        let mut solo_or_shared_channels = BTreeSet::new();
+        let mut collab_channels = BTreeSet::new();
+        let mut routes = Vec::with_capacity(cfg.routes.len());
+
+        for spec in &cfg.routes {
+            if spec.lane_key.trim().is_empty()
+                || spec.lane_key.chars().any(char::is_control)
+                || !seen_lanes.insert(spec.lane_key.clone())
+                || spec.trust_domain.trim().is_empty()
+            {
+                return Err("daemon_route_config");
+            }
+            let Some(bot) = bots.get(&spec.bot_actor) else {
+                return Err("daemon_route_unknown_bot");
+            };
+            if spec.mode.is_live() && !bot.enabled {
+                return Err("daemon_route_bot_disabled");
+            }
+            if let DaemonRuntimeSpec::Agy {
+                add_dirs,
+                system_prompt_file,
+                ..
+            } = &spec.runtime
+            {
+                for dir in add_dirs {
+                    if !valid_abs_no_parent(dir) {
+                        return Err("daemon_add_dir_invalid");
+                    }
+                }
+                if let Some(prompt_path) = system_prompt_file
+                    && !valid_abs_no_parent(prompt_path)
+                {
+                    return Err("daemon_system_prompt_invalid");
+                }
+            }
+            if let DaemonRuntimeSpec::DesktopPull {
+                queue_dir,
+                conversation,
+                transcript_path,
+                workspace_root,
+                ..
+            } = &spec.runtime
+            {
+                if !valid_abs_no_parent(queue_dir) || conversation.trim().is_empty() {
+                    return Err("daemon_desktop_config_invalid");
+                }
+                if let Some(tp) = transcript_path
+                    && !valid_abs_no_parent(tp)
+                {
+                    return Err("daemon_transcript_path_invalid");
+                }
+                if let Some(ws) = workspace_root
+                    && !valid_abs_no_parent(ws)
+                {
+                    return Err("daemon_workspace_root_invalid");
+                }
+            }
+
+            let restricted = is_restricted_shared_domain(&spec.trust_domain);
+            let is_shared_locked = matches!(spec.surface, RouteSurfaceSpec::SharedLocked { .. });
+            if restricted && !is_shared_locked {
+                return Err("restricted_surface_forbidden");
+            }
+            if let RouteSurfaceSpec::SharedLocked {
+                allowed_senders, ..
+            } = &spec.surface
+            {
+                if allowed_senders.is_empty()
+                    || allowed_senders.iter().any(|id| bot_ids.contains(&id.get()))
+                {
+                    return Err("shared_senders_invalid");
+                }
+                if matches!(spec.runtime, DaemonRuntimeSpec::Codex { fast: true, .. }) {
+                    return Err("shared_fast_forbidden");
+                }
+            }
+
+            let collab = match &spec.surface {
+                RouteSurfaceSpec::PrivateSolo => {
+                    if spec.mode.is_live() {
+                        if collab_channels.contains(&spec.channel.get())
+                            || !solo_or_shared_channels.insert(spec.channel.get())
+                        {
+                            return Err("daemon_channel_collision");
+                        }
+                        if !seen_bot_channel.insert((bot.actor_key.clone(), spec.channel.get())) {
+                            return Err("daemon_duplicate_binding");
+                        }
+                    }
+                    None
+                }
+                RouteSurfaceSpec::SharedLocked { .. } => {
+                    if spec.mode.is_live() {
+                        if collab_channels.contains(&spec.channel.get())
+                            || !solo_or_shared_channels.insert(spec.channel.get())
+                        {
+                            return Err("daemon_channel_collision");
+                        }
+                        if !seen_bot_channel.insert((bot.actor_key.clone(), spec.channel.get())) {
+                            return Err("daemon_duplicate_binding");
+                        }
+                    }
+                    None
+                }
+                RouteSurfaceSpec::PrivateCollab {
+                    peers,
+                    external_peers,
+                    max_hops,
+                    max_auto_turns,
+                    deliver_to_home,
+                    escalation_channel_id,
+                } => {
+                    if restricted {
+                        return Err("restricted_surface_forbidden");
+                    }
+                    if spec.mode.is_live() {
+                        if solo_or_shared_channels.contains(&spec.channel.get())
+                            || !seen_bot_channel.insert((bot.actor_key.clone(), spec.channel.get()))
+                        {
+                            return Err("daemon_channel_collision");
+                        }
+                        collab_channels.insert(spec.channel.get());
+                    }
+                    let mut all_peers = Vec::with_capacity(peers.len() + external_peers.len());
+                    for key in peers {
+                        let Some(peer_bot) = bots.get(key) else {
+                            return Err("collab_peer_unknown");
+                        };
+                        all_peers.push(CollabPeerConfig {
+                            actor_key: peer_bot.actor_key.clone(),
+                            bot: peer_bot.bot,
+                            display_name: None,
+                        });
+                    }
+                    all_peers.extend(external_peers.iter().cloned());
+                    let cc = CollabChannelConfig {
+                        channel: spec.channel,
+                        trust_domain: spec.trust_domain.clone(),
+                        peers: all_peers,
+                        max_hops: *max_hops,
+                        max_auto_turns: *max_auto_turns,
+                        deliver_to_home: *deliver_to_home,
+                        escalation_channel_id: *escalation_channel_id,
+                    };
+                    Some(build_collab_route(
+                        cfg.guild,
+                        cfg.owner,
+                        bot.bot,
+                        &bot.actor_key,
+                        None,
+                        &cc,
+                    )?)
+                }
+            };
+            routes.push(CompiledRoute {
+                spec: spec.clone(),
+                bot: bot.clone(),
+                collab,
+            });
+        }
+
+        Ok(Self {
+            config: cfg,
+            bots,
+            local_peers,
+            routes,
+        })
+    }
+
+    pub fn enabled_local_peers(&self) -> Vec<&LocalPeerSpec> {
+        self.local_peers.values().filter(|p| p.enabled).collect()
+    }
+
+    pub fn actor_trust_domain(&self, actor_key: &str) -> Option<&str> {
+        if let Some(lp) = self.local_peers.get(actor_key) {
+            return lp.enabled.then_some(lp.trust_domain.as_str());
+        }
+        let bot = self.bots.get(actor_key)?;
+        if !bot.enabled {
+            return None;
+        }
+        // Prefer PrivateSolo trust domain, otherwise fall back to first live route.
+        self.routes
+            .iter()
+            .find(|r| {
+                r.spec.mode.is_live()
+                    && r.bot.actor_key == actor_key
+                    && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            })
+            .or_else(|| {
+                self.routes
+                    .iter()
+                    .find(|r| r.spec.mode.is_live() && r.bot.actor_key == actor_key)
+            })
+            .map(|r| r.spec.trust_domain.as_str())
+    }
+
+    pub fn actor_display_name(&self, actor_key: &str) -> String {
+        if let Some(lp) = self.local_peers.get(actor_key) {
+            return lp
+                .display_name
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(actor_key)
+                .to_owned();
+        }
+        self.bots
+            .get(actor_key)
+            .and_then(|b| b.display_name.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(actor_key)
+            .to_owned()
+    }
+
+    pub fn actor_solo_channel(&self, actor_key: &str) -> Option<Id> {
+        self.routes.iter().find_map(|r| {
+            (r.spec.mode.is_live()
+                && r.bot.actor_key == actor_key
+                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo))
+            .then_some(r.spec.channel)
+        })
+    }
+
+    pub fn peer_bus_allowed(&self, src: &str, dst: &str) -> bool {
+        if src == dst || src.trim().is_empty() || dst.trim().is_empty() {
+            return false;
+        }
+        let (Some(src_dom), Some(dst_dom)) =
+            (self.actor_trust_domain(src), self.actor_trust_domain(dst))
+        else {
+            return false;
+        };
+        if is_restricted_shared_domain(src_dom) || is_restricted_shared_domain(dst_dom) {
+            return false;
+        }
+        if src_dom == dst_dom {
+            return true;
+        }
+        self.config.peer_bus.allow_cross_domain.iter().any(|pair| {
+            (pair[0] == src && pair[1] == dst) || (pair[0] == src_dom && pair[1] == dst_dom)
+        })
+    }
+
+    pub fn resolved_desktop_socket(&self) -> PathBuf {
+        self.config
+            .desktop_socket
+            .clone()
+            .unwrap_or_else(|| self.config.state_dir.join("desktop.sock"))
+    }
+
+    pub fn enabled_bots(&self) -> Vec<&BotSpec> {
+        self.bots.values().filter(|b| b.enabled).collect()
+    }
+
+    pub fn collect_external_volume_probes(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut push_unique = |p: PathBuf| {
+            if p.starts_with("/Volumes") && !out.contains(&p) {
+                out.push(p);
+            }
+        };
+        for p in &self.config.probe_external_volumes {
+            push_unique(p.clone());
+        }
+        for route in &self.routes {
+            if !route.spec.mode.is_live() {
+                continue;
+            }
+            match &route.spec.runtime {
+                DaemonRuntimeSpec::Agy {
+                    cwd,
+                    add_dirs,
+                    system_prompt_file,
+                    ..
+                } => {
+                    push_unique(cwd.clone());
+                    for dir in add_dirs {
+                        push_unique(dir.clone());
+                    }
+                    if let Some(p) = system_prompt_file {
+                        push_unique(p.clone());
+                    }
+                }
+                DaemonRuntimeSpec::Codex { cwd, .. } => {
+                    push_unique(cwd.clone());
+                }
+                DaemonRuntimeSpec::DesktopPull {
+                    queue_dir,
+                    transcript_path,
+                    workspace_root,
+                    ..
+                } => {
+                    push_unique(queue_dir.clone());
+                    if let Some(p) = transcript_path {
+                        push_unique(p.clone());
+                    }
+                    if let Some(p) = workspace_root {
+                        push_unique(p.clone());
+                    }
+                }
+            }
+        }
+        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+            push_unique(PathBuf::from(tmpdir));
+        }
+        out
+    }
+
+    /// Exact per-route legacy conflict interlock:
+    /// - `Disabled` routes are ignored (enables 10s per-lane rollback).
+    /// - Non-disabled `PrivateSolo` and `SharedLocked` routes forbid ANY enabled
+    ///   legacy binding on that channel.
+    /// - Non-disabled `PrivateCollab` routes allow an enabled legacy binding only
+    ///   for a peer that is NOT also live inside `batonbird` on that same channel
+    ///   and whose `bot_token_ref` (if present) does not collide with ANY enabled
+    ///   `batonbird` bot keychain reference.
+    pub fn check_daemon_legacy_guard(&self) -> Result<()> {
+        let Some(path) = self.config.legacy_config.as_deref() else {
+            return Ok(());
+        };
+        if !path.exists() {
+            return Ok(());
+        }
+        let raw = fs::read(path).map_err(|_| "legacy_read")?;
+        let parsed: Value = serde_json::from_slice(&raw).map_err(|_| "legacy_json")?;
+        let Some(bindings) = parsed
+            .pointer("/channels/discord/bindings")
+            .and_then(Value::as_array)
+        else {
+            return Err("legacy_schema");
+        };
+
+        let enabled_keychains: Vec<(&str, &str)> = self
+            .enabled_bots()
+            .into_iter()
+            .map(|b| (b.keychain_service.as_str(), b.keychain_account.as_str()))
+            .collect();
+
+        for binding in bindings {
+            if binding["enabled"] == false {
+                continue;
+            }
+            let Some(channel_id) = binding["channel_id"].as_str() else {
+                continue;
+            };
+            let live_on_channel: Vec<&CompiledRoute> = self
+                .routes
+                .iter()
+                .filter(|r| r.spec.mode.is_live() && r.spec.channel.to_string() == channel_id)
+                .collect();
+            if live_on_channel.is_empty() {
+                continue;
+            }
+            if live_on_channel.iter().any(|r| {
+                matches!(
+                    r.spec.surface,
+                    RouteSurfaceSpec::PrivateSolo | RouteSurfaceSpec::SharedLocked { .. }
+                )
+            }) {
+                return Err("legacy_conflict");
+            }
+            let Some(agent) = binding["agent"].as_str() else {
+                return Err("legacy_conflict");
+            };
+            // Block split-brain: reject if this agent is already live on this channel here.
+            if live_on_channel.iter().any(|r| r.bot.actor_key == agent) {
+                return Err("legacy_conflict");
+            }
+            let is_known_peer = live_on_channel.iter().any(|r| {
+                r.collab
+                    .as_ref()
+                    .is_some_and(|c| c.peers.contains_key(agent))
+            });
+            if !is_known_peer {
+                return Err("legacy_conflict");
+            }
+            if let Some(tok) = binding.get("bot_token_ref")
+                && enabled_keychains
+                    .iter()
+                    .any(|kc| bot_token_ref_matches_self(tok, Some(*kc)))
+            {
+                return Err("legacy_conflict");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_abs_no_parent(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    !raw.is_empty()
+        && !raw.chars().any(char::is_control)
+        && path.is_absolute()
+        && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// Isolated per-lane serial actor pool. Each lane owns one dedicated worker
+/// thread and bounded FIFO queue so a slow or failing lane never stalls or
+/// terminates sibling lanes.
+pub struct LanePool<T: Send + 'static> {
+    senders: BTreeMap<String, mpsc::SyncSender<T>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> LanePool<T> {
+    pub fn spawn<F>(
+        lane_keys: impl IntoIterator<Item = String>,
+        capacity: usize,
+        make_handler: F,
+    ) -> Self
+    where
+        F: Fn(&str) -> Box<dyn FnMut(T) + Send>,
+    {
+        let mut senders = BTreeMap::new();
+        let mut workers = Vec::new();
+        let cap = capacity.max(1);
+        for key in lane_keys {
+            if senders.contains_key(&key) {
+                continue;
+            }
+            let (tx, rx) = mpsc::sync_channel::<T>(cap);
+            let mut handler = make_handler(&key);
+            let handle = thread::Builder::new()
+                .name(format!("lane-{key}"))
+                .spawn(move || {
+                    while let Ok(item) = rx.recv() {
+                        handler(item);
+                    }
+                })
+                .expect("spawn lane actor thread");
+            senders.insert(key, tx);
+            workers.push(handle);
+        }
+        Self { senders, workers }
+    }
+
+    pub fn dispatch(&self, lane_key: &str, item: T) -> Result<()> {
+        let tx = self.senders.get(lane_key).ok_or("lane_unknown")?;
+        tx.try_send(item).map_err(|_| "lane_busy")
+    }
+
+    pub fn shutdown(mut self) {
+        self.senders.clear();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<T: Send + 'static> Drop for LanePool<T> {
+    fn drop(&mut self) {
+        self.senders.clear();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        sync::{Arc, Mutex},
+        time::{Duration, Instant},
+    };
+
+    fn synthetic_multi_bot_json() -> Value {
+        json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": "/private/tmp/bb-daemon-state",
+            "legacy_config": "/private/tmp/bb-legacy.json",
+            "bots": [
+                {
+                    "actor_key": "batonbird",
+                    "bot": 2,
+                    "keychain_service": "svc",
+                    "keychain_account": "batonbird"
+                },
+                {
+                    "actor_key": "lead-ops",
+                    "bot": 20,
+                    "keychain_service": "svc",
+                    "keychain_account": "lead-ops"
+                },
+                {
+                    "actor_key": "lead-main",
+                    "bot": 30,
+                    "keychain_service": "svc",
+                    "keychain_account": "lead-main"
+                }
+            ],
+            "routes": [
+                {
+                    "lane_key": "batonbird-solo",
+                    "channel": 100,
+                    "bot_actor": "batonbird",
+                    "surface": { "kind": "private_solo" },
+                    "runtime": {
+                        "kind": "agy",
+                        "cwd": "/private/tmp/cwd-bb",
+                        "executable": "/usr/bin/true",
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "profile": 7,
+                        "worker": 6,
+                        "models": ["neon"]
+                    }
+                },
+                {
+                    "lane_key": "lead-ops-solo",
+                    "channel": 200,
+                    "bot_actor": "lead-ops",
+                    "surface": { "kind": "private_solo" },
+                    "runtime": {
+                        "kind": "codex",
+                        "cwd": "/private/tmp/cwd-lead-ops",
+                        "executable": "/usr/bin/true",
+                        "codex_home": "/private/tmp/codex-lead-ops",
+                        "model": "codex-model",
+                        "effort": "high",
+                        "fast": true
+                    }
+                },
+                {
+                    "lane_key": "lead-main-solo",
+                    "channel": 300,
+                    "bot_actor": "lead-main",
+                    "mode": "shadow",
+                    "surface": { "kind": "private_solo" },
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": "/private/tmp/lead-main-q",
+                        "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    }
+                },
+                {
+                    "lane_key": "batonbird-collab",
+                    "channel": 500,
+                    "bot_actor": "batonbird",
+                    "surface": {
+                        "kind": "private_collab",
+                        "peers": ["lead-ops", "lead-main"]
+                    },
+                    "runtime": {
+                        "kind": "agy",
+                        "cwd": "/private/tmp/cwd-bb",
+                        "executable": "/usr/bin/true",
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "profile": 7,
+                        "worker": 6,
+                        "models": ["neon"]
+                    }
+                }
+            ]
+        })
+    }
+
+    #[test]
+    fn upgrades_legacy_center_json_into_equivalent_daemon_config() {
+        let legacy = json!({
+            "bot": 2,
+            "guild": 3,
+            "owner": 1,
+            "channel": 4,
+            "keychain_service": "svc",
+            "keychain_account": "acct",
+            "state_dir": "/private/tmp/bb-state",
+            "cwd": "/private/tmp/bb-cwd",
+            "executable": "/usr/bin/true",
+            "conversation": "11111111-2222-3333-4444-555555555555",
+            "profile": 7,
+            "worker": 6,
+            "models": ["neon"],
+            "collab_channels": [
+                {
+                    "channel": 50,
+                    "peers": [{"actor_key": "peer_a", "bot": 70}]
+                }
+            ]
+        });
+        let raw = serde_json::to_vec(&legacy).unwrap();
+        let cfg = DaemonConfig::from_json_bytes(&raw).unwrap();
+        assert_eq!(cfg.version, 1);
+        assert_eq!(cfg.bots.len(), 1);
+        assert_eq!(cfg.bots[0].actor_key, "batonbird");
+        assert_eq!(cfg.routes.len(), 2);
+        let compiled = ValidatedDaemon::compile(cfg).unwrap();
+        assert!(compiled.routes[1].collab.is_some());
+    }
+
+    #[test]
+    fn multi_bot_config_with_lead_ops_codex_slot_and_lead_main_desktop_slot_compiles_cleanly() {
+        let raw = serde_json::to_vec(&synthetic_multi_bot_json()).unwrap();
+        let cfg = DaemonConfig::from_json_bytes(&raw).unwrap();
+        let compiled = ValidatedDaemon::compile(cfg).unwrap();
+        assert_eq!(compiled.enabled_bots().len(), 3);
+        assert_eq!(compiled.routes.len(), 4);
+        let collab = compiled.routes[3].collab.as_ref().unwrap();
+        assert!(collab.peers.contains_key("lead-ops"));
+        assert!(collab.peers.contains_key("lead-main"));
+        assert_eq!(collab.allowed_bots, BTreeSet::from([2, 20, 30]));
+        assert!(collab.deliver_to_home);
+
+        // Explicit opt-out deliver_to_home = false is honored.
+        let mut opt_out = synthetic_multi_bot_json();
+        opt_out["routes"][3]["surface"]["deliver_to_home"] = json!(false);
+        let opt_compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&opt_out).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !opt_compiled.routes[3]
+                .collab
+                .as_ref()
+                .unwrap()
+                .deliver_to_home
+        );
+    }
+
+    #[test]
+    fn family_restricted_and_shared_room_permanently_forbid_collab_and_codex_fast() {
+        for domain in ["family_restricted", "shared_room"] {
+            let mut doc = synthetic_multi_bot_json();
+            doc["routes"].as_array_mut().unwrap().push(json!({
+                "lane_key": "family-bad-collab",
+                "channel": 900,
+                "bot_actor": "lead-ops",
+                "trust_domain": domain,
+                "surface": { "kind": "private_collab", "peers": ["batonbird"] },
+                "runtime": {
+                    "kind": "codex",
+                    "cwd": "/private/tmp/cwd-f",
+                    "executable": "/usr/bin/true",
+                    "codex_home": "/private/tmp/codex-f",
+                    "model": "m",
+                    "effort": "medium",
+                    "fast": false
+                }
+            }));
+            let cfg = DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap();
+            assert_eq!(
+                ValidatedDaemon::compile(cfg).unwrap_err(),
+                "restricted_surface_forbidden"
+            );
+
+            let mut doc_fast = synthetic_multi_bot_json();
+            doc_fast["routes"].as_array_mut().unwrap().push(json!({
+                "lane_key": "family-bad-fast",
+                "channel": 901,
+                "bot_actor": "lead-ops",
+                "trust_domain": domain,
+                "surface": { "kind": "shared_locked", "allowed_senders": [1, 99] },
+                "runtime": {
+                    "kind": "codex",
+                    "cwd": "/private/tmp/cwd-f",
+                    "executable": "/usr/bin/true",
+                    "codex_home": "/private/tmp/codex-f",
+                    "model": "m",
+                    "effort": "medium",
+                    "fast": true
+                }
+            }));
+            let cfg_fast =
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc_fast).unwrap()).unwrap();
+            assert_eq!(
+                ValidatedDaemon::compile(cfg_fast).unwrap_err(),
+                "shared_fast_forbidden"
+            );
+
+            // Bot ID in allowed_senders rejected.
+            let mut doc_bot_sender = synthetic_multi_bot_json();
+            doc_bot_sender["routes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "lane_key": "family-bad-sender",
+                    "channel": 902,
+                    "bot_actor": "lead-ops",
+                    "trust_domain": domain,
+                    "surface": { "kind": "shared_locked", "allowed_senders": [1, 20] },
+                    "runtime": {
+                        "kind": "codex",
+                        "cwd": "/private/tmp/cwd-f",
+                        "executable": "/usr/bin/true",
+                        "codex_home": "/private/tmp/codex-f",
+                        "model": "m",
+                        "effort": "medium",
+                        "fast": false
+                    }
+                }));
+            let cfg_bot =
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc_bot_sender).unwrap())
+                    .unwrap();
+            assert_eq!(
+                ValidatedDaemon::compile(cfg_bot).unwrap_err(),
+                "shared_senders_invalid"
+            );
+
+            // Valid SharedLocked standard route compiles cleanly.
+            let mut doc_ok = synthetic_multi_bot_json();
+            doc_ok["routes"].as_array_mut().unwrap().push(json!({
+                "lane_key": "family-ok",
+                "channel": 903,
+                "bot_actor": "lead-ops",
+                "trust_domain": domain,
+                "surface": { "kind": "shared_locked", "allowed_senders": [1, 99] },
+                "runtime": {
+                    "kind": "codex",
+                    "cwd": "/private/tmp/cwd-f",
+                    "executable": "/usr/bin/true",
+                    "codex_home": "/private/tmp/codex-f",
+                    "model": "m",
+                    "effort": "medium",
+                    "fast": false
+                }
+            }));
+            let cfg_ok =
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc_ok).unwrap()).unwrap();
+            assert!(ValidatedDaemon::compile(cfg_ok).is_ok());
+        }
+    }
+
+    #[test]
+    fn per_route_legacy_interlock_blocks_solo_split_brain_and_allows_transition_peers_or_disabled_rollback()
+     {
+        let dir = std::env::temp_dir().join(format!("bb-daemon-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("legacy.json");
+
+        let mut doc = synthetic_multi_bot_json();
+        doc["legacy_config"] = json!(legacy);
+        // Disable lead-ops-solo for rollback test; add lead-main active on collab channel later.
+        doc["routes"][1]["mode"] = json!("disabled");
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+
+        // Transition peer lead-main (not live on channel 500) + disabled lead-ops-solo (200) -> Ok.
+        fs::write(
+            &legacy,
+            json!({"channels":{"discord":{"bindings":[
+                {"channel_id":"200","enabled":true,"agent":"lead-ops"},
+                {"channel_id":"500","enabled":true,"agent":"lead-main","bot_token_ref":"keychain:other:lead_main_legacy"}
+            ]}}})
+            .to_string(),
+        )
+        .unwrap();
+        assert!(compiled.check_daemon_legacy_guard().is_ok());
+
+        // Solo channel (100) enabled -> legacy_conflict.
+        fs::write(
+            &legacy,
+            json!({"channels":{"discord":{"bindings":[
+                {"channel_id":"100","enabled":true,"agent":"lead-main"}
+            ]}}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(compiled.check_daemon_legacy_guard(), Err("legacy_conflict"));
+
+        // Peer token colliding with ANY enabled batonbird bot keychain -> legacy_conflict.
+        fs::write(
+            &legacy,
+            json!({"channels":{"discord":{"bindings":[
+                {"channel_id":"500","enabled":true,"agent":"lead-main","bot_token_ref":"keychain:svc:lead-ops"}
+            ]}}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(compiled.check_daemon_legacy_guard(), Err("legacy_conflict"));
+
+        // Split-brain: lead-main also live on channel 500 inside batonbird AND enabled in legacy -> conflict.
+        doc["routes"].as_array_mut().unwrap().push(json!({
+            "lane_key": "lead-main-collab",
+            "channel": 500,
+            "bot_actor": "lead-main",
+            "surface": { "kind": "private_collab", "peers": ["batonbird"] },
+            "runtime": {
+                "kind": "desktop_pull",
+                "queue_dir": "/private/tmp/lead-main-q",
+                "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+            }
+        }));
+        let split_compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &legacy,
+            json!({"channels":{"discord":{"bindings":[
+                {"channel_id":"500","enabled":true,"agent":"lead-main","bot_token_ref":"keychain:other:lead_main_legacy"}
+            ]}}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            split_compiled.check_daemon_legacy_guard(),
+            Err("legacy_conflict")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_lane_serial_actors_isolate_slow_and_failed_lanes_across_bots() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_ref = Arc::clone(&log);
+        let pool = LanePool::spawn(vec!["slow".to_owned(), "fast".to_owned()], 8, move |lane| {
+            let lane_name = lane.to_owned();
+            let out = Arc::clone(&log_ref);
+            Box::new(move |item: (u32, u64)| {
+                if item.1 > 0 {
+                    thread::sleep(Duration::from_millis(item.1));
+                }
+                out.lock().unwrap().push(format!("{lane_name}:{}", item.0));
+            })
+        });
+        let start = Instant::now();
+        pool.dispatch("slow", (1, 350)).unwrap();
+        pool.dispatch("fast", (1, 0)).unwrap();
+        pool.dispatch("fast", (2, 0)).unwrap();
+        let deadline = start + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let done = log.lock().unwrap().clone();
+            if done.iter().filter(|s| s.starts_with("fast:")).count() == 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let snapshot = log.lock().unwrap().clone();
+        assert_eq!(snapshot, vec!["fast:1", "fast:2"]);
+        pool.shutdown();
+        let final_log = log.lock().unwrap().clone();
+        assert_eq!(final_log, vec!["fast:1", "fast:2", "slow:1"]);
+    }
+
+    #[test]
+    fn agy_add_dirs_and_system_prompt_validation_and_volume_probes() {
+        let mut doc = synthetic_multi_bot_json();
+        doc["routes"][0]["runtime"]["add_dirs"] =
+            json!(["/private/tmp/obsidian", "/Volumes/external-disk/shared"]);
+        doc["routes"][0]["runtime"]["system_prompt_file"] =
+            json!("/private/tmp/lead-ops/SYSTEM_RULES.md");
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let probes = compiled.collect_external_volume_probes();
+        assert!(probes.contains(&PathBuf::from("/Volumes/external-disk/shared")));
+
+        // Relative or parent-dir paths fail closed.
+        let mut bad_rel = doc.clone();
+        bad_rel["routes"][0]["runtime"]["add_dirs"] = json!(["relative/dir"]);
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_rel).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_add_dir_invalid"
+        );
+        let mut bad_parent = doc;
+        bad_parent["routes"][0]["runtime"]["system_prompt_file"] =
+            json!("/private/tmp/../etc/passwd");
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_parent).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_system_prompt_invalid"
+        );
+    }
+
+    #[test]
+    fn shared_locked_require_mention_and_agy_sandbox_defaults_and_opt_in() {
+        let mut doc = synthetic_multi_bot_json();
+        doc["routes"].as_array_mut().unwrap().push(json!({
+            "lane_key": "family-sandbox",
+            "channel": 904,
+            "bot_actor": "lead-ops",
+            "trust_domain": "family_restricted",
+            "surface": {
+                "kind": "shared_locked",
+                "allowed_senders": [1, 99],
+                "require_mention": true
+            },
+            "runtime": {
+                "kind": "agy",
+                "cwd": "/private/tmp/family-cwd",
+                "executable": "/usr/bin/true",
+                "conversation": "33333333-4444-5555-6666-777777777777",
+                "profile": 10,
+                "worker": 11,
+                "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+                "sandbox": true
+            }
+        }));
+        doc["routes"].as_array_mut().unwrap().push(json!({
+            "lane_key": "family-defaults",
+            "channel": 905,
+            "bot_actor": "lead-ops",
+            "trust_domain": "shared_room",
+            "surface": {
+                "kind": "shared_locked",
+                "allowed_senders": [1]
+            },
+            "runtime": {
+                "kind": "agy",
+                "cwd": "/private/tmp/family-cwd",
+                "executable": "/usr/bin/true",
+                "conversation": "44444444-5555-6666-7777-888888888888",
+                "profile": 12,
+                "worker": 13,
+                "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"]
+            }
+        }));
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let opt_in = compiled
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "family-sandbox")
+            .unwrap();
+        assert!(matches!(
+            opt_in.spec.surface,
+            RouteSurfaceSpec::SharedLocked {
+                require_mention: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            opt_in.spec.runtime,
+            DaemonRuntimeSpec::Agy { sandbox: true, .. }
+        ));
+
+        let defaults = compiled
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "family-defaults")
+            .unwrap();
+        assert!(matches!(
+            defaults.spec.surface,
+            RouteSurfaceSpec::SharedLocked {
+                require_mention: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            defaults.spec.runtime,
+            DaemonRuntimeSpec::Agy { sandbox: false, .. }
+        ));
+
+        // Empty allowed_senders rejected.
+        let mut bad_empty = synthetic_multi_bot_json();
+        bad_empty["routes"].as_array_mut().unwrap().push(json!({
+            "lane_key": "family-empty",
+            "channel": 906,
+            "bot_actor": "lead-ops",
+            "trust_domain": "family_restricted",
+            "surface": { "kind": "shared_locked", "allowed_senders": [], "require_mention": true },
+            "runtime": {
+                "kind": "agy",
+                "cwd": "/private/tmp/family-cwd",
+                "executable": "/usr/bin/true",
+                "conversation": "55555555-6666-7777-8888-999999999999",
+                "profile": 14,
+                "worker": 15,
+                "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+                "sandbox": true
+            }
+        }));
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_empty).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "shared_senders_invalid"
+        );
+    }
+
+    #[test]
+    fn bot_slash_commands_and_quota_config_validate_cleanly() {
+        let doc = synthetic_multi_bot_json();
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.bots["batonbird"].slash_commands,
+            default_slash_commands()
+        );
+        assert_eq!(compiled.config.quota.cache_ttl_secs, 60);
+
+        // Subset and empty slash_commands arrays are permitted.
+        let mut custom = synthetic_multi_bot_json();
+        custom["bots"][0]["display_name"] = json!("接力鸟");
+        custom["bots"][0]["slash_commands"] = json!(["status", "stop"]);
+        custom["bots"][1]["slash_commands"] = json!([]);
+        custom["quota"] = json!({
+            "agy_executable": "/Users/demo/.local/bin/agy",
+            "grok_cache_path": "/Users/demo/.local/state/batonbird/quota/grok.json",
+            "codex_cache_path": "/Users/demo/.local/state/batonbird/quota/codex.json",
+            "cache_ttl_secs": 45
+        });
+        let compiled_custom = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&custom).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled_custom.bots["batonbird"].display_name.as_deref(),
+            Some("接力鸟")
+        );
+        assert_eq!(
+            compiled_custom.bots["batonbird"].slash_commands,
+            vec![SlashCommandKind::Status, SlashCommandKind::Stop]
+        );
+        assert!(compiled_custom.bots["lead-ops"].slash_commands.is_empty());
+        assert_eq!(compiled_custom.config.quota.cache_ttl_secs, 45);
+
+        // Duplicate command rejected.
+        let mut dup = synthetic_multi_bot_json();
+        dup["bots"][0]["slash_commands"] = json!(["status", "status"]);
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&dup).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_bot_config"
+        );
+
+        // Relative or parent-traversal quota path rejected.
+        let mut bad_quota = synthetic_multi_bot_json();
+        bad_quota["quota"] = json!({ "grok_cache_path": "../grok.json" });
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_quota).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_quota_config"
+        );
+
+        // Zero cache TTL rejected.
+        let mut zero_ttl = synthetic_multi_bot_json();
+        zero_ttl["quota"] = json!({ "cache_ttl_secs": 0 });
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&zero_ttl).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_quota_config"
+        );
+    }
+
+    #[test]
+    fn local_peers_and_peer_bus_trust_domain_isolation() {
+        let mut doc = synthetic_multi_bot_json();
+        doc["routes"][2]["mode"] = json!("active");
+        doc["routes"][1]["trust_domain"] = json!("company");
+        doc["peer_bus"] = json!({
+            "allow_cross_domain": [["personal", "company"]],
+            "max_hops": 10,
+            "max_auto_turns": 12
+        });
+        doc["local_peers"] = json!([
+            {
+                "actor_key": "sub-agcs",
+                "display_name": "AGCS 专项",
+                "trust_domain": "company",
+                "queue_dir": "/private/tmp/q-agcs"
+            },
+            {
+                "actor_key": "sub-home",
+                "display_name": "家庭助手",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-home"
+            },
+            {
+                "actor_key": "sub-off",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-off",
+                "enabled": false
+            }
+        ]);
+        let d = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(d.local_peers.len(), 3);
+        assert_eq!(d.enabled_local_peers().len(), 2);
+        assert_eq!(d.actor_display_name("sub-agcs"), "AGCS 专项");
+        assert!(d.peer_bus_allowed("batonbird", "lead-main"));
+        assert!(d.peer_bus_allowed("batonbird", "sub-home"));
+        assert!(d.peer_bus_allowed("batonbird", "sub-agcs")); // private -> company allowed
+        assert!(!d.peer_bus_allowed("sub-agcs", "batonbird")); // company -> private denied
+        assert!(d.peer_bus_allowed("sub-agcs", "lead-ops")); // same domain company
+        assert!(!d.peer_bus_allowed("batonbird", "sub-off")); // disabled
+        assert!(!d.peer_bus_allowed("batonbird", "batonbird")); // self
+
+        // Restricted local peer permanently rejected.
+        let mut restricted = doc.clone();
+        restricted["local_peers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "actor_key": "bad-fam",
+                "trust_domain": "family_restricted",
+                "queue_dir": "/private/tmp/q-bad"
+            }));
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&restricted).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "restricted_local_peer_forbidden"
+        );
+
+        // Collision with existing bot actor_key rejected.
+        let mut collide = doc.clone();
+        collide["local_peers"].as_array_mut().unwrap().push(json!({
+            "actor_key": "lead-main",
+            "trust_domain": "personal",
+            "queue_dir": "/private/tmp/q-col"
+        }));
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&collide).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_local_peer_config"
+        );
+    }
+
+    #[test]
+    fn peer_bus_allow_cross_domain_supports_exact_actor_pairs() {
+        let mut doc = synthetic_multi_bot_json();
+        doc["routes"][2]["mode"] = json!("active");
+        doc["routes"][1]["trust_domain"] = json!("company");
+        doc["peer_bus"] = json!({
+            "allow_cross_domain": [["lead-main", "lead-ops"]],
+            "max_hops": 10,
+            "max_auto_turns": 12
+        });
+        let d = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(d.peer_bus_allowed("lead-main", "lead-ops"));
+        assert!(!d.peer_bus_allowed("lead-ops", "lead-main"));
+        assert!(!d.peer_bus_allowed("batonbird", "lead-ops"));
+    }
+}

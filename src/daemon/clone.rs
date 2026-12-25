@@ -1,0 +1,2632 @@
+//! Phase 4 Clone (`分身`) Thread lifecycle:
+//! - `spawn`: Discord Thread under owner bot's main channel, `0600` `clones.json`
+//!   persistence, workspace/rules/domain inheritance, fresh isolated engine
+//!   session (AGY / Codex / Grok), and foreground first-turn execution.
+//! - `list` / `link` / `unlink`: 3-tier `peer_bus` topology with explicit
+//!   same-domain bilateral links for cross-owner clones.
+//! - `archive` / `revive`: soft archive (`archived: true, locked: true`),
+//!   bilateral link revocation, intact disk sessions, optional `handback`
+//!   summary to owner, and lossless in-place revive.
+use super::{
+    desktop_ipc::DesktopIpcContext,
+    engines::{
+        self, ActiveEngine, CodexTurnSpec, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL,
+        DEFAULT_GROK_EFFORT, DEFAULT_GROK_MODEL, EngineTurnOutput, GrokTurnSpec,
+    },
+    slash::{LaneRuntimeOverride, RuntimeOverridesStore},
+    turn::{ConversationLocks, LaneContext},
+};
+use crate::{
+    collab::is_restricted_shared_domain,
+    daemon_config::{
+        CompiledRoute, DaemonRuntimeSpec, LaneMode, RouteSpec, RouteSurfaceSpec, ValidatedDaemon,
+    },
+    discord_projection::{FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, split_reply_owned},
+    lane_runtime::{
+        AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, build_prompt,
+        download_attachments, ensure_private_dir, failure_notice, format_quote_block_named,
+        run_agy_turn_with_session, verify_authoritative_matches,
+    },
+    live_trace::now_epoch_secs,
+    neon::{MODEL, PLANNER, default_planner_for_agy_model, is_valid_effort},
+    presentation::{
+        CodeAttachment, RenderContext, render_for_discord_rich, suppress_embeds_for_text,
+    },
+    preview::DiscordPreview,
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::Write,
+    num::NonZeroU64 as Id,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+const CLONES_FILE: &str = "clones.json";
+const MAX_CLONE_ID_LEN: usize = 48;
+const PLACEHOLDER_AGY_CONV_ID: &str = "00000000-0000-4000-8000-000000000001";
+const DEFAULT_THREAD_AUTO_ARCHIVE_MINS: u32 = 1440;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloneStatus {
+    Active,
+    Archived,
+}
+
+impl CloneStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneRecord {
+    pub clone_id: String,
+    pub owner_bot: String,
+    pub parent_channel: u64,
+    pub thread_id: u64,
+    pub name: String,
+    pub engine: ActiveEngine,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub planner: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: Option<bool>,
+    pub trust_domain: String,
+    pub status: CloneStatus,
+    #[serde(default)]
+    pub engine_sessions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub last_active_engine: Option<ActiveEngine>,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub add_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub system_prompt_file: Option<PathBuf>,
+    #[serde(default)]
+    pub sandbox: bool,
+    #[serde(default)]
+    pub linked_clones: BTreeSet<String>,
+    pub created_epoch: i64,
+    #[serde(default)]
+    pub archived_epoch: Option<i64>,
+    #[serde(default)]
+    pub watermark: u64,
+    #[serde(default)]
+    pub desktop_actor: Option<String>,
+    #[serde(default)]
+    pub pending_fork: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CloneRegistryState {
+    version: u32,
+    clones: BTreeMap<String, CloneRecord>,
+}
+
+/// Persistent `0600` registry for active and archived Clone Threads.
+pub struct CloneRegistry {
+    path: PathBuf,
+    state: Mutex<CloneRegistryState>,
+    cancellers: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    in_flight: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+}
+
+struct FlagGuard(Arc<AtomicBool>);
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl CloneRegistry {
+    pub fn open(state_dir: &Path) -> Result<Self> {
+        ensure_private_dir(state_dir)?;
+        let path = state_dir.join(CLONES_FILE);
+        let state = if path.exists() {
+            let raw = fs::read(&path).map_err(|_| "clones_read")?;
+            let parsed: CloneRegistryState =
+                serde_json::from_slice(&raw).map_err(|_| "clones_corrupt")?;
+            if parsed.version != 1 {
+                return Err("clones_version");
+            }
+            parsed
+        } else {
+            CloneRegistryState {
+                version: 1,
+                clones: BTreeMap::new(),
+            }
+        };
+        Ok(Self {
+            path,
+            state: Mutex::new(state),
+            cancellers: Mutex::new(BTreeMap::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn persist_locked(&self, state: &CloneRegistryState) -> Result<()> {
+        let parent = self.path.parent().ok_or("clones_path")?;
+        ensure_private_dir(parent)?;
+        let tmp = parent.join(format!(".clones-{}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(state).map_err(|_| "clones_encode")?;
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|_| "clones_write")?;
+            file.write_all(&bytes).map_err(|_| "clones_write")?;
+            file.write_all(b"\n").map_err(|_| "clones_write")?;
+            file.sync_all().map_err(|_| "clones_write")?;
+        }
+        fs::rename(&tmp, &self.path).map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            "clones_rename"
+        })
+    }
+
+    pub fn generate_clone_id(&self, daemon: &ValidatedDaemon, owner_bot: &str) -> String {
+        let safe_owner: String = owner_bot
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+            .take(24)
+            .collect();
+        let owner_part = if safe_owner.is_empty() {
+            "bot"
+        } else {
+            safe_owner.trim_matches('-')
+        };
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let rng = SystemRandom::new();
+        for attempt in 0..32u32 {
+            let mut buf = [0u8; 4];
+            if rng.fill(&mut buf).is_err() {
+                let t = now_epoch_secs() as u32 ^ attempt;
+                buf = t.to_le_bytes();
+            }
+            let suffix = format!("{:02x}{:02x}{:02x}{:02x}", buf[0], buf[1], buf[2], buf[3]);
+            let mut candidate = format!("clone-{owner_part}-{suffix}");
+            if candidate.len() > MAX_CLONE_ID_LEN {
+                let trim = candidate.len() - MAX_CLONE_ID_LEN;
+                let max_owner = owner_part.len().saturating_sub(trim);
+                candidate = format!(
+                    "clone-{}-{suffix}",
+                    owner_part[..max_owner].trim_matches('-')
+                );
+            }
+            let collides = state.clones.contains_key(&candidate)
+                || daemon.bots.contains_key(&candidate)
+                || daemon.local_peers.contains_key(&candidate)
+                || daemon.routes.iter().any(|r| r.spec.lane_key == candidate);
+            if !collides {
+                return candidate;
+            }
+        }
+        format!("clone-{owner_part}-{}", now_epoch_secs())
+    }
+
+    pub fn insert(&self, record: CloneRecord) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        state.clones.insert(record.clone_id.clone(), record);
+        self.persist_locked(&state)
+    }
+
+    pub fn get(&self, clone_id: &str) -> Option<CloneRecord> {
+        self.state.lock().ok()?.clones.get(clone_id).cloned()
+    }
+
+    pub fn find_by_thread_id(&self, thread_id: u64) -> Option<CloneRecord> {
+        self.state
+            .lock()
+            .ok()?
+            .clones
+            .values()
+            .find(|c| c.thread_id == thread_id)
+            .cloned()
+    }
+
+    pub fn find_active_by_thread_id(&self, thread_id: u64) -> Option<CloneRecord> {
+        self.state
+            .lock()
+            .ok()?
+            .clones
+            .values()
+            .find(|c| c.thread_id == thread_id && c.status == CloneStatus::Active)
+            .cloned()
+    }
+
+    pub fn list(&self, owner_filter: Option<&str>, include_archived: bool) -> Vec<CloneRecord> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .clones
+            .values()
+            .filter(|c| {
+                (include_archived || c.status == CloneStatus::Active)
+                    && owner_filter.is_none_or(|o| c.owner_bot == o)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn update_session_and_engine(
+        &self,
+        clone_id: &str,
+        engine: ActiveEngine,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        rec.engine = engine;
+        rec.last_active_engine = Some(engine);
+        if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+            rec.engine_sessions
+                .insert(engine.as_str().to_owned(), sid.to_owned());
+        }
+        self.persist_locked(&state)
+    }
+
+    pub fn sync_override_from_slash(
+        &self,
+        clone_id: &str,
+        ov: Option<LaneRuntimeOverride>,
+    ) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Ok(());
+        };
+        if let Some(o) = ov {
+            if let Some(e) = o.engine {
+                rec.engine = e;
+            }
+            rec.model = o.model;
+            rec.planner = o.planner;
+            rec.effort = o.effort;
+            rec.fast = o.fast;
+            for (k, v) in o.engine_sessions {
+                rec.engine_sessions.insert(k, v);
+            }
+            if o.last_active_engine.is_some() {
+                rec.last_active_engine = o.last_active_engine;
+            }
+        } else {
+            rec.engine = ActiveEngine::Agy;
+            rec.model = None;
+            rec.planner = None;
+            rec.effort = None;
+            rec.fast = None;
+        }
+        self.persist_locked(&state)
+    }
+
+    pub fn update_watermark(&self, clone_id: &str, msg_id: u64) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(rec) = state.clones.get_mut(clone_id)
+            && msg_id > rec.watermark
+        {
+            rec.watermark = msg_id;
+            let _ = self.persist_locked(&state);
+        }
+    }
+
+    pub fn clear_pending_fork(&self, clone_id: &str) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(rec) = state.clones.get_mut(clone_id)
+            && rec.pending_fork
+        {
+            rec.pending_fork = false;
+            let _ = self.persist_locked(&state);
+        }
+    }
+
+    pub fn find_active_by_desktop_actor(&self, actor: &str) -> Vec<CloneRecord> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        state
+            .clones
+            .values()
+            .filter(|c| {
+                c.status == CloneStatus::Active && c.desktop_actor.as_deref() == Some(actor)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn validate_custom_slug(
+        &self,
+        daemon: &ValidatedDaemon,
+        slug: &str,
+        desktop_actor: Option<&str>,
+    ) -> Result<String> {
+        let clean = slug.trim();
+        let valid = !clean.is_empty()
+            && clean.len() <= MAX_CLONE_ID_LEN
+            && !clean.starts_with('-')
+            && !clean.ends_with('-')
+            && clean
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !valid {
+            return Err("bad_slug");
+        }
+        let state = self.state.lock().map_err(|_| "clones_lock")?;
+        if state.clones.contains_key(clean) {
+            return Err("clone_slug_exists");
+        }
+        if daemon.bots.contains_key(clean) || daemon.routes.iter().any(|r| r.spec.lane_key == clean)
+        {
+            return Err("clone_slug_collision");
+        }
+        if daemon.local_peers.contains_key(clean) && desktop_actor != Some(clean) {
+            return Err("clone_slug_collision");
+        }
+        Ok(clean.to_owned())
+    }
+
+    pub fn link(&self, clone_a: &str, clone_b: &str) -> Result<()> {
+        if clone_a == clone_b {
+            return Err("clone_link_self");
+        }
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(a) = state.clones.get(clone_a) else {
+            return Err("clone_not_found");
+        };
+        let Some(b) = state.clones.get(clone_b) else {
+            return Err("clone_not_found");
+        };
+        if a.status != CloneStatus::Active || b.status != CloneStatus::Active {
+            return Err("clone_archived");
+        }
+        if is_restricted_shared_domain(&a.trust_domain)
+            || is_restricted_shared_domain(&b.trust_domain)
+        {
+            return Err("clone_domain_restricted");
+        }
+        if a.trust_domain != b.trust_domain {
+            return Err("clone_link_domain_mismatch");
+        }
+        state
+            .clones
+            .get_mut(clone_a)
+            .unwrap()
+            .linked_clones
+            .insert(clone_b.to_owned());
+        state
+            .clones
+            .get_mut(clone_b)
+            .unwrap()
+            .linked_clones
+            .insert(clone_a.to_owned());
+        self.persist_locked(&state)
+    }
+
+    pub fn unlink(&self, clone_a: &str, clone_b: &str) -> Result<bool> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        if !state.clones.contains_key(clone_a) && !state.clones.contains_key(clone_b) {
+            return Err("clone_not_found");
+        }
+        let mut changed = false;
+        if let Some(a) = state.clones.get_mut(clone_a) {
+            changed |= a.linked_clones.remove(clone_b);
+        }
+        if let Some(b) = state.clones.get_mut(clone_b) {
+            changed |= b.linked_clones.remove(clone_a);
+        }
+        if changed {
+            self.persist_locked(&state)?;
+        }
+        Ok(changed)
+    }
+
+    pub fn archive(&self, clone_id: &str) -> Result<CloneRecord> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        if !state.clones.contains_key(clone_id) {
+            return Err("clone_not_found");
+        }
+        let now = now_epoch_secs();
+        let peers: Vec<String> = state
+            .clones
+            .get_mut(clone_id)
+            .map(|rec| {
+                rec.status = CloneStatus::Archived;
+                rec.archived_epoch = Some(now);
+                let removed: Vec<String> = rec.linked_clones.iter().cloned().collect();
+                rec.linked_clones.clear();
+                removed
+            })
+            .unwrap_or_default();
+        for peer_id in peers {
+            if let Some(peer) = state.clones.get_mut(&peer_id) {
+                peer.linked_clones.remove(clone_id);
+            }
+        }
+        for other in state.clones.values_mut() {
+            other.linked_clones.remove(clone_id);
+        }
+        let out = state.clones.get(clone_id).cloned().unwrap();
+        self.persist_locked(&state)?;
+        Ok(out)
+    }
+
+    pub fn revive(&self, clone_id: &str) -> Result<CloneRecord> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        rec.status = CloneStatus::Active;
+        rec.archived_epoch = None;
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok(out)
+    }
+
+    pub fn canceller_for(&self, clone_id: &str) -> Arc<AtomicBool> {
+        let mut map = self.cancellers.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(clone_id.to_owned())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+        )
+    }
+
+    pub fn cancel(&self, clone_id: &str) -> bool {
+        let map = self.cancellers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = map.get(clone_id) {
+            flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn in_flight_flag(&self, clone_id: &str) -> Arc<AtomicBool> {
+        let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(clone_id.to_owned())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+        )
+    }
+
+    pub fn is_in_flight(&self, clone_id: &str) -> bool {
+        self.in_flight
+            .lock()
+            .ok()
+            .and_then(|m| m.get(clone_id).map(|f| f.load(Ordering::Acquire)))
+            .unwrap_or(false)
+    }
+}
+
+pub struct InheritedCloneContext {
+    pub parent_channel: Id,
+    pub trust_domain: String,
+    pub cwd: PathBuf,
+    pub add_dirs: Vec<PathBuf>,
+    pub system_prompt_file: Option<PathBuf>,
+    pub sandbox: bool,
+    pub agy_executable: PathBuf,
+    pub profile: Id,
+    pub worker: Id,
+    pub models: Vec<String>,
+}
+
+fn fallback_agy_executable(daemon: &ValidatedDaemon) -> PathBuf {
+    if let Some(exe) = daemon.config.quota.agy_executable.clone()
+        && exe.is_file()
+    {
+        return exe;
+    }
+    if let Some(exe) = daemon.routes.iter().find_map(|r| match &r.spec.runtime {
+        DaemonRuntimeSpec::Agy { executable, .. } => Some(executable.clone()),
+        _ => None,
+    }) {
+        return exe;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let local = home.join(".local/bin/agy");
+        if local.is_file() {
+            return local;
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("agy");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("agy")
+}
+
+fn fallback_agy_ids(daemon: &ValidatedDaemon, owner_bot_id: Id) -> (Id, Id, Vec<String>) {
+    if let Some((profile, worker, models)) =
+        daemon.routes.iter().find_map(|r| match &r.spec.runtime {
+            DaemonRuntimeSpec::Agy {
+                profile,
+                worker,
+                models,
+                ..
+            } => Some((*profile, *worker, models.clone())),
+            _ => None,
+        })
+    {
+        return (profile, worker, models);
+    }
+    (
+        owner_bot_id,
+        Id::new(1).unwrap(),
+        vec![MODEL.to_owned(), PLANNER.to_owned()],
+    )
+}
+
+pub fn inherit_owner_context(
+    daemon: &ValidatedDaemon,
+    owner_bot: &str,
+) -> Result<InheritedCloneContext> {
+    let route = daemon
+        .routes
+        .iter()
+        .find(|r| {
+            r.spec.mode.is_live()
+                && r.bot.actor_key == owner_bot
+                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+        })
+        .ok_or("clone_owner_unknown")?;
+    if is_restricted_shared_domain(&route.spec.trust_domain) {
+        return Err("clone_domain_restricted");
+    }
+    let agy_executable = fallback_agy_executable(daemon);
+    let (fb_profile, fb_worker, fb_models) = fallback_agy_ids(daemon, route.bot.bot);
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::Agy {
+            cwd,
+            executable,
+            profile,
+            worker,
+            models,
+            add_dirs,
+            system_prompt_file,
+            sandbox,
+            ..
+        } => Ok(InheritedCloneContext {
+            parent_channel: route.spec.channel,
+            trust_domain: route.spec.trust_domain.clone(),
+            cwd: cwd.clone(),
+            add_dirs: add_dirs.clone(),
+            system_prompt_file: system_prompt_file.clone(),
+            sandbox: *sandbox,
+            agy_executable: executable.clone(),
+            profile: *profile,
+            worker: *worker,
+            models: models.clone(),
+        }),
+        DaemonRuntimeSpec::Codex { cwd, .. } => Ok(InheritedCloneContext {
+            parent_channel: route.spec.channel,
+            trust_domain: route.spec.trust_domain.clone(),
+            cwd: cwd.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            agy_executable,
+            profile: fb_profile,
+            worker: fb_worker,
+            models: fb_models,
+        }),
+        DaemonRuntimeSpec::DesktopPull { workspace_root, .. } => {
+            let cwd = workspace_root
+                .clone()
+                .filter(|p| p.is_dir())
+                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .unwrap_or_else(std::env::temp_dir);
+            let sys_rules = cwd.join("SYSTEM_RULES.md");
+            Ok(InheritedCloneContext {
+                parent_channel: route.spec.channel,
+                trust_domain: route.spec.trust_domain.clone(),
+                cwd,
+                add_dirs: Vec::new(),
+                system_prompt_file: sys_rules.is_file().then_some(sys_rules),
+                sandbox: false,
+                agy_executable,
+                profile: fb_profile,
+                worker: fb_worker,
+                models: fb_models,
+            })
+        }
+    }
+}
+
+pub(crate) fn resolve_desktop_actor_meta(
+    daemon: &ValidatedDaemon,
+    actor: &str,
+) -> Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> {
+    if let Some(lp) = daemon.local_peers.get(actor)
+        && lp.enabled
+    {
+        return Some((
+            lp.queue_dir.clone(),
+            lp.transcript_path.clone(),
+            lp.workspace_root.clone(),
+        ));
+    }
+    daemon.routes.iter().find_map(|r| {
+        if !r.spec.mode.is_live() || r.bot.actor_key != actor {
+            return None;
+        }
+        match &r.spec.runtime {
+            DaemonRuntimeSpec::DesktopPull {
+                queue_dir,
+                transcript_path,
+                workspace_root,
+                ..
+            } => Some((
+                queue_dir.clone(),
+                transcript_path.clone(),
+                workspace_root.clone(),
+            )),
+            _ => None,
+        }
+    })
+}
+
+/// Build a synthetic `CompiledRoute` so existing `/status`, `/model`, and `/stop`
+/// handlers work unchanged inside Clone Threads.
+pub fn synthesize_compiled_route(
+    daemon: &ValidatedDaemon,
+    rec: &CloneRecord,
+) -> Option<CompiledRoute> {
+    let mut bot = daemon.bots.get(&rec.owner_bot)?.clone();
+    bot.display_name = Some(format!("🧬 {}", rec.name));
+    let thread_id = Id::new(rec.thread_id)?;
+    let runtime = if let Some(ref actor) = rec.desktop_actor {
+        let (queue_dir, transcript_path, ws_opt) = resolve_desktop_actor_meta(daemon, actor)
+            .unwrap_or_else(|| {
+                (
+                    daemon.config.state_dir.join("queues").join(actor),
+                    None,
+                    Some(rec.cwd.clone()),
+                )
+            });
+        DaemonRuntimeSpec::DesktopPull {
+            queue_dir,
+            conversation: actor.clone(),
+            transcript_path,
+            workspace_root: ws_opt.or_else(|| Some(rec.cwd.clone())),
+            offline_notice_delay_secs: None,
+        }
+    } else {
+        let (profile, worker, models) = fallback_agy_ids(daemon, bot.bot);
+        let agy_exe = fallback_agy_executable(daemon);
+        let conv = rec
+            .engine_sessions
+            .get("agy")
+            .cloned()
+            .unwrap_or_else(|| PLACEHOLDER_AGY_CONV_ID.to_owned());
+        DaemonRuntimeSpec::Agy {
+            cwd: rec.cwd.clone(),
+            executable: agy_exe,
+            conversation: conv,
+            profile,
+            worker,
+            models,
+            add_dirs: rec.add_dirs.clone(),
+            system_prompt_file: rec.system_prompt_file.clone(),
+            sandbox: rec.sandbox,
+        }
+    };
+    let spec = RouteSpec {
+        lane_key: rec.clone_id.clone(),
+        channel: thread_id,
+        bot_actor: rec.owner_bot.clone(),
+        trust_domain: rec.trust_domain.clone(),
+        mode: if rec.status == CloneStatus::Active {
+            LaneMode::Active
+        } else {
+            LaneMode::Disabled
+        },
+        surface: RouteSurfaceSpec::PrivateSolo,
+        runtime,
+    };
+    Some(CompiledRoute {
+        spec,
+        bot,
+        collab: None,
+    })
+}
+
+pub fn build_clone_identity_prompt(rec: &CloneRecord, owner_label: &str) -> String {
+    format!(
+        "[CLONE_CONTEXT | clone_id={} | owner={}({}) | name={}]\n\
+         你是 {}（`{}`）针对「{}」孵化的独立分身（Clone Thread）。\n\
+         你继承了本尊同等级的工作目录（`{}`）、附加目录与系统守则权限，上下文与本尊完全独立。\n\
+         在结案回收前，请务必清晰总结：① 核心成果与证据；② 遇到的踩坑；③ 可沉淀的 Skill / 流程优化建议，供本尊吸收复盘。",
+        rec.clone_id,
+        rec.owner_bot,
+        owner_label,
+        rec.name,
+        owner_label,
+        rec.owner_bot,
+        rec.name,
+        rec.cwd.display()
+    )
+}
+
+/// Match an owner `MESSAGE_CREATE` frame targeting an active Clone Thread owned by `bot_actor`.
+pub fn select_clone_thread_inbound(
+    frame: &Value,
+    clones: &CloneRegistry,
+    guild: Id,
+    owner: Id,
+    bot_actor: &str,
+) -> Option<(CloneRecord, InboundMessage)> {
+    if frame["t"] != "MESSAGE_CREATE" {
+        return None;
+    }
+    let d = &frame["d"];
+    if d["guild_id"].as_str()?.parse::<u64>().ok()? != guild.get() {
+        return None;
+    }
+    let ch_id = d["channel_id"].as_str()?.parse::<u64>().ok()?;
+    let rec = clones.find_active_by_thread_id(ch_id)?;
+    if rec.owner_bot != bot_actor {
+        return None;
+    }
+    if d["author"]["bot"] == true
+        || d.get("webhook_id").is_some()
+        || !d["edited_timestamp"].is_null()
+        || d["author"]["id"].as_str()?.parse::<u64>().ok()? != owner.get()
+    {
+        return None;
+    }
+    let msg_id = d["id"].as_str()?.parse::<u64>().ok()?;
+    if msg_id <= rec.watermark.max(rec.thread_id) {
+        return None;
+    }
+    let content = d["content"].as_str().unwrap_or("").to_owned();
+    let msg_type = d["type"].as_u64().unwrap_or(0);
+    let reference_id = d
+        .pointer("/message_reference/message_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Id>().ok());
+    let attachments: Vec<crate::lane_runtime::AttachmentMeta> = d["attachments"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| {
+                    Some(crate::lane_runtime::AttachmentMeta {
+                        id: a["id"].as_str()?.parse::<Id>().ok()?,
+                        filename: a["filename"].as_str()?.to_owned(),
+                        url: a["url"].as_str()?.to_owned(),
+                        size: a["size"].as_u64().unwrap_or(0),
+                        content_type: a["content_type"].as_str().map(str::to_owned),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if content.trim().is_empty() && attachments.is_empty() {
+        return None;
+    }
+    let msg = InboundMessage {
+        channel: Id::new(ch_id)?,
+        id: Id::new(msg_id)?,
+        content,
+        msg_type,
+        reference_id,
+        attachments,
+        origin: InboundOrigin::SoloOwner,
+    };
+    Some((rec, msg))
+}
+
+fn clone_state_dir(daemon: &ValidatedDaemon, clone_id: &str) -> PathBuf {
+    daemon.config.state_dir.join("clones").join(clone_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_clone_turn(
+    daemon: &Arc<ValidatedDaemon>,
+    clones: &Arc<CloneRegistry>,
+    api: &Arc<DiscordPreview>,
+    conv_locks: &Arc<ConversationLocks>,
+    overrides: &Arc<RuntimeOverridesStore>,
+    model_catalog: &Arc<super::model_catalog::ModelCatalogStore>,
+    live: &Arc<AtomicBool>,
+    clone_id: &str,
+    msg_id: u64,
+    prompt: &str,
+    header_note: Option<String>,
+    silent: bool,
+) -> Result<(String, Option<Id>)> {
+    let rec = clones.get(clone_id).ok_or("clone_not_found")?;
+    if rec.status != CloneStatus::Active {
+        return Err("clone_archived");
+    }
+    let thread_ch = Id::new(rec.thread_id).ok_or("clone_thread_invalid")?;
+    let synth_id = Id::new(msg_id.max(1)).ok_or("clone_msg_id")?;
+    let state_dir = clone_state_dir(daemon, clone_id);
+    ensure_private_dir(&state_dir)?;
+
+    let _conv_guard = conv_locks.lock("clone", clone_id);
+    let in_flight_flag = clones.in_flight_flag(clone_id);
+    in_flight_flag.store(true, Ordering::Release);
+    let _in_flight_guard = FlagGuard(in_flight_flag);
+
+    let cancel_flag = clones.canceller_for(clone_id);
+    cancel_flag.store(false, Ordering::Release);
+    let _cancel_guard = FlagGuard(Arc::clone(&cancel_flag));
+
+    // Re-read latest record inside lock.
+    let rec = clones.get(clone_id).ok_or("clone_not_found")?;
+    let ov = overrides.get(clone_id);
+    let active_engine = ov.as_ref().and_then(|o| o.engine).unwrap_or(rec.engine);
+    let last_active = ov
+        .as_ref()
+        .and_then(|o| o.last_active_engine)
+        .or(rec.last_active_engine);
+    let existing_sid = ov
+        .as_ref()
+        .and_then(|o| o.engine_sessions.get(active_engine.as_str()).cloned())
+        .or_else(|| rec.engine_sessions.get(active_engine.as_str()).cloned());
+    let is_fresh = existing_sid.is_none();
+
+    let owner_label = daemon.actor_display_name(&rec.owner_bot);
+    let base_prompt = if is_fresh {
+        format!(
+            "{}\n\n{prompt}",
+            build_clone_identity_prompt(&rec, &owner_label)
+        )
+    } else {
+        prompt.to_owned()
+    };
+    let effective_prompt = engines::build_handoff_prompt(
+        &daemon.config.state_dir,
+        clone_id,
+        active_engine,
+        is_fresh,
+        last_active,
+        rec.system_prompt_file.as_deref(),
+        &base_prompt,
+    )?;
+
+    let progress = ProgressHandle::start_standalone_with_stop(
+        Arc::clone(api),
+        thread_ch,
+        synth_id,
+        Some(rec.cwd.clone()),
+        header_note.clone(),
+        Some(clone_id.to_owned()),
+    );
+    let running = || {
+        live.load(Ordering::Acquire)
+            && !super::STOPPING.load(Ordering::Acquire)
+            && !cancel_flag.load(Ordering::Acquire)
+    };
+    let cid_owned = clone_id.to_owned();
+    let run_result: Result<EngineTurnOutput> = (|| match active_engine {
+        ActiveEngine::Agy => {
+            let (profile, worker, models) = fallback_agy_ids(
+                daemon,
+                daemon
+                    .bots
+                    .get(&rec.owner_bot)
+                    .map(|b| b.bot)
+                    .ok_or("clone_owner_unknown")?,
+            );
+            let bot_id = daemon
+                .bots
+                .get(&rec.owner_bot)
+                .map(|b| b.bot)
+                .ok_or("clone_owner_unknown")?;
+            let agy_exe = fallback_agy_executable(daemon);
+            let dynamic_models = model_catalog.all_agy_raw_ids();
+            let model_ov = ov
+                .as_ref()
+                .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
+                .and_then(|o| o.model.as_deref())
+                .or(rec.model.as_deref());
+            let planner_ov = ov
+                .as_ref()
+                .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
+                .and_then(|o| o.planner.as_deref())
+                .or(rec.planner.as_deref());
+            let effort_ov = ov
+                .as_ref()
+                .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
+                .and_then(|o| o.effort.as_deref())
+                .or(rec.effort.as_deref());
+            let conv_str = existing_sid.as_deref().unwrap_or(PLACEHOLDER_AGY_CONV_ID);
+            let spec = AgyTurnSpec {
+                guild: daemon.config.guild,
+                owner: daemon.config.owner,
+                bot: bot_id,
+                channel: thread_ch,
+                profile,
+                worker,
+                conversation: conv_str,
+                models: &models,
+                executable: &agy_exe,
+                cwd: &rec.cwd,
+                state_dir: &state_dir,
+                add_dirs: &rec.add_dirs,
+                system_prompt_file: None, // already included in `effective_prompt` for fresh turns
+                sandbox: rec.sandbox,
+                model_override: model_ov,
+                planner_override: planner_ov,
+                effort_override: effort_ov,
+                dynamic_models: &dynamic_models,
+            };
+            let (text, conv_id) = run_agy_turn_with_session(
+                &spec,
+                synth_id,
+                &effective_prompt,
+                is_fresh,
+                progress.sender(),
+                &running,
+                || {
+                    let _ = super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
+                },
+            )?;
+            Ok(EngineTurnOutput {
+                text,
+                session_id: Some(conv_id),
+            })
+        }
+        ActiveEngine::Codex => {
+            let exe = engines::resolve_codex_executable(None);
+            let model = ov
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .or(rec.model.as_deref())
+                .unwrap_or(DEFAULT_CODEX_MODEL);
+            let effort = ov
+                .as_ref()
+                .and_then(|o| o.effort.as_deref())
+                .or(rec.effort.as_deref())
+                .unwrap_or(DEFAULT_CODEX_EFFORT);
+            let fast = ov
+                .as_ref()
+                .and_then(|o| o.fast)
+                .or(rec.fast)
+                .unwrap_or(false);
+            let spec = CodexTurnSpec {
+                executable: &exe,
+                cwd: &rec.cwd,
+                state_dir: &state_dir,
+                add_dirs: &rec.add_dirs,
+                codex_home: None,
+                model,
+                effort,
+                fast,
+                sandbox: rec.sandbox,
+                restricted: false,
+                session_id: existing_sid.as_deref(),
+                fork_session: rec.pending_fork && active_engine == rec.engine,
+            };
+            engines::run_codex_turn(
+                &spec,
+                &effective_prompt,
+                progress.sender(),
+                &running,
+                || {
+                    let _ = super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
+                },
+            )
+        }
+        ActiveEngine::Grok => {
+            let exe = engines::resolve_grok_executable(None);
+            let model = ov
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .or(rec.model.as_deref())
+                .unwrap_or(DEFAULT_GROK_MODEL);
+            let effort = ov
+                .as_ref()
+                .and_then(|o| o.effort.as_deref())
+                .or(rec.effort.as_deref())
+                .unwrap_or(DEFAULT_GROK_EFFORT);
+            let spec = GrokTurnSpec {
+                executable: &exe,
+                cwd: &rec.cwd,
+                state_dir: &state_dir,
+                add_dirs: &rec.add_dirs,
+                model,
+                effort,
+                sandbox: rec.sandbox,
+                restricted: false,
+                session_id: existing_sid.as_deref(),
+                fork_session: rec.pending_fork && active_engine == rec.engine,
+            };
+            engines::run_grok_turn(
+                &spec,
+                &effective_prompt,
+                progress.sender(),
+                &running,
+                || {
+                    let _ = super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
+                },
+            )
+        }
+    })();
+
+    let progress_card = progress.finish(run_result.is_ok());
+    if let Some((card, ref summary)) = progress_card {
+        let _ =
+            api.trace_patch_with_components(thread_ch, synth_id, card, summary, Some(&json!([])));
+    }
+    let out = match run_result {
+        Ok(o) => o,
+        Err(reason) => {
+            let _ = api.send_standalone_segment(
+                thread_ch,
+                failure_notice(reason),
+                if silent {
+                    FLAG_SUPPRESS_NOTIFICATIONS
+                } else {
+                    0
+                },
+                None,
+                &[],
+            );
+            return Err(reason);
+        }
+    };
+
+    let _ = clones.update_session_and_engine(clone_id, active_engine, out.session_id.as_deref());
+    if active_engine == rec.engine && rec.pending_fork {
+        clones.clear_pending_fork(clone_id);
+    }
+    let _ = overrides.record_engine_session(
+        &[clone_id.to_owned()],
+        active_engine,
+        out.session_id.as_deref(),
+    );
+    engines::record_handoff_turn(
+        &daemon.config.state_dir,
+        clone_id,
+        active_engine,
+        prompt,
+        &out.text,
+    );
+
+    let trimmed = out.text.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NO_REPLY")
+        || trimmed.eq_ignore_ascii_case("SILENT")
+    {
+        return Ok((trimmed.to_owned(), None));
+    }
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let full_text = match header_note {
+        Some(ref hdr) if !hdr.trim().is_empty() => format!("{hdr}\n\n{trimmed}"),
+        _ => trimmed.to_owned(),
+    };
+    let rendered = render_for_discord_rich(
+        &full_text,
+        &RenderContext {
+            engine: active_engine.render_engine(),
+            workspace_root: Some(&rec.cwd),
+            home_dir: home_dir.as_deref(),
+        },
+    );
+    let parts = split_reply_owned(&rendered.text).map_err(|_| "split_reply_failed")?;
+    let base_flags = if silent {
+        FLAG_SUPPRESS_NOTIFICATIONS
+    } else {
+        0
+    };
+    let mut first_sent_id: Option<Id> = None;
+    for (idx, part) in parts.iter().enumerate() {
+        let seg_flags = base_flags
+            | if suppress_embeds_for_text(part) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        let seg_att: &[CodeAttachment] = if idx == 0 { &rendered.attachments } else { &[] };
+        let sent = api
+            .send_standalone_segment(thread_ch, part, seg_flags, None, seg_att)
+            .ok_or("discord_send_failed")?;
+        if first_sent_id.is_none() {
+            first_sent_id = Some(sent);
+        }
+        clones.update_watermark(clone_id, sent.get());
+    }
+    Ok((trimmed.to_owned(), first_sent_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_owner_clone_turn(
+    daemon: Arc<ValidatedDaemon>,
+    clones: Arc<CloneRegistry>,
+    api: Arc<DiscordPreview>,
+    conv_locks: Arc<ConversationLocks>,
+    overrides: Arc<RuntimeOverridesStore>,
+    model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
+    live: Arc<AtomicBool>,
+    rec: CloneRecord,
+    msg: InboundMessage,
+) {
+    let cid = rec.clone_id.clone();
+    let _ = thread::Builder::new()
+        .name(format!("clone-msg-{cid}"))
+        .spawn(move || {
+            let Some(authoritative) = api.fetch_message_optional(msg.channel, msg.id) else {
+                return;
+            };
+            if !verify_authoritative_matches(&authoritative, &msg) {
+                return;
+            }
+            let state_dir = clone_state_dir(&daemon, &cid);
+            let saved = if msg.attachments.is_empty() {
+                Vec::new()
+            } else {
+                download_attachments(&state_dir, msg.id, &msg.attachments)
+            };
+            let bot_label = format!("🧬 {}", rec.name);
+            let Some(owner_bot_id) = daemon.bots.get(&rec.owner_bot).map(|b| b.bot) else {
+                return;
+            };
+            let quote = msg.reference_id.and_then(|ref_id| {
+                let ref_msg = api.fetch_message_optional(msg.channel, ref_id)?;
+                Some(format_quote_block_named(
+                    &ref_msg,
+                    daemon.config.owner,
+                    owner_bot_id,
+                    Some(&bot_label),
+                ))
+            });
+            let prompt = build_prompt(&msg.content, quote.as_deref(), &saved);
+            clones.update_watermark(&cid, msg.id.get());
+            let _ = execute_clone_turn(
+                &daemon,
+                &clones,
+                &api,
+                &conv_locks,
+                &overrides,
+                &model_catalog,
+                &live,
+                &cid,
+                msg.id.get(),
+                &prompt,
+                None,
+                false,
+            );
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
+    daemon: Arc<ValidatedDaemon>,
+    clones: Arc<CloneRegistry>,
+    api: Arc<DiscordPreview>,
+    desktop_hub: Arc<crate::desktop_pull::DesktopHub>,
+    rec: CloneRecord,
+    msg: InboundMessage,
+) {
+    let Some(desktop_actor) = rec.desktop_actor.clone() else {
+        return;
+    };
+    let cid = rec.clone_id.clone();
+    let _ = thread::Builder::new()
+        .name(format!("clone-dpx-{cid}"))
+        .spawn(move || {
+            let Some(authoritative) = api.fetch_message_optional(msg.channel, msg.id) else {
+                return;
+            };
+            if !verify_authoritative_matches(&authoritative, &msg) {
+                return;
+            }
+            let state_dir = clone_state_dir(&daemon, &cid);
+            let saved = if msg.attachments.is_empty() {
+                Vec::new()
+            } else {
+                download_attachments(&state_dir, msg.id, &msg.attachments)
+            };
+            let bot_label = format!("🧬 {}", rec.name);
+            let Some(owner_bot_id) = daemon.bots.get(&rec.owner_bot).map(|b| b.bot) else {
+                return;
+            };
+            let quote = msg.reference_id.and_then(|ref_id| {
+                let ref_msg = api.fetch_message_optional(msg.channel, ref_id)?;
+                Some(format_quote_block_named(
+                    &ref_msg,
+                    daemon.config.owner,
+                    owner_bot_id,
+                    Some(&bot_label),
+                ))
+            });
+            let prompt = build_prompt(&msg.content, quote.as_deref(), &saved);
+            clones.update_watermark(&cid, msg.id.get());
+            let (_, transcript_path, ws_opt) = resolve_desktop_actor_meta(&daemon, &desktop_actor)
+                .unwrap_or((PathBuf::new(), None, Some(rec.cwd.clone())));
+            let item = crate::desktop_pull::DesktopQueueItem {
+                seq: 0,
+                bot: desktop_actor,
+                lane_key: cid,
+                guild: daemon.config.guild.get(),
+                channel: rec.thread_id,
+                channel_alias: Some(rec.clone_id.clone()),
+                msg_id: msg.id.get(),
+                reference_id: msg.reference_id.map(Id::get),
+                received_epoch: now_epoch_secs(),
+                sender_id: daemon.config.owner.get(),
+                sender_is_bot: false,
+                sender_actor: None,
+                sender_label: "Owner".to_owned(),
+                content: msg.content,
+                prompt,
+                is_collab: false,
+                deliver_to_home: false,
+                one_way_wakeup: false,
+                hop: 0,
+                effective_max_hops: 0,
+                chain_root: msg.id.get(),
+                trace_channel: rec.thread_id,
+                trace_card_id: None,
+                offline_notified: false,
+            };
+            let _ = desktop_hub.enqueue_inbound(
+                item,
+                api,
+                transcript_path,
+                ws_opt.or_else(|| Some(rec.cwd.clone())),
+                None,
+                crate::desktop_pull::DEFAULT_OFFLINE_NOTICE_DELAY,
+            );
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_clone_spawn(
+    ctx: &Arc<DesktopIpcContext>,
+    owner: &str,
+    name: &str,
+    engine_raw: &str,
+    model_opt: Option<&str>,
+    effort_opt: Option<&str>,
+    brief: &str,
+) -> Value {
+    let res: Result<Value> = (|| {
+        let owner = owner.trim();
+        let name = name.trim();
+        let brief = brief.trim();
+        if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+            return Err("clone_name_invalid");
+        }
+        if brief.is_empty() {
+            return Err("missing_brief");
+        }
+        let engine = ActiveEngine::parse(engine_raw).ok_or("clone_engine_invalid")?;
+        if let Some(e) = effort_opt
+            && !is_valid_effort(e)
+        {
+            return Err("clone_effort_invalid");
+        }
+        if engine == ActiveEngine::Grok
+            && let Some(m) = model_opt
+            && !crate::neon::is_allowed_grok_model(m.trim())
+        {
+            return Err("grok_model_not_allowed");
+        }
+        let inherited = inherit_owner_context(&ctx.daemon, owner)?;
+        let api = ctx
+            .clients
+            .get(owner)
+            .cloned()
+            .ok_or("clone_owner_offline")?;
+        let thread_id = api
+            .create_thread(
+                inherited.parent_channel,
+                name,
+                DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
+            )
+            .ok_or("discord_thread_create_failed")?;
+        let clone_id = ctx.clones.generate_clone_id(&ctx.daemon, owner);
+        let (model, planner, effort) = match engine {
+            ActiveEngine::Agy => {
+                let m = model_opt
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| MODEL.to_owned());
+                let p = default_planner_for_agy_model(&m).map(str::to_owned);
+                (Some(m), p, None)
+            }
+            ActiveEngine::Codex => (
+                Some(
+                    model_opt
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| DEFAULT_CODEX_MODEL.to_owned()),
+                ),
+                None,
+                Some(
+                    effort_opt
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| DEFAULT_CODEX_EFFORT.to_owned()),
+                ),
+            ),
+            ActiveEngine::Grok => (
+                Some(
+                    model_opt
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| DEFAULT_GROK_MODEL.to_owned()),
+                ),
+                None,
+                Some(
+                    effort_opt
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| DEFAULT_GROK_EFFORT.to_owned()),
+                ),
+            ),
+        };
+        let rec = CloneRecord {
+            clone_id: clone_id.clone(),
+            owner_bot: owner.to_owned(),
+            parent_channel: inherited.parent_channel.get(),
+            thread_id: thread_id.get(),
+            name: name.to_owned(),
+            engine,
+            model: model.clone(),
+            planner: planner.clone(),
+            effort: effort.clone(),
+            fast: None,
+            trust_domain: inherited.trust_domain,
+            status: CloneStatus::Active,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            cwd: inherited.cwd,
+            add_dirs: inherited.add_dirs,
+            system_prompt_file: inherited.system_prompt_file,
+            sandbox: inherited.sandbox,
+            linked_clones: BTreeSet::new(),
+            created_epoch: now_epoch_secs(),
+            archived_epoch: None,
+            watermark: thread_id.get(),
+            desktop_actor: None,
+            pending_fork: false,
+        };
+        ctx.clones.insert(rec.clone())?;
+        let _ = ctx.overrides.set_for_lanes(
+            std::slice::from_ref(&clone_id),
+            LaneRuntimeOverride {
+                engine: Some(engine),
+                model,
+                planner,
+                effort,
+                fast: None,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                updated_epoch: now_epoch_secs(),
+            },
+        );
+
+        let owner_label = ctx.daemon.actor_display_name(owner);
+        let intro = format!(
+            "-# 🧬 分身已孵化 · `{clone_id}` · 归属 {owner_label} · {} {}\n**派单背景**\n{brief}",
+            engine.icon(),
+            engine.display_name(),
+        );
+        let first_msg =
+            api.send_standalone_segment(thread_id, &intro, FLAG_SUPPRESS_NOTIFICATIONS, None, &[]);
+        let trigger_id = first_msg.map(Id::get).unwrap_or(thread_id.get());
+        ctx.clones.update_watermark(&clone_id, trigger_id);
+
+        // Kick off first isolated execution turn visibly in the new Thread.
+        let daemon_bg = Arc::clone(&ctx.daemon);
+        let clones_bg = Arc::clone(&ctx.clones);
+        let conv_bg = Arc::clone(&ctx.conv_locks);
+        let ov_bg = Arc::clone(&ctx.overrides);
+        let cat_bg = Arc::clone(&ctx.model_catalog);
+        let live_bg = Arc::clone(&ctx.live);
+        let cid_bg = clone_id.clone();
+        let brief_bg = brief.to_owned();
+        let hdr_bg = format!("-# 来自 {owner_label} 派单");
+        let _ = thread::Builder::new()
+            .name(format!("clone-spawn-{clone_id}"))
+            .spawn(move || {
+                let _ = execute_clone_turn(
+                    &daemon_bg,
+                    &clones_bg,
+                    &api,
+                    &conv_bg,
+                    &ov_bg,
+                    &cat_bg,
+                    &live_bg,
+                    &cid_bg,
+                    trigger_id,
+                    &brief_bg,
+                    Some(hdr_bg),
+                    false,
+                );
+            });
+
+        Ok(json!({
+            "ok": true,
+            "clone": rec,
+            "thread_url": crate::lane_runtime::discord_jump_url(ctx.daemon.config.guild, thread_id, thread_id),
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+pub(crate) fn handle_clone_list(
+    ctx: &DesktopIpcContext,
+    owner_filter: Option<&str>,
+    include_archived: bool,
+) -> Value {
+    let clones = ctx.clones.list(owner_filter, include_archived);
+    json!({
+        "ok": true,
+        "count": clones.len(),
+        "clones": clones,
+    })
+}
+
+pub(crate) fn handle_clone_link(ctx: &DesktopIpcContext, clone_a: &str, clone_b: &str) -> Value {
+    ctx.clones
+        .link(clone_a.trim(), clone_b.trim())
+        .map(|_| {
+            json!({
+                "ok": true,
+                "linked": [clone_a.trim(), clone_b.trim()],
+            })
+        })
+        .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+pub(crate) fn handle_clone_unlink(ctx: &DesktopIpcContext, clone_a: &str, clone_b: &str) -> Value {
+    ctx.clones
+        .unlink(clone_a.trim(), clone_b.trim())
+        .map(|removed| {
+            json!({
+                "ok": true,
+                "unlinked": [clone_a.trim(), clone_b.trim()],
+                "removed": removed,
+            })
+        })
+        .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+pub(crate) fn handle_clone_archive(
+    ctx: &Arc<DesktopIpcContext>,
+    clone_id: &str,
+    summary_opt: Option<&str>,
+) -> Value {
+    let res: Result<Value> = (|| {
+        let rec = ctx.clones.archive(clone_id.trim())?;
+        let mut thread_archived = false;
+        let mut thread_locked = false;
+        if let Some(api) = ctx.clients.get(&rec.owner_bot)
+            && let Some(tid) = Id::new(rec.thread_id)
+            && let Some(applied_locked) = api.modify_thread_state(tid, true, true)
+        {
+            thread_archived = true;
+            thread_locked = applied_locked;
+        }
+        let mut handback_ok = false;
+        if let Some(summary) = summary_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            let body = format!(
+                "分身「{}」（`{}`）已软归档并结案回收：\n\n{summary}",
+                rec.name, rec.clone_id
+            );
+            let hb = super::peer_bus::dispatch_peer_send_inner(
+                ctx,
+                &rec.clone_id,
+                &rec.owner_bot,
+                "handback",
+                Some(&rec.clone_id),
+                &body,
+                false,
+                true,
+            );
+            handback_ok = hb.is_ok_and(|v| v["ok"] == true);
+        }
+        Ok(json!({
+            "ok": true,
+            "clone_id": rec.clone_id,
+            "owner_bot": rec.owner_bot,
+            "thread_id": rec.thread_id,
+            "status": "archived",
+            "thread_archived": thread_archived,
+            "thread_locked": thread_locked,
+            "handback_sent": handback_ok,
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Value {
+    let res: Result<Value> = (|| {
+        let rec = ctx.clones.revive(clone_id.trim())?;
+        let mut thread_revived = false;
+        if let Some(api) = ctx.clients.get(&rec.owner_bot)
+            && let Some(tid) = Id::new(rec.thread_id)
+        {
+            thread_revived = api.modify_thread_state(tid, false, false).is_some();
+        }
+        Ok(json!({
+            "ok": true,
+            "clone_id": rec.clone_id,
+            "owner_bot": rec.owner_bot,
+            "thread_id": rec.thread_id,
+            "status": "active",
+            "thread_revived": thread_revived,
+            "engine_sessions": rec.engine_sessions,
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_clone_adopt(
+    ctx: &Arc<DesktopIpcContext>,
+    owner: &str,
+    name: &str,
+    thread_id_opt: Option<u64>,
+    cwd_opt: Option<&Path>,
+    trust_domain_opt: Option<&str>,
+    slug_opt: Option<&str>,
+    engine_opt: Option<&str>,
+    session_id_opt: Option<&str>,
+    model_opt: Option<&str>,
+    effort_opt: Option<&str>,
+    fork: bool,
+    desktop_actor_opt: Option<&str>,
+) -> Value {
+    let res: Result<Value> = (|| {
+        let owner = owner.trim();
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+            return Err("clone_name_invalid");
+        }
+        let inherited = inherit_owner_context(&ctx.daemon, owner)?;
+        let trust_domain = trust_domain_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&inherited.trust_domain)
+            .to_owned();
+        if is_restricted_shared_domain(&trust_domain) {
+            return Err("clone_domain_restricted");
+        }
+        let cwd = match cwd_opt {
+            Some(p) => {
+                if !p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err("clone_cwd_invalid");
+                }
+                p.to_path_buf()
+            }
+            None => inherited.cwd,
+        };
+
+        let desktop_actor = desktop_actor_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let has_headless = engine_opt.is_some() || session_id_opt.is_some() || fork;
+        if desktop_actor.is_some() && has_headless {
+            return Err("adopt_mode_conflict");
+        }
+        if desktop_actor.is_none() && engine_opt.is_none() {
+            return Err("missing_adopt_mode");
+        }
+
+        let (mode_label, engine, model, planner, effort, engine_sessions, pending_fork) =
+            if let Some(ref actor) = desktop_actor {
+                if resolve_desktop_actor_meta(&ctx.daemon, actor).is_none() {
+                    return Err("clone_desktop_actor_unknown");
+                }
+                (
+                    "desktop_proxy",
+                    ActiveEngine::Agy,
+                    None,
+                    None,
+                    None,
+                    BTreeMap::new(),
+                    false,
+                )
+            } else {
+                let eng = ActiveEngine::parse(engine_opt.ok_or("clone_engine_invalid")?)
+                    .ok_or("clone_engine_invalid")?;
+                if fork && eng == ActiveEngine::Agy {
+                    return Err("fork_unsupported_for_agy");
+                }
+                let sid = session_id_opt
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                    .ok_or("missing_session_id")?;
+                if eng == ActiveEngine::Agy && !crate::neon::NeonRoot::valid_id(sid) {
+                    return Err("clone_session_id_invalid");
+                }
+                if let Some(e) = effort_opt
+                    && !is_valid_effort(e)
+                {
+                    return Err("clone_effort_invalid");
+                }
+                if eng == ActiveEngine::Grok
+                    && let Some(m) = model_opt
+                    && !crate::neon::is_allowed_grok_model(m.trim())
+                {
+                    return Err("grok_model_not_allowed");
+                }
+                let (m, p, e) = match eng {
+                    ActiveEngine::Agy => {
+                        let m = model_opt
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| MODEL.to_owned());
+                        let p = default_planner_for_agy_model(&m).map(str::to_owned);
+                        (Some(m), p, None)
+                    }
+                    ActiveEngine::Codex => (
+                        Some(
+                            model_opt
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| DEFAULT_CODEX_MODEL.to_owned()),
+                        ),
+                        None,
+                        Some(
+                            effort_opt
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| DEFAULT_CODEX_EFFORT.to_owned()),
+                        ),
+                    ),
+                    ActiveEngine::Grok => (
+                        Some(
+                            model_opt
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| DEFAULT_GROK_MODEL.to_owned()),
+                        ),
+                        None,
+                        Some(
+                            effort_opt
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| DEFAULT_GROK_EFFORT.to_owned()),
+                        ),
+                    ),
+                };
+                let mut sessions = BTreeMap::new();
+                sessions.insert(eng.as_str().to_owned(), sid.to_owned());
+                let p_fork = fork && matches!(eng, ActiveEngine::Codex | ActiveEngine::Grok);
+                ("headless", eng, m, p, e, sessions, p_fork)
+            };
+
+        let clone_id = match slug_opt {
+            Some(slug) => {
+                ctx.clones
+                    .validate_custom_slug(&ctx.daemon, slug, desktop_actor.as_deref())?
+            }
+            None => ctx.clones.generate_clone_id(&ctx.daemon, owner),
+        };
+
+        let api = ctx.clients.get(owner).cloned();
+        let (thread_id, created_thread) = match thread_id_opt {
+            Some(raw_tid) => {
+                let tid = Id::new(raw_tid).ok_or("clone_thread_invalid")?;
+                if ctx.clones.find_active_by_thread_id(tid.get()).is_some() {
+                    return Err("clone_thread_already_bound");
+                }
+                if let Some(ref client) = api {
+                    let _ = client.modify_thread_state(tid, false, false);
+                }
+                (tid, false)
+            }
+            None => {
+                let client = api.as_ref().ok_or("clone_owner_offline")?;
+                let tid = client
+                    .create_thread(
+                        inherited.parent_channel,
+                        name,
+                        DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
+                    )
+                    .ok_or("discord_thread_create_failed")?;
+                (tid, true)
+            }
+        };
+
+        let rec = CloneRecord {
+            clone_id: clone_id.clone(),
+            owner_bot: owner.to_owned(),
+            parent_channel: inherited.parent_channel.get(),
+            thread_id: thread_id.get(),
+            name: name.to_owned(),
+            engine,
+            model: model.clone(),
+            planner: planner.clone(),
+            effort: effort.clone(),
+            fast: None,
+            trust_domain,
+            status: CloneStatus::Active,
+            engine_sessions: engine_sessions.clone(),
+            last_active_engine: (!engine_sessions.is_empty()).then_some(engine),
+            cwd,
+            add_dirs: inherited.add_dirs,
+            system_prompt_file: inherited.system_prompt_file,
+            sandbox: inherited.sandbox,
+            linked_clones: BTreeSet::new(),
+            created_epoch: now_epoch_secs(),
+            archived_epoch: None,
+            watermark: thread_id.get(),
+            desktop_actor: desktop_actor.clone(),
+            pending_fork,
+        };
+        ctx.clones.insert(rec.clone())?;
+        if desktop_actor.is_none() {
+            let _ = ctx.overrides.set_for_lanes(
+                std::slice::from_ref(&clone_id),
+                LaneRuntimeOverride {
+                    engine: Some(engine),
+                    model,
+                    planner,
+                    effort,
+                    fast: None,
+                    engine_sessions,
+                    last_active_engine: Some(engine),
+                    updated_epoch: now_epoch_secs(),
+                },
+            );
+        }
+
+        // Zero-token adopt: never kick off an empty AI turn on bind.
+        Ok(json!({
+            "ok": true,
+            "mode": mode_label,
+            "created_thread": created_thread,
+            "clone": rec,
+            "thread_url": crate::lane_runtime::discord_jump_url(ctx.daemon.config.guild, thread_id, thread_id),
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+pub(crate) fn handle_clone_switch(
+    ctx: &DesktopIpcContext,
+    clone_id: &str,
+    engine_raw: &str,
+    model_opt: Option<&str>,
+    effort_opt: Option<&str>,
+) -> Value {
+    let res: Result<Value> = (|| {
+        let cid = clone_id.trim();
+        let rec = ctx.clones.get(cid).ok_or("clone_not_found")?;
+        if rec.status != CloneStatus::Active {
+            return Err("clone_archived");
+        }
+        if rec.desktop_actor.is_some() {
+            return Err("clone_desktop_proxy_unsupported");
+        }
+        let new_engine = ActiveEngine::parse(engine_raw).ok_or("clone_engine_invalid")?;
+        if let Some(e) = effort_opt
+            && !is_valid_effort(e)
+        {
+            return Err("clone_effort_invalid");
+        }
+        if new_engine == ActiveEngine::Grok
+            && let Some(m) = model_opt
+            && !crate::neon::is_allowed_grok_model(m.trim())
+        {
+            return Err("grok_model_not_allowed");
+        }
+        let target = synthesize_compiled_route(&ctx.daemon, &rec).ok_or("clone_route_invalid")?;
+
+        // Seed overrides store from persisted CloneRecord so switching a freshly
+        // spawned/adopted Codex or Grok clone accurately preserves prev_engine and sessions.
+        let mut seeded = ctx
+            .overrides
+            .get(cid)
+            .unwrap_or_else(|| LaneRuntimeOverride {
+                engine: Some(rec.engine),
+                model: rec.model.clone(),
+                planner: rec.planner.clone(),
+                effort: rec.effort.clone(),
+                fast: rec.fast,
+                engine_sessions: rec.engine_sessions.clone(),
+                last_active_engine: rec.last_active_engine,
+                updated_epoch: now_epoch_secs(),
+            });
+        let mut dirty = ctx.overrides.get(cid).is_none();
+        if seeded.engine.is_none() {
+            seeded.engine = Some(rec.engine);
+            dirty = true;
+        }
+        for (k, v) in &rec.engine_sessions {
+            if !seeded.engine_sessions.contains_key(k) {
+                seeded.engine_sessions.insert(k.clone(), v.clone());
+                dirty = true;
+            }
+        }
+        if dirty {
+            ctx.overrides
+                .set_for_lanes(&[cid.to_owned()], seeded.clone())
+                .map_err(|_| "override_write_failed")?;
+        }
+
+        let prev_engine = seeded.engine.unwrap_or(rec.engine);
+        let prev_model = seeded.model.clone().or_else(|| rec.model.clone());
+        let prev_effort = seeded.effort.clone().or_else(|| rec.effort.clone());
+        let in_flight = ctx.clones.is_in_flight(cid);
+        let mut notices = Vec::new();
+        if prev_engine != new_engine {
+            notices.push(super::slash::apply_engine_switch(
+                &ctx.daemon,
+                &target,
+                &ctx.overrides,
+                in_flight,
+                new_engine,
+            ));
+        }
+        if model_opt.is_some() || effort_opt.is_some() {
+            let catalog = ctx.model_catalog.cached_agy();
+            notices.push(super::slash::apply_model_command(
+                &ctx.daemon,
+                &target,
+                &ctx.overrides,
+                &catalog,
+                in_flight,
+                model_opt,
+                effort_opt,
+                None,
+            ));
+        }
+        if notices.is_empty() {
+            notices.push(format!(
+                "当前已处于 {} {} 引擎。",
+                new_engine.icon(),
+                new_engine.display_name()
+            ));
+        }
+        ctx.clones
+            .sync_override_from_slash(cid, ctx.overrides.get(cid))?;
+        let updated = ctx.clones.get(cid).ok_or("clone_not_found")?;
+        Ok(json!({
+            "ok": true,
+            "clone_id": updated.clone_id,
+            "previous_engine": prev_engine.as_str(),
+            "previous_model": prev_model,
+            "previous_effort": prev_effort,
+            "engine": updated.engine.as_str(),
+            "model": updated.model,
+            "planner": updated.planner,
+            "effort": updated.effort,
+            "engine_sessions": updated.engine_sessions,
+            "notice": notices.join("\n"),
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+// Keep unused imports clean in case of feature/test builds.
+#[allow(dead_code)]
+fn _keep_lane_ctx(_: &LaneContext) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon_config::DaemonConfig;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-clone-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_daemon(dir: &Path) -> ValidatedDaemon {
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "lead-main", "bot": 40, "display_name": "👑 主控助理", "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "batonbird", "bot": 2, "display_name": "🐦 接力鸟", "keychain_service": "s", "keychain_account": "b"},
+                {"actor_key": "lead-work", "bot": 50, "display_name": "💼 工作助理", "keychain_service": "s", "keychain_account": "j"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-main-solo",
+                    "channel": 100,
+                    "bot_actor": "lead-main",
+                    "trust_domain": "personal",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-lead-main"),
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "workspace_root": dir
+                    }
+                },
+                {
+                    "lane_key": "batonbird-solo",
+                    "channel": 200,
+                    "bot_actor": "batonbird",
+                    "trust_domain": "personal",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "agy",
+                        "cwd": dir,
+                        "executable": "/usr/bin/true",
+                        "conversation": "22222222-2222-3333-4444-555555555555",
+                        "profile": 7,
+                        "worker": 6,
+                        "models": [MODEL, PLANNER],
+                        "add_dirs": [dir]
+                    }
+                },
+                {
+                    "lane_key": "lead-work-solo",
+                    "channel": 300,
+                    "bot_actor": "lead-work",
+                    "trust_domain": "company",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-lead-work"),
+                        "conversation": "33333333-2222-3333-4444-555555555555",
+                        "workspace_root": dir
+                    }
+                }
+            ]
+        });
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn registry_persists_0600_inherits_context_and_handles_link_archive_revive() {
+        let dir = temp_dir("reg");
+        let daemon = make_daemon(&dir);
+        let reg = CloneRegistry::open(&dir.join("state")).unwrap();
+
+        let inherited = inherit_owner_context(&daemon, "batonbird").unwrap();
+        assert_eq!(inherited.parent_channel.get(), 200);
+        assert_eq!(inherited.trust_domain, "personal");
+        assert_eq!(inherited.add_dirs, vec![dir.clone()]);
+
+        let id_a = reg.generate_clone_id(&daemon, "lead-main");
+        let id_b = reg.generate_clone_id(&daemon, "batonbird");
+        let id_co = reg.generate_clone_id(&daemon, "lead-work");
+        assert!(id_a.starts_with("clone-lead-main-"));
+        assert!(!id_a.contains(':'));
+
+        let make_rec = |cid: &str, owner: &str, tid: u64, dom: &str| CloneRecord {
+            clone_id: cid.to_owned(),
+            owner_bot: owner.to_owned(),
+            parent_channel: 100,
+            thread_id: tid,
+            name: format!("分身-{cid}"),
+            engine: ActiveEngine::Agy,
+            model: Some(MODEL.to_owned()),
+            planner: Some(PLANNER.to_owned()),
+            effort: None,
+            fast: None,
+            trust_domain: dom.to_owned(),
+            status: CloneStatus::Active,
+            engine_sessions: BTreeMap::from([(
+                "agy".to_owned(),
+                "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned(),
+            )]),
+            last_active_engine: Some(ActiveEngine::Agy),
+            cwd: dir.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            linked_clones: BTreeSet::new(),
+            created_epoch: 100,
+            archived_epoch: None,
+            watermark: tid,
+            desktop_actor: None,
+            pending_fork: false,
+        };
+        reg.insert(make_rec(&id_a, "lead-main", 1001, "personal"))
+            .unwrap();
+        reg.insert(make_rec(&id_b, "batonbird", 1002, "personal"))
+            .unwrap();
+        reg.insert(make_rec(&id_co, "lead-work", 1003, "company"))
+            .unwrap();
+
+        // Cross-domain link rejected.
+        assert_eq!(
+            reg.link(&id_a, &id_co).unwrap_err(),
+            "clone_link_domain_mismatch"
+        );
+        // Same-domain link succeeds bilaterally.
+        reg.link(&id_a, &id_b).unwrap();
+        assert!(reg.get(&id_a).unwrap().linked_clones.contains(&id_b));
+        assert!(reg.get(&id_b).unwrap().linked_clones.contains(&id_a));
+
+        // Archive removes links from both sides while keeping engine_sessions intact.
+        let archived = reg.archive(&id_a).unwrap();
+        assert_eq!(archived.status, CloneStatus::Archived);
+        assert!(archived.linked_clones.is_empty());
+        assert!(reg.get(&id_b).unwrap().linked_clones.is_empty());
+        assert_eq!(
+            archived.engine_sessions.get("agy").map(String::as_str),
+            Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        );
+
+        // Revive restores Active and keeps intact session.
+        let revived = reg.revive(&id_a).unwrap();
+        assert_eq!(revived.status, CloneStatus::Active);
+        assert!(revived.archived_epoch.is_none());
+        assert_eq!(
+            revived.engine_sessions.get("agy").map(String::as_str),
+            Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+        );
+
+        // Synthesized route works for slash commands.
+        let synth = synthesize_compiled_route(&daemon, &revived).unwrap();
+        assert_eq!(synth.spec.lane_key, id_a);
+        assert_eq!(synth.spec.channel.get(), 1001);
+
+        // Reopen from disk confirms persistence & 0600 permissions.
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir.join("state").join(CLONES_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let reopened = CloneRegistry::open(&dir.join("state")).unwrap();
+        assert_eq!(reopened.list(None, true).len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_clone_thread_inbound_matches_owner_and_ignores_archived_or_bots() {
+        let dir = temp_dir("inbound");
+        let reg = CloneRegistry::open(&dir.join("state")).unwrap();
+        reg.insert(CloneRecord {
+            clone_id: "clone-lead-main-abcd1234".to_owned(),
+            owner_bot: "lead-main".to_owned(),
+            parent_channel: 100,
+            thread_id: 9001,
+            name: "测试分身".to_owned(),
+            engine: ActiveEngine::Agy,
+            model: None,
+            planner: None,
+            effort: None,
+            fast: None,
+            trust_domain: "personal".to_owned(),
+            status: CloneStatus::Active,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            cwd: dir.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            linked_clones: BTreeSet::new(),
+            created_epoch: 100,
+            archived_epoch: None,
+            watermark: 9005,
+            desktop_actor: None,
+            pending_fork: false,
+        })
+        .unwrap();
+
+        let owner_msg = json!({
+            "t": "MESSAGE_CREATE",
+            "d": {
+                "id": "9010",
+                "guild_id": "3",
+                "channel_id": "9001",
+                "author": {"id": "1", "bot": false},
+                "content": "继续排查"
+            }
+        });
+        let matched = select_clone_thread_inbound(
+            &owner_msg,
+            &reg,
+            Id::new(3).unwrap(),
+            Id::new(1).unwrap(),
+            "lead-main",
+        )
+        .unwrap();
+        assert_eq!(matched.0.clone_id, "clone-lead-main-abcd1234");
+        assert_eq!(matched.1.id.get(), 9010);
+
+        // Wrong owner bot ignores it.
+        assert!(
+            select_clone_thread_inbound(
+                &owner_msg,
+                &reg,
+                Id::new(3).unwrap(),
+                Id::new(1).unwrap(),
+                "batonbird",
+            )
+            .is_none()
+        );
+
+        // Archived clone ignores new messages.
+        reg.archive("clone-lead-main-abcd1234").unwrap();
+        assert!(
+            select_clone_thread_inbound(
+                &owner_msg,
+                &reg,
+                Id::new(3).unwrap(),
+                Id::new(1).unwrap(),
+                "lead-main",
+            )
+            .is_none()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopt_mode_a_existing_thread_and_mode_b_desktop_proxy_roundtrip() {
+        use crate::{
+            daemon::desktop_ipc::handle_desktop_send,
+            desktop_pull::{DesktopHub, DesktopQueue},
+            preview::PreviewHttp,
+        };
+        use std::io::Read;
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+
+        struct AdoptMw(Arc<Mutex<Vec<(String, String, Value)>>>);
+        impl Middleware for AdoptMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"50","bot":true}"#.to_vec()))?);
+                }
+                if method == "GET" && path.contains("/channels/300") && !path.contains("/messages/")
+                {
+                    let body = json!({"id":"300","guild_id":"3","type":0,"permission_overwrites":[{"id":"3","type":0,"allow":"0","deny":"1024"},{"id":"1","type":1,"allow":"68608","deny":"0"},{"id":"50","type":1,"allow":"68608","deny":"0"}]}).to_string();
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(body.into_bytes()))?);
+                }
+                if method == "GET" && path == "/api/v10/guilds/3" {
+                    return Ok(Response::builder().status(200).body(
+                        Body::builder().data(
+                            br#"{"id":"3","owner_id":"1","roles":[{"id":"3","permissions":"0"}]}"#
+                                .to_vec(),
+                        ),
+                    )?);
+                }
+                if method == "GET" && path == "/api/v10/guilds/3/members/50" {
+                    return Ok(Response::builder().status(200).body(
+                        Body::builder().data(
+                            br#"{"user":{"id":"50","bot":true},"roles":[],"communication_disabled_until":null}"#.to_vec(),
+                        ),
+                    )?);
+                }
+                if method == "GET" && path == "/api/v10/guilds/3/roles" {
+                    return Ok(Response::builder().status(200).body(
+                        Body::builder().data(br#"[{"id":"3","permissions":"0"}]"#.to_vec()),
+                    )?);
+                }
+                let payload: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                let orig_msg = json!({
+                    "id": "8900",
+                    "channel_id": "8888",
+                    "guild_id": "3",
+                    "content": "查下结算",
+                    "author": {"id": "1", "bot": false},
+                    "type": 0,
+                    "edited_timestamp": null,
+                    "tts": false,
+                    "mention_everyone": false,
+                    "attachments": []
+                });
+                let reply_msg = json!({
+                    "id": "9001",
+                    "channel_id": "8888",
+                    "guild_id": "3",
+                    "content": "代理回复已送达",
+                    "author": {"id": "50", "bot": true},
+                    "type": 19,
+                    "flags": 0,
+                    "timestamp": "2026-12-26T00:00:00Z",
+                    "edited_timestamp": null,
+                    "tts": false,
+                    "mention_everyone": false,
+                    "embeds": [],
+                    "attachments": [],
+                    "nonce": "bb:r:8900",
+                    "message_reference": {"message_id": "8900", "channel_id": "8888", "guild_id": "3"},
+                    "referenced_message": orig_msg
+                });
+                if method == "GET" && path == "/api/v10/channels/8888/messages/8900" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(orig_msg.to_string().into_bytes()))?);
+                }
+                if method == "GET" && path == "/api/v10/channels/8888/messages" {
+                    let body = json!([reply_msg, orig_msg]).to_string();
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(body.into_bytes()))?);
+                }
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), payload));
+                if method == "POST" && path.ends_with("/threads") {
+                    return Ok(Response::builder()
+                        .status(201)
+                        .body(Body::builder().data(br#"{"id":"8888","type":11}"#.to_vec()))?);
+                }
+                let body = reply_msg.to_string();
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(body.into_bytes()))?)
+            }
+        }
+
+        let dir = temp_dir("adopt");
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "lead-work", "bot": 50, "display_name": "💼 工作助理", "keychain_service": "s", "keychain_account": "j"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-work-solo",
+                    "channel": 300,
+                    "bot_actor": "lead-work",
+                    "trust_domain": "company",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-lead-work"),
+                        "conversation": "33333333-2222-3333-4444-555555555555",
+                        "workspace_root": dir
+                    }
+                }
+            ],
+            "local_peers": [
+                {
+                    "actor_key": "billing-sync",
+                    "display_name": "账单同步",
+                    "trust_domain": "company",
+                    "queue_dir": dir.join("q-billing")
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = Arc::new(
+            DiscordPreview::connect(
+                PreviewHttp::fixture(AdoptMw(Arc::clone(&calls))),
+                Id::new(50).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let mut clients = BTreeMap::new();
+        clients.insert("lead-work".to_owned(), Arc::clone(&api));
+        let mut qs = BTreeMap::new();
+        qs.insert(
+            "billing-sync".to_owned(),
+            DesktopQueue::open(&dir.join("q-billing")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(qs));
+        let clones = Arc::new(CloneRegistry::open(&dir.join("state")).unwrap());
+        let overrides = Arc::new(RuntimeOverridesStore::open(&dir.join("state")));
+        let model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+            &daemon,
+        ));
+        let telemetry = Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon));
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: Some(Arc::clone(&hub)),
+            telemetry,
+            socket_path: dir.join("d.sock"),
+            clients,
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&clones),
+            conv_locks: Arc::new(ConversationLocks::default()),
+            overrides,
+            model_catalog,
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Mode A: adopt existing Codex session into an existing Thread ID (no create_thread POST!).
+        let mode_a = handle_clone_adopt(
+            &ctx,
+            "lead-work",
+            "DemoProject",
+            Some(7777),
+            None,
+            None,
+            Some("demo-project"),
+            Some("codex"),
+            Some("codex-sess-999"),
+            None,
+            None,
+            true,
+            None,
+        );
+        assert_eq!(mode_a["ok"], true);
+        assert_eq!(mode_a["mode"], "headless");
+        assert_eq!(mode_a["created_thread"], false);
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p.ends_with("/threads"))
+        );
+        let rec_a = clones.get("demo-project").unwrap();
+        assert_eq!(
+            rec_a.engine_sessions.get("codex").map(String::as_str),
+            Some("codex-sess-999")
+        );
+        assert!(rec_a.pending_fork);
+
+        // Mode B: adopt desktop_actor into a newly created Thread.
+        let mode_b = handle_clone_adopt(
+            &ctx,
+            "lead-work",
+            "账单同步",
+            None,
+            None,
+            None,
+            Some("billing-sync"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("billing-sync"),
+        );
+        assert_eq!(mode_b["ok"], true);
+        assert_eq!(mode_b["mode"], "desktop_proxy");
+        assert_eq!(mode_b["created_thread"], true);
+        assert_eq!(mode_b["clone"]["thread_id"], 8888);
+        assert_eq!(mode_b["clone"]["desktop_actor"], "billing-sync");
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p.ends_with("/threads"))
+        );
+
+        // Synthetic route for Mode B clone is DesktopPull so /model is read-only.
+        let rec_b = clones.get("billing-sync").unwrap();
+        let synth = synthesize_compiled_route(&daemon, &rec_b).unwrap();
+        assert!(matches!(
+            synth.spec.runtime,
+            DaemonRuntimeSpec::DesktopPull { .. }
+        ));
+
+        // Enqueue inbound message into billing-sync, claim via wait, and reply back to Thread 8888 via owner bot.
+        let item = crate::desktop_pull::DesktopQueueItem {
+            seq: 0,
+            bot: "billing-sync".to_owned(),
+            lane_key: "billing-sync".to_owned(),
+            guild: 3,
+            channel: 8888,
+            channel_alias: Some("billing-sync".to_owned()),
+            msg_id: 8900,
+            reference_id: None,
+            received_epoch: now_epoch_secs(),
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "查下结算".to_owned(),
+            prompt: "查下结算".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            one_way_wakeup: false,
+            hop: 0,
+            effective_max_hops: 0,
+            chain_root: 8900,
+            trace_channel: 8888,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        hub.enqueue_inbound(
+            item,
+            api,
+            None,
+            Some(dir.clone()),
+            None,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        let claimed = hub
+            .wait_for_next(
+                "billing-sync",
+                true,
+                Some(std::time::Duration::from_secs(1)),
+                &ctx.stopping,
+            )
+            .unwrap();
+        assert_eq!(claimed["ok"], true);
+        let reply_res = handle_desktop_send(
+            &ctx,
+            &hub,
+            "billing-sync",
+            None,
+            Some(8900),
+            Some("代理回复已送达"),
+            None,
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(reply_res["ok"], true);
+        assert_eq!(reply_res["channel"], 8888);
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p == "/api/v10/channels/8888/messages")
+        );
+
+        // Soft archive & revive preserve Mode B binding and Mode A session intact.
+        assert_eq!(
+            clones.archive("billing-sync").unwrap().status,
+            CloneStatus::Archived
+        );
+        assert_eq!(
+            clones.revive("billing-sync").unwrap().status,
+            CloneStatus::Active
+        );
+        assert_eq!(
+            clones
+                .get("demo-project")
+                .unwrap()
+                .engine_sessions
+                .get("codex")
+                .map(String::as_str),
+            Some("codex-sess-999")
+        );
+
+        // AGY --fork must fail-closed without inserting a clone record.
+        let agy_fork = handle_clone_adopt(
+            &ctx,
+            "lead-work",
+            "AgyForkBad",
+            Some(9999),
+            None,
+            None,
+            Some("agy-fork-bad"),
+            Some("agy"),
+            Some("11111111-2222-3333-4444-555555555555"),
+            None,
+            None,
+            true,
+            None,
+        );
+        assert_eq!(agy_fork["ok"], false);
+        assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
+        assert!(clones.get("agy-fork-bad").is_none());
+
+        // clone switch cycles codex -> grok -> agy -> codex preserving engine_sessions.
+        let sw_grok = handle_clone_switch(&ctx, "demo-project", "grok", None, Some("high"));
+        assert_eq!(sw_grok["ok"], true);
+        assert_eq!(sw_grok["previous_engine"], "codex");
+        assert_eq!(sw_grok["engine"], "grok");
+        assert_eq!(sw_grok["effort"], "high");
+        assert_eq!(sw_grok["engine_sessions"]["codex"], "codex-sess-999");
+
+        let sw_agy = handle_clone_switch(&ctx, "demo-project", "agy", None, None);
+        assert_eq!(sw_agy["ok"], true);
+        assert_eq!(sw_agy["previous_engine"], "grok");
+        assert_eq!(sw_agy["engine"], "agy");
+        assert_eq!(sw_agy["engine_sessions"]["codex"], "codex-sess-999");
+
+        let sw_codex = handle_clone_switch(&ctx, "demo-project", "codex", Some("gpt-5.4"), None);
+        assert_eq!(sw_codex["ok"], true);
+        assert_eq!(sw_codex["previous_engine"], "agy");
+        assert_eq!(sw_codex["engine"], "codex");
+        assert_eq!(sw_codex["model"], "gpt-5.4");
+        assert_eq!(sw_codex["engine_sessions"]["codex"], "codex-sess-999");
+
+        // desktop_proxy clone rejects clone switch.
+        let sw_proxy = handle_clone_switch(&ctx, "billing-sync", "grok", None, None);
+        assert_eq!(sw_proxy["ok"], false);
+        assert_eq!(sw_proxy["error"], "clone_desktop_proxy_unsupported");
+
+        // Archive with summary delivers auto-handback to owner queue (handback_sent == true),
+        // while manual peer send from an archived clone remains blocked.
+        let mut qs2 = BTreeMap::new();
+        qs2.insert(
+            "lead-work".to_owned(),
+            DesktopQueue::open(&dir.join("q-lead-work")).unwrap(),
+        );
+        let hub2 = Arc::new(DesktopHub::new(qs2));
+        let ctx_arch = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&ctx.daemon),
+            hub: Some(Arc::clone(&hub2)),
+            telemetry: Arc::clone(&ctx.telemetry),
+            socket_path: ctx.socket_path.clone(),
+            clients: ctx.clients.clone(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&clones),
+            conv_locks: Arc::clone(&ctx.conv_locks),
+            overrides: Arc::clone(&ctx.overrides),
+            model_catalog: Arc::clone(&ctx.model_catalog),
+            explicit_handbacks: Arc::clone(&ctx.explicit_handbacks),
+            live: Arc::clone(&ctx.live),
+            stopping: Arc::clone(&ctx.stopping),
+        });
+        let arch = handle_clone_archive(&ctx_arch, "demo-project", Some("夜间验收通过"));
+        assert_eq!(arch["ok"], true);
+        assert_eq!(arch["handback_sent"], true);
+        assert_eq!(hub2.bot_statuses()[0]["pending"], 1);
+        let manual_after_arch = super::super::peer_bus::handle_peer_send(
+            &ctx_arch,
+            "demo-project",
+            "lead-work",
+            "followup",
+            None,
+            "归档后手动发信应被拦",
+            true,
+        );
+        assert_eq!(manual_after_arch["ok"], false);
+        assert_eq!(manual_after_arch["error"], "peer_bus_clone_archived");
+        let sw_arch = handle_clone_switch(&ctx_arch, "demo-project", "grok", None, None);
+        assert_eq!(sw_arch["ok"], false);
+        assert_eq!(sw_arch["error"], "clone_archived");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

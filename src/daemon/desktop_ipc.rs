@@ -1,0 +1,868 @@
+//! Unix-socket IPC handlers for `desktop_pull` bots and `status` snapshots.
+use super::telemetry::DaemonTelemetry;
+use crate::{
+    collab::{CollabLedger, OutboundDirective},
+    daemon_config::{CompiledRoute, DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
+    desktop_pull::{DesktopHub, DesktopIpcRequest, DesktopQueueItem},
+    discord::{ReservedFollowup, ReservedHomeSegment, ReservedReply},
+    discord_projection::{
+        FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, post_collab_with_flags,
+        post_followup_with_flags, post_with_flags, split_reply_owned,
+    },
+    lane_runtime::{
+        Result, discord_jump_url, ensure_mention_prefix, extract_deterministic_summary,
+        format_bridge_receipt, format_home_collab_header, leading_terminal_prefix,
+        parse_collab_handoff, strip_peer_bot_mentions, wire_text,
+    },
+    presentation::{
+        CodeAttachment, RenderContext, RenderEngine, render_for_discord_rich,
+        suppress_embeds_for_text,
+    },
+    preview::DiscordPreview,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU64 as Id,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64},
+    },
+    time::Duration,
+};
+
+pub(crate) struct DesktopIpcContext {
+    pub(crate) daemon: Arc<ValidatedDaemon>,
+    pub(crate) hub: Option<Arc<DesktopHub>>,
+    pub(crate) telemetry: Arc<DaemonTelemetry>,
+    pub(crate) socket_path: PathBuf,
+    pub(crate) clients: BTreeMap<String, Arc<DiscordPreview>>,
+    pub(crate) homes: BTreeMap<String, (Id, PathBuf, Arc<AtomicU64>)>,
+    pub(crate) lane_contexts: BTreeMap<String, Arc<super::turn::LaneContext>>,
+    pub(crate) collab_ledger: Option<Arc<Mutex<CollabLedger>>>,
+    pub(crate) clones: Arc<super::clone::CloneRegistry>,
+    pub(crate) conv_locks: Arc<super::turn::ConversationLocks>,
+    pub(crate) overrides: Arc<super::slash::RuntimeOverridesStore>,
+    pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
+    pub(crate) explicit_handbacks: Arc<super::peer_bus::ExplicitHandbackTracker>,
+    pub(crate) live: Arc<AtomicBool>,
+    pub(crate) stopping: Arc<AtomicBool>,
+}
+
+pub(crate) fn resolve_desktop_target_route<'a>(
+    daemon: &'a ValidatedDaemon,
+    bot: &str,
+    channel_arg: Option<&str>,
+    in_flight: Option<&DesktopQueueItem>,
+) -> Result<&'a CompiledRoute> {
+    if let Some(raw) = channel_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(ch_num) = raw.parse::<u64>() {
+            return daemon
+                .routes
+                .iter()
+                .find(|r| {
+                    r.spec.mode.is_live()
+                        && r.bot.actor_key == bot
+                        && r.spec.channel.get() == ch_num
+                })
+                .ok_or("desktop_route_not_found");
+        }
+        let target_alias = raw.to_ascii_lowercase();
+        return daemon
+            .routes
+            .iter()
+            .find(|r| {
+                r.spec.mode.is_live()
+                    && r.bot.actor_key == bot
+                    && match (&target_alias[..], &r.spec.surface) {
+                        ("solo" | "home", RouteSurfaceSpec::PrivateSolo) => true,
+                        ("collab" | "bridge", RouteSurfaceSpec::PrivateCollab { .. }) => true,
+                        (k, _) => r.spec.lane_key.eq_ignore_ascii_case(k),
+                    }
+            })
+            .ok_or("desktop_route_not_found");
+    }
+    if let Some(item) = in_flight {
+        return daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.mode.is_live() && r.spec.lane_key == item.lane_key)
+            .ok_or("desktop_route_not_found");
+    }
+    daemon
+        .routes
+        .iter()
+        .find(|r| {
+            r.spec.mode.is_live()
+                && r.bot.actor_key == bot
+                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+        })
+        .ok_or("desktop_route_not_found")
+}
+
+pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRequest) -> Value {
+    match req {
+        DesktopIpcRequest::Status => {
+            ctx.telemetry
+                .snapshot(&ctx.daemon, ctx.hub.as_deref(), &ctx.socket_path)
+        }
+        DesktopIpcRequest::Wait {
+            bot,
+            replace,
+            timeout_secs,
+        } => {
+            let Some(hub) = ctx.hub.as_ref() else {
+                return json!({"ok": false, "error": "desktop_hub_missing"});
+            };
+            hub.wait_for_next(
+                &bot,
+                replace,
+                timeout_secs.map(Duration::from_secs),
+                &ctx.stopping,
+            )
+            .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+        DesktopIpcRequest::Progress { bot, for_msg, text } => {
+            let Some(hub) = ctx.hub.as_ref() else {
+                return json!({"ok": false, "error": "desktop_hub_missing"});
+            };
+            hub.push_progress(&bot, for_msg, &text)
+                .map(|_| json!({"ok": true}))
+                .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+        DesktopIpcRequest::Notify {
+            bot,
+            from,
+            text,
+            silent,
+        } => handle_local_notify(ctx, &bot, from.as_deref(), &text, silent)
+            .unwrap_or_else(|e| json!({"ok": false, "error": e})),
+        DesktopIpcRequest::PeerSend {
+            from,
+            to,
+            intent,
+            thread,
+            text,
+            silent,
+        } => super::peer_bus::handle_peer_send(
+            ctx,
+            &from,
+            &to,
+            &intent,
+            thread.as_deref(),
+            &text,
+            silent,
+        ),
+        DesktopIpcRequest::CloneSpawn {
+            owner,
+            name,
+            engine,
+            model,
+            effort,
+            brief,
+        } => super::clone::handle_clone_spawn(
+            ctx,
+            &owner,
+            &name,
+            &engine,
+            model.as_deref(),
+            effort.as_deref(),
+            &brief,
+        ),
+        DesktopIpcRequest::CloneList { owner, all } => {
+            super::clone::handle_clone_list(ctx, owner.as_deref(), all)
+        }
+        DesktopIpcRequest::CloneLink { clone_a, clone_b } => {
+            super::clone::handle_clone_link(ctx, &clone_a, &clone_b)
+        }
+        DesktopIpcRequest::CloneUnlink { clone_a, clone_b } => {
+            super::clone::handle_clone_unlink(ctx, &clone_a, &clone_b)
+        }
+        DesktopIpcRequest::CloneArchive { clone_id, summary } => {
+            super::clone::handle_clone_archive(ctx, &clone_id, summary.as_deref())
+        }
+        DesktopIpcRequest::CloneRevive { clone_id } => {
+            super::clone::handle_clone_revive(ctx, &clone_id)
+        }
+        DesktopIpcRequest::CloneAdopt {
+            owner,
+            name,
+            thread_id,
+            cwd,
+            trust_domain,
+            slug,
+            engine,
+            session_id,
+            model,
+            effort,
+            fork,
+            desktop_actor,
+        } => super::clone::handle_clone_adopt(
+            ctx,
+            &owner,
+            &name,
+            thread_id,
+            cwd.as_deref(),
+            trust_domain.as_deref(),
+            slug.as_deref(),
+            engine.as_deref(),
+            session_id.as_deref(),
+            model.as_deref(),
+            effort.as_deref(),
+            fork,
+            desktop_actor.as_deref(),
+        ),
+        DesktopIpcRequest::CloneSwitch {
+            clone_id,
+            engine,
+            model,
+            effort,
+        } => super::clone::handle_clone_switch(
+            ctx,
+            &clone_id,
+            &engine,
+            model.as_deref(),
+            effort.as_deref(),
+        ),
+        DesktopIpcRequest::Send {
+            bot,
+            channel,
+            reply_to,
+            text,
+            react,
+            mention_bot,
+            silent,
+            plain,
+            is_reply,
+        } => {
+            let Some(hub) = ctx.hub.as_ref() else {
+                return json!({"ok": false, "error": "desktop_hub_missing"});
+            };
+            handle_desktop_send(
+                ctx,
+                hub,
+                &bot,
+                channel.as_deref(),
+                reply_to,
+                text.as_deref(),
+                react.as_deref(),
+                mention_bot,
+                silent,
+                plain,
+                is_reply,
+            )
+            .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+        }
+    }
+}
+
+fn resolve_desktop_clone_target<'a>(
+    ctx: &'a DesktopIpcContext,
+    bot: &str,
+    channel_arg: Option<&str>,
+    in_flight: Option<&DesktopQueueItem>,
+) -> Option<(
+    super::clone::CloneRecord,
+    &'a Arc<DiscordPreview>,
+    CompiledRoute,
+    Option<&'a CompiledRoute>,
+)> {
+    let candidates = ctx.clones.find_active_by_desktop_actor(bot);
+    if candidates.is_empty() {
+        return None;
+    }
+    let matched = if let Some(raw) = channel_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(ch_num) = raw.parse::<u64>() {
+            candidates.into_iter().find(|c| c.thread_id == ch_num)
+        } else {
+            candidates
+                .into_iter()
+                .find(|c| c.clone_id.eq_ignore_ascii_case(raw))
+        }
+    } else if let Some(item) = in_flight {
+        candidates
+            .into_iter()
+            .find(|c| c.thread_id == item.channel || c.clone_id == item.lane_key)
+    } else if !ctx.clients.contains_key(bot) && candidates.len() == 1 {
+        candidates.into_iter().next()
+    } else {
+        None
+    }?;
+    let api = ctx.clients.get(&matched.owner_bot)?;
+    let synth = super::clone::synthesize_compiled_route(&ctx.daemon, &matched)?;
+    let owner_solo = ctx.daemon.routes.iter().find(|r| {
+        r.spec.mode.is_live()
+            && r.bot.actor_key == matched.owner_bot
+            && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+    });
+    Some((matched, api, synth, owner_solo))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_desktop_send(
+    ctx: &DesktopIpcContext,
+    hub: &DesktopHub,
+    bot: &str,
+    channel_arg: Option<&str>,
+    reply_to_arg: Option<u64>,
+    text_opt: Option<&str>,
+    react_opt: Option<&str>,
+    mention_opt: Option<u64>,
+    silent_opt: bool,
+    plain: bool,
+    is_reply: bool,
+) -> Result<Value> {
+    let active_item = hub.in_flight(bot);
+    let clone_target = resolve_desktop_clone_target(
+        ctx,
+        bot,
+        channel_arg,
+        is_reply.then_some(active_item.as_ref()).flatten(),
+    );
+    let (api, route_owned, scope_route_opt, clone_rec): (
+        &Arc<DiscordPreview>,
+        CompiledRoute,
+        Option<&CompiledRoute>,
+        Option<super::clone::CloneRecord>,
+    ) = if let Some((rec, owner_api, synth_route, owner_solo)) = clone_target {
+        let scope_route = owner_solo.ok_or("scope")?;
+        if !super::check::check_route_scope(&ctx.daemon, owner_api, scope_route) {
+            return Err("scope");
+        }
+        (owner_api, synth_route, Some(scope_route), Some(rec))
+    } else {
+        let api = ctx.clients.get(bot).ok_or("desktop_bot_unknown")?;
+        let route = resolve_desktop_target_route(
+            &ctx.daemon,
+            bot,
+            channel_arg,
+            is_reply.then_some(active_item.as_ref()).flatten(),
+        )?;
+        if !super::check::check_route_scope(&ctx.daemon, api, route) {
+            return Err("scope");
+        }
+        (api, route.clone(), None, None)
+    };
+    let route = &route_owned;
+    let scope_route = scope_route_opt.unwrap_or(route);
+    let ch = route.spec.channel;
+    let target_msg_id = reply_to_arg
+        .or_else(|| {
+            is_reply
+                .then_some(active_item.as_ref())
+                .flatten()
+                .filter(|item| item.channel == ch.get())
+                .map(|item| item.msg_id)
+        })
+        .and_then(Id::new);
+
+    let mut reacted = false;
+    if let Some(emoji) = react_opt.filter(|s| !s.is_empty()) {
+        let msg_id = target_msg_id.ok_or("missing_reply_to")?;
+        reacted = api.add_reaction(ch, msg_id, emoji);
+        if text_opt.is_none_or(|s| s.trim().is_empty()) {
+            return Ok(json!({
+                "ok": reacted,
+                "bot": bot,
+                "channel": ch,
+                "reacted": emoji,
+                "message_id": msg_id,
+            }));
+        }
+    }
+
+    let raw_text = text_opt.ok_or("missing_text")?;
+    if raw_text.trim().is_empty() {
+        return Err("missing_text");
+    }
+    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let ws_root = match &route.spec.runtime {
+        DaemonRuntimeSpec::DesktopPull { workspace_root, .. } => workspace_root.as_deref(),
+        DaemonRuntimeSpec::Agy { cwd, .. } => Some(cwd.as_path()),
+        DaemonRuntimeSpec::Codex { cwd, .. } => Some(cwd.as_path()),
+    };
+    let (formatted, attachments) = if plain {
+        (raw_text.trim().to_owned(), Vec::new())
+    } else {
+        let rendered = render_for_discord_rich(
+            raw_text,
+            &RenderContext {
+                engine: RenderEngine::Agy,
+                workspace_root: ws_root,
+                home_dir: home_dir.as_deref(),
+            },
+        );
+        (rendered.text, rendered.attachments)
+    };
+
+    // Enforce whitelist on explicit mention_bot for collab routes.
+    let mut allowed_mention = mention_opt.filter(|id| *id != 0);
+    let is_collab = route.collab.is_some();
+    if let Some(cr) = &route.collab
+        && let Some(mid) = allowed_mention
+        && !cr.allowed_bots.contains(&mid)
+    {
+        allowed_mention = None;
+    }
+    let terminal_prefix = leading_terminal_prefix(&formatted);
+    let is_terminal = terminal_prefix.is_some();
+    let base_flags = if silent_opt {
+        FLAG_SUPPRESS_NOTIFICATIONS
+    } else {
+        0
+    };
+
+    let mut sent_ids: Vec<Id> = Vec::new();
+    let mut home_first_id: Option<Id> = None;
+
+    let matching_item = active_item
+        .as_ref()
+        .filter(|i| target_msg_id.is_some_and(|m| m.get() == i.msg_id && i.channel == ch.get()));
+
+    // Reply path with deliver_to_home for collab turns.
+    if is_collab
+        && let Some(cr) = &route.collab
+        && cr.deliver_to_home
+        && let Some(item) = matching_item
+        && let Some((home_ch, home_dir_state, home_wm)) = ctx.homes.get(bot)
+        && let Some(orig) = Id::new(item.msg_id)
+        && let Some(sender_id) = Id::new(item.sender_id)
+    {
+        let bridge_url = discord_jump_url(ctx.daemon.config.guild, ch, orig);
+        let hop_badge = (item.hop >= 1).then_some((item.hop, item.effective_max_hops));
+        let home_header = format_home_collab_header(&item.sender_label, &bridge_url, hop_badge);
+        let safe_body = strip_peer_bot_mentions(&formatted, cr);
+        let full_home = format!("{home_header}\n\n{}", safe_body.trim());
+        let parts = split_reply_owned(wire_text(&full_home)).map_err(|_| "oversize")?;
+        let mut prev_home = orig;
+        for (idx, part) in parts.iter().enumerate() {
+            let seg_flags = base_flags
+                | if suppress_embeds_for_text(part) {
+                    FLAG_SUPPRESS_EMBEDS
+                } else {
+                    0
+                };
+            let seg_att: &[CodeAttachment] = if idx == 0 { &attachments } else { &[] };
+            let req = post_followup_with_flags(home_ch.get(), part, seg_flags);
+            let receipt = ReservedHomeSegment {
+                bot: route.bot.bot,
+                guild: ctx.daemon.config.guild,
+                source_channel: ch,
+                home_channel: *home_ch,
+                sender: sender_id,
+                original: orig,
+                after_id: prev_home,
+                part_index: idx,
+                question: &item.content,
+                answer: part,
+            }
+            .deliver_with_options(
+                api,
+                &json!({"bot": route.bot.bot.get(), "request": req}),
+                item.sender_is_bot,
+                seg_flags,
+                seg_att,
+                || super::check::check_route_scope(&ctx.daemon, api, scope_route),
+            )?;
+            let hid: Id = receipt["receipt"]["id"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or("receipt_id")?;
+            if idx == 0 {
+                home_first_id = Some(hid);
+            }
+            prev_home = hid;
+        }
+        super::turn::bump_watermark(home_wm, home_dir_state, prev_home);
+        let jump_url =
+            home_first_id.map(|hid| discord_jump_url(ctx.daemon.config.guild, *home_ch, hid));
+        let (parsed_target, _) = parse_collab_handoff(&formatted, cr);
+        let target_peer = parsed_target.or_else(|| {
+            allowed_mention.and_then(|uid| cr.peers.values().find(|p| p.transport_bot_id == uid))
+        });
+        let initiator_bot = item.sender_is_bot.then_some(item.sender_id);
+        let out_mention = if terminal_prefix == Some("[完结]") {
+            initiator_bot
+        } else {
+            allowed_mention.or_else(|| target_peer.map(|p| p.transport_bot_id))
+        };
+        let directive = OutboundDirective {
+            mention_bot: if is_terminal { None } else { out_mention },
+            silent: silent_opt,
+            cap_reached: false,
+            append_notice: None,
+        };
+        let summary = extract_deterministic_summary(&formatted, 140);
+        let bridge_text = format_bridge_receipt(
+            *home_ch,
+            jump_url.as_deref(),
+            target_peer,
+            &directive,
+            hop_badge,
+            terminal_prefix,
+            &summary,
+            None,
+            initiator_bot,
+        );
+        let bridge_flags = base_flags
+            | if suppress_embeds_for_text(&bridge_text) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        let bridge_req = post_collab_with_flags(
+            ch.get(),
+            orig.get(),
+            &bridge_text,
+            bridge_flags,
+            out_mention,
+        );
+        let bridge_receipt = ReservedReply {
+            bot: route.bot.bot,
+            guild: ctx.daemon.config.guild,
+            channel: ch,
+            sender: sender_id,
+            original: orig,
+            question: &item.content,
+            answer: &bridge_text,
+        }
+        .deliver_collab_with_options(
+            api,
+            &json!({"bot": route.bot.bot.get(), "request": bridge_req}),
+            item.sender_is_bot,
+            bridge_flags,
+            out_mention,
+            &[],
+            || super::check::check_route_scope(&ctx.daemon, api, scope_route),
+        )?;
+        let rid: Id = bridge_receipt["receipt"]["id"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or("receipt_id")?;
+        sent_ids.push(rid);
+        if let Some(ledger_m) = &ctx.collab_ledger
+            && let Ok(mut ledger) = ledger_m.lock()
+        {
+            let _ =
+                ledger.record_outbound(ch.get(), rid.get(), item.chain_root, item.hop, is_terminal);
+        }
+        let _ = hub.complete_turn(bot, Some(orig.get()), true);
+        if let Some(ref rec) = clone_rec
+            && let Some(last) = sent_ids.last()
+        {
+            ctx.clones.update_watermark(&rec.clone_id, last.get());
+        }
+        hub.bump_passive_fold(bot);
+        return Ok(json!({
+            "ok": true,
+            "bot": bot,
+            "channel": ch,
+            "home_reply": home_first_id,
+            "reply": rid,
+            "reacted": reacted,
+            "deliver_to_home": true,
+        }));
+    }
+
+    // Standard reply (with strict receipt) or proactive standalone send.
+    let prepared_text = ensure_mention_prefix(&formatted, allowed_mention);
+    let parts = split_reply_owned(wire_text(&prepared_text)).map_err(|_| "oversize")?;
+    if let Some(item) = matching_item
+        && let Some(orig) = Id::new(item.msg_id)
+        && let Some(sender_id) = Id::new(item.sender_id)
+    {
+        let out_mention = if is_collab {
+            if terminal_prefix == Some("[完结]") && item.sender_is_bot {
+                Some(item.sender_id)
+            } else {
+                allowed_mention
+            }
+        } else {
+            None
+        };
+        let mut prev: Option<Id> = None;
+        for (idx, part) in parts.iter().enumerate() {
+            let seg_flags = base_flags
+                | if suppress_embeds_for_text(part) {
+                    FLAG_SUPPRESS_EMBEDS
+                } else {
+                    0
+                };
+            let receipt = if idx == 0 {
+                if is_collab {
+                    let req =
+                        post_collab_with_flags(ch.get(), orig.get(), part, seg_flags, out_mention);
+                    ReservedReply {
+                        bot: route.bot.bot,
+                        guild: ctx.daemon.config.guild,
+                        channel: ch,
+                        sender: sender_id,
+                        original: orig,
+                        question: &item.content,
+                        answer: part,
+                    }
+                    .deliver_collab_with_options(
+                        api,
+                        &json!({"bot": route.bot.bot.get(), "request": req}),
+                        item.sender_is_bot,
+                        seg_flags,
+                        out_mention,
+                        &attachments,
+                        || super::check::check_route_scope(&ctx.daemon, api, scope_route),
+                    )?
+                } else {
+                    let req = post_with_flags(ch.get(), orig.get(), part, seg_flags);
+                    ReservedReply {
+                        bot: route.bot.bot,
+                        guild: ctx.daemon.config.guild,
+                        channel: ch,
+                        sender: sender_id,
+                        original: orig,
+                        question: &item.content,
+                        answer: part,
+                    }
+                    .deliver_rich_with_options(
+                        api,
+                        &json!({"bot": route.bot.bot.get(), "request": req}),
+                        seg_flags,
+                        &attachments,
+                        || super::check::check_route_scope(&ctx.daemon, api, scope_route),
+                    )?
+                }
+            } else {
+                let p = prev.ok_or("inactive")?;
+                let req = post_followup_with_flags(ch.get(), part, seg_flags);
+                ReservedFollowup {
+                    bot: route.bot.bot,
+                    guild: ctx.daemon.config.guild,
+                    channel: ch,
+                    sender: sender_id,
+                    original: orig,
+                    prev_reply: p,
+                    part_index: idx,
+                    question: &item.content,
+                    answer: part,
+                }
+                .deliver_with_flags(
+                    api,
+                    &json!({"bot": route.bot.bot.get(), "request": req}),
+                    item.sender_is_bot,
+                    seg_flags,
+                    || super::check::check_route_scope(&ctx.daemon, api, scope_route),
+                )?
+            };
+            let rid: Id = receipt["receipt"]["id"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .ok_or("receipt_id")?;
+            prev = Some(rid);
+            sent_ids.push(rid);
+        }
+        if is_collab
+            && let Some(ledger_m) = &ctx.collab_ledger
+            && let Ok(mut ledger) = ledger_m.lock()
+        {
+            if let Some(first) = sent_ids.first() {
+                let _ = ledger.record_outbound(
+                    ch.get(),
+                    first.get(),
+                    item.chain_root,
+                    item.hop,
+                    is_terminal,
+                );
+            }
+            if let Some(last) = sent_ids.last()
+                && sent_ids.first() != Some(last)
+            {
+                let _ = ledger.record_outbound(
+                    ch.get(),
+                    last.get(),
+                    item.chain_root,
+                    item.hop,
+                    is_terminal,
+                );
+            }
+        }
+        let _ = hub.complete_turn(bot, Some(orig.get()), true);
+        if let Some(ref rec) = clone_rec
+            && let Some(last) = sent_ids.last()
+        {
+            ctx.clones.update_watermark(&rec.clone_id, last.get());
+        }
+        hub.bump_passive_fold(bot);
+        return Ok(json!({
+            "ok": true,
+            "bot": bot,
+            "channel": ch,
+            "reply": sent_ids.first(),
+            "parts": sent_ids.len(),
+            "reacted": reacted,
+        }));
+    }
+
+    // Proactive send (no active in-flight turn for this message).
+    for (idx, part) in parts.iter().enumerate() {
+        let seg_flags = base_flags
+            | if suppress_embeds_for_text(part) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        let seg_att: &[CodeAttachment] = if idx == 0 { &attachments } else { &[] };
+        let seg_mention = if idx == 0 { allowed_mention } else { None };
+        let msg_id = api
+            .send_standalone_segment(ch, part, seg_flags, seg_mention, seg_att)
+            .ok_or("discord_send_failed")?;
+        sent_ids.push(msg_id);
+    }
+    if is_collab
+        && let Some(ledger_m) = &ctx.collab_ledger
+        && let Ok(mut ledger) = ledger_m.lock()
+        && let Some(first) = sent_ids.first()
+    {
+        let _ = ledger.record_outbound(ch.get(), first.get(), first.get(), 0, is_terminal);
+    }
+    if let Some(item) = active_item.as_ref().filter(|i| i.one_way_wakeup) {
+        let _ = hub.complete_turn(bot, Some(item.msg_id), true);
+    } else if active_item.is_none() {
+        let _ = hub.finish_active_trace(bot, true);
+    }
+    if let Some(ref rec) = clone_rec
+        && let Some(last) = sent_ids.last()
+    {
+        ctx.clones.update_watermark(&rec.clone_id, last.get());
+    }
+    hub.bump_passive_fold(bot);
+    Ok(json!({
+        "ok": true,
+        "bot": bot,
+        "channel": ch,
+        "sent": sent_ids.first(),
+        "parts": sent_ids.len(),
+        "reacted": reacted,
+    }))
+}
+
+fn handle_local_notify(
+    ctx: &DesktopIpcContext,
+    bot: &str,
+    from_opt: Option<&str>,
+    text: &str,
+    silent: bool,
+) -> Result<Value> {
+    if text.trim().is_empty() {
+        return Err("missing_text");
+    }
+    let route = resolve_desktop_target_route(&ctx.daemon, bot, Some("solo"), None)?;
+    let from = from_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-sentinel");
+    let now_epoch = crate::live_trace::now_epoch_secs();
+    let synthetic_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(now_epoch.max(1) as u64);
+
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::DesktopPull {
+            transcript_path,
+            workspace_root,
+            ..
+        } => {
+            let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
+            let api = ctx.clients.get(bot).cloned().ok_or("desktop_bot_unknown")?;
+            let header_note = if from == "jobs-panel" {
+                "-# 🔧 来自 `/jobs` 一键排查派发".to_owned()
+            } else {
+                format!("-# 🔔 来自 {from} 唤醒")
+            };
+            let item = DesktopQueueItem {
+                seq: 0,
+                bot: bot.to_owned(),
+                lane_key: route.spec.lane_key.clone(),
+                guild: ctx.daemon.config.guild.get(),
+                channel: route.spec.channel.get(),
+                channel_alias: Some("solo".to_owned()),
+                msg_id: synthetic_id,
+                reference_id: None,
+                sender_id: ctx.daemon.config.owner.get(),
+                sender_is_bot: false,
+                sender_actor: Some(from.to_owned()),
+                sender_label: from.to_owned(),
+                content: text.to_owned(),
+                prompt: format!("[LOCAL_NOTIFY | from={from}]\n\n{text}"),
+                is_collab: false,
+                deliver_to_home: false,
+                chain_root: synthetic_id,
+                hop: 0,
+                effective_max_hops: 0,
+                one_way_wakeup: true,
+                received_epoch: now_epoch,
+                trace_channel: route.spec.channel.get(),
+                trace_card_id: None,
+                offline_notified: true,
+            };
+            let delivered_now = hub.enqueue_local_notify_traced(
+                item,
+                api,
+                transcript_path.clone(),
+                workspace_root.clone(),
+                Some(header_note),
+            )?;
+            Ok(json!({
+                "ok": true,
+                "bot": bot,
+                "mode": "desktop_pull",
+                "delivered_now": delivered_now,
+                "notify_id": synthetic_id,
+            }))
+        }
+        DaemonRuntimeSpec::Agy { .. } | DaemonRuntimeSpec::Codex { .. } => {
+            let lane_ctx = ctx
+                .lane_contexts
+                .get(&route.spec.lane_key)
+                .cloned()
+                .ok_or("lane_context_missing")?;
+            let tel = Arc::clone(&ctx.telemetry);
+            let from_owned = from.to_owned();
+            let text_owned = text.to_owned();
+            let bot_owned = bot.to_owned();
+            let _ = std::thread::Builder::new()
+                .name(format!("local-notify-{bot}"))
+                .spawn(move || {
+                    let lane_key = lane_ctx.route.spec.lane_key.clone();
+                    let _guard = tel.lanes.get(&lane_key).map(|l| {
+                        l.in_flight
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        super::telemetry::LaneInFlightGuard(l)
+                    });
+                    let res = super::turn::execute_local_notify_agy(
+                        &lane_ctx,
+                        synthetic_id,
+                        &from_owned,
+                        &text_owned,
+                        silent,
+                    );
+                    tel.record_turn_result(&lane_key, res.is_ok());
+                    if let Err(reason) = res {
+                        let _ = super::emit(json!({
+                            "local_notify_failed": synthetic_id,
+                            "bot": bot_owned,
+                            "lane": lane_key,
+                            "stage": reason,
+                        }));
+                    }
+                })
+                .map_err(|_| "notify_spawn_failed")?;
+            Ok(json!({
+                "ok": true,
+                "bot": bot,
+                "mode": "headless",
+                "dispatched": true,
+                "notify_id": synthetic_id,
+            }))
+        }
+    }
+}

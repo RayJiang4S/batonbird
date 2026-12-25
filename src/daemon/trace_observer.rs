@@ -1,0 +1,991 @@
+//! Persistent active-trace ledger (`<state_dir>/active-traces.json`, `0600`)
+//! and pluggable passive read-only file-tail observer for desktop sessions.
+//!
+//! Guarantees zero blind spots and zero zombie cards across daemon restarts:
+//! - Headless/Clone orphan cards interrupted by a restart collapse immediately
+//!   to `-# ⚠️ 后台服务热重启，本轮任务已中断`.
+//! - Desktop in-flight cards are adopted in-place by the passive observer.
+//! - Passive observer strictly enforces privacy isolation: only `SYSTEM_MESSAGE`
+//!   turns open a Discord blue Embed card; direct desktop `USER` turns stay silent.
+use super::clone::CloneRegistry;
+use crate::{
+    daemon_config::{DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
+    desktop_pull::{DesktopHub, is_self_relay_command_str, parse_transcript_record},
+    lane_runtime::{PROGRESS_PATCH_INTERVAL, Result, ensure_private_dir},
+    live_trace::{LiveEvent, LiveTraceCard, PlanStep, now_epoch_secs},
+    preview::DiscordPreview,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    num::NonZeroU64 as Id,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const ACTIVE_TRACES_FILE: &str = "active-traces.json";
+const OBSERVER_STAT_INTERVAL: Duration = Duration::from_secs(1);
+const INITIAL_TAIL_SCAN_BYTES: u64 = 64 * 1024;
+const ADOPTED_FRESH_MAX_AGE_SECS: u64 = 60;
+pub const RESTART_INTERRUPTED_NOTICE: &str = "-# ⚠️ 后台服务热重启，本轮任务已中断";
+pub const ADOPTED_FINISHED_NOTICE: &str = "-# ✅ 已完成（重启期间已收尾）";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceRuntimeKind {
+    Headless,
+    Clone,
+    Desktop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveTraceEntry {
+    pub channel_id: u64,
+    pub card_msg_id: u64,
+    pub actor_key: String,
+    pub runtime_kind: TraceRuntimeKind,
+    pub started_epoch: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ActiveTracesState {
+    version: u32,
+    entries: BTreeMap<u64, ActiveTraceEntry>,
+}
+
+/// Persistent `0600` ledger of currently active blue Embed trace cards.
+pub struct ActiveTraceRegistry {
+    path: PathBuf,
+    state: Mutex<ActiveTracesState>,
+}
+
+impl ActiveTraceRegistry {
+    pub fn open(state_dir: &Path) -> Result<Self> {
+        ensure_private_dir(state_dir)?;
+        let path = state_dir.join(ACTIVE_TRACES_FILE);
+        let state = if path.exists() {
+            let raw = fs::read(&path).map_err(|_| "active_traces_read")?;
+            serde_json::from_slice::<ActiveTracesState>(&raw).unwrap_or(ActiveTracesState {
+                version: 1,
+                entries: BTreeMap::new(),
+            })
+        } else {
+            ActiveTracesState {
+                version: 1,
+                entries: BTreeMap::new(),
+            }
+        };
+        Ok(Self {
+            path,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn persist_locked(&self, state: &ActiveTracesState) -> Result<()> {
+        let parent = self.path.parent().ok_or("active_traces_path")?;
+        ensure_private_dir(parent)?;
+        let tmp = parent.join(format!(".active-traces-{}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(state).map_err(|_| "active_traces_encode")?;
+        {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|_| "active_traces_write")?;
+            f.write_all(&bytes).map_err(|_| "active_traces_write")?;
+            f.write_all(b"\n").map_err(|_| "active_traces_write")?;
+            f.sync_all().map_err(|_| "active_traces_write")?;
+        }
+        fs::rename(&tmp, &self.path).map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            "active_traces_rename"
+        })
+    }
+
+    pub fn register(&self, entry: ActiveTraceEntry) {
+        if entry.card_msg_id == 0 || entry.channel_id == 0 {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.version = 1;
+            state.entries.insert(entry.card_msg_id, entry);
+            let _ = self.persist_locked(&state);
+        }
+    }
+
+    pub fn unregister(&self, card_msg_id: u64) {
+        if let Ok(mut state) = self.state.lock()
+            && state.entries.remove(&card_msg_id).is_some()
+        {
+            let _ = self.persist_locked(&state);
+        }
+    }
+
+    pub fn list(&self) -> Vec<ActiveTraceEntry> {
+        self.state
+            .lock()
+            .map(|s| s.entries.values().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+static GLOBAL_TRACE_REGISTRY: OnceLock<Mutex<Option<Arc<ActiveTraceRegistry>>>> = OnceLock::new();
+
+pub fn install_global_registry(reg: Arc<ActiveTraceRegistry>) {
+    let slot = GLOBAL_TRACE_REGISTRY.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(reg);
+    }
+}
+
+pub fn register_global_trace(entry: ActiveTraceEntry) {
+    let Some(slot) = GLOBAL_TRACE_REGISTRY.get() else {
+        return;
+    };
+    if let Ok(guard) = slot.lock()
+        && let Some(reg) = guard.as_ref()
+    {
+        reg.register(entry);
+    }
+}
+
+pub fn unregister_global_trace(card_msg_id: u64) {
+    let Some(slot) = GLOBAL_TRACE_REGISTRY.get() else {
+        return;
+    };
+    if let Ok(guard) = slot.lock()
+        && let Some(reg) = guard.as_ref()
+    {
+        reg.unregister(card_msg_id);
+    }
+}
+
+/// Reconcile any leftover trace cards recorded before a daemon restart.
+/// - `Headless` and `Clone` orphans collapse immediately to `RESTART_INTERRUPTED_NOTICE`.
+/// - `Desktop` entries return keyed by `actor_key` so passive observers adopt the latest card.
+pub(crate) fn reconcile_startup_traces(
+    daemon: &ValidatedDaemon,
+    clones: &CloneRegistry,
+    clients: &BTreeMap<String, Arc<DiscordPreview>>,
+    registry: &ActiveTraceRegistry,
+) -> BTreeMap<String, ActiveTraceEntry> {
+    let mut adopted_desktop: BTreeMap<String, ActiveTraceEntry> = BTreeMap::new();
+    for entry in registry.list() {
+        let (Some(ch), Some(card)) = (Id::new(entry.channel_id), Id::new(entry.card_msg_id)) else {
+            registry.unregister(entry.card_msg_id);
+            continue;
+        };
+        match entry.runtime_kind {
+            TraceRuntimeKind::Headless => {
+                let api = clients.get(&entry.actor_key).or_else(|| {
+                    daemon
+                        .routes
+                        .iter()
+                        .find(|r| r.spec.lane_key == entry.actor_key)
+                        .and_then(|r| clients.get(&r.bot.actor_key))
+                });
+                if let Some(api) = api {
+                    let _ = api.trace_collapse_by_id(ch, card, RESTART_INTERRUPTED_NOTICE);
+                }
+                registry.unregister(entry.card_msg_id);
+            }
+            TraceRuntimeKind::Clone => {
+                let api = clones
+                    .get(&entry.actor_key)
+                    .and_then(|c| clients.get(&c.owner_bot));
+                if let Some(api) = api {
+                    let _ = api.trace_collapse_by_id(ch, card, RESTART_INTERRUPTED_NOTICE);
+                }
+                registry.unregister(entry.card_msg_id);
+            }
+            TraceRuntimeKind::Desktop => {
+                // Keep only the newest card per desktop bot; collapse any older duplicate.
+                if let Some(prev) = adopted_desktop.insert(entry.actor_key.clone(), entry.clone()) {
+                    if prev.started_epoch > entry.started_epoch {
+                        if let Some(api) = clients.get(&entry.actor_key) {
+                            let _ = api.trace_collapse_by_id(ch, card, ADOPTED_FINISHED_NOTICE);
+                        }
+                        registry.unregister(entry.card_msg_id);
+                        adopted_desktop.insert(prev.actor_key.clone(), prev);
+                    } else {
+                        if let (Some(pch), Some(pcard)) =
+                            (Id::new(prev.channel_id), Id::new(prev.card_msg_id))
+                            && let Some(api) = clients.get(&prev.actor_key)
+                        {
+                            let _ = api.trace_collapse_by_id(pch, pcard, ADOPTED_FINISHED_NOTICE);
+                        }
+                        registry.unregister(prev.card_msg_id);
+                    }
+                }
+            }
+        }
+    }
+    adopted_desktop
+}
+
+// ============================================================================
+// Pluggable Transcript Observer (`TranscriptParser` trait)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnOrigin {
+    Unknown,
+    User,
+    SystemMessage,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedTranscriptEvent {
+    pub origin_change: Option<TurnOrigin>,
+    pub model: Option<String>,
+    pub focus: Option<String>,
+    pub steps: Option<Vec<PlanStep>>,
+    pub tool_calls: Vec<(String, String)>,
+    pub turn_finished: bool,
+}
+
+/// Pluggable parser interface so AGY `transcript.jsonl` and future Codex
+/// desktop `rollout-*.jsonl` share the exact same observer runtime.
+pub trait TranscriptParser: Send + Sync {
+    fn parse_line(&self, line: &str) -> ObservedTranscriptEvent;
+}
+
+/// Antigravity desktop `transcript.jsonl` parser.
+/// Strictly ignores `thinking` / `thought` / `reasoning` / `content`.
+pub struct AgyTranscriptParser;
+
+impl TranscriptParser for AgyTranscriptParser {
+    fn parse_line(&self, line: &str) -> ObservedTranscriptEvent {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return ObservedTranscriptEvent::default();
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            return ObservedTranscriptEvent::default();
+        };
+        match val["type"].as_str() {
+            Some("USER_INPUT" | "USER") => ObservedTranscriptEvent {
+                origin_change: Some(TurnOrigin::User),
+                ..ObservedTranscriptEvent::default()
+            },
+            Some("SYSTEM_MESSAGE") => ObservedTranscriptEvent {
+                origin_change: Some(TurnOrigin::SystemMessage),
+                ..ObservedTranscriptEvent::default()
+            },
+            Some("PLANNER_RESPONSE") => {
+                let rec = parse_transcript_record(trimmed);
+                let raw_calls = val["tool_calls"].as_array();
+                let raw_count = raw_calls.map_or(0, Vec::len);
+                let has_self_call = raw_calls.is_some_and(|calls| {
+                    calls.iter().any(|c| {
+                        let cmdline = c["args"]["CommandLine"].as_str().unwrap_or("");
+                        let summary = c["args"]["toolSummary"].as_str().unwrap_or("");
+                        is_self_relay_command_str(cmdline) || is_self_relay_command_str(summary)
+                    })
+                });
+                let has_plan_meta = rec.focus.is_some() || rec.steps.is_some();
+                let turn_finished = (raw_count == 0 && !has_plan_meta)
+                    || (has_self_call && rec.tool_calls.is_empty() && !has_plan_meta);
+                ObservedTranscriptEvent {
+                    origin_change: None,
+                    model: rec.model,
+                    focus: rec.focus,
+                    steps: rec.steps,
+                    tool_calls: rec.tool_calls,
+                    turn_finished,
+                }
+            }
+            _ => ObservedTranscriptEvent::default(),
+        }
+    }
+}
+
+/// Bounded 64 KiB tail scan returning `(file_len, last_origin, last_turn_finished, last_model)`.
+pub fn scan_initial_transcript_tail(
+    path: &Path,
+    parser: &dyn TranscriptParser,
+) -> (u64, TurnOrigin, bool, Option<String>) {
+    let Ok(mut file) = File::open(path) else {
+        return (0, TurnOrigin::Unknown, true, None);
+    };
+    let Ok(meta) = file.metadata() else {
+        return (0, TurnOrigin::Unknown, true, None);
+    };
+    let len = meta.len();
+    let start = len.saturating_sub(INITIAL_TAIL_SCAN_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (len, TurnOrigin::Unknown, true, None);
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(INITIAL_TAIL_SCAN_BYTES).read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    let mut origin = TurnOrigin::Unknown;
+    let mut finished = true;
+    let mut last_model = None;
+    let lines = text.lines();
+    for (idx, line) in lines.enumerate() {
+        if start > 0 && idx == 0 {
+            continue; // skip potentially truncated first line
+        }
+        let ev = parser.parse_line(line);
+        if let Some(o) = ev.origin_change {
+            origin = o;
+            finished = false;
+        }
+        if ev.model.is_some() {
+            last_model = ev.model;
+        }
+        if !ev.tool_calls.is_empty() || ev.focus.is_some() || ev.steps.is_some() {
+            finished = false;
+        }
+        if ev.turn_finished {
+            finished = true;
+        }
+    }
+    (len, origin, finished, last_model)
+}
+
+pub(crate) struct PassiveObserverState {
+    bot_key: String,
+    channel: Id,
+    workspace_root: Option<PathBuf>,
+    transcript_path: PathBuf,
+    parser: Arc<dyn TranscriptParser>,
+    tail_offset: u64,
+    partial: String,
+    last_origin: TurnOrigin,
+    last_model: Option<String>,
+    trace: Option<LiveTraceCard>,
+    active_card: Option<Id>,
+    last_rendered: Option<(String, Value)>,
+    last_patch: Instant,
+    step_seq: u64,
+    last_fold_gen: u64,
+}
+
+impl PassiveObserverState {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        bot_key: String,
+        channel: Id,
+        workspace_root: Option<PathBuf>,
+        transcript_path: PathBuf,
+        parser: Arc<dyn TranscriptParser>,
+        adopted: Option<ActiveTraceEntry>,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        initial_fold_gen: u64,
+        now: Instant,
+    ) -> Self {
+        let (tail_offset, origin, finished, last_model) =
+            scan_initial_transcript_tail(&transcript_path, parser.as_ref());
+        let file_age_secs = fs::metadata(&transcript_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(u64::MAX, |d| d.as_secs());
+
+        let mut active_card = None;
+        let mut trace = None;
+        let mut last_origin = origin;
+        if let Some(entry) = adopted
+            && let (Some(ch), Some(card)) = (Id::new(entry.channel_id), Id::new(entry.card_msg_id))
+        {
+            if finished || origin == TurnOrigin::User || file_age_secs > ADOPTED_FRESH_MAX_AGE_SECS
+            {
+                let _ = api.trace_collapse_by_id(ch, card, ADOPTED_FINISHED_NOTICE);
+                registry.unregister(entry.card_msg_id);
+            } else {
+                let mut t =
+                    LiveTraceCard::with_start(workspace_root.clone(), entry.started_epoch, now);
+                if let Some(ref m) = last_model {
+                    t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
+                }
+                active_card = Some(card);
+                trace = Some(t);
+                last_origin = TurnOrigin::SystemMessage;
+            }
+        }
+        Self {
+            bot_key,
+            channel,
+            workspace_root,
+            transcript_path,
+            parser,
+            tail_offset,
+            partial: String::new(),
+            last_origin,
+            last_model,
+            trace,
+            active_card,
+            last_rendered: None,
+            last_patch: now,
+            step_seq: 0,
+            last_fold_gen: initial_fold_gen,
+        }
+    }
+
+    fn collapse_active(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        succeeded: bool,
+        now: Instant,
+    ) {
+        if let Some(card_id) = self.active_card.take() {
+            let summary = self
+                .trace
+                .as_ref()
+                .map(|t| t.render_final_summary(now_epoch_secs(), now, succeeded))
+                .unwrap_or_else(|| {
+                    if succeeded {
+                        "-# ✅ 已完成".to_owned()
+                    } else {
+                        "-# ⚠️ 执行异常".to_owned()
+                    }
+                });
+            let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
+            registry.unregister(card_id.get());
+        }
+        self.trace = None;
+        self.last_rendered = None;
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        explicit_active: bool,
+        fold_gen: u64,
+        now: Instant,
+    ) {
+        if fold_gen != self.last_fold_gen {
+            self.last_fold_gen = fold_gen;
+            if self.active_card.is_some() {
+                self.collapse_active(api, registry, true, now);
+            } else {
+                self.trace = None;
+            }
+        }
+
+        if explicit_active && self.active_card.is_some() {
+            self.collapse_active(api, registry, true, now);
+        }
+
+        let Ok(meta) = fs::metadata(&self.transcript_path) else {
+            return;
+        };
+        let len = meta.len();
+        if len < self.tail_offset {
+            self.tail_offset = 0;
+            self.partial.clear();
+        }
+        if len == self.tail_offset {
+            // Still allow throttled elapsed-time refresh while a card is open.
+            if !explicit_active
+                && let (Some(card_id), Some(trace)) = (self.active_card, self.trace.as_ref())
+                && now.duration_since(self.last_patch) >= PROGRESS_PATCH_INTERVAL
+            {
+                let (content, embed) = trace.render_running_embed(now);
+                let changed = self
+                    .last_rendered
+                    .as_ref()
+                    .is_none_or(|(pc, pe)| pc != &content || pe != &embed);
+                if changed && api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
+                    self.last_rendered = Some((content, embed));
+                    self.last_patch = now;
+                }
+            }
+            return;
+        }
+
+        let Ok(mut file) = File::open(&self.transcript_path) else {
+            return;
+        };
+        if file.seek(SeekFrom::Start(self.tail_offset)).is_err() {
+            return;
+        }
+        let mut buf = Vec::new();
+        let Ok(read_n) = file.read_to_end(&mut buf) else {
+            return;
+        };
+        if read_n == 0 {
+            return;
+        }
+        self.tail_offset = self.tail_offset.saturating_add(read_n as u64);
+        self.partial.push_str(&String::from_utf8_lossy(&buf));
+
+        while let Some(nl) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=nl).collect();
+            let ev = self.parser.parse_line(&line);
+            if let Some(m) = ev.model.clone() {
+                self.last_model = Some(m);
+            }
+            if let Some(new_origin) = ev.origin_change {
+                if self.active_card.is_some() {
+                    self.collapse_active(api, registry, true, now);
+                }
+                self.last_origin = new_origin;
+                self.step_seq = 0;
+                self.trace =
+                    (new_origin == TurnOrigin::SystemMessage && !explicit_active).then(|| {
+                        let mut t = LiveTraceCard::new(self.workspace_root.clone());
+                        if let Some(ref m) = self.last_model {
+                            t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
+                        }
+                        t
+                    });
+                continue;
+            }
+            // Strict privacy isolation: never push Discord updates on direct desktop USER turns
+            // or while an explicit `DesktopTraceSession` already owns this bot.
+            if explicit_active || self.last_origin != TurnOrigin::SystemMessage {
+                continue;
+            }
+            let trace = self.trace.get_or_insert_with(|| {
+                let mut t = LiveTraceCard::new(self.workspace_root.clone());
+                if let Some(ref m) = self.last_model {
+                    t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
+                }
+                t
+            });
+            if let Some(m) = ev.model {
+                trace.apply(LiveEvent::ModelInfo { model: m }, now);
+            }
+            if let Some(focus) = ev.focus {
+                trace.apply(LiveEvent::FocusUpdate { focus }, now);
+            }
+            if let Some(steps) = ev.steps {
+                trace.apply(LiveEvent::StepsUpdate { steps }, now);
+            }
+            for (name, detail) in ev.tool_calls {
+                self.step_seq = self.step_seq.saturating_add(1);
+                trace.apply(
+                    LiveEvent::StepStart {
+                        step_index: Some(self.step_seq),
+                        kind: name,
+                        detail: Some(detail),
+                    },
+                    now,
+                );
+            }
+            if self.active_card.is_none() && trace.has_meaningful_activity() {
+                let (content, embed) = trace.render_running_embed(now);
+                if let Some(card_id) =
+                    api.trace_post_standalone_embed_unanchored(self.channel, &content, &embed)
+                {
+                    registry.register(ActiveTraceEntry {
+                        channel_id: self.channel.get(),
+                        card_msg_id: card_id.get(),
+                        actor_key: self.bot_key.clone(),
+                        runtime_kind: TraceRuntimeKind::Desktop,
+                        started_epoch: now_epoch_secs(),
+                    });
+                    self.active_card = Some(card_id);
+                    self.last_rendered = Some((content, embed));
+                    self.last_patch = now;
+                }
+            }
+            if ev.turn_finished {
+                if self.active_card.is_some() {
+                    self.collapse_active(api, registry, true, now);
+                } else {
+                    self.trace = None;
+                }
+            }
+        }
+
+        if !explicit_active
+            && let (Some(card_id), Some(trace)) = (self.active_card, self.trace.as_ref())
+            && now.duration_since(self.last_patch) >= PROGRESS_PATCH_INTERVAL
+        {
+            let (content, embed) = trace.render_running_embed(now);
+            let changed = self
+                .last_rendered
+                .as_ref()
+                .is_none_or(|(pc, pe)| pc != &content || pe != &embed);
+            if changed && api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
+                self.last_rendered = Some((content, embed));
+                self.last_patch = now;
+            }
+        }
+    }
+}
+
+/// Spawn one 1s `stat()` passive observer thread per live `desktop_pull` bot
+/// that configures `transcript_path`.
+pub(crate) fn spawn_passive_observers(
+    daemon: &ValidatedDaemon,
+    clients: &BTreeMap<String, Arc<DiscordPreview>>,
+    hub: Option<Arc<DesktopHub>>,
+    registry: Arc<ActiveTraceRegistry>,
+    mut adopted: BTreeMap<String, ActiveTraceEntry>,
+    stopping: Arc<AtomicBool>,
+) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::new();
+    for route in &daemon.routes {
+        if !route.spec.mode.is_live()
+            || !matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
+        {
+            continue;
+        }
+        let DaemonRuntimeSpec::DesktopPull {
+            transcript_path: Some(tp),
+            workspace_root,
+            ..
+        } = &route.spec.runtime
+        else {
+            continue;
+        };
+        let bot_key = route.bot.actor_key.clone();
+        let Some(api) = clients.get(&bot_key).cloned() else {
+            continue;
+        };
+        let ch = route.spec.channel;
+        let ws = workspace_root.clone();
+        let path = tp.clone();
+        let reg = Arc::clone(&registry);
+        let hub_bg = hub.clone();
+        let stop = Arc::clone(&stopping);
+        let adopted_entry = adopted.remove(&bot_key);
+        let parser: Arc<dyn TranscriptParser> = Arc::new(AgyTranscriptParser);
+
+        if let Ok(handle) = thread::Builder::new()
+            .name(format!("passive-obs-{bot_key}"))
+            .spawn(move || {
+                let init_fold = hub_bg
+                    .as_deref()
+                    .map(|h| h.passive_fold_gen(&bot_key))
+                    .unwrap_or(0);
+                let mut state = PassiveObserverState::new(
+                    bot_key.clone(),
+                    ch,
+                    ws,
+                    path,
+                    parser,
+                    adopted_entry,
+                    &api,
+                    &reg,
+                    init_fold,
+                    Instant::now(),
+                );
+                while !stop.load(Ordering::Acquire) {
+                    thread::sleep(OBSERVER_STAT_INTERVAL);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let explicit_active = hub_bg.as_deref().is_some_and(|h| {
+                        h.has_active_trace(&bot_key) || h.in_flight(&bot_key).is_some()
+                    });
+                    let fold_gen = hub_bg
+                        .as_deref()
+                        .map(|h| h.passive_fold_gen(&bot_key))
+                        .unwrap_or(0);
+                    state.tick(&api, &reg, explicit_active, fold_gen, Instant::now());
+                }
+            })
+        {
+            handles.push(handle);
+        }
+    }
+    handles
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preview::PreviewHttp;
+    use serde_json::json;
+    use ureq::{
+        Body, SendBody,
+        http::{Request, Response},
+        middleware::{Middleware, MiddlewareNext},
+    };
+
+    struct MockDiscord(Arc<Mutex<Vec<(String, String, Value)>>>);
+    impl Middleware for MockDiscord {
+        fn handle(
+            &self,
+            req: Request<SendBody>,
+            _: MiddlewareNext,
+        ) -> std::result::Result<Response<Body>, ureq::Error> {
+            let method = req.method().to_string();
+            let path = req.uri().path().to_owned();
+            let mut buf = Vec::new();
+            let _ = req.into_body().into_reader().read_to_end(&mut buf);
+            if path == "/api/v10/users/@me" {
+                return Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()))?);
+            }
+            let payload: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+            self.0.lock().unwrap().push((method.clone(), path, payload));
+            let body = br#"{"id":"5001","channel_id":"100"}"#.to_vec();
+            Ok(Response::builder()
+                .status(200)
+                .body(Body::builder().data(body))?)
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-obs-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn mock_api(log: Arc<Mutex<Vec<(String, String, Value)>>>) -> Arc<DiscordPreview> {
+        Arc::new(
+            DiscordPreview::connect(
+                PreviewHttp::fixture(MockDiscord(log)),
+                Id::new(40).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn append_line(path: &Path, line: &str) {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+
+    #[test]
+    fn privacy_gate_stays_silent_on_user_input_and_tracks_system_message() {
+        let dir = temp_dir("privacy");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+
+        // USER_INPUT turn -> strictly silent even with real tool calls.
+        append_line(&tp, r#"{"type":"USER_INPUT","content":"private question"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/secret/file.md\""}}]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(1));
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(reg.list().is_empty());
+
+        // SYSTEM_MESSAGE turn -> posts blue Embed card and registers in active-traces.json.
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>cron</SYSTEM_MESSAGE>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"update_steps","args":{"steps":"[{\"status\":\"in_progress\",\"title\":\"Run check\"}]"}},{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(2));
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "POST");
+            assert_eq!(recorded[0].2["embeds"][0]["color"], 0x3498DB);
+        }
+        assert_eq!(reg.list().len(), 1);
+        assert_eq!(reg.list()[0].card_msg_id, 5001);
+
+        // Yielding to explicit session collapses passive card cleanly.
+        obs.tick(&api, &reg, true, 0, t0 + Duration::from_secs(3));
+        assert!(reg.list().is_empty());
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].0, "PATCH");
+        assert_eq!(recorded[1].2["embeds"], json!([]));
+        assert_eq!(recorded[1].2["components"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn system_message_turn_finishes_and_collapses_on_empty_tool_calls() {
+        let dir = temp_dir("finish");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"timer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(1));
+        assert_eq!(obs.active_card.map(Id::get), Some(5001));
+
+        // Final PLANNER_RESPONSE with empty tool_calls collapses the card.
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(2));
+        assert!(obs.active_card.is_none());
+        assert!(reg.list().is_empty());
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.last().unwrap().0, "PATCH");
+        assert_eq!(recorded.last().unwrap().2["embeds"], json!([]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_cleans_headless_clone_orphans_and_adopts_desktop_card() {
+        let dir = temp_dir("reconcile");
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        reg.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 2001,
+            actor_key: "batonbird-solo".to_owned(),
+            runtime_kind: TraceRuntimeKind::Headless,
+            started_epoch: now_epoch_secs(),
+        });
+        reg.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 2002,
+            actor_key: "lead-main".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: now_epoch_secs(),
+        });
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "lead-main", "bot": 40, "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "batonbird", "bot": 2, "keychain_service": "s", "keychain_account": "b"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-main-solo",
+                    "channel": 100,
+                    "bot_actor": "lead-main",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-lead-main"), "conversation": "11111111-2222-3333-4444-555555555555"}
+                },
+                {
+                    "lane_key": "batonbird-solo",
+                    "channel": 200,
+                    "bot_actor": "batonbird",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {"kind": "agy", "cwd": dir, "executable": "/usr/bin/true", "conversation": "22222222-2222-3333-4444-555555555555", "profile": 7, "worker": 6, "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"]}
+                }
+            ]
+        });
+        let daemon = crate::daemon_config::ValidatedDaemon::compile(
+            crate::daemon_config::DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut clients = BTreeMap::new();
+        clients.insert("lead-main".to_owned(), Arc::clone(&api));
+        clients.insert("batonbird".to_owned(), Arc::clone(&api));
+
+        let adopted = reconcile_startup_traces(&daemon, &clones, &clients, &reg);
+        assert!(adopted.contains_key("lead-main"));
+        assert_eq!(adopted["lead-main"].card_msg_id, 2002);
+        // Headless orphan collapsed immediately.
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(recorded.iter().any(|(m, p, b)| {
+                m == "PATCH"
+                    && p.ends_with("/2001")
+                    && b["content"].as_str() == Some(RESTART_INTERRUPTED_NOTICE)
+                    && b["embeds"] == json!([])
+            }));
+        }
+        assert_eq!(reg.list().len(), 1);
+        assert_eq!(reg.list()[0].card_msg_id, 2002);
+
+        // Adopt in-flight Desktop card and verify it PATCHes the exact same card ID.
+        let tp = dir.join("desktop-transcript.jsonl");
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer_bus"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/x.rs\""}}]}"#,
+        );
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            Some(adopted["lead-main"].clone()),
+            &api,
+            &reg,
+            0,
+            Instant::now(),
+        );
+        assert_eq!(obs.active_card.map(Id::get), Some(2002));
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(
+            &api,
+            &reg,
+            false,
+            0,
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert!(obs.active_card.is_none());
+        assert!(reg.list().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

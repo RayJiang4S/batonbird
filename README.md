@@ -1,0 +1,113 @@
+# BatonBird · 接力鸟
+
+[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Daemon](docs/daemon.md) · [Collab](docs/collab.md) · [Shim](docs/shim.md) · [Skill](skills/batonbird/SKILL.md) · [MIT](LICENSE)
+
+A compact, fail-closed single-process Rust router that turns Discord into a transparent control plane for local AI CLIs (**AGY**, **Codex**, **Grok Build**) and desktop AI sessions.
+
+```text
+                       ┌──────────────────────────────────────────┐
+                       │                 Discord                  │
+                       │  1:1 Channels · Clone Threads · /Slash   │
+                       └────────────────────┬─────────────────────┘
+                                            │ Gateway WSS + REST (TLS)
+                       ┌────────────────────▼─────────────────────┐
+                       │             batonbird-daemon             │
+                       │  Multi-Bot Pool · Trust-Domain Isolation │
+                       │  0-Token /Slash · Blue Embed Trace Cards │
+                       │  Local Peer Bus · Guardrail 2.0 · Watch  │
+                       └──────┬─────────────┬─────────────┬───────┘
+                              │             │             │
+              ┌───────────────▼──┐  ┌───────▼─────────┐  ┌▼──────────────────┐
+              │ Headless Engines │  │  Desktop Pull   │  │   Local Peers     │
+              │ AGY · Codex ·    │  │  0600 FIFO +    │  │ Channel-less      │
+              │ Grok Build CLIs  │  │  Unix Socket    │  │ worker queues     │
+              └──────────────────┘  └─────────────────┘  └───────────────────┘
+```
+
+## Highlights (V2)
+
+- **Single Rust Daemon, Multi-Bot Routing**: Host multiple Discord bots in one lightweight process with independent Keychain credentials, Gateway TLS connections, per-lane watermarks, and `ConversationLocks` serialization.
+- **3 Headless Engines + Hot Switching**: Native adapters for **AGY**, **Codex** (`codex exec --json`), and **Grok Build** (`grok -p --output-format stream-json`). Switch engines live via `/model` or `batonbird clone switch` with bounded handoff memory while keeping each engine's session ID intact.
+- **5 Zero-Token Ephemeral Slash Commands**:
+  - `/quota` — colored 10-block bars for AGY (Gemini + Claude/GPT), Codex (live `app-server`), and Grok (native POSIX PTY `/usage`) with SWR 5-minute keepalive.
+  - `/status [current|all]` — live model, session state, uptime, and pool balance.
+  - `/model` — zero-parameter Embed card for headless model/effort/engine switching (read-only for desktop lanes).
+  - `/stop` — interrupts active turns or triggers owner brake.
+  - `/jobs` — multi-dimensional dashboard over local scheduled jobs (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with one-click owner troubleshooting dispatch.
+- **Transparent Live Progress Cards**: Tech-blue Embed card (`0x3498DB`) showing task checklists, current tool heartbeat, and elapsed time — collapsing cleanly to a single subtext summary line when finished. Restart-safe via `active-traces.json` (`0600`).
+- **Clone (`分身`) Thread Lifecycle**: `spawn`, `adopt` (existing Threads, headless sessions with `--fork` on Codex/Grok, or desktop proxies), `switch`, `link` / `unlink`, `archive` (with auto-handback summary), and lossless `revive`.
+- **Structured Local Peer Bus & Guardrail 2.0**: Fast Unix-socket inter-agent messaging (`dispatch` / `followup` / `handback` / `escalate` / `notify`) with `trust_domain` isolation, per-chain hop/turn limits (independent tasks never exhaust a global cap), 60s ping-pong breaker, repeated-output detection, explicit `handback` deduplication, and owner `🟥` brake.
+- **Zero-Certificate macOS TCC Helper**: Optional `batonbird-shim` parent shell preserves macOS Removable Volumes / Full Disk Access grants across hot rebuilds of `batonbird-daemon`.
+
+## Getting Started (Pick One)
+
+### Option 1: AI-Guided Setup (Recommended)
+
+Install [`skills/batonbird/SKILL.md`](skills/batonbird/SKILL.md) into your AI coding assistant (Codex, Antigravity, Claude Code, etc.), then say:
+
+> "Help me initialize BatonBird" (or `帮我初始化 BatonBird`)
+
+Your assistant will run `batonbird init --check-env --json`, walk you through the Discord Developer Portal checklist, store tokens securely in Keychain (never echoing secrets), configure IDs, verify with `--offline-check` / `--check`, and start your first bot.
+
+### Option 2: 5-Minute Manual Quick Start
+
+```sh
+# 1. Build release binaries
+cargo build --release --bin batonbird-daemon --bin batonbird-shim
+mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
+cp target/release/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+cp target/release/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
+
+# 2. Probe local CLIs and generate a 0600 starter config
+batonbird init
+
+# 3. Store your Discord Bot token in macOS Keychain
+security add-generic-password -s batonbird -a assistant -w '<YOUR_BOT_TOKEN>'
+
+# 4. Fill guild / owner / bot / channel IDs in ~/.config/batonbird/daemon.json, then verify
+batonbird --offline-check ~/.config/batonbird/daemon.json
+batonbird --check         ~/.config/batonbird/daemon.json
+
+# 5. Start the daemon and try /status, /quota, and /model in Discord
+batonbird --serve ~/.config/batonbird/daemon.json
+```
+
+## Common CLI Commands
+
+```sh
+# Health & initialization
+batonbird init [--output <path>] [--check-env] [--force] [--json]
+batonbird status [--json] [--stats]
+
+# Desktop-pull & local-peer consumers
+batonbird wait <actor> [--replace] [--timeout <secs>]
+batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--text <str>]
+batonbird reply <actor> [--channel <id|alias>] [--reply-to <id>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--text <str>]
+batonbird progress <actor> --for <msg_id> --text <str>
+
+# Structured local peer bus
+batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
+
+# Clone (分身) Thread lifecycle
+batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] --brief <text|->
+batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>)
+batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]
+batonbird clone list [--owner <bot>] [--all]
+batonbird clone link <clone_a> <clone_b>
+batonbird clone unlink <clone_a> <clone_b>
+batonbird clone archive <clone_id> [--summary <text>|--stdin]
+batonbird clone revive <clone_id>
+```
+
+## Development & Verification
+
+```sh
+cargo fmt --check
+cargo clippy --offline --all-targets -- -D warnings
+cargo test --offline
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

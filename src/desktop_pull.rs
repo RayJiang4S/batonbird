@@ -1,0 +1,2434 @@
+//! Phase 2.2 desktop-pull runtime: persistent local FIFO queue, Unix-socket
+//! IPC (`wait` / `send` / `reply` / `progress`), and zero-token Antigravity
+//! `transcript.jsonl` tailing driving `LiveTraceCard` without ever exposing
+//! `thinking` blocks.
+use crate::{
+    lane_runtime::{
+        PROGRESS_CARD_DELAY, PROGRESS_PATCH_INTERVAL, Result, TYPING_INTERVAL, ensure_private_dir,
+    },
+    live_trace::{LiveEvent, LiveTraceCard, PlanStep},
+    preview::DiscordPreview,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    num::NonZeroU64 as Id,
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        io::AsRawFd,
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const DEFAULT_OFFLINE_NOTICE_DELAY: Duration = Duration::from_secs(3);
+const TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(350);
+const MAX_IPC_LINE_BYTES: u64 = 256 * 1024;
+const IPC_FIRST_LINE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const MAX_CONCURRENT_IPC_CONNS: usize = 32;
+const OFFLINE_QUEUED_NOTICE: &str = "-# 📥 桌面会话暂离线，消息已安全入队，上线后自动处理。";
+const BUSY_QUEUED_NOTICE: &str =
+    "-# ⏳ 桌面会话正在处理上一轮任务，新消息已安全排队，完成后会自动接续。";
+const TRANSCRIPT_ACTIVE_WINDOW: Duration = Duration::from_secs(60);
+
+pub(crate) fn is_transcript_recently_active(path: Option<&Path>, max_age: Duration) -> bool {
+    path.and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age <= max_age)
+}
+
+/// Durable queue entry delivered to a `desktop_pull` bot's `wait` consumer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopQueueItem {
+    pub seq: u64,
+    pub bot: String,
+    pub lane_key: String,
+    pub guild: u64,
+    pub channel: u64,
+    #[serde(default)]
+    pub channel_alias: Option<String>,
+    pub msg_id: u64,
+    pub sender_id: u64,
+    pub sender_label: String,
+    pub sender_is_bot: bool,
+    #[serde(default)]
+    pub sender_actor: Option<String>,
+    pub content: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub reference_id: Option<u64>,
+    pub received_epoch: i64,
+    pub is_collab: bool,
+    pub deliver_to_home: bool,
+    #[serde(default)]
+    pub one_way_wakeup: bool,
+    #[serde(default)]
+    pub hop: u32,
+    #[serde(default)]
+    pub effective_max_hops: u32,
+    #[serde(default)]
+    pub chain_root: u64,
+    pub trace_channel: u64,
+    #[serde(default)]
+    pub trace_card_id: Option<u64>,
+    #[serde(default)]
+    pub offline_notified: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedQueue {
+    version: u32,
+    next_seq: u64,
+    pending: VecDeque<DesktopQueueItem>,
+    in_flight: BTreeMap<String, DesktopQueueItem>,
+}
+
+/// Single-process durable queue for one or more `desktop_pull` bots sharing a directory.
+pub struct DesktopQueue {
+    dir: PathBuf,
+    path: PathBuf,
+    state: PersistedQueue,
+}
+
+impl DesktopQueue {
+    pub fn open(dir: &Path) -> Result<Self> {
+        ensure_private_dir(dir)?;
+        let path = dir.join("desktop-queue.json");
+        let state = if path.exists() {
+            let raw = fs::read(&path).map_err(|_| "desktop_queue_read")?;
+            let parsed: PersistedQueue =
+                serde_json::from_slice(&raw).map_err(|_| "desktop_queue_corrupt")?;
+            if parsed.version != 1 {
+                return Err("desktop_queue_version");
+            }
+            parsed
+        } else {
+            PersistedQueue {
+                version: 1,
+                next_seq: 1,
+                pending: VecDeque::new(),
+                in_flight: BTreeMap::new(),
+            }
+        };
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            path,
+            state,
+        })
+    }
+
+    fn persist(&self) -> Result<()> {
+        let temp = self
+            .dir
+            .join(format!(".desktop-queue-{}.tmp", std::process::id()));
+        let bytes = serde_json::to_vec(&self.state).map_err(|_| "desktop_queue_encode")?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|_| "desktop_queue_write")?;
+        if f.write_all(&bytes).and_then(|_| f.sync_all()).is_err() {
+            let _ = fs::remove_file(&temp);
+            return Err("desktop_queue_write");
+        }
+        drop(f);
+        fs::rename(&temp, &self.path).map_err(|_| "desktop_queue_write")?;
+        if let Ok(d) = File::open(&self.dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    }
+
+    /// Enqueue a new message idempotently (deduplicated by `(channel, msg_id)`).
+    pub fn enqueue(&mut self, mut item: DesktopQueueItem) -> Result<Option<DesktopQueueItem>> {
+        let dup = self
+            .state
+            .pending
+            .iter()
+            .any(|q| q.channel == item.channel && q.msg_id == item.msg_id)
+            || self
+                .state
+                .in_flight
+                .values()
+                .any(|q| q.channel == item.channel && q.msg_id == item.msg_id);
+        if dup {
+            return Ok(None);
+        }
+        item.seq = self.state.next_seq;
+        self.state.next_seq = self.state.next_seq.saturating_add(1);
+        self.state.pending.push_back(item.clone());
+        self.persist()?;
+        Ok(Some(item))
+    }
+
+    /// Claim the oldest pending item for `bot` (moves into `in_flight`).
+    pub fn claim_next(&mut self, bot: &str) -> Result<Option<DesktopQueueItem>> {
+        if self.state.in_flight.contains_key(bot) {
+            return Ok(None);
+        }
+        let pos = self.state.pending.iter().position(|q| q.bot == bot);
+        let Some(idx) = pos else {
+            return Ok(None);
+        };
+        let item = self.state.pending.remove(idx).unwrap();
+        // One-way terminal wakeups (`[完结]`/`[通知]`/`[失败通知]`) have no paired
+        // reply to close them, so never occupy `in_flight` or report fake BUSY status.
+        if !item.one_way_wakeup {
+            self.state.in_flight.insert(bot.to_owned(), item.clone());
+        }
+        self.persist()?;
+        Ok(Some(item))
+    }
+
+    /// Roll an undelivered claimed item back to the front of `pending` so no message drops.
+    pub fn requeue_front(&mut self, bot: &str, item: DesktopQueueItem) -> Result<()> {
+        self.state.in_flight.remove(bot);
+        self.state.pending.push_front(item);
+        self.persist()
+    }
+
+    pub fn in_flight(&self, bot: &str) -> Option<DesktopQueueItem> {
+        self.state.in_flight.get(bot).cloned()
+    }
+
+    pub fn has_pending(&self, bot: &str, msg_id: u64) -> bool {
+        self.state
+            .pending
+            .iter()
+            .any(|q| q.bot == bot && q.msg_id == msg_id)
+    }
+
+    pub fn set_trace_card(
+        &mut self,
+        bot: &str,
+        msg_id: u64,
+        card_id: u64,
+        offline_notified: bool,
+    ) -> Result<bool> {
+        if let Some(item) = self
+            .state
+            .pending
+            .iter_mut()
+            .find(|q| q.bot == bot && q.msg_id == msg_id)
+        {
+            item.trace_card_id = Some(card_id);
+            item.offline_notified = offline_notified;
+            self.persist()?;
+            return Ok(true);
+        }
+        if let Some(item) = self.state.in_flight.get_mut(bot)
+            && item.msg_id == msg_id
+        {
+            item.trace_card_id = Some(card_id);
+            item.offline_notified = offline_notified;
+            self.persist()?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn complete_in_flight(
+        &mut self,
+        bot: &str,
+        msg_id: Option<u64>,
+    ) -> Result<Option<DesktopQueueItem>> {
+        let matches = self
+            .state
+            .in_flight
+            .get(bot)
+            .is_some_and(|item| msg_id.is_none() || msg_id == Some(item.msg_id));
+        if !matches {
+            return Ok(None);
+        }
+        let removed = self.state.in_flight.remove(bot);
+        self.persist()?;
+        Ok(removed)
+    }
+
+    pub fn pending_count(&self, bot: &str) -> usize {
+        self.state.pending.iter().filter(|q| q.bot == bot).count()
+    }
+}
+
+/// Unwrap up to two layers of JSON string quoting (e.g. `"\"Run tests\""` -> `Run tests`).
+pub fn unquote_json_string(raw: &str) -> String {
+    let mut cur = raw.trim().to_owned();
+    for _ in 0..2 {
+        if cur.len() >= 2 && cur.starts_with('"') && cur.ends_with('"') {
+            match serde_json::from_str::<String>(&cur) {
+                Ok(unquoted) => cur = unquoted.trim().to_owned(),
+                Err(_) => break,
+            }
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+pub(crate) fn is_self_relay_command_str(raw: &str) -> bool {
+    let s = raw.to_ascii_lowercase();
+    let tokens: Vec<&str> = s
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
+        .map(|t| t.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')')))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, tok) in tokens.iter().enumerate() {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if !matches!(base, "batonbird-daemon" | "batonbird" | "agent-relay") {
+            continue;
+        }
+        let mut j = idx + 1;
+        let mut skipped = 0;
+        while j < tokens.len() && skipped < 3 {
+            let arg = tokens[j];
+            if matches!(arg, "--socket" | "-s") {
+                j += 2;
+                skipped += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                j += 1;
+                skipped += 1;
+                continue;
+            }
+            if matches!(arg, "wait" | "reply" | "send" | "progress") {
+                return true;
+            }
+            break;
+        }
+    }
+    false
+}
+
+fn is_self_relay_call(name: &str, detail: &str, cmdline: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    is_self_relay_command_str(cmdline)
+        || is_self_relay_command_str(detail)
+        || (n.contains("relay") && n.contains("wait"))
+}
+
+/// Safe metadata parsed from one Antigravity `transcript.jsonl` line.
+/// Never reads `thinking`/`thought`/`reasoning`/`content`/`response`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TranscriptRecord {
+    pub model: Option<String>,
+    pub focus: Option<String>,
+    pub steps: Option<Vec<PlanStep>>,
+    pub tool_calls: Vec<(String, String)>,
+}
+
+fn parse_steps_arg(val: &Value) -> Option<Vec<PlanStep>> {
+    let parsed_owned;
+    let arr = if let Some(a) = val.as_array() {
+        Some(a)
+    } else if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        let unquoted = unquote_json_string(trimmed);
+        parsed_owned = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .or_else(|| serde_json::from_str::<Value>(&unquoted).ok());
+        parsed_owned.as_ref().and_then(Value::as_array)
+    } else {
+        None
+    }?;
+    let steps: Vec<PlanStep> = arr
+        .iter()
+        .filter_map(|it| {
+            let title = it["title"]
+                .as_str()
+                .or_else(|| it["content"].as_str())
+                .or_else(|| it["text"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let status = it["status"]
+                .as_str()
+                .unwrap_or("pending")
+                .trim()
+                .to_ascii_lowercase();
+            Some(PlanStep {
+                title: title.to_owned(),
+                status,
+            })
+        })
+        .collect();
+    (!steps.is_empty()).then_some(steps)
+}
+
+fn format_schedule_detail(args: &Value) -> String {
+    let dur = args["DurationSeconds"].as_u64().or_else(|| {
+        args["DurationSeconds"]
+            .as_str()
+            .and_then(|s| unquote_json_string(s).parse::<u64>().ok())
+    });
+    if let Some(secs) = dur {
+        return if secs >= 60 && secs.is_multiple_of(60) {
+            format!("{}m timer", secs / 60)
+        } else {
+            format!("{secs}s timer")
+        };
+    }
+    if let Some(cron) = args["CronExpression"]
+        .as_str()
+        .map(unquote_json_string)
+        .filter(|s| !s.is_empty())
+    {
+        return format!("cron {cron}");
+    }
+    "schedule".to_owned()
+}
+
+/// Parse `model`, native `update_focus`/`update_steps`, and safe `tool_calls`
+/// summaries from a `PLANNER_RESPONSE` line.
+pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return TranscriptRecord::default();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return TranscriptRecord::default();
+    };
+    if val["type"].as_str() != Some("PLANNER_RESPONSE") {
+        return TranscriptRecord::default();
+    }
+    let model = val["model"]
+        .as_str()
+        .map(unquote_json_string)
+        .filter(|s| !s.is_empty());
+    let mut focus = None;
+    let mut steps = None;
+    let mut tool_calls = Vec::new();
+    if let Some(calls) = val["tool_calls"].as_array() {
+        for call in calls {
+            let Some(name) = call["name"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let args = &call["args"];
+            if name == "update_focus" {
+                if let Some(f) = args["focus"]
+                    .as_str()
+                    .map(unquote_json_string)
+                    .filter(|s| !s.is_empty())
+                {
+                    focus = Some(f);
+                }
+                continue;
+            }
+            if name == "update_steps" {
+                if let Some(parsed) = parse_steps_arg(&args["steps"]) {
+                    steps = Some(parsed);
+                }
+                continue;
+            }
+            if name == "schedule" {
+                tool_calls.push((name.to_owned(), format_schedule_detail(args)));
+                continue;
+            }
+            let cmdline = args["CommandLine"]
+                .as_str()
+                .map(unquote_json_string)
+                .unwrap_or_default();
+            let raw_detail = args["toolSummary"]
+                .as_str()
+                .or_else(|| args["Path"].as_str())
+                .or_else(|| args["query"].as_str())
+                .unwrap_or(name);
+            let detail = unquote_json_string(raw_detail);
+            let effective_detail = if detail.is_empty() {
+                name.to_owned()
+            } else {
+                detail
+            };
+            if is_self_relay_call(name, &effective_detail, &cmdline) {
+                continue;
+            }
+            tool_calls.push((name.to_owned(), effective_detail));
+        }
+    }
+    TranscriptRecord {
+        model,
+        focus,
+        steps,
+        tool_calls,
+    }
+}
+
+/// Extract safe tool-call summaries from one Antigravity `transcript.jsonl` line.
+/// Strictly ignores `thinking`/`thought`/`reasoning`/`content`/`response` fields
+/// and skips self-calls (`batonbird-daemon` / `batonbird` / `agent-relay`).
+pub fn parse_transcript_line(line: &str) -> Vec<(String, String)> {
+    parse_transcript_record(line).tool_calls
+}
+
+/// Read the latest `model` recorded in an Antigravity `transcript.jsonl` using
+/// a bounded 256 KiB tail scan. Never reads or exposes `thinking` content.
+pub fn read_latest_transcript_model(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(256 * 1024);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(256 * 1024).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let rec = parse_transcript_record(line);
+        if rec.model.is_some() {
+            return rec.model;
+        }
+    }
+    None
+}
+
+/// Background 0-token live trace driver fed by manual `progress` events and
+/// optional Antigravity `transcript.jsonl` tailing (seeked to EOF on start).
+pub struct DesktopTraceSession {
+    done: Arc<AtomicBool>,
+    succeeded: Arc<AtomicBool>,
+    tx: mpsc::SyncSender<LiveEvent>,
+    thread: Option<thread::JoinHandle<Option<(Id, String)>>>,
+}
+
+impl DesktopTraceSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn start(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        standalone: bool,
+        existing_card: Option<Id>,
+        transcript_path: Option<PathBuf>,
+    ) -> Self {
+        Self::start_ex(
+            api,
+            channel,
+            original,
+            workspace_root,
+            header_note,
+            standalone,
+            existing_card,
+            transcript_path,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_ex(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        standalone: bool,
+        existing_card: Option<Id>,
+        transcript_path: Option<PathBuf>,
+        lazy_post: bool,
+    ) -> Self {
+        Self::start_with_actor(
+            api,
+            channel,
+            original,
+            workspace_root,
+            header_note,
+            standalone,
+            existing_card,
+            transcript_path,
+            lazy_post,
+            String::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_actor(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        standalone: bool,
+        existing_card: Option<Id>,
+        transcript_path: Option<PathBuf>,
+        lazy_post: bool,
+        actor_key: String,
+    ) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let succeeded = Arc::new(AtomicBool::new(false));
+        let succeeded_bg = Arc::clone(&succeeded);
+        let (tx, rx) = mpsc::sync_channel::<LiveEvent>(32);
+
+        let thread = thread::spawn(move || {
+            let started = Instant::now();
+            let mut last_typing = Instant::now();
+            if !lazy_post {
+                let _ = api.trigger_typing(channel);
+            }
+            let mut trace = LiveTraceCard::new(workspace_root).with_header_note(header_note);
+            let mut card = existing_card;
+            let mut last_rendered: Option<(String, Value)> = None;
+            let mut last_patch = Instant::now();
+            let mut step_seq = 0u64;
+
+            // If the transcript already exists at turn start, seek to EOF so prior turns never replay.
+            let mut tail_offset = transcript_path
+                .as_deref()
+                .and_then(|p| fs::metadata(p).ok())
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let mut partial = String::new();
+
+            while !done_bg.load(Ordering::Acquire) {
+                match rx.recv_timeout(TRANSCRIPT_POLL_INTERVAL) {
+                    Ok(ev) => {
+                        let now = Instant::now();
+                        trace.apply(ev, now);
+                        while let Ok(more) = rx.try_recv() {
+                            trace.apply(more, now);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if done_bg.load(Ordering::Acquire) {
+                    break;
+                }
+
+                if let Some(ref path) = transcript_path
+                    && let Ok(mut file) = File::open(path)
+                    && let Ok(meta) = file.metadata()
+                {
+                    if meta.len() < tail_offset {
+                        tail_offset = 0;
+                        partial.clear();
+                    }
+                    if meta.len() > tail_offset && file.seek(SeekFrom::Start(tail_offset)).is_ok() {
+                        let mut buf = Vec::new();
+                        if let Ok(read_n) = file.read_to_end(&mut buf)
+                            && read_n > 0
+                        {
+                            tail_offset = tail_offset.saturating_add(read_n as u64);
+                            let chunk = String::from_utf8_lossy(&buf);
+                            partial.push_str(&chunk);
+                            while let Some(nl) = partial.find('\n') {
+                                let line: String = partial.drain(..=nl).collect();
+                                let rec = parse_transcript_record(&line);
+                                if let Some(model) = rec.model {
+                                    trace.apply(LiveEvent::ModelInfo { model }, Instant::now());
+                                }
+                                if let Some(focus) = rec.focus {
+                                    trace.apply(LiveEvent::FocusUpdate { focus }, Instant::now());
+                                }
+                                if let Some(steps) = rec.steps {
+                                    trace.apply(LiveEvent::StepsUpdate { steps }, Instant::now());
+                                }
+                                for (name, detail) in rec.tool_calls {
+                                    step_seq = step_seq.saturating_add(1);
+                                    trace.apply(
+                                        LiveEvent::StepStart {
+                                            step_index: Some(step_seq),
+                                            kind: name,
+                                            detail: Some(detail),
+                                        },
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let now = Instant::now();
+                if (!lazy_post || trace.has_meaningful_activity())
+                    && now.duration_since(last_typing) >= TYPING_INTERVAL
+                {
+                    let _ = api.trigger_typing(channel);
+                    last_typing = now;
+                }
+                let ready_to_post = if lazy_post {
+                    trace.has_meaningful_activity()
+                } else {
+                    now.duration_since(started) >= PROGRESS_CARD_DELAY
+                };
+                if card.is_none() && ready_to_post {
+                    let (content, embed) = trace.render_running_embed(now);
+                    let posted = if standalone {
+                        api.trace_post_standalone_embed_with_components(
+                            channel, original, &content, &embed, None,
+                        )
+                    } else {
+                        api.trace_post_embed_with_components(
+                            channel, original, &content, &embed, None,
+                        )
+                    };
+                    if let Some(id) = posted {
+                        crate::daemon::trace_observer::register_global_trace(
+                            crate::daemon::trace_observer::ActiveTraceEntry {
+                                channel_id: channel.get(),
+                                card_msg_id: id.get(),
+                                actor_key: if actor_key.is_empty() {
+                                    channel.to_string()
+                                } else {
+                                    actor_key.clone()
+                                },
+                                runtime_kind:
+                                    crate::daemon::trace_observer::TraceRuntimeKind::Desktop,
+                                started_epoch: crate::live_trace::now_epoch_secs(),
+                            },
+                        );
+                        card = Some(id);
+                        last_rendered = Some((content, embed));
+                        trace.mark_clean();
+                        last_patch = now;
+                    }
+                } else if let Some(id) = card
+                    && now.duration_since(last_patch) >= PROGRESS_PATCH_INTERVAL
+                {
+                    let (content, embed) = trace.render_running_embed(now);
+                    let changed = last_rendered
+                        .as_ref()
+                        .is_none_or(|(pc, pe)| pc != &content || pe != &embed);
+                    if (trace.is_dirty() || changed)
+                        && api.trace_patch_embed(channel, original, id, &content, &embed)
+                    {
+                        last_rendered = Some((content, embed));
+                        trace.mark_clean();
+                        last_patch = now;
+                    }
+                }
+            }
+
+            let ok = succeeded_bg.load(Ordering::Acquire);
+            let ended_epoch = crate::live_trace::now_epoch_secs();
+            let summary = trace.render_final_summary(ended_epoch, Instant::now(), ok);
+            card.map(|id| (id, summary))
+        });
+
+        Self {
+            done,
+            succeeded,
+            tx,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn push_progress(&self, text: &str) {
+        let _ = self.tx.try_send(LiveEvent::StepStart {
+            step_index: None,
+            kind: "progress".to_owned(),
+            detail: Some(text.to_owned()),
+        });
+    }
+
+    pub fn finish(mut self, succeeded: bool) -> Option<(Id, String)> {
+        self.succeeded.store(succeeded, Ordering::Release);
+        self.done.store(true, Ordering::Release);
+        self.thread.take().and_then(|h| h.join().ok().flatten())
+    }
+}
+
+/// Tagged JSON request sent over the local `desktop.sock` Unix domain socket.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DesktopIpcRequest {
+    Wait {
+        bot: String,
+        #[serde(default)]
+        replace: bool,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+    Send {
+        bot: String,
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        reply_to: Option<u64>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        react: Option<String>,
+        #[serde(default)]
+        mention_bot: Option<u64>,
+        #[serde(default)]
+        silent: bool,
+        #[serde(default)]
+        plain: bool,
+        #[serde(default)]
+        is_reply: bool,
+    },
+    Progress {
+        bot: String,
+        for_msg: u64,
+        text: String,
+    },
+    Notify {
+        bot: String,
+        #[serde(default)]
+        from: Option<String>,
+        text: String,
+        #[serde(default)]
+        silent: bool,
+    },
+    PeerSend {
+        from: String,
+        to: String,
+        intent: String,
+        #[serde(default)]
+        thread: Option<String>,
+        text: String,
+        #[serde(default)]
+        silent: bool,
+    },
+    CloneSpawn {
+        owner: String,
+        name: String,
+        engine: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        brief: String,
+    },
+    CloneList {
+        #[serde(default)]
+        owner: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    CloneLink {
+        clone_a: String,
+        clone_b: String,
+    },
+    CloneUnlink {
+        clone_a: String,
+        clone_b: String,
+    },
+    CloneArchive {
+        clone_id: String,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    CloneRevive {
+        clone_id: String,
+    },
+    CloneAdopt {
+        owner: String,
+        name: String,
+        #[serde(default)]
+        thread_id: Option<u64>,
+        #[serde(default)]
+        cwd: Option<PathBuf>,
+        #[serde(default)]
+        trust_domain: Option<String>,
+        #[serde(default)]
+        slug: Option<String>,
+        #[serde(default)]
+        engine: Option<String>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+        #[serde(default)]
+        fork: bool,
+        #[serde(default)]
+        desktop_actor: Option<String>,
+    },
+    CloneSwitch {
+        clone_id: String,
+        engine: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+    },
+    Status,
+}
+
+pub const WAIT_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
+pub const WAIT_RECONNECT_MAX: Duration = Duration::from_secs(2);
+pub const WAIT_RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+
+fn is_transient_wait_ipc_error(err: &str) -> bool {
+    matches!(
+        err,
+        "desktop_socket_connect" | "desktop_ipc_write" | "desktop_ipc_read" | "desktop_ipc_decode"
+    )
+}
+
+/// Retry loop for `batonbird wait` so daemon hot-restarts (`stopping` or brief
+/// Unix-socket drops) reconnect silently and re-attach with `replace: true`.
+pub fn wait_with_reconnect_policy<CallFn, SleepFn>(
+    bot: &str,
+    initial_replace: bool,
+    timeout_secs: Option<u64>,
+    max_window: Duration,
+    stopping: &AtomicBool,
+    mut call: CallFn,
+    mut sleep_fn: SleepFn,
+) -> Result<Value>
+where
+    CallFn: FnMut(DesktopIpcRequest) -> Result<Value>,
+    SleepFn: FnMut(Duration),
+{
+    let mut replace = initial_replace;
+    let mut delay = WAIT_RECONNECT_INITIAL;
+    let mut retry_started: Option<Instant> = None;
+
+    loop {
+        if stopping.load(Ordering::Acquire) {
+            return Ok(json!({"ok": false, "error": "stopping"}));
+        }
+        let req = DesktopIpcRequest::Wait {
+            bot: bot.to_owned(),
+            replace,
+            timeout_secs,
+        };
+        let outcome = call(req);
+        let retryable = match &outcome {
+            Ok(resp) => {
+                if resp["ok"] == true {
+                    return outcome;
+                }
+                resp["error"].as_str() == Some("stopping")
+            }
+            Err(err) => is_transient_wait_ipc_error(err),
+        };
+        if !retryable || stopping.load(Ordering::Acquire) {
+            return outcome;
+        }
+        let started = *retry_started.get_or_insert_with(Instant::now);
+        let elapsed = started.elapsed();
+        if elapsed >= max_window {
+            return outcome;
+        }
+        let wait_for = delay.min(max_window.saturating_sub(elapsed));
+        sleep_fn(wait_for);
+        delay = (delay * 2).min(WAIT_RECONNECT_MAX);
+        // Always re-attach with replace=true after a transient restart/disconnect.
+        replace = true;
+    }
+}
+
+/// Default production wrapper for `batonbird wait` with seamless restart reconnect.
+pub fn wait_with_reconnect(
+    socket_path: &Path,
+    bot: &str,
+    replace: bool,
+    timeout_secs: Option<u64>,
+    stopping: &AtomicBool,
+) -> Result<Value> {
+    wait_with_reconnect_policy(
+        bot,
+        replace,
+        timeout_secs,
+        WAIT_RECONNECT_WINDOW,
+        stopping,
+        |req| ipc_call(socket_path, &req),
+        |dur| {
+            let deadline = Instant::now() + dur;
+            while !stopping.load(Ordering::Acquire) && Instant::now() < deadline {
+                let remain = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(remain.min(Duration::from_millis(100)));
+            }
+        },
+    )
+}
+
+enum WaitOutcome {
+    Pending,
+    Delivered(Box<DesktopQueueItem>),
+    Replaced,
+    Stopping,
+}
+
+type WaitSignal = Arc<(Mutex<WaitOutcome>, Condvar)>;
+
+struct ActiveWaiter {
+    generation: u64,
+    signal: WaitSignal,
+}
+
+fn notify_waiter(signal: &WaitSignal, outcome: WaitOutcome) -> bool {
+    let (lock, cvar) = &**signal;
+    if let Ok(mut guard) = lock.lock() {
+        *guard = outcome;
+        cvar.notify_one();
+        true
+    } else {
+        false
+    }
+}
+
+fn should_post_offline_notice(
+    still_pending: bool,
+    waiter_online: bool,
+    in_flight_busy: bool,
+) -> bool {
+    still_pending && !waiter_online && !in_flight_busy
+}
+
+fn finish_trace_session(
+    item: &DesktopQueueItem,
+    sess: DesktopTraceSession,
+    api: Option<Arc<DiscordPreview>>,
+    succeeded: bool,
+) -> Option<(Id, Id, String)> {
+    let (card_id, summary) = sess.finish(succeeded)?;
+    let api = api?;
+    let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
+        return None;
+    };
+    let _ =
+        api.trace_patch_with_components(ch, orig, card_id, &summary, Some(&serde_json::json!([])));
+    Some((ch, card_id, summary))
+}
+
+type SettledInFlight = (
+    DesktopQueueItem,
+    Option<DesktopTraceSession>,
+    Option<Arc<DiscordPreview>>,
+);
+
+struct TraceConfig {
+    api: Arc<DiscordPreview>,
+    transcript_path: Option<PathBuf>,
+    workspace_root: Option<PathBuf>,
+    header_note: Option<String>,
+}
+
+type ActiveTraceMeta = (Id, Id, Arc<DiscordPreview>);
+
+struct HubInner {
+    queues: BTreeMap<String, DesktopQueue>,
+    waiters: BTreeMap<String, ActiveWaiter>,
+    traces: BTreeMap<String, DesktopTraceSession>,
+    trace_meta: BTreeMap<String, ActiveTraceMeta>,
+    trace_configs: BTreeMap<String, TraceConfig>,
+    passive_fold_gen: BTreeMap<String, u64>,
+    next_gen: u64,
+}
+
+/// Coordinates persistent queues, blocking `wait` consumers, 3s offline notices,
+/// and 0-token `DesktopTraceSession` cards across all `desktop_pull` bots.
+pub struct DesktopHub {
+    inner: Mutex<HubInner>,
+}
+
+impl DesktopHub {
+    pub fn new(queues: BTreeMap<String, DesktopQueue>) -> Self {
+        Self {
+            inner: Mutex::new(HubInner {
+                queues,
+                waiters: BTreeMap::new(),
+                traces: BTreeMap::new(),
+                trace_meta: BTreeMap::new(),
+                trace_configs: BTreeMap::new(),
+                passive_fold_gen: BTreeMap::new(),
+                next_gen: 1,
+            }),
+        }
+    }
+
+    pub fn bump_passive_fold(&self, bot: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let entry = inner.passive_fold_gen.entry(bot.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    pub fn passive_fold_gen(&self, bot: &str) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.passive_fold_gen.get(bot).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn enqueue_inbound(
+        self: &Arc<Self>,
+        item: DesktopQueueItem,
+        api: Arc<DiscordPreview>,
+        transcript_path: Option<PathBuf>,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        offline_delay: Duration,
+    ) -> Result<bool> {
+        let Some(trace_ch) = Id::new(item.trace_channel) else {
+            return Err("desktop_trace_channel");
+        };
+        let _ = api.trigger_typing(trace_ch);
+
+        let bot_key = item.bot.clone();
+        let msg_id = item.msg_id;
+        let orig_id = Id::new(msg_id);
+        let standalone = item.deliver_to_home && item.is_collab;
+
+        let delivered_now = {
+            let mut inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
+            let q = inner
+                .queues
+                .get_mut(&bot_key)
+                .ok_or("desktop_bot_unknown")?;
+            let Some(enqueued) = q.enqueue(item)? else {
+                return Ok(false);
+            };
+            inner.trace_configs.insert(
+                format!("{bot_key}:{msg_id}"),
+                TraceConfig {
+                    api: Arc::clone(&api),
+                    transcript_path: transcript_path.clone(),
+                    workspace_root: workspace_root.clone(),
+                    header_note: header_note.clone(),
+                },
+            );
+            if inner.waiters.contains_key(&bot_key) {
+                let q = inner.queues.get_mut(&bot_key).unwrap();
+                if let Some(claimed) = q.claim_next(&bot_key)? {
+                    let waiter = inner.waiters.remove(&bot_key).unwrap();
+                    if notify_waiter(
+                        &waiter.signal,
+                        WaitOutcome::Delivered(Box::new(claimed.clone())),
+                    ) {
+                        if let Some(orig) = orig_id {
+                            let lazy = claimed.one_way_wakeup;
+                            let sess = DesktopTraceSession::start_ex(
+                                Arc::clone(&api),
+                                trace_ch,
+                                orig,
+                                workspace_root.clone(),
+                                header_note.clone(),
+                                standalone || lazy,
+                                (!lazy)
+                                    .then_some(claimed.trace_card_id.and_then(Id::new))
+                                    .flatten(),
+                                transcript_path.clone(),
+                                lazy,
+                            );
+                            inner.traces.insert(bot_key.clone(), sess);
+                            inner
+                                .trace_meta
+                                .insert(bot_key.clone(), (trace_ch, orig, Arc::clone(&api)));
+                        }
+                        true
+                    } else {
+                        let q = inner.queues.get_mut(&bot_key).unwrap();
+                        let _ = q.requeue_front(&bot_key, claimed);
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                let _ = enqueued;
+                false
+            }
+        };
+
+        if !delivered_now {
+            let hub = Arc::clone(self);
+            let bot_bg = bot_key.clone();
+            let transcript_bg = transcript_path.clone();
+            thread::spawn(move || {
+                let deadline = Instant::now() + offline_delay;
+                while Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(100));
+                    if let Ok(inner) = hub.inner.lock()
+                        && inner
+                            .queues
+                            .get(&bot_bg)
+                            .is_none_or(|q| !q.has_pending(&bot_bg, msg_id))
+                    {
+                        return;
+                    }
+                }
+                let should_post = hub
+                    .inner
+                    .lock()
+                    .ok()
+                    .map(|inner| {
+                        let still_pending = inner
+                            .queues
+                            .get(&bot_bg)
+                            .is_some_and(|q| q.has_pending(&bot_bg, msg_id));
+                        let waiter_online = inner.waiters.contains_key(&bot_bg);
+                        let in_flight_busy = inner
+                            .queues
+                            .get(&bot_bg)
+                            .is_some_and(|q| q.in_flight(&bot_bg).is_some());
+                        should_post_offline_notice(still_pending, waiter_online, in_flight_busy)
+                    })
+                    .unwrap_or(false);
+                if !should_post {
+                    return;
+                }
+                let Some(orig) = Id::new(msg_id) else {
+                    return;
+                };
+                let notice = if is_transcript_recently_active(
+                    transcript_bg.as_deref(),
+                    TRANSCRIPT_ACTIVE_WINDOW,
+                ) {
+                    BUSY_QUEUED_NOTICE
+                } else {
+                    OFFLINE_QUEUED_NOTICE
+                };
+                let posted = if standalone {
+                    api.trace_post_standalone(trace_ch, orig, notice)
+                } else {
+                    api.trace_post(trace_ch, orig, notice)
+                };
+                if let Some(card) = posted
+                    && let Ok(mut inner) = hub.inner.lock()
+                    && let Some(q) = inner.queues.get_mut(&bot_bg)
+                {
+                    let _ = q.set_trace_card(&bot_bg, msg_id, card.get(), true);
+                }
+            });
+        }
+
+        Ok(true)
+    }
+
+    /// Enqueue a local sentinel / internal notification directly to a `desktop_pull`
+    /// bot without triggering Discord typing or eager trace-card reply anchors.
+    pub fn enqueue_local_notify(&self, item: DesktopQueueItem) -> Result<bool> {
+        self.enqueue_local_notify_inner(item, None)
+    }
+
+    /// Enqueue a local notification with lazy `transcript.jsonl` watching so real
+    /// tool activity automatically opens a standalone `LiveTraceCard` in the home channel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_local_notify_traced(
+        &self,
+        item: DesktopQueueItem,
+        api: Arc<DiscordPreview>,
+        transcript_path: Option<PathBuf>,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+    ) -> Result<bool> {
+        self.enqueue_local_notify_inner(
+            item,
+            Some(TraceConfig {
+                api,
+                transcript_path,
+                workspace_root,
+                header_note,
+            }),
+        )
+    }
+
+    fn enqueue_local_notify_inner(
+        &self,
+        item: DesktopQueueItem,
+        trace_cfg: Option<TraceConfig>,
+    ) -> Result<bool> {
+        let bot_key = item.bot.clone();
+        let msg_id = item.msg_id;
+        let mut inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
+        let enqueued = {
+            let q = inner
+                .queues
+                .get_mut(&bot_key)
+                .ok_or("desktop_bot_unknown")?;
+            q.enqueue(item)?
+        };
+        if enqueued.is_none() {
+            return Ok(false);
+        }
+        if let Some(cfg) = trace_cfg {
+            inner
+                .trace_configs
+                .insert(format!("{bot_key}:{msg_id}"), cfg);
+        }
+        if let Some(waiter) = inner.waiters.remove(&bot_key) {
+            let claimed = inner
+                .queues
+                .get_mut(&bot_key)
+                .ok_or("desktop_bot_unknown")?
+                .claim_next(&bot_key)?;
+            if let Some(claimed) = claimed {
+                self.start_trace_locked(&mut inner, &claimed);
+                if notify_waiter(&waiter.signal, WaitOutcome::Delivered(Box::new(claimed))) {
+                    return Ok(true);
+                }
+            } else {
+                inner.waiters.insert(bot_key, waiter);
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn wait_for_next(
+        &self,
+        bot: &str,
+        replace: bool,
+        timeout: Option<Duration>,
+        stopping: &AtomicBool,
+    ) -> Result<Value> {
+        if let Ok(mut inner) = self.inner.lock() {
+            let entry = inner.passive_fold_gen.entry(bot.to_owned()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        let (stale_turn, orphan_trace, next_step) = {
+            let mut inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
+            if !inner.queues.contains_key(bot) {
+                return Err("desktop_bot_unknown");
+            }
+            if inner.waiters.contains_key(bot) {
+                if !replace {
+                    return Err("waiter_already_active");
+                }
+                let prev = inner.waiters.remove(bot).unwrap();
+                let _ = notify_waiter(&prev.signal, WaitOutcome::Replaced);
+            }
+            let stale_turn = self.take_in_flight_locked(&mut inner, bot)?;
+            let orphan_trace = if stale_turn.is_none() {
+                inner.traces.remove(bot).zip(inner.trace_meta.remove(bot))
+            } else {
+                None
+            };
+            let claimed = inner.queues.get_mut(bot).unwrap().claim_next(bot)?;
+            if let Some(item) = claimed {
+                self.start_trace_locked(&mut inner, &item);
+                (
+                    stale_turn,
+                    orphan_trace,
+                    Ok(json!({"ok": true, "item": item})),
+                )
+            } else {
+                let signal = Arc::new((Mutex::new(WaitOutcome::Pending), Condvar::new()));
+                let generation = inner.next_gen;
+                inner.next_gen = inner.next_gen.saturating_add(1);
+                inner.waiters.insert(
+                    bot.to_owned(),
+                    ActiveWaiter {
+                        generation,
+                        signal: Arc::clone(&signal),
+                    },
+                );
+                (stale_turn, orphan_trace, Err((generation, signal)))
+            }
+        };
+
+        if let Some((item, Some(sess), api)) = stale_turn {
+            let _ = finish_trace_session(&item, sess, api, true);
+        } else if let Some((sess, (ch, orig, api))) = orphan_trace
+            && let Some((card_id, summary)) = sess.finish(true)
+        {
+            let _ = api.trace_patch_with_components(
+                ch,
+                orig,
+                card_id,
+                &summary,
+                Some(&serde_json::json!([])),
+            );
+        }
+
+        let (generation, signal) = match next_step {
+            Ok(delivered) => return Ok(delivered),
+            Err(wait_state) => wait_state,
+        };
+
+        // Zero-idle Condvar wait: no periodic polling while idle.
+        let (lock, cvar) = &*signal;
+        let mut guard = lock.lock().map_err(|_| "desktop_hub_lock")?;
+        let outcome = if let Some(dur) = timeout {
+            let (g, _) = cvar
+                .wait_timeout_while(guard, dur, |o| {
+                    matches!(o, WaitOutcome::Pending) && !stopping.load(Ordering::Acquire)
+                })
+                .map_err(|_| "desktop_hub_lock")?;
+            guard = g;
+            std::mem::replace(&mut *guard, WaitOutcome::Pending)
+        } else {
+            guard = cvar
+                .wait_while(guard, |o| {
+                    matches!(o, WaitOutcome::Pending) && !stopping.load(Ordering::Acquire)
+                })
+                .map_err(|_| "desktop_hub_lock")?;
+            std::mem::replace(&mut *guard, WaitOutcome::Pending)
+        };
+        drop(guard);
+
+        match outcome {
+            WaitOutcome::Delivered(item) => Ok(json!({"ok": true, "item": item})),
+            WaitOutcome::Replaced => Ok(json!({"ok": false, "error": "replaced"})),
+            WaitOutcome::Stopping => {
+                self.remove_waiter_if_gen(bot, generation);
+                Ok(json!({"ok": false, "error": "stopping"}))
+            }
+            WaitOutcome::Pending => {
+                self.remove_waiter_if_gen(bot, generation);
+                if stopping.load(Ordering::Acquire) {
+                    Ok(json!({"ok": false, "error": "stopping"}))
+                } else {
+                    Ok(json!({"ok": false, "error": "timeout"}))
+                }
+            }
+        }
+    }
+
+    pub fn has_active_trace(&self, bot: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.traces.contains_key(bot))
+    }
+
+    fn remove_waiter_if_gen(&self, bot: &str, generation: u64) {
+        if let Ok(mut inner) = self.inner.lock()
+            && inner
+                .waiters
+                .get(bot)
+                .is_some_and(|w| w.generation == generation)
+        {
+            inner.waiters.remove(bot);
+        }
+    }
+
+    fn start_trace_locked(&self, inner: &mut HubInner, item: &DesktopQueueItem) {
+        let key = format!("{}:{}", item.bot, item.msg_id);
+        let Some(cfg) = inner.trace_configs.get(&key) else {
+            return;
+        };
+        let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
+            return;
+        };
+        let lazy = item.one_way_wakeup;
+        let standalone = lazy || (item.deliver_to_home && item.is_collab);
+        let sess = DesktopTraceSession::start_with_actor(
+            Arc::clone(&cfg.api),
+            ch,
+            orig,
+            cfg.workspace_root.clone(),
+            cfg.header_note.clone(),
+            standalone,
+            (!lazy)
+                .then_some(item.trace_card_id.and_then(Id::new))
+                .flatten(),
+            cfg.transcript_path.clone(),
+            lazy,
+            item.bot.clone(),
+        );
+        inner.traces.insert(item.bot.clone(), sess);
+        inner
+            .trace_meta
+            .insert(item.bot.clone(), (ch, orig, Arc::clone(&cfg.api)));
+    }
+
+    /// Finish and fold any active trace session (including lazy `one_way_wakeup` traces
+    /// where `in_flight` is `None`). No-op if no trace or no card was posted.
+    pub fn finish_active_trace(&self, bot: &str, succeeded: bool) -> Option<(Id, Id, String)> {
+        let (sess, (ch, orig, api)) = {
+            let mut inner = self.inner.lock().ok()?;
+            let sess = inner.traces.remove(bot)?;
+            let meta = inner.trace_meta.remove(bot)?;
+            (sess, meta)
+        };
+        let (card_id, summary) = sess.finish(succeeded)?;
+        let _ = api.trace_patch_with_components(
+            ch,
+            orig,
+            card_id,
+            &summary,
+            Some(&serde_json::json!([])),
+        );
+        Some((ch, card_id, summary))
+    }
+
+    pub fn in_flight(&self, bot: &str) -> Option<DesktopQueueItem> {
+        self.inner.lock().ok()?.queues.get(bot)?.in_flight(bot)
+    }
+
+    pub fn bot_statuses(&self) -> Vec<Value> {
+        let Ok(inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        inner
+            .queues
+            .iter()
+            .map(|(bot, queue)| {
+                json!({
+                    "bot": bot,
+                    "waiter_online": inner.waiters.contains_key(bot),
+                    "pending": queue.pending_count(bot),
+                    "in_flight": queue.in_flight(bot).map(|i| i.msg_id),
+                    "active_trace": inner.traces.contains_key(bot),
+                })
+            })
+            .collect()
+    }
+
+    pub fn push_progress(&self, bot: &str, for_msg: u64, text: &str) -> Result<()> {
+        let inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
+        if let Some(sess) = inner.traces.get(bot) {
+            sess.push_progress(text);
+            return Ok(());
+        }
+        let _ = for_msg;
+        Err("no_active_trace")
+    }
+
+    fn take_in_flight_locked(
+        &self,
+        inner: &mut HubInner,
+        bot: &str,
+    ) -> Result<Option<SettledInFlight>> {
+        let Some(item) = inner
+            .queues
+            .get_mut(bot)
+            .ok_or("desktop_bot_unknown")?
+            .complete_in_flight(bot, None)?
+        else {
+            return Ok(None);
+        };
+        let sess = inner.traces.remove(bot);
+        inner.trace_meta.remove(bot);
+        let cfg = inner
+            .trace_configs
+            .remove(&format!("{bot}:{}", item.msg_id));
+        Ok(Some((item, sess, cfg.map(|c| c.api))))
+    }
+
+    pub fn complete_turn(
+        &self,
+        bot: &str,
+        msg_id: Option<u64>,
+        succeeded: bool,
+    ) -> Option<(Id, Id, String)> {
+        let (item, trace_sess, api) = {
+            let mut inner = self.inner.lock().ok()?;
+            let q = inner.queues.get_mut(bot)?;
+            let item = q.complete_in_flight(bot, msg_id).ok().flatten()?;
+            let sess = inner.traces.remove(bot);
+            inner.trace_meta.remove(bot);
+            let cfg = inner
+                .trace_configs
+                .remove(&format!("{bot}:{}", item.msg_id));
+            (item, sess, cfg.map(|c| c.api))
+        };
+        if let Some(sess) = trace_sess {
+            return finish_trace_session(&item, sess, api, succeeded);
+        }
+        None
+    }
+
+    pub fn shutdown_waiters(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let waiters = std::mem::take(&mut inner.waiters);
+            for (_, w) in waiters {
+                let _ = notify_waiter(&w.signal, WaitOutcome::Stopping);
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn peer_uid_matches(stream: &UnixStream) -> bool {
+    let mut euid: libc::uid_t = 0;
+    let mut egid: libc::gid_t = 0;
+    // SAFETY: valid file descriptor and output pointers.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
+    if rc != 0 {
+        return false;
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    euid == unsafe { libc::geteuid() }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+fn peer_uid_matches(_stream: &UnixStream) -> bool {
+    false
+}
+
+/// Wake a blocking Unix-socket listener after setting `stopping = true`.
+pub fn wake_ipc_server(socket_path: &Path) {
+    let _ = UnixStream::connect(socket_path);
+}
+
+struct ConnGuard<'a>(&'a AtomicUsize);
+
+impl Drop for ConnGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Bind a `0600` blocking Unix domain socket listener (zero idle polling) and
+/// accept single-line JSON IPC requests with bounded read timeout and concurrency.
+pub fn spawn_ipc_server<F>(
+    socket_path: PathBuf,
+    stopping: Arc<AtomicBool>,
+    handler: Arc<F>,
+) -> Result<thread::JoinHandle<()>>
+where
+    F: Fn(DesktopIpcRequest) -> Value + Send + Sync + 'static,
+{
+    spawn_ipc_server_with_limits(
+        socket_path,
+        stopping,
+        handler,
+        IPC_FIRST_LINE_READ_TIMEOUT,
+        MAX_CONCURRENT_IPC_CONNS,
+    )
+}
+
+pub fn spawn_ipc_server_with_limits<F>(
+    socket_path: PathBuf,
+    stopping: Arc<AtomicBool>,
+    handler: Arc<F>,
+    read_timeout: Duration,
+    max_conns: usize,
+) -> Result<thread::JoinHandle<()>>
+where
+    F: Fn(DesktopIpcRequest) -> Value + Send + Sync + 'static,
+{
+    if let Some(parent) = socket_path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    if socket_path.exists() {
+        let _ = fs::remove_file(&socket_path);
+    }
+    let listener = UnixListener::bind(&socket_path).map_err(|_| "desktop_socket_bind")?;
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(|_| "desktop_socket_mode")?;
+
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let cap = max_conns.max(1);
+    let handle = thread::Builder::new()
+        .name("desktop-ipc".to_owned())
+        .spawn(move || {
+            for incoming in listener.incoming() {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut stream) = incoming else {
+                    continue;
+                };
+                if !peer_uid_matches(&stream) {
+                    continue;
+                }
+                let reserved = active_conns
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        (cur < cap).then_some(cur + 1)
+                    })
+                    .is_ok();
+                if !reserved {
+                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    let _ = stream.write_all(b"{\"ok\":false,\"error\":\"ipc_busy\"}\n");
+                    let _ = stream.flush();
+                    continue;
+                }
+                let h = Arc::clone(&handler);
+                let conns = Arc::clone(&active_conns);
+                thread::spawn(move || {
+                    let _guard = ConnGuard(&conns);
+                    let Ok(cloned) = stream.try_clone() else {
+                        return;
+                    };
+                    let _ = cloned.set_read_timeout(Some(read_timeout));
+                    let mut reader = BufReader::new(cloned);
+                    let mut line = String::new();
+                    if reader
+                        .by_ref()
+                        .take(MAX_IPC_LINE_BYTES)
+                        .read_line(&mut line)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    let reply = match serde_json::from_str::<DesktopIpcRequest>(trimmed) {
+                        Ok(req) => h(req),
+                        Err(_) => json!({"ok": false, "error": "invalid_ipc_request"}),
+                    };
+                    let _ = stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT));
+                    if let Ok(bytes) = serde_json::to_vec(&reply) {
+                        let _ = stream.write_all(&bytes);
+                        let _ = stream.write_all(b"\n");
+                        let _ = stream.flush();
+                    }
+                });
+            }
+            let _ = fs::remove_file(&socket_path);
+        })
+        .map_err(|_| "desktop_ipc_thread")?;
+    Ok(handle)
+}
+
+/// Default socket path for CLI subcommands (`BATONBIRD_DESKTOP_SOCKET` override).
+pub fn default_desktop_socket_path() -> PathBuf {
+    if let Some(raw) = std::env::var_os("BATONBIRD_DESKTOP_SOCKET")
+        && !raw.is_empty()
+    {
+        return PathBuf::from(raw);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = PathBuf::from(home);
+        let state_sock = base.join(".local/state/batonbird/desktop.sock");
+        if state_sock.exists() {
+            return state_sock;
+        }
+        let share_sock = base.join(".local/share/batonbird/desktop.sock");
+        if share_sock.exists() {
+            return share_sock;
+        }
+        return state_sock;
+    }
+    PathBuf::from("/private/tmp/batonbird-desktop.sock")
+}
+
+/// Send one JSON IPC request over `socket_path` and decode the JSON response.
+pub fn ipc_call(socket_path: &Path, req: &DesktopIpcRequest) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket_path).map_err(|_| "desktop_socket_connect")?;
+    let mut bytes = serde_json::to_vec(req).map_err(|_| "desktop_ipc_encode")?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes).map_err(|_| "desktop_ipc_write")?;
+    stream.flush().map_err(|_| "desktop_ipc_write")?;
+    let reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .take(MAX_IPC_LINE_BYTES)
+        .read_line(&mut line)
+        .map_err(|_| "desktop_ipc_read")?;
+    serde_json::from_str::<Value>(line.trim()).map_err(|_| "desktop_ipc_decode")
+}
+
+/// Send one JSON IPC request with explicit read/write timeouts so UI handlers never block.
+pub fn ipc_call_with_timeout(
+    socket_path: &Path,
+    req: &DesktopIpcRequest,
+    timeout: Duration,
+) -> Result<Value> {
+    let mut stream = UnixStream::connect(socket_path).map_err(|_| "desktop_socket_connect")?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut bytes = serde_json::to_vec(req).map_err(|_| "desktop_ipc_encode")?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes).map_err(|_| "desktop_ipc_write")?;
+    stream.flush().map_err(|_| "desktop_ipc_write")?;
+    let reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader
+        .take(MAX_IPC_LINE_BYTES)
+        .read_line(&mut line)
+        .map_err(|_| "desktop_ipc_read")?;
+    serde_json::from_str::<Value>(line.trim()).map_err(|_| "desktop_ipc_decode")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-desktop-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_item(bot: &str, msg_id: u64) -> DesktopQueueItem {
+        DesktopQueueItem {
+            seq: 0,
+            bot: bot.to_owned(),
+            lane_key: format!("{bot}-solo"),
+            guild: 3,
+            channel: 100,
+            channel_alias: Some("solo".to_owned()),
+            msg_id,
+            sender_id: 1,
+            sender_label: "Owner".to_owned(),
+            sender_is_bot: false,
+            sender_actor: None,
+            content: "hello".to_owned(),
+            prompt: "hello".to_owned(),
+            reference_id: None,
+            received_epoch: 1_798_200_000,
+            is_collab: false,
+            deliver_to_home: false,
+            one_way_wakeup: false,
+            hop: 0,
+            effective_max_hops: 0,
+            chain_root: msg_id,
+            trace_channel: 100,
+            trace_card_id: None,
+            offline_notified: false,
+        }
+    }
+
+    #[test]
+    fn queue_persists_dedupes_requeues_and_completes() {
+        let dir = temp_dir("queue");
+        let mut q = DesktopQueue::open(&dir).unwrap();
+        let a = q.enqueue(sample_item("lead-main", 10)).unwrap().unwrap();
+        assert_eq!(a.seq, 1);
+        assert!(q.enqueue(sample_item("lead-main", 10)).unwrap().is_none());
+        let b = q.enqueue(sample_item("lead-main", 11)).unwrap().unwrap();
+        assert_eq!(b.seq, 2);
+
+        let claimed = q.claim_next("lead-main").unwrap().unwrap();
+        assert_eq!(claimed.msg_id, 10);
+        // Second claim blocked while in-flight.
+        assert!(q.claim_next("lead-main").unwrap().is_none());
+        // Reopen simulates daemon restart: in-flight persists.
+        let mut reopened = DesktopQueue::open(&dir).unwrap();
+        assert_eq!(reopened.in_flight("lead-main").unwrap().msg_id, 10);
+        // Rollback preserves FIFO order.
+        reopened.requeue_front("lead-main", claimed).unwrap();
+        let reclaimed = reopened.claim_next("lead-main").unwrap().unwrap();
+        assert_eq!(reclaimed.msg_id, 10);
+        assert_eq!(
+            reopened
+                .complete_in_flight("lead-main", Some(10))
+                .unwrap()
+                .unwrap()
+                .msg_id,
+            10
+        );
+        let next = reopened.claim_next("lead-main").unwrap().unwrap();
+        assert_eq!(next.msg_id, 11);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_parser_extracts_tool_summaries_skips_self_calls_and_never_leaks_thinking() {
+        let planner = json!({
+            "type": "PLANNER_RESPONSE",
+            "model": "\"gemini-4-neon-high\"",
+            "thinking": "SECRET_THOUGHT_MUST_NOT_LEAK",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": "\"/ws/src/collab.rs\""}},
+                {"name": "run_command", "args": {"toolSummary": "\"Run unit tests\"", "CommandLine": "cd /repo/batonbird && cargo test"}},
+                {"name": "run_command", "args": {"toolSummary": "Listen", "CommandLine": "batonbird-daemon wait lead-main --replace"}},
+                {"name": "run_command", "args": {"toolSummary": "Short name wait", "CommandLine": "batonbird wait lead-main --replace"}},
+                {"name": "run_command", "args": {"toolSummary": "Short name reply", "CommandLine": "/usr/local/bin/batonbird reply lead-main --socket /tmp/d.sock --stdin"}},
+                {"name": "run_command", "args": {"toolSummary": "Old relay", "CommandLine": "agent-relay reply lead-main --stdin"}}
+            ]
+        })
+        .to_string();
+        let rec = parse_transcript_record(&planner);
+        assert_eq!(rec.model.as_deref(), Some("gemini-4-neon-high"));
+        assert_eq!(
+            rec.tool_calls,
+            vec![
+                ("read_file".to_owned(), "/ws/src/collab.rs".to_owned()),
+                ("run_command".to_owned(), "Run unit tests".to_owned()),
+            ]
+        );
+        for (_, d) in &rec.tool_calls {
+            assert!(!d.contains("SECRET_THOUGHT"));
+            assert!(!d.starts_with('"'));
+        }
+        assert!(parse_transcript_line(r#"{"type":"USER_INPUT","content":"hi"}"#).is_empty());
+        assert!(parse_transcript_line("not json").is_empty());
+    }
+
+    #[test]
+    fn unix_socket_ipc_wait_replace_and_progress_work_offline() {
+        let dir = temp_dir("ipc");
+        let sock = dir.join("desktop.sock");
+        let q = DesktopQueue::open(&dir.join("q")).unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("lead-main".to_owned(), q);
+        let hub = Arc::new(DesktopHub::new(map));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let hub_srv = Arc::clone(&hub);
+        let stop_srv = Arc::clone(&stopping);
+        let srv = spawn_ipc_server(
+            sock.clone(),
+            stop_srv.clone(),
+            Arc::new(move |req| match req {
+                DesktopIpcRequest::Wait {
+                    bot,
+                    replace,
+                    timeout_secs,
+                } => hub_srv
+                    .wait_for_next(
+                        &bot,
+                        replace,
+                        timeout_secs.map(Duration::from_secs),
+                        &stop_srv,
+                    )
+                    .unwrap_or_else(|e| json!({"ok": false, "error": e})),
+                DesktopIpcRequest::Progress { bot, for_msg, text } => hub_srv
+                    .push_progress(&bot, for_msg, &text)
+                    .map(|_| json!({"ok": true}))
+                    .unwrap_or_else(|e| json!({"ok": false, "error": e})),
+                DesktopIpcRequest::Send { bot, .. } => json!({"ok": true, "bot": bot}),
+                DesktopIpcRequest::Notify { bot, .. } => json!({"ok": true, "bot": bot}),
+                DesktopIpcRequest::PeerSend { to, .. } => json!({"ok": true, "to": to}),
+                DesktopIpcRequest::CloneSpawn { name, .. } => json!({"ok": true, "name": name}),
+                DesktopIpcRequest::CloneList { .. } => json!({"ok": true, "clones": []}),
+                DesktopIpcRequest::CloneLink { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CloneUnlink { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CloneArchive { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CloneRevive { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CloneAdopt { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CloneSwitch { .. } => json!({"ok": true}),
+                DesktopIpcRequest::Status => {
+                    json!({"ok": true, "desktop": hub_srv.bot_statuses()})
+                }
+            }),
+        )
+        .unwrap();
+
+        let s1 = sock.clone();
+        let w1 = thread::spawn(move || {
+            ipc_call(
+                &s1,
+                &DesktopIpcRequest::Wait {
+                    bot: "lead-main".to_owned(),
+                    replace: false,
+                    timeout_secs: Some(5),
+                },
+            )
+            .unwrap()
+        });
+        thread::sleep(Duration::from_millis(120));
+
+        // --replace supersedes w1 cleanly.
+        let s2 = sock.clone();
+        let w2 = thread::spawn(move || {
+            ipc_call(
+                &s2,
+                &DesktopIpcRequest::Wait {
+                    bot: "lead-main".to_owned(),
+                    replace: true,
+                    timeout_secs: Some(5),
+                },
+            )
+            .unwrap()
+        });
+        let r1 = w1.join().unwrap();
+        assert_eq!(r1["ok"], false);
+        assert_eq!(r1["error"], "replaced");
+
+        assert!(!hub.has_active_trace("lead-main"));
+        // Enqueue an item while w2 waits -> claim works immediately.
+        {
+            let mut inner = hub.inner.lock().unwrap();
+            let item = inner
+                .queues
+                .get_mut("lead-main")
+                .unwrap()
+                .enqueue(sample_item("lead-main", 42))
+                .unwrap()
+                .unwrap();
+            let claimed = inner
+                .queues
+                .get_mut("lead-main")
+                .unwrap()
+                .claim_next("lead-main")
+                .unwrap()
+                .unwrap();
+            assert_eq!(claimed.msg_id, item.msg_id);
+            let waiter = inner.waiters.remove("lead-main").unwrap();
+            assert!(notify_waiter(
+                &waiter.signal,
+                WaitOutcome::Delivered(Box::new(claimed))
+            ));
+        }
+        let r2 = w2.join().unwrap();
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["item"]["msg_id"], 42);
+
+        let send_res = ipc_call(
+            &sock,
+            &DesktopIpcRequest::Send {
+                bot: "lead-main".to_owned(),
+                channel: None,
+                reply_to: Some(42),
+                text: Some("ok".to_owned()),
+                react: None,
+                mention_bot: None,
+                silent: false,
+                plain: false,
+                is_reply: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(send_res["ok"], true);
+
+        let raw_status = serde_json::to_string(&DesktopIpcRequest::Status).unwrap();
+        assert_eq!(raw_status, r#"{"op":"status"}"#);
+        assert!(matches!(
+            serde_json::from_str::<DesktopIpcRequest>(&raw_status).unwrap(),
+            DesktopIpcRequest::Status
+        ));
+        let status_res = ipc_call(&sock, &DesktopIpcRequest::Status).unwrap();
+        assert_eq!(status_res["ok"], true);
+        assert_eq!(status_res["desktop"][0]["bot"], "lead-main");
+        assert_eq!(status_res["desktop"][0]["waiter_online"], false);
+        assert_eq!(status_res["desktop"][0]["pending"], 0);
+        assert_eq!(status_res["desktop"][0]["in_flight"], 42);
+        assert_eq!(status_res["desktop"][0]["active_trace"], false);
+
+        stopping.store(true, Ordering::Release);
+        hub.shutdown_waiters();
+        wake_ipc_server(&sock);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_auto_settles_leftover_in_flight_and_delivers_next_pending() {
+        let dir = temp_dir("stale-inflight");
+        let mut q = DesktopQueue::open(&dir).unwrap();
+        let stale = sample_item("lead-main", 100);
+        q.enqueue(stale).unwrap().unwrap();
+        assert_eq!(q.claim_next("lead-main").unwrap().unwrap().msg_id, 100);
+        q.enqueue(sample_item("lead-main", 101)).unwrap().unwrap();
+
+        let mut map = BTreeMap::new();
+        map.insert("lead-main".to_owned(), q);
+        let hub = DesktopHub::new(map);
+        let stopping = AtomicBool::new(false);
+
+        // Fresh wait automatically settles stale seq=100 in_flight and returns pending seq=101.
+        let res = hub
+            .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["item"]["msg_id"], 101);
+        assert_eq!(hub.in_flight("lead-main").unwrap().msg_id, 101);
+
+        // When no pending item exists, wait settles in_flight=101 and times out cleanly.
+        let res_empty = hub
+            .wait_for_next(
+                "lead-main",
+                true,
+                Some(Duration::from_millis(80)),
+                &stopping,
+            )
+            .unwrap();
+        assert_eq!(res_empty["ok"], false);
+        assert_eq!(res_empty["error"], "timeout");
+        assert!(hub.in_flight("lead-main").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_way_wakeup_does_not_occupy_in_flight_on_claim_or_wait() {
+        let dir = temp_dir("one-way-idle");
+        let mut q = DesktopQueue::open(&dir).unwrap();
+        let mut wakeup = sample_item("lead-main", 200);
+        wakeup.one_way_wakeup = true;
+        q.enqueue(wakeup.clone()).unwrap().unwrap();
+        let claimed = q.claim_next("lead-main").unwrap().unwrap();
+        assert_eq!(claimed.msg_id, 200);
+        assert!(q.in_flight("lead-main").is_none());
+
+        q.enqueue(wakeup).unwrap().unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("lead-main".to_owned(), q);
+        let hub = DesktopHub::new(map);
+        let stopping = AtomicBool::new(false);
+        let res = hub
+            .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+            .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["item"]["msg_id"], 200);
+        assert!(hub.in_flight("lead-main").is_none());
+        assert!(hub.bot_statuses()[0]["in_flight"].is_null());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_notice_suppressed_when_waiter_online_or_in_flight_busy() {
+        assert!(should_post_offline_notice(true, false, false));
+        assert!(!should_post_offline_notice(false, false, false));
+        assert!(!should_post_offline_notice(true, true, false));
+        assert!(!should_post_offline_notice(true, false, true));
+        assert!(!should_post_offline_notice(true, true, true));
+    }
+
+    #[test]
+    fn ipc_server_times_out_stalled_client_without_blocking_next_request() {
+        let dir = temp_dir("ipc-timeout");
+        let sock = dir.join("timeout.sock");
+        let stopping = Arc::new(AtomicBool::new(false));
+        let srv = spawn_ipc_server_with_limits(
+            sock.clone(),
+            Arc::clone(&stopping),
+            Arc::new(|_| json!({"ok": true})),
+            Duration::from_millis(120),
+            1,
+        )
+        .unwrap();
+
+        // Connect and send nothing; server must close after read_timeout and release the slot.
+        let mut stalled = UnixStream::connect(&sock).unwrap();
+        stalled
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = [0u8; 16];
+        let n = stalled.read(&mut buf).unwrap();
+        assert_eq!(n, 0);
+        drop(stalled);
+
+        // Next request immediately succeeds once the slot is freed.
+        let resp = ipc_call(&sock, &DesktopIpcRequest::Status).unwrap();
+        assert_eq!(resp["ok"], true);
+
+        stopping.store(true, Ordering::Release);
+        wake_ipc_server(&sock);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_server_enforces_concurrency_cap_with_ipc_busy() {
+        let dir = temp_dir("ipc-cap");
+        let sock = dir.join("cap.sock");
+        let stopping = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_srv = Arc::clone(&entered);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_srv = Arc::clone(&release);
+        let srv = spawn_ipc_server_with_limits(
+            sock.clone(),
+            Arc::clone(&stopping),
+            Arc::new(move |_| {
+                entered_srv.store(true, Ordering::Release);
+                let (lock, cvar) = &*release_srv;
+                let g = lock.lock().unwrap();
+                drop(cvar.wait_while(g, |done| !*done).unwrap());
+                json!({"ok": true})
+            }),
+            Duration::from_secs(2),
+            1,
+        )
+        .unwrap();
+
+        let s1 = sock.clone();
+        let first = thread::spawn(move || ipc_call(&s1, &DesktopIpcRequest::Status).unwrap());
+        while !entered.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let busy = ipc_call(&sock, &DesktopIpcRequest::Status).unwrap();
+        assert_eq!(busy["ok"], false);
+        assert_eq!(busy["error"], "ipc_busy");
+
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        assert_eq!(first.join().unwrap()["ok"], true);
+
+        stopping.store(true, Ordering::Release);
+        wake_ipc_server(&sock);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_latest_transcript_model_reads_tail_and_handles_missing_file() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-transcript-model-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript.jsonl");
+        assert!(read_latest_transcript_model(&path).is_none());
+        let content = concat!(
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-high","tool_calls":[]}"#,
+            "\n",
+            r#"{"type":"USER_INPUT","content":"next"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","model":"\"claude-opus-5-5-high\"","tool_calls":[]}"#,
+            "\n",
+            r#"{"type":"USER_INPUT","content":"no model here"}"#,
+            "\n",
+        );
+        fs::write(&path, content).unwrap();
+        assert_eq!(
+            read_latest_transcript_model(&path).as_deref(),
+            Some("claude-opus-5-5-high")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_recently_active_detects_fresh_file_and_rejects_missing() {
+        let dir = temp_dir("transcript-active");
+        let path = dir.join("transcript.jsonl");
+        assert!(!is_transcript_recently_active(
+            None,
+            Duration::from_secs(60)
+        ));
+        assert!(!is_transcript_recently_active(
+            Some(&path),
+            Duration::from_secs(60)
+        ));
+        fs::write(&path, "{}\n").unwrap();
+        assert!(is_transcript_recently_active(
+            Some(&path),
+            Duration::from_secs(60)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_parser_extracts_focus_steps_and_schedule_timer() {
+        let planner = json!({
+            "type": "PLANNER_RESPONSE",
+            "model": "\"gemini-4-neon-high\"",
+            "tool_calls": [
+                {"name": "update_focus", "args": {"focus": "\"Polishing Phase 2.5 UX\""}},
+                {"name": "update_steps", "args": {"steps": "[{\"status\":\"done\",\"title\":\"Step A\"},{\"status\":\"in_progress\",\"title\":\"Step B\"}]"}},
+                {"name": "schedule", "args": {"DurationSeconds": "720", "Prompt": "\"SLA check\""}},
+                {"name": "schedule", "args": {"DurationSeconds": "25", "Prompt": "\"Short wait\""}}
+            ]
+        })
+        .to_string();
+        let rec = parse_transcript_record(&planner);
+        assert_eq!(rec.focus.as_deref(), Some("Polishing Phase 2.5 UX"));
+        assert_eq!(
+            rec.steps,
+            Some(vec![
+                PlanStep {
+                    title: "Step A".to_owned(),
+                    status: "done".to_owned(),
+                },
+                PlanStep {
+                    title: "Step B".to_owned(),
+                    status: "in_progress".to_owned(),
+                },
+            ])
+        );
+        assert_eq!(
+            rec.tool_calls,
+            vec![
+                ("schedule".to_owned(), "12m timer".to_owned()),
+                ("schedule".to_owned(), "25s timer".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn one_way_wakeup_lazy_trace_posts_only_on_activity_and_folds_on_finish() {
+        let dir = temp_dir("lazy-wakeup");
+        let transcript = dir.join("transcript.jsonl");
+        fs::write(&transcript, "").unwrap();
+
+        let posts = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let posts_mw = Arc::clone(&posts);
+        struct TraceMw(Arc<Mutex<Vec<(String, String, String)>>>);
+        impl ureq::middleware::Middleware for TraceMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                let body = String::from_utf8_lossy(&buf).into_owned();
+                let resp = if path.ends_with("/users/@me") {
+                    json!({"id": "40", "bot": true}).to_string()
+                } else {
+                    self.0.lock().unwrap().push((method, path, body));
+                    json!({"id": "9001", "channel_id": "100", "content": "ok"}).to_string()
+                };
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(resp.into_bytes()))?)
+            }
+        }
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(TraceMw(posts_mw)),
+                Id::new(40).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let q = DesktopQueue::open(&dir.join("q")).unwrap();
+        let mut map = BTreeMap::new();
+        map.insert("lead-main".to_owned(), q);
+        let hub = Arc::new(DesktopHub::new(map));
+        let mut wakeup = sample_item("lead-main", 300);
+        wakeup.one_way_wakeup = true;
+        hub.enqueue_local_notify_traced(
+            wakeup,
+            api,
+            Some(transcript.clone()),
+            None,
+            Some("-# 🔔 测试唤醒".to_owned()),
+        )
+        .unwrap();
+
+        let stopping = AtomicBool::new(false);
+        let claimed = hub
+            .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+            .unwrap();
+        assert_eq!(claimed["ok"], true);
+        assert!(hub.in_flight("lead-main").is_none());
+        assert!(hub.has_active_trace("lead-main"));
+
+        // Idle + self-call must NOT post a card.
+        let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"run_command","args":{{"CommandLine":"batonbird wait lead-main --replace"}}}}]}}"#
+        )
+        .unwrap();
+        drop(f);
+        thread::sleep(Duration::from_millis(450));
+        assert!(posts.lock().unwrap().is_empty());
+
+        // Real tool activity opens a standalone trace card.
+        let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"read_file","args":{{"Path":"\"/tmp/a.rs\""}}}}]}}"#
+        )
+        .unwrap();
+        drop(f);
+        thread::sleep(Duration::from_millis(700));
+        {
+            let recorded = posts.lock().unwrap();
+            assert!(recorded.iter().any(|(m, p, b)| {
+                m == "POST"
+                    && p.ends_with("/messages")
+                    && b.contains("\"embeds\"")
+                    && b.contains("a.rs")
+            }));
+        }
+
+        // Finishing active trace collapses the Embed card cleanly.
+        let folded = hub.finish_active_trace("lead-main", true);
+        assert!(folded.is_some());
+        assert!(!hub.has_active_trace("lead-main"));
+        {
+            let recorded = posts.lock().unwrap();
+            assert!(recorded.iter().any(|(m, _, b)| {
+                m == "PATCH" && b.contains("\"embeds\":[]") && b.contains("\"components\":[]")
+            }));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_reconnect_retries_stopping_and_socket_drops_with_replace_true() {
+        let stopping = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let mut sleeps = Vec::new();
+        let mut step = 0usize;
+        let res = wait_with_reconnect_policy(
+            "lead-main",
+            false,
+            Some(60),
+            Duration::from_secs(30),
+            &stopping,
+            |req| {
+                let DesktopIpcRequest::Wait { replace, .. } = req else {
+                    panic!("expected Wait");
+                };
+                seen.push(replace);
+                step += 1;
+                match step {
+                    1 => Ok(json!({"ok": false, "error": "stopping"})),
+                    2 => Err("desktop_socket_connect"),
+                    3 => Err("desktop_ipc_read"),
+                    _ => Ok(json!({"ok": true, "item": {"msg_id": 77}})),
+                }
+            },
+            |dur| sleeps.push(dur),
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["item"]["msg_id"], 77);
+        assert_eq!(seen, vec![false, true, true, true]);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            ]
+        );
+    }
+
+    #[test]
+    fn wait_reconnect_exits_immediately_on_replaced_timeout_or_unknown_bot() {
+        let stopping = AtomicBool::new(false);
+        for err_code in ["replaced", "timeout", "desktop_bot_unknown"] {
+            let mut calls = 0usize;
+            let mut slept = 0usize;
+            let res = wait_with_reconnect_policy(
+                "lead-main",
+                true,
+                None,
+                Duration::from_secs(30),
+                &stopping,
+                |_| {
+                    calls += 1;
+                    Ok(json!({"ok": false, "error": err_code}))
+                },
+                |_| slept += 1,
+            )
+            .unwrap();
+            assert_eq!(res["error"], err_code);
+            assert_eq!(calls, 1);
+            assert_eq!(slept, 0);
+        }
+
+        // Non-transient IPC error also stops immediately.
+        let mut calls = 0usize;
+        let err = wait_with_reconnect_policy(
+            "lead-main",
+            true,
+            None,
+            Duration::from_secs(30),
+            &stopping,
+            |_| {
+                calls += 1;
+                Err("desktop_ipc_encode")
+            },
+            |_| panic!("should not sleep"),
+        )
+        .unwrap_err();
+        assert_eq!(err, "desktop_ipc_encode");
+        assert_eq!(calls, 1);
+    }
+}

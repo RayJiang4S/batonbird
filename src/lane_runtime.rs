@@ -1,0 +1,3281 @@
+//! Shared operational, rich-chat, live-trace, presentation, multipart, and
+//! collaboration helpers reused across `batonbird-center` and multi-bot
+//! `batonbird-daemon` runtimes.
+use crate::{
+    collab::{
+        ActorKind, ActorRef, ActorRules, CAP_REACHED_NOTICE, CollabLimits, CollabPolicy,
+        CollabSurface, DEFAULT_MAX_AUTO_TURNS, DEFAULT_MAX_HOPS, EscalationReason, InboundActor,
+        OutboundDirective, is_restricted_shared_domain, select_collab_sender,
+    },
+    discord_projection::split_reply_owned,
+    live_trace::{LiveEvent, LiveTraceCard, now_epoch_secs},
+    liveness::LivenessPolicy,
+    neon::{
+        AGY_ALLOWED_MODELS, MODEL, NeonRoot, PLANNER, RootRoute, default_planner_for_agy_model,
+        is_agy_orchestrator, is_valid_effort, resolve_agy_model_alias,
+        stream::{self, Target},
+    },
+    presentation::{RenderContext, RenderEngine, render_for_discord},
+    preview::DiscordPreview,
+    private_root::{Engine, Grant, Root},
+    process_watch as watch,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, Write},
+    num::NonZeroU64 as Id,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use ureq::Agent;
+
+pub type Result<T> = std::result::Result<T, &'static str>;
+
+pub const MAX_ATTACHMENTS: usize = 6;
+pub const MAX_ATTACHMENT_BYTES: u64 = 15 * 1024 * 1024;
+pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+pub const KEEP_ATTACHMENT_TURNS: usize = 20;
+pub const PROGRESS_CARD_DELAY: Duration = Duration::from_secs(3);
+pub const TYPING_INTERVAL: Duration = Duration::from_secs(8);
+pub const PROGRESS_PATCH_INTERVAL: Duration = Duration::from_millis(2500);
+pub const EXTERNAL_VOLUME_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub fn default_actor_key() -> String {
+    "batonbird".to_owned()
+}
+
+pub fn default_trust_domain() -> String {
+    "personal".to_owned()
+}
+
+pub fn default_max_hops() -> u32 {
+    DEFAULT_MAX_HOPS
+}
+
+pub const MAX_BRIDGE_RECEIPT_CHARS: usize = 380;
+
+pub fn default_max_auto_turns() -> u32 {
+    DEFAULT_MAX_AUTO_TURNS
+}
+
+pub fn default_deliver_to_home() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollabPeerConfig {
+    pub actor_key: String,
+    pub bot: Id,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollabChannelConfig {
+    pub channel: Id,
+    #[serde(default = "default_trust_domain")]
+    pub trust_domain: String,
+    pub peers: Vec<CollabPeerConfig>,
+    #[serde(default = "default_max_hops")]
+    pub max_hops: u32,
+    #[serde(default = "default_max_auto_turns")]
+    pub max_auto_turns: u32,
+    #[serde(default = "default_deliver_to_home")]
+    pub deliver_to_home: bool,
+    #[serde(default)]
+    pub escalation_channel_id: Option<Id>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CollabRoute {
+    pub channel: Id,
+    pub self_actor: ActorRef,
+    pub surface: CollabSurface,
+    pub policy: CollabPolicy,
+    pub limits: CollabLimits,
+    pub allowed_bots: BTreeSet<u64>,
+    pub peers: BTreeMap<String, ActorRef>,
+    pub peer_names: BTreeMap<String, String>,
+    pub deliver_to_home: bool,
+    pub escalation_channel_id: Option<Id>,
+}
+
+pub fn build_collab_route(
+    guild: Id,
+    owner: Id,
+    self_bot: Id,
+    self_actor_key: &str,
+    solo_channel: Option<Id>,
+    cc: &CollabChannelConfig,
+) -> Result<CollabRoute> {
+    if solo_channel == Some(cc.channel)
+        || is_restricted_shared_domain(&cc.trust_domain)
+        || cc.peers.is_empty()
+    {
+        return Err("collab_config");
+    }
+    if let Some(esc_ch) = cc.escalation_channel_id
+        && (esc_ch == guild || esc_ch == owner || esc_ch == self_bot)
+    {
+        return Err("collab_config");
+    }
+    let limits = CollabLimits {
+        max_hops: cc.max_hops,
+        max_auto_turns: cc.max_auto_turns,
+    };
+    if !limits.valid() {
+        return Err("collab_config");
+    }
+    let self_actor = ActorRef {
+        kind: ActorKind::Root,
+        actor_key: self_actor_key.to_owned(),
+        transport_bot_id: self_bot.get(),
+        parent_actor: None,
+        trust_domain: cc.trust_domain.clone(),
+    };
+    if !self_actor.valid() {
+        return Err("collab_config");
+    }
+    let mut policy = CollabPolicy::new();
+    if !policy.register_actor(self_actor.clone()) {
+        return Err("collab_config");
+    }
+    let mut allowed_bots = BTreeSet::from([self_bot.get()]);
+    let mut peers = BTreeMap::new();
+    let mut peer_names = BTreeMap::new();
+    let mut self_rules = ActorRules::default();
+    for peer in &cc.peers {
+        if peer.bot == self_bot
+            || peer.actor_key == self_actor_key
+            || !allowed_bots.insert(peer.bot.get())
+            || peers.contains_key(&peer.actor_key)
+        {
+            return Err("collab_config");
+        }
+        let actor = ActorRef {
+            kind: ActorKind::Root,
+            actor_key: peer.actor_key.clone(),
+            transport_bot_id: peer.bot.get(),
+            parent_actor: None,
+            trust_domain: cc.trust_domain.clone(),
+        };
+        if !actor.valid() || !policy.register_actor(actor.clone()) {
+            return Err("collab_config");
+        }
+        self_rules.allow_to.insert(peer.actor_key.clone());
+        self_rules.allow_from.insert(peer.actor_key.clone());
+        policy.set_rules(
+            peer.actor_key.clone(),
+            ActorRules {
+                deny_to: BTreeSet::new(),
+                allow_to: BTreeSet::from([self_actor_key.to_owned()]),
+                allow_from: BTreeSet::from([self_actor_key.to_owned()]),
+            },
+        );
+        if let Some(name) = peer
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            peer_names.insert(peer.actor_key.clone(), name.to_owned());
+        }
+        peers.insert(peer.actor_key.clone(), actor);
+    }
+    policy.set_rules(self_actor_key.to_owned(), self_rules);
+    let surface = CollabSurface::PrivateCollab {
+        guild: guild.get(),
+        channel: cc.channel.get(),
+        owner: owner.get(),
+        allowed_bots: allowed_bots.clone(),
+        trust_domain: cc.trust_domain.clone(),
+    };
+    if !surface.valid() {
+        return Err("collab_config");
+    }
+    Ok(CollabRoute {
+        channel: cc.channel,
+        self_actor,
+        surface,
+        policy,
+        limits,
+        allowed_bots,
+        peers,
+        peer_names,
+        deliver_to_home: cc.deliver_to_home,
+        escalation_channel_id: cc.escalation_channel_id,
+    })
+}
+
+pub fn build_collab_routes_for_bot(
+    guild: Id,
+    owner: Id,
+    self_bot: Id,
+    self_actor_key: &str,
+    solo_channel: Id,
+    channels: &[CollabChannelConfig],
+) -> Result<Vec<CollabRoute>> {
+    if channels.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen_channels = BTreeSet::new();
+    let mut routes = Vec::with_capacity(channels.len());
+    for cc in channels {
+        if !seen_channels.insert(cc.channel.get()) {
+            return Err("collab_config");
+        }
+        routes.push(build_collab_route(
+            guild,
+            owner,
+            self_bot,
+            self_actor_key,
+            Some(solo_channel),
+            cc,
+        )?);
+    }
+    Ok(routes)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentMeta {
+    pub id: Id,
+    pub filename: String,
+    pub content_type: Option<String>,
+    pub size: u64,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InboundOrigin {
+    SoloOwner,
+    CollabOwner,
+    CollabPeer {
+        actor_key: String,
+        bot_id: Id,
+        is_notify: bool,
+    },
+    SharedHuman {
+        sender_id: Id,
+        require_mention: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct InboundMessage {
+    pub channel: Id,
+    pub id: Id,
+    pub content: String,
+    pub msg_type: u64,
+    pub reference_id: Option<Id>,
+    pub attachments: Vec<AttachmentMeta>,
+    pub origin: InboundOrigin,
+}
+
+pub fn check_private_file(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "config_missing")?;
+    if !meta.file_type().is_file() {
+        return Err("config_type");
+    }
+    // SAFETY: `getuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    if meta.uid() != uid {
+        return Err("config_owner");
+    }
+    if meta.mode() & 0o777 != 0o600 {
+        return Err("config_mode");
+    }
+    Ok(())
+}
+
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir).map_err(|_| "state_dir")?;
+    let meta = fs::symlink_metadata(dir).map_err(|_| "state_dir")?;
+    if !meta.file_type().is_dir() {
+        return Err("state_dir");
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| "state_dir")?;
+    Ok(())
+}
+
+pub fn bot_token_ref_matches_self(value: &Value, self_keychain: Option<(&str, &str)>) -> bool {
+    if value.is_null() {
+        return false;
+    }
+    let Some((self_svc, self_acct)) = self_keychain else {
+        return true;
+    };
+    if self_svc.is_empty() || self_acct.is_empty() {
+        return true;
+    }
+    if let Some(raw) = value.as_str() {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix("keychain://")
+            .or_else(|| trimmed.strip_prefix("keychain:"))
+            .unwrap_or(trimmed);
+        return stripped == format!("{self_svc}:{self_acct}")
+            || stripped == format!("{self_svc}/{self_acct}")
+            || stripped == self_acct;
+    }
+    if let Some(obj) = value.as_object() {
+        let svc = obj
+            .get("service")
+            .or_else(|| obj.get("keychain_service"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        let acct = obj
+            .get("account")
+            .or_else(|| obj.get("keychain_account"))
+            .and_then(Value::as_str)
+            .map(str::trim);
+        if svc.is_none() && acct.is_none() {
+            return true;
+        }
+        return (svc == Some(self_svc) && acct == Some(self_acct))
+            || (svc.is_none() && acct == Some(self_acct));
+    }
+    true
+}
+
+pub fn check_all_legacy_disabled(
+    path: Option<&Path>,
+    solo_channel: Id,
+    collab_routes: &[CollabRoute],
+    self_keychain: Option<(&str, &str)>,
+) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read(path).map_err(|_| "legacy_read")?;
+    let parsed: Value = serde_json::from_slice(&raw).map_err(|_| "legacy_json")?;
+    let Some(bindings) = parsed
+        .pointer("/channels/discord/bindings")
+        .and_then(Value::as_array)
+    else {
+        return Err("legacy_schema");
+    };
+    let solo_str = solo_channel.to_string();
+    for binding in bindings {
+        if binding["enabled"] == false {
+            continue;
+        }
+        let Some(channel_id) = binding["channel_id"].as_str() else {
+            continue;
+        };
+        if channel_id == solo_str {
+            return Err("legacy_conflict");
+        }
+        if let Some(route) = collab_routes
+            .iter()
+            .find(|r| r.channel.to_string() == channel_id)
+        {
+            let peer_allowed = binding["agent"]
+                .as_str()
+                .is_some_and(|agent| route.peers.contains_key(agent));
+            let token_safe = binding
+                .get("bot_token_ref")
+                .is_none_or(|v| !bot_token_ref_matches_self(v, self_keychain));
+            if !peer_allowed || !token_safe {
+                return Err("legacy_conflict");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn check_legacy_disabled(path: Option<&Path>, channel: Id) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = fs::read(path).map_err(|_| "legacy_read")?;
+    let parsed: Value = serde_json::from_slice(&raw).map_err(|_| "legacy_json")?;
+    let Some(bindings) = parsed
+        .pointer("/channels/discord/bindings")
+        .and_then(Value::as_array)
+    else {
+        return Err("legacy_schema");
+    };
+    let channel_str = channel.to_string();
+    for binding in bindings {
+        if binding["channel_id"] == channel_str && binding["enabled"] != false {
+            return Err("legacy_conflict");
+        }
+    }
+    Ok(())
+}
+
+pub fn load_keychain_token(service: &str, account: &str) -> Result<String> {
+    if service.is_empty() || account.is_empty() {
+        return Err("keychain_ref");
+    }
+    let output = Command::new("/usr/bin/security")
+        .env_clear()
+        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| "keychain_exec")?;
+    if !output.status.success() {
+        return Err("keychain_missing");
+    }
+    let token = String::from_utf8(output.stdout)
+        .map_err(|_| "keychain_utf8")?
+        .trim_end_matches(['\r', '\n'])
+        .to_owned();
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("keychain_format");
+    }
+    Ok(token)
+}
+
+pub fn load_watermark(state_dir: &Path) -> Option<u64> {
+    let path = state_dir.join("watermark.json");
+    let raw = fs::read(&path).ok()?;
+    let val: Value = serde_json::from_slice(&raw).ok()?;
+    val["floor"].as_u64()
+}
+
+pub fn save_watermark(state_dir: &Path, floor: u64) -> Result<()> {
+    let target = state_dir.join("watermark.json");
+    let temp = state_dir.join(format!(".watermark-{}-{}", std::process::id(), floor));
+    let payload = json!({"floor": floor}).to_string();
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temp)
+        .map_err(|_| "watermark")?;
+    if f.write_all(payload.as_bytes()).is_err() || f.sync_all().is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err("watermark");
+    }
+    drop(f);
+    if fs::rename(&temp, &target).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err("watermark");
+    }
+    if let Ok(dir) = File::open(state_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+pub const TURN_MARKER_RETENTION_SECS: u64 = 7 * 24 * 3600;
+pub const TURN_MARKER_MAX_KEEP: usize = 200;
+
+pub fn reserve_turn_phase(dir: &Path, id: Id, phase: &str) -> io::Result<bool> {
+    let file = dir.join(format!("turn-{id}-{phase}"));
+    match File::create_new(file) {
+        Ok(f) => {
+            f.sync_all()?;
+            File::open(dir)?.sync_all()?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Prune historical `turn-<id>-<phase>` markers older than `max_age` or beyond
+/// the newest `max_keep` turns. Returns the number of deleted marker files.
+pub fn prune_turn_phase_markers(
+    state_dir: &Path,
+    now: std::time::SystemTime,
+    max_age: Duration,
+    max_keep: usize,
+) -> usize {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return 0;
+    };
+    let mut by_turn: BTreeMap<u64, (std::time::SystemTime, Vec<PathBuf>)> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(rest) = name.strip_prefix("turn-") else {
+            continue;
+        };
+        let Some((id_str, _phase)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(turn_id) = id_str.parse::<u64>() else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let entry_ref = by_turn
+            .entry(turn_id)
+            .or_insert_with(|| (std::time::UNIX_EPOCH, Vec::new()));
+        if mtime > entry_ref.0 {
+            entry_ref.0 = mtime;
+        }
+        entry_ref.1.push(path);
+    }
+    let mut turns: Vec<(u64, std::time::SystemTime, Vec<PathBuf>)> = by_turn
+        .into_iter()
+        .map(|(id, (mtime, files))| (id, mtime, files))
+        .collect();
+    turns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    let mut removed = 0usize;
+    for (idx, (_, mtime, files)) in turns.into_iter().enumerate() {
+        let too_old = now.duration_since(mtime).is_ok_and(|age| age > max_age);
+        if idx >= max_keep || too_old {
+            for p in files {
+                if fs::remove_file(p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
+}
+
+/// Ensure `<@uid> ` appears in `text` whenever an explicit bot mention target is requested.
+pub fn ensure_mention_prefix(text: &str, mention_bot: Option<u64>) -> String {
+    let Some(uid) = mention_bot.filter(|id| *id != 0) else {
+        return text.to_owned();
+    };
+    let tag = format!("<@{uid}>");
+    if text.contains(&tag) {
+        return text.to_owned();
+    }
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        tag
+    } else {
+        format!("{tag} {trimmed}")
+    }
+}
+
+/// Discord ActionRow with a single red `⏹ 停止` button for headless running trace cards.
+pub fn build_stop_button_components(lane_key: &str, msg_id: u64) -> Value {
+    json!([{
+        "type": 1,
+        "components": [{
+            "type": 2,
+            "style": 4,
+            "label": "⏹ 停止",
+            "custom_id": format!("bb:stop:{lane_key}:{msg_id}")
+        }]
+    }])
+}
+
+/// Discord ActionRow with `▶️ 继续 +10轮` and `⏹ 结案` buttons for collab escalation cards.
+pub fn build_collab_escalation_components(chain_root: u64, disabled: bool) -> Value {
+    json!([{
+        "type": 1,
+        "components": [
+            {
+                "type": 2,
+                "style": 3,
+                "label": "▶️ 继续 +10轮",
+                "custom_id": format!("bb:collab_resume:{chain_root}"),
+                "disabled": disabled
+            },
+            {
+                "type": 2,
+                "style": 4,
+                "label": "⏹ 结案",
+                "custom_id": format!("bb:collab_close:{chain_root}"),
+                "disabled": disabled
+            }
+        ]
+    }])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ButtonAction {
+    StopTurn {
+        lane_key: String,
+        msg_id: u64,
+    },
+    CollabResume {
+        chain_root: u64,
+    },
+    CollabClose {
+        chain_root: u64,
+    },
+    QuotaView {
+        view: String,
+    },
+    QuotaRefresh {
+        view: String,
+    },
+    ModelSelect {
+        lane_key: String,
+        value: String,
+    },
+    ModelEngine {
+        lane_key: String,
+        engine: String,
+    },
+    ModelEffort {
+        lane_key: String,
+        effort: String,
+    },
+    ModelReset {
+        lane_key: String,
+    },
+    ModelFastToggle {
+        lane_key: String,
+    },
+    JobsOwner {
+        view: String,
+        owner: String,
+    },
+    JobsView {
+        view: String,
+        owner: String,
+    },
+    JobsRefresh {
+        view: String,
+        owner: String,
+    },
+    JobsDispatch {
+        view: String,
+        owner: String,
+        job_id: String,
+    },
+}
+
+fn valid_lane_key(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 80 && !s.chars().any(char::is_control)
+}
+
+fn valid_quota_view(s: &str) -> bool {
+    matches!(s, "overview" | "agy" | "codex" | "grok")
+}
+
+fn valid_jobs_view(s: &str) -> bool {
+    matches!(s, "overview" | "cadence" | "tier" | "issues")
+}
+
+fn valid_jobs_owner(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 40
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn valid_job_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedButtonInteraction {
+    pub interaction_id: String,
+    pub application_id: String,
+    pub token: String,
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub message_id: u64,
+    pub user_id: u64,
+    pub is_owner: bool,
+    pub original_content: String,
+    pub action: ButtonAction,
+}
+
+/// Parse a Discord `INTERACTION_CREATE` (`type=3`, button `component_type=2`
+/// or string-select `component_type=3`) frame matching our `bb:*` custom IDs.
+pub fn parse_button_interaction(
+    frame: &Value,
+    expected_guild: Id,
+    expected_owner: Id,
+) -> Option<ParsedButtonInteraction> {
+    if frame["t"] != "INTERACTION_CREATE" {
+        return None;
+    }
+    let d = &frame["d"];
+    let comp_type = d["data"]["component_type"].as_u64()?;
+    if d["type"].as_u64() != Some(3) || !matches!(comp_type, 2 | 3) {
+        return None;
+    }
+    let guild_id = d["guild_id"].as_str()?.parse::<u64>().ok()?;
+    if guild_id != expected_guild.get() {
+        return None;
+    }
+    let channel_id = d["channel_id"].as_str()?.parse::<u64>().ok()?;
+    let message_id = d["message"]["id"].as_str()?.parse::<u64>().ok()?;
+    let interaction_id = d["id"].as_str()?.to_owned();
+    let application_id = d["application_id"].as_str().unwrap_or("").to_owned();
+    let token = d["token"].as_str()?.to_owned();
+    let user = d.pointer("/member/user").or_else(|| d.get("user"))?;
+    if user["bot"] == true {
+        return None;
+    }
+    let user_id = user["id"].as_str()?.parse::<u64>().ok()?;
+    let custom_id = d["data"]["custom_id"].as_str()?;
+    let action = if comp_type == 3 {
+        let value = d["data"]["values"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 100 && !v.chars().any(char::is_control))?;
+        if let Some(lane) = custom_id.strip_prefix("bb:model_sel:") {
+            if !valid_lane_key(lane) {
+                return None;
+            }
+            ButtonAction::ModelSelect {
+                lane_key: lane.to_owned(),
+                value: value.to_owned(),
+            }
+        } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_dispatch:") {
+            let (view, owner) = rest.split_once(':')?;
+            if !valid_jobs_view(view) || !valid_jobs_owner(owner) || !valid_job_id(value) {
+                return None;
+            }
+            ButtonAction::JobsDispatch {
+                view: view.to_owned(),
+                owner: owner.to_owned(),
+                job_id: value.to_owned(),
+            }
+        } else {
+            let view = custom_id.strip_prefix("bb:jobs_owner:")?;
+            if !valid_jobs_view(view) || !valid_jobs_owner(value) {
+                return None;
+            }
+            ButtonAction::JobsOwner {
+                view: view.to_owned(),
+                owner: value.to_owned(),
+            }
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_view:") {
+        let (view, owner) = rest.split_once(':')?;
+        if !valid_jobs_view(view) || !valid_jobs_owner(owner) {
+            return None;
+        }
+        ButtonAction::JobsView {
+            view: view.to_owned(),
+            owner: owner.to_owned(),
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_refresh:") {
+        let (view, owner) = rest.split_once(':')?;
+        if !valid_jobs_view(view) || !valid_jobs_owner(owner) {
+            return None;
+        }
+        ButtonAction::JobsRefresh {
+            view: view.to_owned(),
+            owner: owner.to_owned(),
+        }
+    } else if custom_id == "bb:quota_refresh" {
+        ButtonAction::QuotaRefresh {
+            view: "overview".to_owned(),
+        }
+    } else if let Some(view) = custom_id.strip_prefix("bb:quota_refresh:") {
+        if !valid_quota_view(view) {
+            return None;
+        }
+        ButtonAction::QuotaRefresh {
+            view: view.to_owned(),
+        }
+    } else if let Some(view) = custom_id.strip_prefix("bb:quota_view:") {
+        if !valid_quota_view(view) {
+            return None;
+        }
+        ButtonAction::QuotaView {
+            view: view.to_owned(),
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:model_eng:") {
+        let (lane, engine) = rest.split_once(':')?;
+        if !valid_lane_key(lane) || !matches!(engine, "agy" | "codex" | "grok") {
+            return None;
+        }
+        ButtonAction::ModelEngine {
+            lane_key: lane.to_owned(),
+            engine: engine.to_owned(),
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:model_eff:") {
+        let (lane, effort) = rest.rsplit_once(':')?;
+        if !valid_lane_key(lane) || effort.is_empty() || effort.len() > 16 {
+            return None;
+        }
+        ButtonAction::ModelEffort {
+            lane_key: lane.to_owned(),
+            effort: effort.to_owned(),
+        }
+    } else if let Some(lane) = custom_id.strip_prefix("bb:model_reset:") {
+        if !valid_lane_key(lane) {
+            return None;
+        }
+        ButtonAction::ModelReset {
+            lane_key: lane.to_owned(),
+        }
+    } else if let Some(lane) = custom_id.strip_prefix("bb:model_fast:") {
+        if !valid_lane_key(lane) {
+            return None;
+        }
+        ButtonAction::ModelFastToggle {
+            lane_key: lane.to_owned(),
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:stop:") {
+        let (lane, msg_str) = rest.rsplit_once(':')?;
+        if !valid_lane_key(lane) {
+            return None;
+        }
+        ButtonAction::StopTurn {
+            lane_key: lane.to_owned(),
+            msg_id: msg_str.parse::<u64>().ok()?,
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:collab_resume:") {
+        ButtonAction::CollabResume {
+            chain_root: rest.parse::<u64>().ok()?,
+        }
+    } else {
+        let rest = custom_id.strip_prefix("bb:collab_close:")?;
+        ButtonAction::CollabClose {
+            chain_root: rest.parse::<u64>().ok()?,
+        }
+    };
+    Some(ParsedButtonInteraction {
+        interaction_id,
+        application_id,
+        token,
+        guild_id,
+        channel_id,
+        message_id,
+        user_id,
+        is_owner: user_id == expected_owner.get(),
+        original_content: d["message"]["content"].as_str().unwrap_or("").to_owned(),
+        action,
+    })
+}
+
+pub fn resolve_tmpdir(state_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = state_dir {
+        let candidate = dir.join("tmp");
+        if ensure_private_dir(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".local/share/batonbird/tmp");
+        if ensure_private_dir(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    PathBuf::from("/private/tmp")
+}
+
+pub fn probe_command_bounded(cmd: &mut Command, timeout: Duration) -> Result<()> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "external_volume_unavailable")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err("external_volume_unavailable")
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("external_volume_tcc_blocked");
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("external_volume_unavailable");
+            }
+        }
+    }
+}
+
+pub fn probe_external_volume_dir(path: &Path, timeout: Duration) -> Result<()> {
+    if !path.is_absolute() || !path.starts_with("/Volumes") {
+        return Err("external_volume_path");
+    }
+    let mut cmd = Command::new("/bin/ls");
+    cmd.env_clear().args(["-A"]).arg(path);
+    probe_command_bounded(&mut cmd, timeout)
+}
+
+pub fn valid_discord_cdn_url(url: &str) -> bool {
+    let rest = if let Some(r) = url.strip_prefix("https://cdn.discordapp.com/") {
+        r
+    } else if let Some(r) = url.strip_prefix("https://media.discordapp.net/") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty() && !url.contains('\0') && !url.chars().any(char::is_whitespace)
+}
+
+pub fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '-' | '_')
+                || ('\u{4e00}'..='\u{9fff}').contains(c)
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.').replace("..", ".");
+    let trimmed = trimmed.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return "attachment.bin".to_owned();
+    }
+    trimmed.chars().take(80).collect()
+}
+
+pub fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+pub fn parse_attachment_meta(item: &Value) -> Option<AttachmentMeta> {
+    let obj = item.as_object()?;
+    let id: Id = obj.get("id")?.as_str()?.parse().ok()?;
+    let filename = obj.get("filename")?.as_str()?.trim();
+    if filename.is_empty() || filename.contains('\0') {
+        return None;
+    }
+    let size = obj.get("size")?.as_u64()?;
+    if !(1..=MAX_ATTACHMENT_BYTES).contains(&size) {
+        return None;
+    }
+    let url = obj.get("url")?.as_str()?;
+    if !valid_discord_cdn_url(url) {
+        return None;
+    }
+    let content_type = obj
+        .get("content_type")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some(AttachmentMeta {
+        id,
+        filename: filename.to_owned(),
+        content_type,
+        size,
+        url: url.to_owned(),
+    })
+}
+
+pub fn select_solo_inbound(
+    f: &Value,
+    guild: Id,
+    channel: Id,
+    owner: Id,
+    min_id: u64,
+) -> Option<InboundMessage> {
+    if f["t"] != "MESSAGE_CREATE" {
+        return None;
+    }
+    let d = &f["d"];
+    let id: Id = d["id"].as_str()?.parse().ok()?;
+    if id.get() <= min_id {
+        return None;
+    }
+    if d["guild_id"] != guild.to_string()
+        || d["channel_id"] != channel.to_string()
+        || d["author"]["id"] != owner.to_string()
+        || d["author"].get("bot").is_some_and(|b| b != false)
+        || d.get("webhook_id").is_some()
+        || !d["edited_timestamp"].is_null()
+    {
+        return None;
+    }
+    let msg_type = d["type"].as_u64()?;
+    let reference_id = match msg_type {
+        0 => {
+            if d.get("message_reference").is_some() {
+                return None;
+            }
+            None
+        }
+        19 => {
+            let ref_obj = d.get("message_reference")?.as_object()?;
+            if ref_obj
+                .get("channel_id")
+                .is_some_and(|c| c != &channel.to_string())
+                || ref_obj
+                    .get("guild_id")
+                    .is_some_and(|g| g != &guild.to_string())
+            {
+                return None;
+            }
+            let ref_id: Id = ref_obj.get("message_id")?.as_str()?.parse().ok()?;
+            if ref_id.get() >= id.get() {
+                return None;
+            }
+            Some(ref_id)
+        }
+        _ => return None,
+    };
+    let arr = d["attachments"].as_array()?;
+    if arr.len() > MAX_ATTACHMENTS {
+        return None;
+    }
+    let mut attachments = Vec::with_capacity(arr.len());
+    for item in arr {
+        attachments.push(parse_attachment_meta(item)?);
+    }
+    let content = d["content"].as_str()?.to_owned();
+    if (content.trim().is_empty() && attachments.is_empty())
+        || content.contains('\0')
+        || content.encode_utf16().count() > 2000
+    {
+        return None;
+    }
+    Some(InboundMessage {
+        channel,
+        id,
+        content,
+        msg_type,
+        reference_id,
+        attachments,
+        origin: InboundOrigin::SoloOwner,
+    })
+}
+
+/// Select an inbound message on a `SharedLocked` human-only channel.
+///
+/// Permanently rejects all bots, webhooks, edits, and senders outside
+/// `allowed_senders`. When `require_mention` is `true`, only accepts messages
+/// that explicitly `@self_bot` or reply (`type == 19`) to `self_bot` (if the
+/// Gateway omitted `referenced_message`, the message is allowed through so the
+/// caller verifies the reply target authoritatively via REST readback).
+pub fn select_shared_inbound(
+    f: &Value,
+    guild: Id,
+    channel: Id,
+    self_bot: Id,
+    allowed_senders: &[Id],
+    require_mention: bool,
+    min_id: u64,
+) -> Option<InboundMessage> {
+    if f["t"] != "MESSAGE_CREATE" {
+        return None;
+    }
+    let d = &f["d"];
+    let id: Id = d["id"].as_str()?.parse().ok()?;
+    if id.get() <= min_id {
+        return None;
+    }
+    if d["guild_id"] != guild.to_string()
+        || d["channel_id"] != channel.to_string()
+        || d["author"].get("bot").is_some_and(|b| b != false)
+        || d.get("webhook_id").is_some()
+        || !d["edited_timestamp"].is_null()
+    {
+        return None;
+    }
+    let sender_id: Id = d["author"]["id"].as_str()?.parse().ok()?;
+    if !allowed_senders.contains(&sender_id) {
+        return None;
+    }
+    let msg_type = d["type"].as_u64()?;
+    let reference_id = match msg_type {
+        0 => {
+            if d.get("message_reference").is_some() {
+                return None;
+            }
+            None
+        }
+        19 => {
+            let ref_obj = d.get("message_reference")?.as_object()?;
+            if ref_obj
+                .get("channel_id")
+                .is_some_and(|c| c != &channel.to_string())
+                || ref_obj
+                    .get("guild_id")
+                    .is_some_and(|g| g != &guild.to_string())
+            {
+                return None;
+            }
+            let ref_id: Id = ref_obj.get("message_id")?.as_str()?.parse().ok()?;
+            if ref_id.get() >= id.get() {
+                return None;
+            }
+            Some(ref_id)
+        }
+        _ => return None,
+    };
+    if require_mention {
+        let self_bot_str = self_bot.to_string();
+        let explicitly_mentioned = d["mentions"].as_array().is_some_and(|list| {
+            list.iter()
+                .any(|u| u["id"].as_str() == Some(self_bot_str.as_str()))
+        });
+        match msg_type {
+            0 => {
+                if !explicitly_mentioned {
+                    return None;
+                }
+            }
+            19 => {
+                if let Some(ref_author) = d
+                    .pointer("/referenced_message/author/id")
+                    .and_then(Value::as_str)
+                    && !explicitly_mentioned
+                    && ref_author != self_bot_str
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let arr = d["attachments"].as_array()?;
+    if arr.len() > MAX_ATTACHMENTS {
+        return None;
+    }
+    let mut attachments = Vec::with_capacity(arr.len());
+    for item in arr {
+        attachments.push(parse_attachment_meta(item)?);
+    }
+    let content = d["content"].as_str()?.to_owned();
+    if (content.trim().is_empty() && attachments.is_empty())
+        || content.contains('\0')
+        || content.encode_utf16().count() > 2000
+    {
+        return None;
+    }
+    Some(InboundMessage {
+        channel,
+        id,
+        content,
+        msg_type,
+        reference_id,
+        attachments,
+        origin: InboundOrigin::SharedHuman {
+            sender_id,
+            require_mention,
+        },
+    })
+}
+
+pub fn select_collab_inbound(
+    frame: &Value,
+    route: &CollabRoute,
+    min_id: u64,
+) -> Option<InboundMessage> {
+    if frame["t"] != "MESSAGE_CREATE" {
+        return None;
+    }
+    let d = &frame["d"];
+    let id: Id = d["id"].as_str()?.parse().ok()?;
+    if id.get() <= min_id {
+        return None;
+    }
+    let guild_str = route.surface.guild_id().to_string();
+    let ch_str = route.channel.to_string();
+    let msg_type = d["type"].as_u64()?;
+    let (reference_id, reply_target_author_id) = match msg_type {
+        0 => {
+            if d.get("message_reference").is_some() {
+                return None;
+            }
+            (None, None)
+        }
+        19 => {
+            let ref_obj = d.get("message_reference")?.as_object()?;
+            if ref_obj.get("channel_id").is_some_and(|c| c != &ch_str)
+                || ref_obj.get("guild_id").is_some_and(|g| g != &guild_str)
+            {
+                return None;
+            }
+            let ref_id: Id = ref_obj.get("message_id")?.as_str()?.parse().ok()?;
+            if ref_id.get() >= id.get() {
+                return None;
+            }
+            let ref_author = d
+                .pointer("/referenced_message/author/id")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u64>().ok());
+            (Some(ref_id), ref_author)
+        }
+        _ => return None,
+    };
+    let (sender, is_notify) = select_collab_sender(
+        frame,
+        &route.surface,
+        &route.self_actor,
+        &route.policy,
+        reply_target_author_id,
+    )?;
+    let arr = d["attachments"].as_array()?;
+    if arr.len() > MAX_ATTACHMENTS {
+        return None;
+    }
+    let mut attachments = Vec::with_capacity(arr.len());
+    for item in arr {
+        attachments.push(parse_attachment_meta(item)?);
+    }
+    let content = d["content"].as_str()?.to_owned();
+    if (content.trim().is_empty() && attachments.is_empty())
+        || content.contains('\0')
+        || content.encode_utf16().count() > 2000
+    {
+        return None;
+    }
+    let origin = match sender {
+        InboundActor::Owner(_) => InboundOrigin::CollabOwner,
+        InboundActor::PeerBot { actor_key, bot_id } => InboundOrigin::CollabPeer {
+            actor_key,
+            bot_id: Id::new(bot_id)?,
+            is_notify,
+        },
+    };
+    Some(InboundMessage {
+        channel: route.channel,
+        id,
+        content,
+        msg_type,
+        reference_id,
+        attachments,
+        origin,
+    })
+}
+
+pub fn parse_owner_brake_reaction(
+    frame: &Value,
+    guild: Id,
+    owner: Id,
+    routes: &[CollabRoute],
+) -> Option<(Id, Id)> {
+    if frame["t"] != "MESSAGE_REACTION_ADD" {
+        return None;
+    }
+    let d = &frame["d"];
+    if d["guild_id"] != guild.to_string()
+        || d["user_id"] != owner.to_string()
+        || d["emoji"]["name"] != "🟥"
+    {
+        return None;
+    }
+    let ch: Id = d["channel_id"].as_str()?.parse().ok()?;
+    let msg_id: Id = d["message_id"].as_str()?.parse().ok()?;
+    routes
+        .iter()
+        .any(|r| r.channel == ch)
+        .then_some((ch, msg_id))
+}
+
+fn is_mention_boundary(rest: &str) -> bool {
+    rest.is_empty()
+        || rest.starts_with(|c: char| {
+            c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，' | ';' | '；' | '!' | '！')
+        })
+}
+
+pub fn parse_collab_handoff<'a>(
+    text: &str,
+    route: &'a CollabRoute,
+) -> (Option<&'a ActorRef>, bool) {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first.starts_with("[完结]")
+        || first.starts_with("[通知]")
+        || first.contains("[已达协作跳数上限")
+    {
+        return (None, true);
+    }
+    for peer in route.peers.values() {
+        let key_tag = format!("@{}", peer.actor_key);
+        let id_tag = format!("<@{}>", peer.transport_bot_id);
+        let nick_tag = format!("<@!{}>", peer.transport_bot_id);
+        for tag in [&key_tag, &id_tag, &nick_tag] {
+            if let Some(rest) = first.strip_prefix(tag.as_str())
+                && is_mention_boundary(rest)
+            {
+                return (Some(peer), false);
+            }
+        }
+    }
+    (None, false)
+}
+
+pub fn strip_peer_bot_mentions(text: &str, route: &CollabRoute) -> String {
+    let mut out = text.to_owned();
+    for peer in route.peers.values() {
+        let safe = format!("@{}", peer.actor_key);
+        out = out
+            .replace(&format!("<@!{}>", peer.transport_bot_id), &safe)
+            .replace(&format!("<@{}>", peer.transport_bot_id), &safe);
+    }
+    out
+}
+
+pub fn apply_collab_directive(
+    text: &str,
+    target: Option<&ActorRef>,
+    directive: &OutboundDirective,
+    route: &CollabRoute,
+    hop_badge: Option<(u32, u32)>,
+) -> String {
+    let trimmed = text.trim();
+    if let (Some(bot_id), Some(peer)) = (directive.mention_bot, target) {
+        let mention = format!("<@{bot_id}>");
+        let badge = match hop_badge {
+            Some((hop, max_hops)) if hop >= 1 => format!(" [协作 {hop}/{max_hops}]"),
+            _ => " [协作发起]".to_owned(),
+        };
+        let key_tag = format!("@{}", peer.actor_key);
+        let id_tag = format!("<@{bot_id}>");
+        let nick_tag = format!("<@!{bot_id}>");
+        for tag in [&key_tag, &id_tag, &nick_tag] {
+            if let Some(rest) = trimmed.strip_prefix(tag.as_str())
+                && is_mention_boundary(rest)
+            {
+                let rest = rest.trim_start();
+                return if rest.is_empty() {
+                    format!("{mention}{badge}")
+                } else {
+                    format!("{mention}{badge} {rest}")
+                };
+            }
+        }
+        return format!("{mention}{badge}\n{trimmed}");
+    }
+    let mut safe = strip_peer_bot_mentions(trimmed, route);
+    if directive.cap_reached
+        && let Some(notice) = directive.append_notice
+        && !safe.contains("[已达协作跳数上限")
+    {
+        safe.push_str("\n\n");
+        safe.push_str(notice);
+    }
+    safe
+}
+
+pub fn verify_peer_target(
+    api: &DiscordPreview,
+    channel: Id,
+    self_bot: Id,
+    authoritative: &Value,
+    ref_id: Option<Id>,
+) -> bool {
+    let self_bot_str = self_bot.to_string();
+    let explicitly_mentioned = authoritative["mentions"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|u| u["id"].as_str() == Some(self_bot_str.as_str()))
+    });
+    if explicitly_mentioned {
+        return true;
+    }
+    let Some(rid) = ref_id else {
+        return false;
+    };
+    let inline = authoritative
+        .get("referenced_message")
+        .filter(|v| {
+            v.is_object()
+                && v["id"].as_str() == Some(rid.to_string().as_str())
+                && v["channel_id"].as_str() == Some(channel.to_string().as_str())
+        })
+        .cloned();
+    let quote = inline.or_else(|| api.fetch_message_optional(channel, rid));
+    quote.is_some_and(|q| q["author"]["id"].as_str() == Some(self_bot_str.as_str()))
+}
+
+pub fn verify_authoritative_matches(authoritative: &Value, inbound: &InboundMessage) -> bool {
+    if authoritative["content"].as_str() != Some(inbound.content.as_str())
+        || authoritative["type"].as_u64() != Some(inbound.msg_type)
+    {
+        return false;
+    }
+    match inbound.reference_id {
+        None => {
+            if authoritative.get("message_reference").is_some() {
+                return false;
+            }
+        }
+        Some(expected_ref) => {
+            if authoritative
+                .pointer("/message_reference/message_id")
+                .and_then(Value::as_str)
+                != Some(expected_ref.to_string().as_str())
+            {
+                return false;
+            }
+        }
+    }
+    let Some(arr) = authoritative["attachments"].as_array() else {
+        return false;
+    };
+    if arr.len() != inbound.attachments.len() {
+        return false;
+    }
+    for (auth_item, expected) in arr.iter().zip(&inbound.attachments) {
+        if auth_item["id"].as_str() != Some(expected.id.to_string().as_str())
+            || auth_item["size"].as_u64() != Some(expected.size)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn download_attachments(
+    state_dir: &Path,
+    turn_id: Id,
+    attachments: &[AttachmentMeta],
+) -> Vec<(AttachmentMeta, std::result::Result<PathBuf, &'static str>)> {
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let total: u64 = attachments.iter().map(|a| a.size).sum();
+    if total > MAX_TOTAL_ATTACHMENT_BYTES {
+        return attachments
+            .iter()
+            .cloned()
+            .map(|a| (a, Err("附件总大小超过 25 MiB 上限")))
+            .collect();
+    }
+    let root = state_dir.join("attachments");
+    let turn_dir = root.join(format!("turn-{turn_id}"));
+    if ensure_private_dir(&turn_dir).is_err() {
+        return attachments
+            .iter()
+            .cloned()
+            .map(|a| (a, Err("无法创建附件目录")))
+            .collect();
+    }
+    prune_old_attachments(&root, KEEP_ATTACHMENT_TURNS);
+    let agent: Agent = Agent::config_builder()
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into();
+    let mut results = Vec::with_capacity(attachments.len());
+    for (idx, meta) in attachments.iter().enumerate() {
+        if !valid_discord_cdn_url(&meta.url) {
+            results.push((meta.clone(), Err("附件地址不在允许的 Discord CDN 域名")));
+            continue;
+        }
+        let safe_name = sanitize_filename(&meta.filename);
+        let dest = turn_dir.join(format!("{idx}-{safe_name}"));
+        let outcome = (|| -> std::result::Result<PathBuf, &'static str> {
+            let req = ureq::http::Request::builder()
+                .method("GET")
+                .uri(&meta.url)
+                .body(())
+                .map_err(|_| "附件请求构建失败")?;
+            let mut resp = agent.run(req).map_err(|_| "附件下载失败")?;
+            if resp.status().as_u16() != 200 {
+                return Err("附件下载状态异常");
+            }
+            let bytes = resp
+                .body_mut()
+                .with_config()
+                .limit(MAX_ATTACHMENT_BYTES + 1)
+                .read_to_vec()
+                .map_err(|_| "附件读取失败")?;
+            if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+                return Err("附件超过 15 MiB 上限");
+            }
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&dest)
+                .map_err(|_| "附件写入失败")?;
+            f.write_all(&bytes).map_err(|_| "附件写入失败")?;
+            f.sync_all().map_err(|_| "附件落盘失败")?;
+            Ok(dest)
+        })();
+        results.push((meta.clone(), outcome));
+    }
+    results
+}
+
+pub fn prune_old_attachments(root: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut turns: Vec<(u64, PathBuf)> = entries
+        .filter_map(std::result::Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id_str = name.strip_prefix("turn-")?;
+            let id = id_str.parse::<u64>().ok()?;
+            Some((id, e.path()))
+        })
+        .collect();
+    if turns.len() <= keep {
+        return;
+    }
+    turns.sort_by_key(|(id, _)| *id);
+    let drop_count = turns.len() - keep;
+    for (_, path) in turns.into_iter().take(drop_count) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+pub fn format_quote_block(quote: &Value, owner: Id, bot: Id) -> String {
+    format_quote_block_named(quote, owner, bot, None)
+}
+
+pub fn format_quote_block_named(
+    quote: &Value,
+    owner: Id,
+    bot: Id,
+    bot_label: Option<&str>,
+) -> String {
+    let author_id = quote["author"]["id"].as_str().unwrap_or("");
+    let is_bot = quote["author"]["bot"] == true || author_id == bot.to_string();
+    let role = if author_id == owner.to_string() {
+        "我(用户)".to_owned()
+    } else if is_bot {
+        let from_author = quote["author"]["global_name"]
+            .as_str()
+            .or_else(|| quote["author"]["username"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let name = from_author.or_else(|| {
+            (author_id == bot.to_string())
+                .then_some(bot_label)
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        match name {
+            Some(n) => format!("{n}(助手)"),
+            None => "助手".to_owned(),
+        }
+    } else {
+        "其他".to_owned()
+    };
+    let text = quote["content"].as_str().unwrap_or("");
+    let truncated = truncate_chars(text, 2000);
+    let att_count = quote["attachments"].as_array().map(Vec::len).unwrap_or(0);
+    let att_note = if att_count > 0 {
+        format!("\n（被引用的消息还包含 {att_count} 个附件）")
+    } else {
+        String::new()
+    };
+    let msg_id = quote["id"].as_str().unwrap_or("-");
+    format!("[引用消息 | 来自={role} | id={msg_id}]\n{truncated}{att_note}")
+}
+
+pub fn build_prompt(
+    content: &str,
+    quote_block: Option<&str>,
+    attachments: &[(AttachmentMeta, std::result::Result<PathBuf, &'static str>)],
+) -> String {
+    if quote_block.is_none() && attachments.is_empty() {
+        return content.to_owned();
+    }
+    let mut sections = Vec::new();
+    if let Some(q) = quote_block {
+        sections.push(q.to_owned());
+    }
+    if !attachments.is_empty() {
+        let mut lines = vec!["[用户附件]".to_owned()];
+        for (meta, res) in attachments {
+            let ct = meta.content_type.as_deref().unwrap_or("unknown");
+            match res {
+                Ok(path) => {
+                    lines.push(format!(
+                        "- {} ({}, {} bytes) -> 本地路径: {}",
+                        meta.filename,
+                        ct,
+                        meta.size,
+                        path.display()
+                    ));
+                }
+                Err(reason) => {
+                    lines.push(format!(
+                        "- {} ({}, {} bytes) -> 下载失败: {}",
+                        meta.filename, ct, meta.size, reason
+                    ));
+                }
+            }
+        }
+        lines.push("如需查看图片或文件内容，请直接用 read_file 读取上述本地路径。".to_owned());
+        sections.push(lines.join("\n"));
+    }
+    let body = if content.trim().is_empty() {
+        "(无附带文字，请直接查看上述附件)"
+    } else {
+        content
+    };
+    sections.push(format!("[当前消息]\n{body}"));
+    sections.join("\n\n")
+}
+
+pub fn failure_notice(reason: &str) -> &'static str {
+    match reason {
+        "first_timeout" => {
+            "AGY 这次一直没有返回工作进展，我已停止等待。原消息已保留，执行结果还不确定，我没有自动重试。你可以继续发消息。"
+        }
+        "idle_timeout" => {
+            "AGY 执行途中长时间没有新进展且进程树无活性，我已停止本轮。外部任务可能仍在运行，请先核对结果。我没有自动重试。"
+        }
+        "kernel_io_hang" => {
+            "AGY 子进程陷入内核不可中断等待（疑为外置卷或驱动挂起），我已停止本轮。请先检查权限或挂载状态，我没有自动重试。"
+        }
+        "active_wall_limit" => {
+            "AGY 本轮运行已达最大总时长上限，我已停止等待。外部任务结果尚未确认，我没有自动重试。"
+        }
+        "exit_timeout" => {
+            "AGY 返回了结果，但没有正常结束。我已停止本轮，暂时无法确认结果，没有自动重试。"
+        }
+        _ => "这次没能确认执行结果。我没有重跑，请先核对实际进度。",
+    }
+}
+
+pub fn wire_text(text: &str) -> &str {
+    text.trim()
+}
+
+pub fn prepare_reply_segments(
+    body: &str,
+    engine: RenderEngine,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Result<Vec<String>> {
+    let formatted = render_for_discord(
+        body,
+        &RenderContext {
+            engine,
+            workspace_root,
+            home_dir,
+        },
+    );
+    split_reply_owned(wire_text(&formatted)).map_err(|_| "oversize")
+}
+
+pub fn discord_jump_url(guild: Id, channel: Id, message: Id) -> String {
+    format!("https://discord.com/channels/{guild}/{channel}/{message}")
+}
+
+pub fn peer_display_label(actor_key: &str, custom_name: Option<&str>) -> String {
+    if let Some(name) = custom_name.map(str::trim).filter(|s| !s.is_empty()) {
+        return name.to_owned();
+    }
+    match actor_key {
+        "batonbird" => "🐦 接力鸟".to_owned(),
+        other => format!("@{other}"),
+    }
+}
+
+pub fn format_home_collab_header(
+    sender_label: &str,
+    bridge_url: &str,
+    hop_badge: Option<(u32, u32)>,
+) -> String {
+    let badge = match hop_badge {
+        Some((hop, max_hops)) if hop >= 1 => format!(" · 协作 {hop}/{max_hops}"),
+        _ => String::new(),
+    };
+    format!("-# 📥 来自 {sender_label} 协作派单{badge} · [桥接原帖]({bridge_url})")
+}
+
+pub fn leading_terminal_prefix(text: &str) -> Option<&'static str> {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if first.starts_with("[完结]") {
+        Some("[完结]")
+    } else if first.starts_with("[通知]") {
+        Some("[通知]")
+    } else {
+        None
+    }
+}
+
+fn clean_summary_line(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('#') {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = s
+            .strip_prefix("[完结]")
+            .or_else(|| s.strip_prefix("[通知]"))
+        {
+            s = rest.trim_start();
+            continue;
+        }
+        if s.starts_with("<@")
+            && let Some(end) = s.find('>')
+        {
+            s = s[end + 1..].trim_start();
+            continue;
+        }
+        if s.starts_with('@') {
+            let cut = s.find(|c: char| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，'));
+            if let Some(idx) = cut {
+                s = s[idx..].trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，')
+                });
+                continue;
+            }
+            return String::new();
+        }
+        break;
+    }
+    s.trim_start_matches(['-', '*', '•', ' ']).trim().to_owned()
+}
+
+fn looks_like_commit_or_conclusion(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    line.contains("提交")
+        || line.contains("结论")
+        || line.contains("通过")
+        || line.contains("已修复")
+        || line.contains("已完成")
+        || lower.contains("commit")
+        || lower.contains("passed")
+        || line.contains('`')
+}
+
+/// Pure deterministic 0-token summary extractor (1–2 short lines) from a reply body.
+pub fn extract_deterministic_summary(body: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut in_fence = false;
+    let mut candidates = Vec::new();
+    for raw in body.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence
+            || trimmed.is_empty()
+            || trimmed.bytes().all(|b| matches!(b, b'-' | b'=' | b'*'))
+        {
+            continue;
+        }
+        let cleaned = clean_summary_line(trimmed);
+        if !cleaned.is_empty() {
+            candidates.push(cleaned);
+        }
+    }
+    if candidates.is_empty() {
+        return String::new();
+    }
+    let mut picked: Vec<String> = Vec::new();
+    picked.push(candidates[0].clone());
+    if candidates.len() > 1 {
+        let second = candidates
+            .iter()
+            .skip(1)
+            .find(|l| looks_like_commit_or_conclusion(l))
+            .unwrap_or(&candidates[1]);
+        if second != &picked[0] {
+            picked.push(second.clone());
+        }
+    }
+    let joined = picked.join("；");
+    truncate_chars(&joined, max_chars)
+}
+
+fn clip_chars_inclusive(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Format a single-segment bridge handshake receipt guaranteed to be
+/// `<= MAX_BRIDGE_RECEIPT_CHARS` (380) characters.
+/// - Budget handoffs carry `<@target_bot>`.
+/// - `[完结]` carries `<@initiator_bot>` for one-way terminal wakeup (while
+///   the caller closes the chain to forbid further auto-looping).
+/// - `[通知]`, cap/brake, and generic failure receipts strip `<@bot>`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_bridge_receipt(
+    home_channel: Id,
+    jump_url: Option<&str>,
+    target_peer: Option<&ActorRef>,
+    directive: &OutboundDirective,
+    hop_badge: Option<(u32, u32)>,
+    terminal_prefix: Option<&str>,
+    summary: &str,
+    failure_reason: Option<&str>,
+    initiator_bot: Option<u64>,
+) -> String {
+    let link = match jump_url {
+        Some(url) if !url.is_empty() => format!("：[直达详情]({url})"),
+        _ => String::new(),
+    };
+    let clean_summary = summary.trim().replace(['\r', '\n'], " ");
+    let badge = match hop_badge {
+        Some((hop, max_hops)) if hop >= 1 => format!("[回执 {hop}/{max_hops}]"),
+        _ => "[回执 发起]".to_owned(),
+    };
+
+    let (head, tail) = if let Some(reason) = failure_reason {
+        let base = format!("[失败回执] 执行异常（{reason}），详情已输出至 <#{home_channel}>{link}");
+        return clip_chars_inclusive(&base, MAX_BRIDGE_RECEIPT_CHARS);
+    } else if let Some(bot_id) = directive.mention_bot.filter(|id| *id != 0)
+        && (target_peer.is_some() || terminal_prefix.is_none())
+    {
+        (
+            format!("<@{bot_id}> {badge} 已完成并输出至 <#{home_channel}>{link}"),
+            None,
+        )
+    } else if directive.cap_reached {
+        let notice = directive.append_notice.unwrap_or(CAP_REACHED_NOTICE);
+        (
+            format!("{badge} 已完成并输出至 <#{home_channel}>{link}"),
+            Some(notice.to_owned()),
+        )
+    } else if terminal_prefix == Some("[完结]") {
+        let mention = match initiator_bot.filter(|id| *id != 0) {
+            Some(bot_id) => format!("<@{bot_id}> "),
+            None => String::new(),
+        };
+        (
+            format!("{mention}[完结] 已完成并输出至 <#{home_channel}>{link}"),
+            None,
+        )
+    } else {
+        let prefix = terminal_prefix.unwrap_or("[回执]");
+        (
+            format!("{prefix} 已完成并输出至 <#{home_channel}>{link}"),
+            None,
+        )
+    };
+
+    let tail_len = tail.as_ref().map(|t| 1 + t.chars().count()).unwrap_or(0);
+    let head_len = head.chars().count();
+    let max_body = MAX_BRIDGE_RECEIPT_CHARS.saturating_sub(head_len + tail_len);
+
+    let mut out = head;
+    if !clean_summary.is_empty() && max_body > 6 {
+        let label = "\n摘要：";
+        let budget = max_body.saturating_sub(label.chars().count());
+        if budget > 0 {
+            out.push_str(label);
+            out.push_str(&clip_chars_inclusive(&clean_summary, budget));
+        }
+    }
+    if let Some(t) = tail {
+        out.push('\n');
+        out.push_str(&t);
+    }
+    clip_chars_inclusive(&out, MAX_BRIDGE_RECEIPT_CHARS)
+}
+
+/// Format a structured human-escalation notice (`<= 380` chars) waking the
+/// initiator bot/owner with reason, home jump URL, latest progress, and resume hint.
+pub fn format_escalation_notice(
+    initiator_bot: Option<u64>,
+    reason: &EscalationReason,
+    home_channel: Id,
+    jump_url: Option<&str>,
+    last_progress: &str,
+) -> String {
+    let mention = match initiator_bot.filter(|id| *id != 0) {
+        Some(bot_id) => format!("<@{bot_id}> "),
+        None => String::new(),
+    };
+    let link = match jump_url {
+        Some(url) if !url.is_empty() => format!("：[直达详情]({url})"),
+        _ => String::new(),
+    };
+    let head = format!(
+        "{mention}[升级人工] 原因：{} · 详情：<#{home_channel}>{link}",
+        reason.summary_zh()
+    );
+    let tail = "Owner 回复「继续」放行 +10 轮，回复「🟥」彻底关闭。";
+    let clean_progress = last_progress.trim().replace(['\r', '\n'], " ");
+    let tail_len = 1 + tail.chars().count();
+    let max_body = MAX_BRIDGE_RECEIPT_CHARS.saturating_sub(head.chars().count() + tail_len);
+    let mut out = head;
+    if !clean_progress.is_empty() && max_body > 8 {
+        let label = "\n最后进展：";
+        let budget = max_body.saturating_sub(label.chars().count());
+        if budget > 0 {
+            out.push_str(label);
+            out.push_str(&clip_chars_inclusive(&clean_progress, budget));
+        }
+    }
+    out.push('\n');
+    out.push_str(tail);
+    clip_chars_inclusive(&out, MAX_BRIDGE_RECEIPT_CHARS)
+}
+
+/// Format an immediate event-driven failure wakeup notice (`<= 380` chars) for
+/// the initiator bot on subprocess timeout/crash/non-zero exit.
+pub fn format_failure_wakeup_notice(
+    initiator_bot: Option<u64>,
+    reason: &str,
+    home_channel: Id,
+    jump_url: Option<&str>,
+    escalated: bool,
+) -> String {
+    let mention = match initiator_bot.filter(|id| *id != 0) {
+        Some(bot_id) => format!("<@{bot_id}> "),
+        None => String::new(),
+    };
+    let link = match jump_url {
+        Some(url) if !url.is_empty() => format!("：[直达详情]({url})"),
+        _ => String::new(),
+    };
+    let (tag, tail) = if escalated {
+        (
+            "[失败升级]",
+            "已冻结链路，Owner 回复「继续」放行 +10 轮或「🟥」关闭。",
+        )
+    } else {
+        ("[失败通知]", "未自动重试，请核对进展。")
+    };
+    let text = format!(
+        "{mention}{tag} 执行异常（{reason}），详情已输出至 <#{home_channel}>{link}\n{tail}"
+    );
+    clip_chars_inclusive(&text, MAX_BRIDGE_RECEIPT_CHARS)
+}
+
+pub const AGY_MODELS: &[&str] = &[MODEL, PLANNER];
+const BLOCKED_SKILL_ENV: &str = "BATONBIRD_AGY_BLOCKED_SKILL_DIR";
+
+/// Build a launch command honoring optional macOS `BATONBIRD_AGY_BLOCKED_SKILL_DIR`
+/// single-directory denial (identical semantics to `batonbird-center`).
+pub fn build_sandboxed_command(executable: &Path, standalone: bool) -> Result<Command> {
+    let blocked: Option<OsString> = standalone
+        .then(|| std::env::var_os(BLOCKED_SKILL_ENV))
+        .flatten();
+    let Some(dir) = blocked else {
+        return Ok(Command::new(executable));
+    };
+    let raw = dir.to_str().ok_or("skill_dir")?;
+    let path = Path::new(raw);
+    if !cfg!(target_os = "macos")
+        || !path.is_absolute()
+        || !path.parent().is_some_and(|p| p.ends_with("skills"))
+        || raw.len() > 1024
+        || raw.chars().any(char::is_control)
+        || raw.split('/').skip(1).any(|s| matches!(s, "" | "." | ".."))
+    {
+        return Err("skill_dir");
+    }
+    let mut cmd = Command::new("/usr/bin/sandbox-exec");
+    cmd.arg("-D")
+        .arg(format!("SKILL_DIR={raw}"))
+        .arg("-p")
+        .arg(r#"(version 1)(allow default)(deny file-read-data (literal (param "SKILL_DIR")))"#)
+        .arg(executable);
+    Ok(cmd)
+}
+
+/// Read an optional UTF-8 system-prompt file to prepend to each turn's prompt.
+pub fn load_system_prompt_prefix(path: Option<&Path>) -> Result<Option<String>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let raw = fs::read_to_string(path).map_err(|_| "system_prompt_missing")?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed.to_owned()))
+    }
+}
+
+/// Parameters for executing a single headless AGY CLI turn under
+/// `process_watch` + `ProcessTreeLiveness`.
+#[derive(Clone, Debug)]
+pub struct AgyTurnSpec<'a> {
+    pub guild: Id,
+    pub owner: Id,
+    pub bot: Id,
+    pub channel: Id,
+    pub profile: Id,
+    pub worker: Id,
+    pub conversation: &'a str,
+    pub models: &'a [String],
+    pub executable: &'a Path,
+    pub cwd: &'a Path,
+    pub state_dir: &'a Path,
+    pub add_dirs: &'a [PathBuf],
+    pub system_prompt_file: Option<&'a Path>,
+    pub sandbox: bool,
+    pub model_override: Option<&'a str>,
+    pub planner_override: Option<&'a str>,
+    pub effort_override: Option<&'a str>,
+    pub dynamic_models: &'a [String],
+}
+
+fn has_effort_suffix(id: &str) -> bool {
+    for suffix in ["none", "low", "medium", "high", "xhigh", "max"] {
+        if id
+            .strip_suffix(suffix)
+            .is_some_and(|rest| rest.ends_with('-') && rest.len() > 1)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn prepare_agy_plan<'a>(spec: &AgyTurnSpec<'a>) -> Result<(NeonRoot<'a>, RootRoute<'a>, Root)> {
+    let grant = Grant {
+        owner: spec.owner.get(),
+        guild: spec.guild.get(),
+        parent: spec.bot.get(),
+        channel: spec.channel.get(),
+        engine: Engine::Antigravity,
+        worker: spec.worker.get(),
+        version: spec.profile.get(),
+    };
+    let route = RootRoute {
+        grant,
+        profile: spec.profile.get(),
+        conversation: spec.conversation,
+    };
+    let has_override = spec.model_override.is_some()
+        || spec.planner_override.is_some()
+        || spec.effort_override.is_some();
+    if !has_override {
+        let root = Root {
+            grant: Some(grant),
+            enabled: true,
+            unique: true,
+            owner_only: true,
+            inherits_threads: true,
+            isolated: true,
+            worker_enabled: AGY_MODELS
+                .iter()
+                .all(|m| spec.models.iter().any(|v| v == m)),
+        };
+        let plan = NeonRoot::prepare(route, root, AGY_MODELS, AGY_MODELS).ok_or("policy")?;
+        return Ok((plan, route, root));
+    }
+    let mut allowed: Vec<&str> = AGY_ALLOWED_MODELS.to_vec();
+    for m in spec.models.iter().chain(spec.dynamic_models.iter()) {
+        let s = m.as_str();
+        if !s.is_empty()
+            && !s.starts_with('-')
+            && !s.chars().any(char::is_control)
+            && !allowed.contains(&s)
+        {
+            allowed.push(s);
+        }
+    }
+    let selected_model = match spec.model_override {
+        Some(raw) => resolve_agy_model_alias(raw).unwrap_or(raw),
+        None => MODEL,
+    };
+    let is_orch = is_agy_orchestrator(selected_model);
+    let selected_planner = if is_orch {
+        spec.planner_override
+            .or_else(|| default_planner_for_agy_model(selected_model))
+    } else {
+        None
+    };
+    // Suffixed normal models and orchestrators encode effort via model ID or planner;
+    // never append a redundant `--effort` flag for them.
+    let cli_effort = if is_orch || has_effort_suffix(selected_model) {
+        None
+    } else {
+        spec.effort_override.filter(|e| is_valid_effort(e))
+    };
+    let root = Root {
+        grant: Some(grant),
+        enabled: true,
+        unique: true,
+        owner_only: true,
+        inherits_threads: true,
+        isolated: true,
+        worker_enabled: allowed.contains(&selected_model),
+    };
+    let plan = NeonRoot::prepare_selected(
+        route,
+        root,
+        selected_model,
+        selected_planner,
+        cli_effort,
+        &allowed,
+        &allowed,
+    )
+    .ok_or("policy")?;
+    Ok((plan, route, root))
+}
+
+/// Validate `NeonRoot` route/models and assemble the full headless AGY CLI argv.
+pub fn build_agy_resume_args<'a>(
+    spec: &AgyTurnSpec<'a>,
+) -> Result<(Vec<String>, RootRoute<'a>, Root)> {
+    build_agy_args_with_mode(spec, false)
+}
+
+/// Same as `build_agy_resume_args`, omitting `--conversation` when `fresh == true`.
+pub fn build_agy_args_with_mode<'a>(
+    spec: &AgyTurnSpec<'a>,
+    fresh: bool,
+) -> Result<(Vec<String>, RootRoute<'a>, Root)> {
+    let (plan, route, root) = prepare_agy_plan(spec)?;
+    let mut args = if fresh {
+        plan.start_argv(root, route)
+    } else {
+        plan.resume_argv(root, route)
+    }
+    .ok_or("policy")?;
+    for dir in spec.add_dirs {
+        args.push("--add-dir".to_owned());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    let sandbox_flag = if spec.sandbox {
+        "--sandbox"
+    } else {
+        "--sandbox=false"
+    };
+    for flag in [
+        "--input-format",
+        "stream-json",
+        "--no-server",
+        "--mode",
+        "auto",
+        "--disable-slash-commands",
+        sandbox_flag,
+        "--dangerously-skip-permissions",
+    ] {
+        args.push(flag.to_owned());
+    }
+    Ok((args, route, root))
+}
+
+/// Execute one headless AGY turn with optional `system_prompt_file`, `add_dirs`,
+/// `LiveTraceCard` event forwarding, and `ProcessTreeLiveness` renewal.
+pub fn run_agy_turn(
+    spec: &AgyTurnSpec<'_>,
+    msg_id: Id,
+    prompt: &str,
+    progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+    running: &dyn Fn() -> bool,
+    on_first_step: impl FnMut(),
+) -> Result<String> {
+    run_agy_turn_with_session(
+        spec,
+        msg_id,
+        prompt,
+        false,
+        progress_tx,
+        running,
+        on_first_step,
+    )
+    .map(|(text, _)| text)
+}
+
+/// Execute one headless AGY turn, optionally starting a fresh isolated
+/// conversation (`fresh == true`) and returning `(reply_text, conversation_id)`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agy_turn_with_session(
+    spec: &AgyTurnSpec<'_>,
+    msg_id: Id,
+    prompt: &str,
+    fresh: bool,
+    progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+    running: &dyn Fn() -> bool,
+    mut on_first_step: impl FnMut(),
+) -> Result<(String, String)> {
+    let (args, route, root) = build_agy_args_with_mode(spec, fresh)?;
+    let full_prompt = match load_system_prompt_prefix(spec.system_prompt_file)? {
+        Some(prefix) => format!("{prefix}\n\n{prompt}"),
+        None => prompt.to_owned(),
+    };
+    let mut cmd = build_sandboxed_command(spec.executable, true)?;
+    cmd.current_dir(spec.cwd).env_clear();
+    for name in ["HOME", "PATH", "LANG"] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
+    }
+    let tmpdir = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| resolve_tmpdir(Some(spec.state_dir)));
+    cmd.env("TMPDIR", tmpdir).args(args);
+    if !running() {
+        return Err("inactive");
+    }
+    let mut payload = json!({"event":"user","message":{"content":full_prompt}}).to_string();
+    payload.push('\n');
+    let on_alive = |cmd_name: &str, renewed: bool| {
+        if let Some(tx) = &progress_tx {
+            let _ = tx.try_send(LiveEvent::SubprocessAlive {
+                cmd: cmd_name.to_owned(),
+                renewed,
+            });
+        }
+    };
+    let clock = watch::Watch::with_liveness(
+        watch::LIVE,
+        LivenessPolicy::default(),
+        Some(&on_alive),
+        running,
+    );
+    let mut first_step = true;
+    let (plan, _, _) = prepare_agy_plan(spec).map_err(|_| "profile")?;
+    let target = if fresh {
+        Target::Start(&plan, root, route)
+    } else {
+        Target::Resume(&plan, root, route)
+    };
+    let mut captured_conv = spec.conversation.to_owned();
+    if let Some(tx) = &progress_tx {
+        let _ = tx.try_send(LiveEvent::ModelInfo {
+            model: plan.expected_model().to_owned(),
+        });
+    }
+    let answer = watch::execute(&mut cmd, payload.as_bytes(), &clock, |output| {
+        let completed = stream::normalize_observed(
+            BufReader::new(output),
+            msg_id.get(),
+            target,
+            |_| Ok(()),
+            |event| {
+                let observed = clock.observe(event.clone());
+                match event {
+                    stream::Observation::Focus(focus) => {
+                        if let Some(tx) = &progress_tx {
+                            let _ = tx.try_send(LiveEvent::FocusUpdate { focus });
+                        }
+                    }
+                    stream::Observation::Steps(steps) => {
+                        if let Some(tx) = &progress_tx {
+                            let _ = tx.try_send(LiveEvent::StepsUpdate { steps });
+                        }
+                    }
+                    stream::Observation::Step {
+                        kind,
+                        index,
+                        detail,
+                        status,
+                        ..
+                    } => {
+                        if observed && first_step {
+                            first_step = false;
+                            on_first_step();
+                        }
+                        if let Some(tx) = &progress_tx
+                            && !matches!(
+                                kind,
+                                "user_input"
+                                    | "system_message"
+                                    | "ping"
+                                    | "heartbeat"
+                                    | "keepalive"
+                            )
+                        {
+                            if let Some(st) = status {
+                                let lower = st.to_ascii_lowercase();
+                                if lower.contains("done")
+                                    || lower.contains("complete")
+                                    || lower.contains("success")
+                                {
+                                    let _ = tx.try_send(LiveEvent::StepDone {
+                                        step_index: index,
+                                        ok: true,
+                                    });
+                                    return;
+                                } else if lower.contains("fail") || lower.contains("error") {
+                                    let _ = tx.try_send(LiveEvent::StepDone {
+                                        step_index: index,
+                                        ok: false,
+                                    });
+                                    return;
+                                }
+                            }
+                            let _ = tx.try_send(LiveEvent::StepStart {
+                                step_index: index,
+                                kind: kind.to_owned(),
+                                detail,
+                            });
+                        }
+                    }
+                    stream::Observation::Finished => {}
+                }
+            },
+        )
+        .map_err(|_| "stream")?;
+        let text = completed["result"]["text"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("empty")?;
+        if let Some(cid) = completed["result"]["conversation_id"].as_str()
+            && !cid.is_empty()
+        {
+            captured_conv = cid.to_owned();
+        }
+        Ok(text)
+    });
+    if let Err(reason) = &answer {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "{}",
+            json!({"worker_failure":reason,"id":msg_id,"diagnostic":clock.diagnostic()})
+        );
+    }
+    answer.map(|text| (text, captured_conv))
+}
+
+pub struct ProgressHandle {
+    done: Arc<AtomicBool>,
+    succeeded: Arc<AtomicBool>,
+    tx: Option<mpsc::SyncSender<LiveEvent>>,
+    thread: Option<thread::JoinHandle<Option<(Id, String)>>>,
+}
+
+impl ProgressHandle {
+    pub fn start(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+    ) -> Self {
+        Self::start_inner(api, channel, original, workspace_root, None, false, None)
+    }
+
+    pub fn start_with_stop(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        stop_lane_key: Option<String>,
+    ) -> Self {
+        Self::start_inner(
+            api,
+            channel,
+            original,
+            workspace_root,
+            None,
+            false,
+            stop_lane_key,
+        )
+    }
+
+    /// Start a live trace card as a standalone silent message in the home
+    /// channel for a bridge-originated turn, prefixed with `header_note`.
+    pub fn start_standalone(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+    ) -> Self {
+        Self::start_inner(
+            api,
+            channel,
+            original,
+            workspace_root,
+            header_note,
+            true,
+            None,
+        )
+    }
+
+    pub fn start_standalone_with_stop(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        stop_lane_key: Option<String>,
+    ) -> Self {
+        Self::start_inner(
+            api,
+            channel,
+            original,
+            workspace_root,
+            header_note,
+            true,
+            stop_lane_key,
+        )
+    }
+
+    fn start_inner(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        standalone: bool,
+        stop_lane_key: Option<String>,
+    ) -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let succeeded = Arc::new(AtomicBool::new(false));
+        let succeeded_bg = Arc::clone(&succeeded);
+        let trace_actor_key = stop_lane_key.clone().unwrap_or_else(|| channel.to_string());
+        let stop_components =
+            stop_lane_key.map(|lk| build_stop_button_components(&lk, original.get()));
+        let (tx, rx) = mpsc::sync_channel::<LiveEvent>(32);
+        let handle = thread::spawn(move || {
+            let started = Instant::now();
+            let mut last_typing = Instant::now();
+            let _ = api.trigger_typing(channel);
+            let mut trace = LiveTraceCard::new(workspace_root).with_header_note(header_note);
+            let mut card: Option<Id> = None;
+            let mut last_rendered: Option<(String, Value)> = None;
+            let mut last_patch = Instant::now();
+            while !done_bg.load(Ordering::Acquire) {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(ev) => {
+                        let now = Instant::now();
+                        trace.apply(ev, now);
+                        while let Ok(more) = rx.try_recv() {
+                            trace.apply(more, now);
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if done_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                let now = Instant::now();
+                if now.duration_since(last_typing) >= TYPING_INTERVAL {
+                    let _ = api.trigger_typing(channel);
+                    last_typing = now;
+                }
+                if card.is_none() && now.duration_since(started) >= PROGRESS_CARD_DELAY {
+                    let (content, embed) = trace.render_running_embed(now);
+                    let posted = if standalone {
+                        api.trace_post_standalone_embed_with_components(
+                            channel,
+                            original,
+                            &content,
+                            &embed,
+                            stop_components.as_ref(),
+                        )
+                    } else {
+                        api.trace_post_embed_with_components(
+                            channel,
+                            original,
+                            &content,
+                            &embed,
+                            stop_components.as_ref(),
+                        )
+                    };
+                    if let Some(id) = posted {
+                        let runtime_kind = if trace_actor_key.starts_with("clone-") {
+                            crate::daemon::trace_observer::TraceRuntimeKind::Clone
+                        } else {
+                            crate::daemon::trace_observer::TraceRuntimeKind::Headless
+                        };
+                        crate::daemon::trace_observer::register_global_trace(
+                            crate::daemon::trace_observer::ActiveTraceEntry {
+                                channel_id: channel.get(),
+                                card_msg_id: id.get(),
+                                actor_key: trace_actor_key.clone(),
+                                runtime_kind,
+                                started_epoch: now_epoch_secs(),
+                            },
+                        );
+                        card = Some(id);
+                        last_rendered = Some((content, embed));
+                        trace.mark_clean();
+                        last_patch = now;
+                    }
+                } else if let Some(id) = card
+                    && now.duration_since(last_patch) >= PROGRESS_PATCH_INTERVAL
+                {
+                    let (content, embed) = trace.render_running_embed(now);
+                    let changed = last_rendered
+                        .as_ref()
+                        .is_none_or(|(pc, pe)| pc != &content || pe != &embed);
+                    if (trace.is_dirty() || changed)
+                        && api.trace_patch_embed(channel, original, id, &content, &embed)
+                    {
+                        last_rendered = Some((content, embed));
+                        trace.mark_clean();
+                        last_patch = now;
+                    }
+                }
+            }
+            while let Ok(more) = rx.try_recv() {
+                trace.apply(more, Instant::now());
+            }
+            let summary = trace.render_final_summary(
+                now_epoch_secs(),
+                Instant::now(),
+                succeeded_bg.load(Ordering::Acquire),
+            );
+            card.map(|id| (id, summary))
+        });
+        Self {
+            done,
+            succeeded,
+            tx: Some(tx),
+            thread: Some(handle),
+        }
+    }
+
+    pub fn sender(&self) -> Option<mpsc::SyncSender<LiveEvent>> {
+        self.tx.clone()
+    }
+
+    pub fn finish(mut self, succeeded: bool) -> Option<(Id, String)> {
+        self.succeeded.store(succeeded, Ordering::Release);
+        self.done.store(true, Ordering::Release);
+        drop(self.tx.take());
+        self.thread.take().and_then(|h| h.join().ok().flatten())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_deterministic_summary_skips_fences_and_picks_conclusion() {
+        let body = "\
+@lead-main
+# 结果汇报
+```rust
+let ignored = 1;
+```
+---
+已完成提交 `fb275ad` 并通过 317/317 单测。
+更多细节见下文。
+";
+        let summary = extract_deterministic_summary(body, 120);
+        assert!(summary.contains("结果汇报"));
+        assert!(summary.contains("fb275ad"));
+        assert!(!summary.contains("ignored"));
+        assert!(!summary.contains("@lead-main"));
+        assert_eq!(leading_terminal_prefix("[完结] 全部收口"), Some("[完结]"));
+        assert_eq!(leading_terminal_prefix("[通知] 同步状态"), Some("[通知]"));
+        assert_eq!(leading_terminal_prefix("@lead-main 继续"), None);
+    }
+
+    #[test]
+    fn format_bridge_receipt_respects_380_char_cap_and_strips_mentions_on_cap_terminal_failure() {
+        let home = Id::new(12).unwrap();
+        let url = "https://discord.com/channels/8/12/34";
+        let peer = ActorRef {
+            kind: ActorKind::Root,
+            actor_key: "lead-main".to_owned(),
+            transport_bot_id: 77,
+            parent_actor: None,
+            trust_domain: "personal".to_owned(),
+        };
+        let long_summary = "摘".repeat(500);
+
+        // Handoff within budget.
+        let dir_ok = OutboundDirective {
+            mention_bot: Some(77),
+            silent: true,
+            cap_reached: false,
+            append_notice: None,
+        };
+        let r_ok = format_bridge_receipt(
+            home,
+            Some(url),
+            Some(&peer),
+            &dir_ok,
+            Some((1, 3)),
+            None,
+            &long_summary,
+            None,
+            Some(77),
+        );
+        assert!(r_ok.starts_with("<@77> [回执 1/3] 已完成并输出至 <#12>：[直达详情]("));
+        assert!(r_ok.chars().count() <= MAX_BRIDGE_RECEIPT_CHARS);
+
+        // Cap reached strips <@77> and preserves full CAP_REACHED_NOTICE within 380 chars.
+        let dir_cap = OutboundDirective {
+            mention_bot: None,
+            silent: false,
+            cap_reached: true,
+            append_notice: Some(CAP_REACHED_NOTICE),
+        };
+        let r_cap = format_bridge_receipt(
+            home,
+            Some(url),
+            Some(&peer),
+            &dir_cap,
+            Some((3, 3)),
+            None,
+            &long_summary,
+            None,
+            Some(77),
+        );
+        assert!(!r_cap.contains("<@77>"));
+        assert!(r_cap.ends_with(CAP_REACHED_NOTICE));
+        assert!(r_cap.chars().count() <= MAX_BRIDGE_RECEIPT_CHARS);
+
+        // Terminal [完结] preserves <@77> for one-way initiator wakeup.
+        let dir_term = OutboundDirective {
+            mention_bot: None,
+            silent: false,
+            cap_reached: false,
+            append_notice: None,
+        };
+        let r_term = format_bridge_receipt(
+            home,
+            Some(url),
+            None,
+            &dir_term,
+            Some((2, 3)),
+            Some("[完结]"),
+            "已验收通过",
+            None,
+            Some(77),
+        );
+        assert!(r_term.starts_with("<@77> [完结] 已完成并输出至 <#12>"));
+
+        // Informational [通知] has no <@77>.
+        let r_notify = format_bridge_receipt(
+            home,
+            Some(url),
+            None,
+            &dir_term,
+            Some((2, 3)),
+            Some("[通知]"),
+            "仅同步",
+            None,
+            Some(77),
+        );
+        assert!(r_notify.starts_with("[通知] 已完成并输出至 <#12>"));
+        assert!(!r_notify.contains("<@77>"));
+
+        // Failure receipt has no <@77> and includes reason + link.
+        let r_fail = format_bridge_receipt(
+            home,
+            Some(url),
+            Some(&peer),
+            &dir_ok,
+            Some((1, 3)),
+            None,
+            "",
+            Some("idle_timeout"),
+            Some(77),
+        );
+        assert!(r_fail.starts_with("[失败回执]"));
+        assert!(r_fail.contains("idle_timeout"));
+        assert!(!r_fail.contains("<@77>"));
+        assert!(r_fail.chars().count() <= MAX_BRIDGE_RECEIPT_CHARS);
+    }
+
+    #[test]
+    fn format_escalation_and_failure_wakeup_notices_stay_compact_and_mention_initiator() {
+        let home = Id::new(12).unwrap();
+        let url = "https://discord.com/channels/8/12/34";
+        let esc = format_escalation_notice(
+            Some(77),
+            &EscalationReason::HighFrequencyLoop {
+                count: 7,
+                window_secs: 60,
+            },
+            home,
+            Some(url),
+            &"进展".repeat(300),
+        );
+        assert!(esc.starts_with("<@77> [升级人工]"));
+        assert!(esc.contains("60s 内高频往返 7 次"));
+        assert!(esc.contains(url));
+        assert!(esc.contains("继续"));
+        assert!(esc.contains("🟥"));
+        assert!(esc.chars().count() <= MAX_BRIDGE_RECEIPT_CHARS);
+
+        let fail_wake =
+            format_failure_wakeup_notice(Some(77), "idle_timeout", home, Some(url), false);
+        assert!(fail_wake.starts_with("<@77> [失败通知]"));
+        assert!(fail_wake.contains("idle_timeout"));
+        assert!(fail_wake.contains(url));
+        assert!(fail_wake.chars().count() <= MAX_BRIDGE_RECEIPT_CHARS);
+
+        let fail_esc =
+            format_failure_wakeup_notice(Some(77), "idle_timeout", home, Some(url), true);
+        assert!(fail_esc.starts_with("<@77> [失败升级]"));
+        assert!(fail_esc.contains("已冻结链路"));
+        assert!(fail_esc.chars().count() <= MAX_BRIDGE_RECEIPT_CHARS);
+    }
+
+    #[test]
+    fn ensure_mention_prefix_and_turn_marker_pruning_and_button_parser() {
+        assert_eq!(ensure_mention_prefix("收到", Some(77)), "<@77> 收到");
+        assert_eq!(ensure_mention_prefix("<@77> 收到", Some(77)), "<@77> 收到");
+        assert_eq!(ensure_mention_prefix("收到", None), "收到");
+
+        // Rolling turn-* marker pruning removes turns beyond max_keep.
+        let dir = std::env::temp_dir().join(format!("batonbird-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for i in 1..=6u64 {
+            fs::write(dir.join(format!("turn-{i}-entered")), b"").unwrap();
+            fs::write(dir.join(format!("turn-{i}-sent")), b"").unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::write(dir.join("watermark.json"), b"{}").unwrap();
+        let deleted = prune_turn_phase_markers(
+            &dir,
+            std::time::SystemTime::now(),
+            Duration::from_secs(TURN_MARKER_RETENTION_SECS),
+            3,
+        );
+        assert_eq!(deleted, 6);
+        assert!(dir.join("turn-6-sent").exists());
+        assert!(dir.join("turn-4-entered").exists());
+        assert!(!dir.join("turn-1-entered").exists());
+        assert!(dir.join("watermark.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        let stop_comp = build_stop_button_components("vic-solo", 123);
+        assert_eq!(
+            stop_comp[0]["components"][0]["custom_id"],
+            "bb:stop:vic-solo:123"
+        );
+        let esc_comp = build_collab_escalation_components(456, true);
+        assert_eq!(esc_comp[0]["components"][0]["disabled"], true);
+        assert_eq!(
+            esc_comp[0]["components"][1]["custom_id"],
+            "bb:collab_close:456"
+        );
+
+        let guild = Id::new(3).unwrap();
+        let owner = Id::new(1).unwrap();
+        let mk_frame = |user_id: &str, is_bot: bool, custom_id: &str| {
+            json!({
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "9001",
+                    "type": 3,
+                    "token": "tok_xyz",
+                    "guild_id": "3",
+                    "channel_id": "20",
+                    "message": {"id": "500", "content": "running"},
+                    "member": {"user": {"id": user_id, "bot": is_bot}},
+                    "data": {"component_type": 2, "custom_id": custom_id}
+                }
+            })
+        };
+        let p_stop =
+            parse_button_interaction(&mk_frame("1", false, "bb:stop:vic-solo:123"), guild, owner)
+                .unwrap();
+        assert!(p_stop.is_owner);
+        assert_eq!(
+            p_stop.action,
+            ButtonAction::StopTurn {
+                lane_key: "vic-solo".to_owned(),
+                msg_id: 123
+            }
+        );
+        let p_non_owner =
+            parse_button_interaction(&mk_frame("9", false, "bb:collab_resume:456"), guild, owner)
+                .unwrap();
+        assert!(!p_non_owner.is_owner);
+        assert_eq!(
+            p_non_owner.action,
+            ButtonAction::CollabResume { chain_root: 456 }
+        );
+        assert!(
+            parse_button_interaction(&mk_frame("1", true, "bb:collab_close:456"), guild, owner,)
+                .is_none()
+        );
+        let p_refresh =
+            parse_button_interaction(&mk_frame("1", false, "bb:quota_refresh"), guild, owner)
+                .unwrap();
+        assert!(p_refresh.is_owner);
+        assert_eq!(
+            p_refresh.action,
+            ButtonAction::QuotaRefresh {
+                view: "overview".to_owned()
+            }
+        );
+        let p_refresh_other =
+            parse_button_interaction(&mk_frame("9", false, "bb:quota_refresh:agy"), guild, owner)
+                .unwrap();
+        assert!(!p_refresh_other.is_owner);
+        assert_eq!(
+            p_refresh_other.action,
+            ButtonAction::QuotaRefresh {
+                view: "agy".to_owned()
+            }
+        );
+        let p_qview =
+            parse_button_interaction(&mk_frame("1", false, "bb:quota_view:codex"), guild, owner)
+                .unwrap();
+        assert_eq!(
+            p_qview.action,
+            ButtonAction::QuotaView {
+                view: "codex".to_owned()
+            }
+        );
+        let p_eng = parse_button_interaction(
+            &mk_frame("1", false, "bb:model_eng:batonbird-solo:codex"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            p_eng.action,
+            ButtonAction::ModelEngine {
+                lane_key: "batonbird-solo".to_owned(),
+                engine: "codex".to_owned()
+            }
+        );
+        assert!(
+            parse_button_interaction(
+                &mk_frame("1", false, "bb:model_eng:batonbird-solo:unknown"),
+                guild,
+                owner,
+            )
+            .is_none()
+        );
+        let p_eff = parse_button_interaction(
+            &mk_frame("1", false, "bb:model_eff:batonbird-solo:xhigh"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            p_eff.action,
+            ButtonAction::ModelEffort {
+                lane_key: "batonbird-solo".to_owned(),
+                effort: "xhigh".to_owned()
+            }
+        );
+        let p_reset = parse_button_interaction(
+            &mk_frame("1", false, "bb:model_reset:batonbird-solo"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            p_reset.action,
+            ButtonAction::ModelReset {
+                lane_key: "batonbird-solo".to_owned()
+            }
+        );
+        let p_fast = parse_button_interaction(
+            &mk_frame("1", false, "bb:model_fast:vic-codex"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            p_fast.action,
+            ButtonAction::ModelFastToggle {
+                lane_key: "vic-codex".to_owned()
+            }
+        );
+        let select_frame = json!({
+            "t": "INTERACTION_CREATE",
+            "d": {
+                "type": 3,
+                "id": "999",
+                "application_id": "20",
+                "token": "tok_sel",
+                "guild_id": guild.to_string(),
+                "channel_id": "500",
+                "message": {"id": "777", "content": ""},
+                "member": {"user": {"id": "1", "bot": false}},
+                "data": {
+                    "component_type": 3,
+                    "custom_id": "bb:model_sel:batonbird-solo",
+                    "values": ["claude-opus-5-5"]
+                }
+            }
+        });
+        let p_sel = parse_button_interaction(&select_frame, guild, owner).unwrap();
+        assert!(p_sel.is_owner);
+        assert_eq!(
+            p_sel.action,
+            ButtonAction::ModelSelect {
+                lane_key: "batonbird-solo".to_owned(),
+                value: "claude-opus-5-5".to_owned()
+            }
+        );
+
+        let jobs_dispatch_frame = json!({
+            "t": "INTERACTION_CREATE",
+            "d": {
+                "type": 3,
+                "id": "1000",
+                "application_id": "20",
+                "token": "tok_disp",
+                "guild_id": guild.to_string(),
+                "channel_id": "500",
+                "message": {"id": "778", "content": ""},
+                "member": {"user": {"id": "1", "bot": false}},
+                "data": {
+                    "component_type": 3,
+                    "custom_id": "bb:jobs_dispatch:overview:all",
+                    "values": ["ops-bug-watch"]
+                }
+            }
+        });
+        let p_disp = parse_button_interaction(&jobs_dispatch_frame, guild, owner).unwrap();
+        assert!(p_disp.is_owner);
+        assert_eq!(
+            p_disp.action,
+            ButtonAction::JobsDispatch {
+                view: "overview".to_owned(),
+                owner: "all".to_owned(),
+                job_id: "ops-bug-watch".to_owned(),
+            }
+        );
+        let mut bad_disp = jobs_dispatch_frame.clone();
+        bad_disp["d"]["data"]["values"] = json!(["../bad id"]);
+        assert!(parse_button_interaction(&bad_disp, guild, owner).is_none());
+        bad_disp["d"]["data"]["values"] = json!(["bad space"]);
+        assert!(parse_button_interaction(&bad_disp, guild, owner).is_none());
+    }
+
+    #[test]
+    fn select_shared_inbound_enforces_human_allowlist_and_require_mention() {
+        let guild = Id::new(3).unwrap();
+        let channel = Id::new(500).unwrap();
+        let self_bot = Id::new(20).unwrap();
+        let owner = Id::new(1).unwrap();
+        let family = Id::new(99).unwrap();
+        let allowed = [owner, family];
+
+        let mk_msg = |id: &str,
+                      author_id: &str,
+                      is_bot: bool,
+                      msg_type: u64,
+                      content: &str,
+                      mentions: Value,
+                      msg_ref: Option<Value>,
+                      ref_msg: Option<Value>| {
+            let mut d = json!({
+                "id": id,
+                "guild_id": "3",
+                "channel_id": "500",
+                "type": msg_type,
+                "content": content,
+                "author": { "id": author_id, "bot": is_bot },
+                "mentions": mentions,
+                "attachments": [],
+                "edited_timestamp": null,
+            });
+            if let Some(r) = msg_ref {
+                d["message_reference"] = r;
+            }
+            if let Some(rm) = ref_msg {
+                d["referenced_message"] = rm;
+            }
+            json!({ "t": "MESSAGE_CREATE", "d": d })
+        };
+
+        // Non-allowlisted human rejected.
+        assert!(
+            select_shared_inbound(
+                &mk_msg(
+                    "601",
+                    "777",
+                    false,
+                    0,
+                    "<@20> hi",
+                    json!([{"id":"20"}]),
+                    None,
+                    None
+                ),
+                guild,
+                channel,
+                self_bot,
+                &allowed,
+                true,
+                500,
+            )
+            .is_none()
+        );
+
+        // Bot permanently rejected even if ID is in allowed_senders and bot mentions self_bot.
+        assert!(
+            select_shared_inbound(
+                &mk_msg(
+                    "602",
+                    "99",
+                    true,
+                    0,
+                    "<@20> ping",
+                    json!([{"id":"20"}]),
+                    None,
+                    None
+                ),
+                guild,
+                channel,
+                self_bot,
+                &allowed,
+                false,
+                500,
+            )
+            .is_none()
+        );
+
+        // require_mention=true drops unmentioned chat.
+        assert!(
+            select_shared_inbound(
+                &mk_msg("603", "99", false, 0, "今晚吃什么", json!([]), None, None),
+                guild,
+                channel,
+                self_bot,
+                &allowed,
+                true,
+                500,
+            )
+            .is_none()
+        );
+
+        // require_mention=true drops reply to another human.
+        assert!(
+            select_shared_inbound(
+                &mk_msg(
+                    "604",
+                    "99",
+                    false,
+                    19,
+                    "好呀",
+                    json!([]),
+                    Some(json!({"channel_id":"500","guild_id":"3","message_id":"550"})),
+                    Some(json!({"id":"550","author":{"id":"1"}})),
+                ),
+                guild,
+                channel,
+                self_bot,
+                &allowed,
+                true,
+                500,
+            )
+            .is_none()
+        );
+
+        // require_mention=true accepts explicit @self_bot mention.
+        let m_mention = select_shared_inbound(
+            &mk_msg(
+                "605",
+                "99",
+                false,
+                0,
+                "<@20> 帮我记一笔",
+                json!([{"id":"20"}]),
+                None,
+                None,
+            ),
+            guild,
+            channel,
+            self_bot,
+            &allowed,
+            true,
+            500,
+        )
+        .unwrap();
+        assert_eq!(
+            m_mention.origin,
+            InboundOrigin::SharedHuman {
+                sender_id: family,
+                require_mention: true,
+            }
+        );
+
+        // require_mention=true accepts reply to self_bot.
+        let m_reply_bot = select_shared_inbound(
+            &mk_msg(
+                "606",
+                "1",
+                false,
+                19,
+                "再细分一下",
+                json!([]),
+                Some(json!({"channel_id":"500","guild_id":"3","message_id":"605"})),
+                Some(json!({"id":"605","author":{"id":"20"}})),
+            ),
+            guild,
+            channel,
+            self_bot,
+            &allowed,
+            true,
+            500,
+        )
+        .unwrap();
+        assert_eq!(
+            m_reply_bot.origin,
+            InboundOrigin::SharedHuman {
+                sender_id: owner,
+                require_mention: true,
+            }
+        );
+
+        // require_mention=true allows reply without inline referenced_message for REST verification.
+        let m_reply_deferred = select_shared_inbound(
+            &mk_msg(
+                "607",
+                "99",
+                false,
+                19,
+                "继续",
+                json!([]),
+                Some(json!({"channel_id":"500","guild_id":"3","message_id":"606"})),
+                None,
+            ),
+            guild,
+            channel,
+            self_bot,
+            &allowed,
+            true,
+            500,
+        )
+        .unwrap();
+        assert_eq!(m_reply_deferred.reference_id, Some(Id::new(606).unwrap()));
+
+        // require_mention=false accepts unmentioned human message.
+        let m_open = select_shared_inbound(
+            &mk_msg("608", "99", false, 0, "今天天气真好", json!([]), None, None),
+            guild,
+            channel,
+            self_bot,
+            &allowed,
+            false,
+            500,
+        )
+        .unwrap();
+        assert_eq!(
+            m_open.origin,
+            InboundOrigin::SharedHuman {
+                sender_id: family,
+                require_mention: false,
+            }
+        );
+    }
+
+    #[test]
+    fn build_agy_resume_args_toggles_sandbox_flag() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-sandbox-arg-{}", std::process::id()));
+        let models = vec![
+            "gemini-pro-orchestrator-neon".to_owned(),
+            "gemini-4-neon-high".to_owned(),
+        ];
+        let spec_on = AgyTurnSpec {
+            guild: Id::new(3).unwrap(),
+            owner: Id::new(1).unwrap(),
+            bot: Id::new(20).unwrap(),
+            channel: Id::new(200).unwrap(),
+            profile: Id::new(8).unwrap(),
+            worker: Id::new(9).unwrap(),
+            conversation: "22222222-3333-4444-5555-666666666666",
+            models: &models,
+            executable: Path::new("/usr/bin/true"),
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            system_prompt_file: None,
+            sandbox: true,
+            model_override: None,
+            planner_override: None,
+            effort_override: None,
+            dynamic_models: &[],
+        };
+        let (args_on, _, _) = build_agy_resume_args(&spec_on).unwrap();
+        assert!(args_on.iter().any(|a| a == "--sandbox"));
+        assert!(!args_on.iter().any(|a| a == "--sandbox=false"));
+
+        let mut spec_off = spec_on.clone();
+        spec_off.sandbox = false;
+        let (args_off, _, _) = build_agy_resume_args(&spec_off).unwrap();
+        assert!(args_off.iter().any(|a| a == "--sandbox=false"));
+        assert!(!args_off.iter().any(|a| a == "--sandbox"));
+
+        // Normal suffixed model passes `--model <real_id>` with NO `--effort`.
+        let mut spec_claude = spec_on.clone();
+        spec_claude.model_override = Some("claude-opus-5-5-medium");
+        spec_claude.effort_override = Some("medium");
+        let (args_claude, _, _) = build_agy_resume_args(&spec_claude).unwrap();
+        assert_eq!(args_claude[..2], ["--model", "claude-opus-5-5-medium"]);
+        assert_eq!(args_claude[3], r#"{"useG1Credits":false}"#);
+        assert!(!args_claude.iter().any(|a| a == "--effort"));
+
+        // Orchestrator passes planner strength via settings with NO `--effort`.
+        let mut spec_orch = spec_on.clone();
+        spec_orch.model_override = Some("gemini-pro-orchestrator-neon");
+        spec_orch.planner_override = Some("gemini-4-neon-xhigh");
+        let (args_orch, _, _) = build_agy_resume_args(&spec_orch).unwrap();
+        assert_eq!(args_orch[..2], ["--model", "gemini-pro-orchestrator-neon"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&args_orch[3]).unwrap(),
+            json!({"useG1Credits":false,"orchestrator":{"planner":"gemini-4-neon-xhigh"}})
+        );
+        assert!(!args_orch.iter().any(|a| a == "--effort"));
+
+        // Dynamically discovered future model passes through `dynamic_models`.
+        let dyn_models = vec!["gemini-5-nova-high".to_owned()];
+        let mut spec_dyn = spec_on;
+        spec_dyn.model_override = Some("gemini-5-nova-high");
+        spec_dyn.dynamic_models = &dyn_models;
+        let (args_dyn, _, _) = build_agy_resume_args(&spec_dyn).unwrap();
+        assert_eq!(args_dyn[..2], ["--model", "gemini-5-nova-high"]);
+        assert_eq!(args_dyn[3], r#"{"useG1Credits":false}"#);
+        assert!(!args_dyn.iter().any(|a| a == "--effort"));
+    }
+
+    #[test]
+    fn format_quote_block_uses_real_bot_name_instead_of_hardcoded_center() {
+        let owner = Id::new(1).unwrap();
+        let bot = Id::new(20).unwrap();
+        let self_quote = json!({"id":"99","author":{"id":"20","bot":true},"content":"hello"});
+        let q_named = format_quote_block_named(&self_quote, owner, bot, Some("运维助理"));
+        assert!(q_named.contains("来自=运维助理(助手)"));
+        assert!(!q_named.contains("接力鸟"));
+
+        let q_author = json!({"id":"100","author":{"id":"40","bot":true,"username":"lead-main","global_name":"主控助理"},"content":"yo"});
+        let q_peer = format_quote_block_named(&q_author, owner, bot, Some("运维助理"));
+        assert!(q_peer.contains("来自=主控助理(助手)"));
+
+        let q_fallback = format_quote_block(&self_quote, owner, bot);
+        assert!(q_fallback.contains("来自=助手"));
+        assert!(!q_fallback.contains("接力鸟"));
+    }
+}

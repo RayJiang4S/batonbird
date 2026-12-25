@@ -1,0 +1,176 @@
+//! Modular multi-bot BatonBird daemon runtime (Phase P2).
+//!
+//! Splits validation, telemetry, per-conversation locking & turn execution,
+//! desktop-pull IPC, multi-bot Gateway supervision, and CLI parsing into
+//! focused submodules while keeping `src/bin/batonbird-daemon.rs` minimal.
+pub mod check;
+pub mod cli;
+pub mod clone;
+pub mod desktop_ipc;
+pub mod engines;
+pub mod gateway_loop;
+pub mod grok_pty;
+pub mod init;
+pub mod jobs;
+pub mod model_catalog;
+pub mod peer_bus;
+pub mod slash;
+pub mod telemetry;
+pub mod trace_observer;
+pub mod turn;
+pub mod watchdog;
+
+use crate::{
+    desktop_pull::{DesktopIpcRequest, ipc_call, wait_with_reconnect},
+    lane_runtime::Result,
+};
+use serde_json::Value;
+use std::{
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) extern "C" fn handle_stop_signal(_sig: libc::c_int) {
+    STOPPING.store(true, Ordering::Release);
+}
+
+pub(crate) fn install_signal_handlers() {
+    // SAFETY: `handle_stop_signal` only performs an atomic store, which is async-signal-safe.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            handle_stop_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_stop_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+pub(crate) fn sleep_interruptible(duration: Duration) {
+    let deadline = Instant::now() + duration;
+    while !STOPPING.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub(crate) fn emit(v: Value) -> Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{v}")
+        .and_then(|_| out.flush())
+        .map_err(|_| "operator")
+}
+
+fn start() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let action = args.first().map(String::as_str).ok_or("usage")?;
+    match action {
+        "--offline-check" => {
+            let path = args.get(1).ok_or("config_path")?;
+            emit(check::offline_check(Path::new(path))?)
+        }
+        "--check" => {
+            let path = args.get(1).ok_or("config_path")?;
+            emit(check::live_check(Path::new(path))?)
+        }
+        "--serve" => {
+            let path = args.get(1).ok_or("config_path")?;
+            gateway_loop::serve(Path::new(path))
+        }
+        "init" => {
+            let opts = init::parse_init_args(&args)?;
+            let resp = init::run_init(&opts)?;
+            if opts.json {
+                emit(resp)?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", init::format_init_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            Ok(())
+        }
+        "status" => {
+            let (socket, as_json, show_stats) = cli::parse_cli_status_args(&args)?;
+            let resp = ipc_call(&socket, &DesktopIpcRequest::Status)?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_status_human_ext(&resp, show_stats))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ipc_failed")
+            }
+        }
+        "wait" => {
+            install_signal_handlers();
+            let (socket, req) = cli::parse_cli_ipc_command(&args)?;
+            let DesktopIpcRequest::Wait {
+                bot,
+                replace,
+                timeout_secs,
+            } = req
+            else {
+                return Err("usage");
+            };
+            let resp = wait_with_reconnect(&socket, &bot, replace, timeout_secs, &STOPPING)?;
+            emit(resp.clone())?;
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ipc_failed")
+            }
+        }
+        "clone" => {
+            let (socket, req, as_json) = cli::parse_cli_clone_command(&args)?;
+            let is_list = matches!(req, DesktopIpcRequest::CloneList { .. });
+            let resp = ipc_call(&socket, &req)?;
+            if is_list && !as_json {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_clone_list_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            } else {
+                emit(resp.clone())?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ipc_failed")
+            }
+        }
+        "send" | "reply" | "progress" | "notify" | "peer" => {
+            let (socket, req) = cli::parse_cli_ipc_command(&args)?;
+            let resp = ipc_call(&socket, &req)?;
+            emit(resp.clone())?;
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ipc_failed")
+            }
+        }
+        _ => Err("usage"),
+    }
+}
+
+pub fn main_entry() -> ExitCode {
+    match start() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(reason) => {
+            eprintln!("daemon: {reason}");
+            ExitCode::FAILURE
+        }
+    }
+}

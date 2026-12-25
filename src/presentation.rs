@@ -1,0 +1,867 @@
+//! Pure deterministic Discord presentation adapter placed strictly before
+//! `split_reply_owned`. Never alters semantics or inline/short code blocks;
+//! extracts overly long fenced code blocks into native Discord text
+//! attachments so receipt verification stays exact.
+use std::path::Path;
+
+pub const LONG_CODE_MAX_LINES: usize = 25;
+pub const LONG_CODE_MAX_CHARS: usize = 800;
+pub const MAX_CODE_ATTACHMENTS: usize = 5;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeAttachment {
+    pub filename: String,
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RenderedMessage {
+    pub text: String,
+    pub attachments: Vec<CodeAttachment>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenderEngine {
+    Agy,
+    /// Reserved slot for future Codex-specific formatting rules.
+    Codex,
+    /// Reserved slot for future Grok-specific formatting rules.
+    Grok,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RenderContext<'a> {
+    pub engine: RenderEngine,
+    pub workspace_root: Option<&'a Path>,
+    pub home_dir: Option<&'a Path>,
+}
+
+/// Transform model output deterministically for mobile-friendly Discord display.
+/// Skips fenced code blocks (` ``` ` / `~~~`) and inline code spans verbatim.
+pub fn render_for_discord(text: &str, ctx: &RenderContext<'_>) -> String {
+    let engine_rendered = match ctx.engine {
+        RenderEngine::Agy => {
+            rewrite_agy_file_links_outside_fences(text, ctx.workspace_root, ctx.home_dir)
+        }
+        RenderEngine::Codex | RenderEngine::Grok => text.to_owned(),
+    };
+    let with_tables = convert_tables_outside_fences(&engine_rendered);
+    normalize_markdown_outside_fences(&with_tables)
+}
+
+/// Transform model output for Discord display AND extract overly long fenced
+/// code blocks (`> 25` lines or `> 800` chars, up to `MAX_CODE_ATTACHMENTS`)
+/// into native text attachments.
+pub fn render_for_discord_rich(text: &str, ctx: &RenderContext<'_>) -> RenderedMessage {
+    let rendered = render_for_discord(text, ctx);
+    extract_long_code_blocks(&rendered)
+}
+
+fn find_balanced_paren_end(s: &str) -> Option<usize> {
+    let mut depth: usize = 0;
+    for (i, b) in s.bytes().enumerate() {
+        match b {
+            b'\n' | b'\r' => return None,
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn code_lang_meta(open_line: &str, count: usize) -> (&'static str, &'static str) {
+    let trimmed = open_line.trim_start_matches(' ');
+    let info = trimmed[count..].trim();
+    let lang = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match lang.as_str() {
+        "json" | "jsonc" | "json5" => ("json", "application/json; charset=utf-8"),
+        "rs" | "rust" => ("rs", "text/plain; charset=utf-8"),
+        "py" | "python" => ("py", "text/plain; charset=utf-8"),
+        "ts" | "typescript" | "tsx" => ("ts", "text/plain; charset=utf-8"),
+        "sh" | "bash" | "zsh" | "shell" => ("sh", "text/plain; charset=utf-8"),
+        "diff" | "patch" => ("diff", "text/plain; charset=utf-8"),
+        "md" | "markdown" => ("md", "text/markdown; charset=utf-8"),
+        _ => ("txt", "text/plain; charset=utf-8"),
+    }
+}
+
+fn extract_long_code_blocks(text: &str) -> RenderedMessage {
+    let trailing_nl = text.ends_with('\n');
+    let lines: Vec<&str> = if trailing_nl {
+        text[..text.len() - 1].split('\n').collect()
+    } else {
+        text.split('\n').collect()
+    };
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
+    let mut attachments: Vec<CodeAttachment> = Vec::new();
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((ch, count)) = fence_marker(line) {
+            let mut close_idx = None;
+            for (j, cand) in lines.iter().enumerate().skip(i + 1) {
+                if is_closing_fence(cand, ch, count) {
+                    close_idx = Some(j);
+                    break;
+                }
+            }
+            if let Some(end) = close_idx {
+                let code_lines = &lines[i + 1..end];
+                let line_count = code_lines.len();
+                let body = code_lines.join("\n");
+                let char_count = body.chars().count();
+                if (line_count > LONG_CODE_MAX_LINES || char_count > LONG_CODE_MAX_CHARS)
+                    && attachments.len() < MAX_CODE_ATTACHMENTS
+                {
+                    let (ext, content_type) = code_lang_meta(line, count);
+                    let idx = attachments.len() + 1;
+                    let filename = format!("snippet-{idx}.{ext}");
+                    let mut bytes = body.into_bytes();
+                    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                        bytes.push(b'\n');
+                    }
+                    attachments.push(CodeAttachment {
+                        filename: filename.clone(),
+                        content_type,
+                        bytes,
+                    });
+                    out_lines.push(format!(
+                        "📎 详见附件 `{filename}`（{line_count} 行，点击展开/复制）"
+                    ));
+                } else {
+                    for orig in &lines[i..=end] {
+                        out_lines.push((*orig).to_owned());
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+            // Unclosed fence at EOF: preserve verbatim.
+            for orig in &lines[i..] {
+                out_lines.push((*orig).to_owned());
+            }
+            break;
+        }
+        out_lines.push(line.to_owned());
+        i += 1;
+    }
+
+    let mut joined = out_lines.join("\n");
+    if trailing_nl && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    RenderedMessage {
+        text: joined,
+        attachments,
+    }
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        if b == b' ' || b == b'\t' {
+            continue;
+        }
+        if !matches!(b, b'-' | b'*' | b'_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(b),
+            Some(m) if m == b => {}
+            Some(_) => return false,
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn convert_deep_heading(line: &str) -> Option<String> {
+    let trimmed = line.trim_start_matches(' ');
+    let leading = line.len() - trimmed.len();
+    if leading > 3 {
+        return None;
+    }
+    let hashes = trimmed.bytes().take_while(|b| *b == b'#').count();
+    if !(4..=6).contains(&hashes) {
+        return None;
+    }
+    let after = trimmed[hashes..].strip_prefix([' ', '\t'])?;
+    let mut body = after.trim();
+    // Strip optional ATX closing sequence (e.g. `#### Title ####`).
+    let without_trailing_hashes = body.trim_end_matches('#');
+    if without_trailing_hashes.len() < body.len()
+        && (without_trailing_hashes.is_empty() || without_trailing_hashes.ends_with([' ', '\t']))
+    {
+        body = without_trailing_hashes.trim_end();
+    }
+    if body.is_empty() {
+        return None;
+    }
+    if body.starts_with("**") && body.ends_with("**") && body.len() > 4 {
+        Some(body.to_owned())
+    } else {
+        Some(format!("**{body}**"))
+    }
+}
+
+fn normalize_markdown_outside_fences(text: &str) -> String {
+    let trailing_nl = text.ends_with('\n');
+    let mut fence: Option<(char, usize)> = None;
+    let mut out_lines = Vec::new();
+    for line in text.split('\n') {
+        if let Some((ch, min_len)) = fence {
+            out_lines.push(line.to_owned());
+            if is_closing_fence(line, ch, min_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_marker(line) {
+            fence = Some(open);
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        if is_horizontal_rule(line) {
+            out_lines.push(String::new());
+        } else if let Some(bold) = convert_deep_heading(line) {
+            out_lines.push(bold);
+        } else {
+            out_lines.push(line.to_owned());
+        }
+    }
+    let mut joined = out_lines.join("\n");
+    if trailing_nl && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn count_web_links_inline(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let close_pat = &line[i..i + ticks];
+            if let Some(rel_end) = line[i + ticks..].find(close_pat) {
+                i = i + ticks + rel_end + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        let rest = &line[i..];
+        let scheme_len = if rest.starts_with("https://") {
+            Some(8)
+        } else if rest.starts_with("http://") {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
+            let prev_ok = i == 0 || {
+                let prev = line[..i].chars().next_back().unwrap();
+                !prev.is_ascii_alphanumeric() && !matches!(prev, '_' | '-' | '.')
+            };
+            let next_ok = line[i + slen..]
+                .chars()
+                .next()
+                .is_some_and(|c| !c.is_whitespace() && !matches!(c, ')' | '>' | ']' | '"' | '\''));
+            if prev_ok && next_ok {
+                count += 1;
+            }
+            i += slen;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    count
+}
+
+/// Count `http://` / `https://` web links outside fenced code blocks and inline code.
+pub fn count_web_links_outside_code(text: &str) -> usize {
+    let mut fence: Option<(char, usize)> = None;
+    let mut total = 0usize;
+    for line in text.split('\n') {
+        if let Some((ch, min_len)) = fence {
+            if is_closing_fence(line, ch, min_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_marker(line) {
+            fence = Some(open);
+            continue;
+        }
+        total += count_web_links_inline(line);
+    }
+    total
+}
+
+/// Whether Discord `SUPPRESS_EMBEDS` (`flags |= 4`) should be applied to keep
+/// messages with `>= 2` web links compact without large preview cards.
+pub fn suppress_embeds_for_text(text: &str) -> bool {
+    count_web_links_outside_code(text) >= 2
+}
+
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    let leading_spaces = line.len() - trimmed.len();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let ch = trimmed.chars().next()?;
+    if ch != '`' && ch != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|c| *c == ch).count();
+    (count >= 3).then_some((ch, count))
+}
+
+fn is_closing_fence(line: &str, ch: char, min_len: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let leading_spaces = line.len() - trimmed.len();
+    if leading_spaces > 3 {
+        return false;
+    }
+    let count = trimmed.chars().take_while(|c| *c == ch).count();
+    count >= min_len && trimmed[count..].trim().is_empty()
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn format_line_anchor(anchor: &str) -> String {
+    let a = anchor.trim_start_matches('#');
+    if let Some(rest) = a.strip_prefix('L') {
+        if let Some((start, end)) = rest.split_once("-L")
+            && !start.is_empty()
+            && !end.is_empty()
+            && start.bytes().all(|b| b.is_ascii_digit())
+            && end.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!(":{start}-{end}");
+        }
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return format!(":{rest}");
+        }
+    }
+    if !a.is_empty() {
+        format!("#{a}")
+    } else {
+        String::new()
+    }
+}
+
+fn format_file_link(
+    label: &str,
+    url: &str,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<String> {
+    let after_scheme = url.strip_prefix("file:///")?;
+    let (raw_path, anchor) = match after_scheme.split_once('#') {
+        Some((p, a)) => (p, Some(a)),
+        None => (after_scheme, None),
+    };
+    let decoded_path = format!("/{}", percent_decode(raw_path));
+    let strip_base = |base: &Path| -> Option<String> {
+        let base_norm = base.to_str()?.trim_end_matches('/');
+        if base_norm.is_empty() {
+            return None;
+        }
+        decoded_path
+            .strip_prefix(base_norm)
+            .and_then(|s| s.strip_prefix('/'))
+            .filter(|rel| !rel.is_empty())
+            .map(str::to_owned)
+    };
+    let display_path = if let Some(rel) = workspace_root.and_then(strip_base) {
+        rel
+    } else if let Some(rel) = home_dir.and_then(strip_base) {
+        format!("~/{rel}")
+    } else {
+        decoded_path.clone()
+    };
+    let suffix = anchor.map(format_line_anchor).unwrap_or_default();
+    let full = format!("{display_path}{suffix}");
+    let basename = display_path.rsplit('/').next().unwrap_or(&display_path);
+    let label_trimmed = label.trim();
+    let redundant = label_trimmed.is_empty()
+        || label_trimmed == basename
+        || label_trimmed == display_path
+        || label_trimmed == decoded_path
+        || label_trimmed == full
+        || label_trimmed == format!("{basename}{suffix}");
+    if redundant {
+        Some(format!("`{full}`"))
+    } else {
+        Some(format!("{label_trimmed}（`{full}`）"))
+    }
+}
+
+fn rewrite_agy_inline(
+    line: &str,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Preserve inline code spans verbatim.
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let close_pat = &line[i..i + ticks];
+            if let Some(rel_end) = line[i + ticks..].find(close_pat) {
+                let end = i + ticks + rel_end + ticks;
+                out.push_str(&line[i..end]);
+                i = end;
+                continue;
+            }
+            out.push_str(close_pat);
+            i += ticks;
+            continue;
+        }
+        if bytes[i] == b'['
+            && let Some(label_end_rel) = line[i + 1..].find("](")
+        {
+            let label_start = i + 1;
+            let label_end = label_start + label_end_rel;
+            let label = &line[label_start..label_end];
+            if !label.contains('\n') && !label.contains('[') && !label.contains(']') {
+                let url_start = label_end + 2;
+                if let Some(url_end_rel) = find_balanced_paren_end(&line[url_start..]) {
+                    let url_end = url_start + url_end_rel;
+                    let url = &line[url_start..url_end];
+                    if let Some(rewritten) = format_file_link(label, url, workspace_root, home_dir)
+                    {
+                        out.push_str(&rewritten);
+                        i = url_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn rewrite_agy_file_links_outside_fences(
+    text: &str,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> String {
+    let trailing_nl = text.ends_with('\n');
+    let mut fence: Option<(char, usize)> = None;
+    let mut out_lines = Vec::new();
+    for line in text.split('\n') {
+        if let Some((ch, min_len)) = fence {
+            out_lines.push(line.to_owned());
+            if is_closing_fence(line, ch, min_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_marker(line) {
+            fence = Some(open);
+            out_lines.push(line.to_owned());
+            continue;
+        }
+        out_lines.push(rewrite_agy_inline(line, workspace_root, home_dir));
+    }
+    let mut joined = out_lines.join("\n");
+    if trailing_nl && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+fn split_table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut in_ticks = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            cur.push('|');
+            let _ = chars.next();
+            continue;
+        }
+        if ch == '`' {
+            in_ticks = !in_ticks;
+            cur.push(ch);
+            continue;
+        }
+        if ch == '|' && !in_ticks {
+            cells.push(cur.trim().to_owned());
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    cells.push(cur.trim().to_owned());
+    cells
+}
+
+fn is_separator_row(line: &str, expected_cols: usize) -> bool {
+    if !line.contains('|') {
+        return false;
+    }
+    let cells = split_table_cells(line);
+    if cells.len() != expected_cols || cells.is_empty() {
+        return false;
+    }
+    cells.iter().all(|cell| {
+        let s = cell.trim();
+        let s = s.strip_prefix(':').unwrap_or(s);
+        let s = s.strip_suffix(':').unwrap_or(s);
+        s.len() >= 3 && s.bytes().all(|b| b == b'-')
+    })
+}
+
+fn format_table_first_cell(cell: &str) -> String {
+    let trimmed = cell.trim();
+    if trimmed.is_empty() || trimmed.contains("**") {
+        trimmed.to_owned()
+    } else {
+        format!("**{trimmed}**")
+    }
+}
+
+fn convert_tables_outside_fences(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = Vec::with_capacity(lines.len());
+    let mut fence: Option<(char, usize)> = None;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((ch, min_len)) = fence {
+            out.push(line.to_owned());
+            if is_closing_fence(line, ch, min_len) {
+                fence = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(open) = fence_marker(line) {
+            fence = Some(open);
+            out.push(line.to_owned());
+            i += 1;
+            continue;
+        }
+        if line.contains('|') && i + 2 < lines.len() {
+            let headers = split_table_cells(line);
+            if headers.len() >= 2 && is_separator_row(lines[i + 1], headers.len()) {
+                let mut rows = Vec::new();
+                let mut j = i + 2;
+                while j < lines.len() && lines[j].contains('|') && !lines[j].trim().is_empty() {
+                    if fence_marker(lines[j]).is_some() {
+                        break;
+                    }
+                    rows.push(split_table_cells(lines[j]));
+                    j += 1;
+                }
+                if !rows.is_empty() {
+                    for row in rows {
+                        let first =
+                            format_table_first_cell(row.first().map(String::as_str).unwrap_or(""));
+                        if headers.len() == 2 {
+                            let second = row.get(1).map(String::as_str).unwrap_or("");
+                            out.push(format!("- {first}：{second}"));
+                        } else {
+                            out.push(format!("- {first}"));
+                            for (col_idx, header) in headers.iter().enumerate().skip(1) {
+                                let val = row.get(col_idx).map(String::as_str).unwrap_or("");
+                                if !val.is_empty() {
+                                    out.push(format!("  - {header}：{val}"));
+                                }
+                            }
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_owned());
+        i += 1;
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agy_file_links_convert_cleanly_while_preserving_web_links_and_code() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: Some(Path::new("/ws/batonbird")),
+            home_dir: Some(Path::new("/Users/demo")),
+        };
+        let input = "\
+查看 [collab.rs](file:///ws/batonbird/src/collab.rs#L10-L20) 与 [中心实现](file:///ws/batonbird/src/bin/batonbird-center.rs#L42)。
+外部路径 [notes.md](file:///Users/demo/my%20notes/%E6%B5%8B%E8%AF%95.md)。
+家目录 [audience.rs](file:///Users/demo/Repositories/batonbird/src/gateway/audience.rs#L112-L310)。
+网页 [Docs](https://example.com/a) 和 `file:///ws/batonbird/src/lib.rs` 以及 `[x](file:///ws/batonbird/src/lib.rs)` 不变。
+```md
+[skip.rs](file:///ws/batonbird/src/skip.rs#L1-L2)
+```";
+        let got = render_for_discord(input, &ctx);
+        assert!(got.contains(
+            "查看 `src/collab.rs:10-20` 与 中心实现（`src/bin/batonbird-center.rs:42`）。"
+        ));
+        assert!(got.contains("外部路径 notes.md（`~/my notes/测试.md`）。"));
+        assert!(
+            got.contains("家目录 `~/Repositories/batonbird/src/gateway/audience.rs:112-310`。")
+        );
+        assert!(got.contains("网页 [Docs](https://example.com/a)"));
+        assert!(got.contains("`[x](file:///ws/batonbird/src/lib.rs)`"));
+        assert!(got.contains("[skip.rs](file:///ws/batonbird/src/skip.rs#L1-L2)"));
+    }
+
+    #[test]
+    fn markdown_tables_convert_losslessly_and_skip_code_fences() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: Some(Path::new("/ws/batonbird")),
+            home_dir: None,
+        };
+        let input = "\
+| 文件 | 作用 | 状态 |
+| --- | --- | :---: |
+| [collab.rs](file:///ws/batonbird/src/collab.rs) | 协作底座 | 通过 |
+| `src/lib.rs` | 模块导出 | 已完成 |
+
+| 项目 | 值 |
+| :--- | ---: |
+| 跳数上限 | 3 |
+
+```md
+| A | B |
+| --- | --- |
+| 1 | 2 |
+```";
+        let got = render_for_discord(input, &ctx);
+        assert!(got.contains("- **`src/collab.rs`**\n  - 作用：协作底座\n  - 状态：通过"));
+        assert!(got.contains("- **`src/lib.rs`**\n  - 作用：模块导出\n  - 状态：已完成"));
+        assert!(got.contains("- **跳数上限**：3"));
+        assert!(got.contains("| A | B |\n| --- | --- |\n| 1 | 2 |"));
+    }
+
+    #[test]
+    fn table_first_cell_does_not_double_wrap_bold() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let input = "\
+| 引擎 | 说明 |
+| --- | --- |
+| **AGY（无头）** | 直切 |
+| **A**（注） | B |
+
+| 项 | 值 | 备注 |
+| --- | --- | --- |
+| **Claude 池** | 100% | 正常 |";
+        let got = render_for_discord(input, &ctx);
+        assert!(got.contains("- **AGY（无头）**：直切"));
+        assert!(got.contains("- **A**（注）：B"));
+        assert!(got.contains("- **Claude 池**\n  - 值：100%\n  - 备注：正常"));
+        assert!(!got.contains("****"));
+    }
+
+    #[test]
+    fn codex_and_grok_slots_leave_file_links_untouched_while_converting_tables() {
+        let input = "[a.rs](file:///ws/a.rs)\n\n| K | V |\n| --- | --- |\n| x | y |";
+        for engine in [RenderEngine::Codex, RenderEngine::Grok] {
+            let got = render_for_discord(
+                input,
+                &RenderContext {
+                    engine,
+                    workspace_root: Some(Path::new("/ws")),
+                    home_dir: None,
+                },
+            );
+            assert!(got.contains("[a.rs](file:///ws/a.rs)"));
+            assert!(got.contains("- **x**：y"));
+        }
+    }
+
+    #[test]
+    fn agy_file_links_handle_balanced_parentheses_and_percent_decoding() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: Some(Path::new("/ws/batonbird")),
+            home_dir: Some(Path::new("/Users/demo")),
+        };
+        let input = "参考 [report](file:///Users/demo/Notes/Health%20(2026)/%E6%B5%8B%E8%AF%95%20(1).md#L10-L20) 与 [nested](file:///Users/demo/a(b(c))/d.rs#L3)。";
+        let got = render_for_discord(input, &ctx);
+        assert!(got.contains("report（`~/Notes/Health (2026)/测试 (1).md:10-20`）"));
+        assert!(got.contains("nested（`~/a(b(c))/d.rs:3`）"));
+    }
+
+    #[test]
+    fn horizontal_rules_and_deep_headings_normalize_outside_fences_only() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let input = "\
+# H1
+## H2
+### H3
+#### 四级标题
+##### 五级标题 ###
+###### **已加粗六级**
+---
+***
+___
+- - -
+```md
+#### fenced heading
+---
+```";
+        let got = render_for_discord(input, &ctx);
+        assert!(got.contains("# H1\n## H2\n### H3\n"));
+        assert!(got.contains("**四级标题**\n**五级标题**\n**已加粗六级**"));
+        assert!(got.contains("**已加粗六级**\n\n\n\n\n```md"));
+        assert!(got.contains("```md\n#### fenced heading\n---\n```"));
+    }
+
+    #[test]
+    fn long_code_blocks_extract_to_attachments_while_short_blocks_stay_inline() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let long_json_lines: Vec<String> = (0..26).map(|i| format!("  \"k{i}\": {i}")).collect();
+        let long_json = format!("```json\n{{\n{}\n}}\n```", long_json_lines.join(",\n"));
+        let long_single_rs = format!("```rust\nlet x = \"{}\";\n```", "a".repeat(805));
+        let short_py = "```py\nprint(1)\n```";
+        let cases = [
+            ("rs", "rs"),
+            ("py", "py"),
+            ("ts", "ts"),
+            ("sh", "sh"),
+            ("diff", "diff"),
+            ("md", "md"),
+            ("unknown", "txt"),
+        ];
+        let mut input = format!("{long_json}\n\n{long_single_rs}\n\n{short_py}");
+        for (idx, (lang, _)) in cases.iter().take(4).enumerate() {
+            input.push_str(&format!(
+                "\n\n```{lang}\n{}\n```",
+                (0..26)
+                    .map(|j| format!("line {idx}-{j}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        let rendered = render_for_discord_rich(&input, &ctx);
+        // Capped at MAX_CODE_ATTACHMENTS (5).
+        assert_eq!(rendered.attachments.len(), MAX_CODE_ATTACHMENTS);
+        assert_eq!(rendered.attachments[0].filename, "snippet-1.json");
+        assert_eq!(
+            rendered.attachments[0].content_type,
+            "application/json; charset=utf-8"
+        );
+        assert!(
+            rendered
+                .text
+                .contains("📎 详见附件 `snippet-1.json`（28 行，点击展开/复制）")
+        );
+        assert_eq!(rendered.attachments[1].filename, "snippet-2.rs");
+        assert!(
+            rendered
+                .text
+                .contains("📎 详见附件 `snippet-2.rs`（1 行，点击展开/复制）")
+        );
+        assert_eq!(rendered.attachments[2].filename, "snippet-3.rs");
+        assert_eq!(rendered.attachments[3].filename, "snippet-4.py");
+        assert_eq!(rendered.attachments[4].filename, "snippet-5.ts");
+        assert!(rendered.text.contains("```py\nprint(1)\n```"));
+        // 6th long block remains inline due to MAX_CODE_ATTACHMENTS cap.
+        assert!(rendered.text.contains("```sh\nline 3-0"));
+
+        // Verify remaining language mappings directly.
+        for (lang, ext) in cases {
+            assert_eq!(code_lang_meta(&format!("```{lang}"), 3).0, ext);
+        }
+    }
+
+    #[test]
+    fn web_link_counter_ignores_code_blocks_and_inline_code() {
+        assert_eq!(count_web_links_outside_code("no links here"), 0);
+        assert!(!suppress_embeds_for_text("one https://example.com/a link"));
+        assert!(suppress_embeds_for_text(
+            "two [a](https://example.com/a) and http://example.org/b"
+        ));
+        let in_code =
+            "https://example.com/a `https://ignored.example/b`\n```\nhttp://ignored.example/c\n```";
+        assert_eq!(count_web_links_outside_code(in_code), 1);
+        assert!(!suppress_embeds_for_text(in_code));
+    }
+}

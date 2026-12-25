@@ -1,0 +1,338 @@
+# Multi-Bot `batonbird-daemon` (Phase 2.0)
+
+Phase 2.0 extracts shared operational/UX infrastructure out of
+`batonbird-center` and introduces the declarative multi-bot `batonbird-daemon`
+configuration, validation, interlock, and per-lane serial actor framework
+without altering live single-bot operation.
+
+## Shared Modules Extracted from `batonbird-center`
+
+- **`src/process_watch.rs` (+ `src/process_watch/diagnostic.rs`)**:
+  Process-group watchdog, bounded stderr classification, and macOS
+  `ProcessTreeLiveness` renewal (promoted from `src/bin/center/`).
+- **`src/lane_runtime.rs`**:
+  Private file/dir guards, Keychain loading, atomic watermarks, turn phase
+  reservations, internal-disk `resolve_tmpdir`, bounded 2s `/Volumes/*` TCC
+  probes, CDN attachment fetch/pruning, quote blocks, `ProgressHandle`
+  (`LiveTraceCard`), deterministic Discord presentation + multipart segment
+  prep, `CollabRoute` builder, inbound/handoff helpers, and `legacy_config`
+  conflict guards.
+
+`batonbird-center` delegates directly to these shared modules with 100%
+backwards compatibility for existing `center.json` and CLI flags.
+
+## `batonbird-daemon` Config Contract (`src/daemon_config.rs`)
+
+- **Auto-upgrade**: `DaemonConfig::from_json_bytes` accepts either native
+  `version: 1` multi-bot JSON (`bots` + `routes`) or legacy single-bot
+  `center.json` (deterministically upgraded into 1 bot + 1 `PrivateSolo` + any
+  `collab_channels`).
+- **`bots[]`**: Independent `actor_key`, numeric `bot` ID, `keychain_service`,
+  `keychain_account`, and `enabled` flag.
+- **`routes[]`**: Per-lane `lane_key`, `channel`, `bot_actor`, `trust_domain`,
+  `mode` (`active` | `shadow` | `disabled`), `surface`, and `runtime`.
+  `surface.kind = "private_collab"` defaults `deliver_to_home: true` (full
+  trace & multipart delivery land in the bot's home `solo_channel`, bridge
+  channel carries only a `<= 380`-char jump-URL receipt; see `docs/collab.md`).
+- **Permanent `family_restricted` / `shared_room` hard lock**:
+  Restricted domains MUST use `surface.kind = "shared_locked"` with non-empty
+  human-only `allowed_senders` (no bot IDs), forbid `private_collab` /
+  `private_solo`, and forbid `runtime.kind = "codex"` with `fast: true`.
+- **Per-route legacy interlock (`check_daemon_legacy_guard`)**:
+  - `disabled` routes are ignored (supports 10-second single-lane rollback back
+    to `agent-relay`).
+  - Non-disabled `private_solo` / `shared_locked` routes reject ANY enabled
+    legacy binding on that channel.
+  - Non-disabled `private_collab` routes allow an enabled legacy binding only
+    when `binding["agent"]` matches a configured peer that is **not** also live
+    on that same channel inside `batonbird` (preventing split-brain) and its
+    `bot_token_ref` (if present) does not collide with ANY enabled `batonbird`
+    bot's keychain reference.
+- **Per-lane serial actor pool (`LanePool`)**:
+  One dedicated worker thread and bounded FIFO queue per `lane_key`, isolating
+  slow or failed lanes from siblings.
+- **Reserved Phase 2 slots**:
+  - `codex` (P2.1+): config compiles cleanly; `--serve` fails closed with
+    `runtime_slot_reserved_p2_1`.
+  - `desktop_pull` (P2.2, e.g. `lead-main`): config compiles cleanly; `--serve`
+    fails closed with `runtime_slot_reserved_p2_2`.
+
+## Phase 2.1 — Multi-Bot Live `Agy` `--serve`
+
+- `DaemonRuntimeSpec::Agy` accepts optional `add_dirs` and
+  `system_prompt_file` (validated absolute, no `..`, no control chars;
+  `/Volumes/*` entries are automatically included in bounded 2s TCC probes).
+- `batonbird-daemon --serve` runs one independent TLS Gateway thread per
+  enabled bot (separate Keychain credentials and reconnect backoff) feeding a
+  `LanePool` of per-lane serial worker threads (isolated
+  `<state_dir>/lanes/<lane_key>/` watermarks and turn reservations).
+- All migrated `Agy` bots inherit `run_agy_turn` (`ProcessTreeLiveness`,
+  `LiveTraceCard` + timestamp summary, `presentation`, multipart replies,
+  attachments/quotes, and `deliver_to_home` + lightweight bridge receipt).
+- Runtime legacy guard continuously enforces exact per-route interlocks so
+  flipping one route to `mode: "disabled"` permits a 10-second single-lane
+  rollback back to `agent-relay` without touching sibling bots.
+
+## Commands
+
+```sh
+batonbird-daemon --offline-check /path/to/daemon.json
+batonbird-daemon --check /path/to/daemon.json
+batonbird-daemon --serve /path/to/daemon.json
+
+# Phase 2.2 zero-agent-relay desktop CLI (via 0600 Unix socket):
+batonbird-daemon wait <bot> [--replace] [--timeout <secs>] [--socket <path>]
+batonbird-daemon send <bot> [--channel <id|alias>] [--reply-to <id>] [--react <emoji>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--body -|--text <str>] [--socket <path>]
+batonbird-daemon reply <bot> [--channel <id|alias>] [--reply-to <id>] [--react <emoji>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--body -|--text <str>] [--socket <path>]
+batonbird-daemon progress <bot> --for <msg_id> --text <str> [--socket <path>]
+batonbird-daemon status [--json] [--socket <path>]
+```
+
+## Phase 2.2 — `desktop_pull` Runtime & 0-Token Transcript `LiveTraceCard`
+
+- **Persistent queue + `0600` Unix socket IPC** (`src/desktop_pull.rs`):
+  `desktop_socket` defaults to `<state_dir>/desktop.sock` (CLI resolves
+  `BATONBIRD_DESKTOP_SOCKET`, then `~/.local/state/batonbird/desktop.sock`).
+  Every accepted connection verifies peer UID via `getpeereid`.
+  Inbound messages immediately trigger `Typing...`, persist atomically in
+  `<queue_dir>/desktop-queue.json`, deliver immediately to an active `wait`
+  consumer (with rollback on disconnect), or post a silent
+  `-# 📥 桌面会话暂离线，消息已安全入队，上线后自动处理。` card after
+  `offline_notice_delay_secs` (default `3s`).
+- **0-token Antigravity `transcript.jsonl` tailing**:
+  Optional `transcript_path` on `runtime.kind = "desktop_pull"` seeks to EOF
+  when handed to `wait` (never replaying older turns) and tails newly appended
+  `PLANNER_RESPONSE` `tool_calls` (`toolSummary` / `Path` / `query`) into
+  `LiveTraceCard`. Self-calls (`batonbird-daemon` / `agent-relay`
+  `wait`/`reply`/`send`/`progress`) are skipped; `thinking`/`thought`/`reasoning`
+  fields are never read or leaked. On `reply`, the card collapses in place to
+  the deterministic `-# ` local-timestamp summary. Missing or unreadable
+  transcripts degrade gracefully to the elapsed placeholder card.
+- **Zero-idle `Condvar` + rolling marker cleanup**:
+  `wait` blocks on `Mutex + Condvar` with zero polling; the Unix-socket IPC
+  listener uses blocking `accept()` woken cleanly on shutdown via
+  `wake_ipc_server`. `transcript.jsonl` tailing runs strictly while an
+  `in_flight` task is active, unquotes double-JSON-quoted args, skips
+  `batonbird-daemon` / `batonbird` / `agent-relay` self-calls, and appends the
+  captured `model` name to the collapsed `-# ` summary line. Each turn prunes
+  `turn-<id>-<phase>` markers via `prune_turn_phase_markers` (keeping up to
+  200 newest turns within 7 days).
+- **Native Discord interactive buttons (`INTERACTION_CREATE` `type=3`)**:
+  - Headless running `LiveTraceCard`s carry a red `⏹ 停止` button
+    (`bb:stop:<lane>:<msg_id>`, owner-only), cleared when the card collapses.
+  - Collab escalation notices carry `▶️ 继续 +10轮`
+    (`bb:collab_resume:<chain_root>`) and `⏹ 结案`
+    (`bb:collab_close:<chain_root>`) buttons (owner-only, disabled in place
+    upon click; text `继续` / `🟥` remain as fallbacks).
+  - Non-owner clicks receive an ephemeral rejection (`flags: 64`).
+- **One-way `[完结]` wakeup**:
+  Bridge receipts starting with `[完结]` preserve `<@initiator_bot>` for a
+  single terminal wakeup while still closing the chain in `CollabLedger` to
+  prevent auto-loops. `is_terminal_notify` recognizes leading `<@bot>` before
+  `[完结]` / `[通知]` / `[升级人工]` / `[失败通知]` / `[失败升级]`.
+
+### Synthetic 3-Bot Example (`batonbird` + `lead-ops` + `lead-main`)
+
+```json
+{
+  "version": 1,
+  "guild": 100000000000000001,
+  "owner": 100000000000000002,
+  "state_dir": "/Users/demo/.local/state/batonbird",
+  "desktop_socket": "/Users/demo/.local/state/batonbird/desktop.sock",
+  "legacy_config": "/Users/demo/.config/legacy-relay/config.json",
+  "bots": [
+    { "actor_key": "batonbird", "bot": 100000000000000011, "keychain_service": "svc", "keychain_account": "batonbird" },
+    { "actor_key": "lead-ops",  "bot": 100000000000000012, "keychain_service": "svc", "keychain_account": "lead-ops" },
+    { "actor_key": "lead-main", "bot": 100000000000000013, "keychain_service": "svc", "keychain_account": "lead-main" }
+  ],
+  "routes": [
+    {
+      "lane_key": "batonbird-solo",
+      "channel": 100000000000000101,
+      "bot_actor": "batonbird",
+      "surface": { "kind": "private_solo" },
+      "runtime": {
+        "kind": "agy",
+        "cwd": "/Users/demo/Repositories/batonbird",
+        "executable": "/opt/homebrew/bin/agy",
+        "conversation": "11111111-2222-3333-4444-555555555555",
+        "profile": 100000000000000201,
+        "worker": 100000000000000202,
+        "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"]
+      }
+    },
+    {
+      "lane_key": "lead-ops-solo",
+      "channel": 100000000000000102,
+      "bot_actor": "lead-ops",
+      "surface": { "kind": "private_solo" },
+      "runtime": {
+        "kind": "agy",
+        "cwd": "/Users/demo/.local/share/lead-ops-workspace",
+        "executable": "/opt/homebrew/bin/agy",
+        "conversation": "22222222-3333-4444-5555-666666666666",
+        "profile": 100000000000000203,
+        "worker": 100000000000000204,
+        "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+        "add_dirs": ["/Users/demo/notes"],
+        "system_prompt_file": "/Users/demo/.local/share/lead-ops-workspace/SYSTEM_RULES.md"
+      }
+    },
+    {
+      "lane_key": "lead-main-solo",
+      "channel": 100000000000000103,
+      "bot_actor": "lead-main",
+      "surface": { "kind": "private_solo" },
+      "runtime": {
+        "kind": "desktop_pull",
+        "queue_dir": "/Users/demo/.local/state/batonbird/queues/lead-main",
+        "conversation": "33333333-4444-5555-6666-777777777777",
+        "transcript_path": "/Users/demo/.gemini/antigravity/brain/33333333-4444-5555-6666-777777777777/.system_generated/logs/transcript.jsonl",
+        "workspace_root": "/Users/demo/workspace",
+        "offline_notice_delay_secs": 3
+      }
+    },
+    {
+      "lane_key": "lead-main-collab",
+      "channel": 100000000000000104,
+      "bot_actor": "lead-main",
+      "surface": { "kind": "private_collab", "peers": ["batonbird"] },
+      "runtime": {
+        "kind": "desktop_pull",
+        "queue_dir": "/Users/demo/.local/state/batonbird/queues/lead-main",
+        "conversation": "33333333-4444-5555-6666-777777777777",
+        "transcript_path": "/Users/demo/.gemini/antigravity/brain/33333333-4444-5555-6666-777777777777/.system_generated/logs/transcript.jsonl",
+        "workspace_root": "/Users/demo/workspace"
+      }
+    }
+  ]
+}
+```
+
+## Phase 2.3a — `SharedLocked` Live Dispatch, `Agy.sandbox`, and `status`
+
+- **`SharedLocked` live dispatch & `require_mention`**:
+  `RouteSurfaceSpec::SharedLocked` adds `#[serde(default)] require_mention: bool`.
+  `batonbird-daemon --serve` dispatches `SharedLocked` routes in both `active`
+  and `shadow` modes via `select_shared_inbound`: all bots, webhooks, edits,
+  and senders outside `allowed_senders` are permanently rejected (zero cross-bot
+  collab). When `require_mention: true`, only explicit `@self_bot` mentions or
+  replies (`type == 19`) targeting `self_bot` trigger a turn (if the Gateway
+  omitted `referenced_message`, `execute_lane_turn` verifies the target
+  authoritatively via REST readback before accepting). Replies and authoritative
+  readbacks use the verified human `sender_id` instead of assuming `owner`.
+- **`Agy.sandbox`**:
+  `DaemonRuntimeSpec::Agy` adds `#[serde(default)] sandbox: bool`. When `true`,
+  `build_agy_resume_args` passes `--sandbox` instead of `--sandbox=false` to
+  satisfy `family_restricted` read-only sandbox requirements.
+- **Native read-only health check (`status [--json]`)**:
+  `serve()` unconditionally starts the `0600` Unix-socket IPC server at
+  `desktop_socket` (default `<state_dir>/desktop.sock`), serving
+  `{"op":"status"}` alongside desktop-pull IPC.
+  `batonbird-daemon status [--json] [--socket <path>]` reports per-bot online
+  state and reconnect counts, per-lane mode/surface/runtime/flags/queue/in-flight
+  state, `desktop_pull` consumer online status, uptime, `legacy_guard_ok`,
+  `healthy`, and `idle`.
+
+### Synthetic `family_restricted` Shared Route Example
+
+```json
+{
+  "lane_key": "family-budget",
+  "channel": 100000000000000501,
+  "bot_actor": "family",
+  "trust_domain": "family_restricted",
+  "mode": "shadow",
+  "surface": {
+    "kind": "shared_locked",
+    "allowed_senders": [100000000000000002, 100000000000000099],
+    "require_mention": true
+  },
+  "runtime": {
+    "kind": "agy",
+    "cwd": "/Users/demo/.local/share/family-workspace",
+    "executable": "/opt/homebrew/bin/agy",
+    "conversation": "44444444-5555-6666-7777-888888888888",
+    "profile": 100000000000000205,
+    "worker": 100000000000000206,
+    "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+    "sandbox": true
+  }
+}
+```
+
+## Phase P2 — Per-Conversation Locks, Collab `held` Wakeup, Module Split & Long-Run Hardening
+
+- **Per-conversation global mutex (`src/daemon/turn.rs`)**:
+  `ConversationLocks` serializes execution per `(runtime_kind, conversation_id)`.
+  When two lanes share one conversation UUID (e.g. `batonbird-solo` and
+  `batonbird-collab`), the second waits cleanly instead of launching a second
+  overlapping `agy` CLI process that deadlocks on session locks. Distinct UUIDs
+  continue running in parallel.
+- **10s cold-start POST timeout & lock-free `guarded()` (`src/preview/http.rs`)**:
+  Write POSTs (`send_post` / `send_multipart`) use a dedicated 10s HTTPS agent
+  (still strictly 0 automatic retries on writes). `DiscordPreview::guarded()`
+  no longer holds `self.cooldown` across network I/O, preventing concurrent
+  `trace_patch` and delivery calls from falsely returning `Value::Null`.
+- **`deliver_to_home` anchor & mandatory collab `held` wakeup (`src/daemon/turn.rs`)**:
+  `deliver_to_home` anchors `prev_home_id` at `home.watermark.max(msg.id)` to
+  avoid `receipt_page_full` after prior solo messages. Any post-admission error
+  or home/bridge delivery failure on a peer collaboration turn sends a single
+  idempotent `<@initiator_bot> [失败通知]` wakeup to the bridge channel (guarded
+  by the `held-wakeup-sent` phase marker).
+- **Modular `src/daemon/` layout**:
+  `src/bin/batonbird-daemon.rs` is reduced to a `<15`-line entrypoint calling
+  `batonbird::daemon::main_entry()`. Runtime responsibilities are split across
+  `src/daemon/{mod,check,cli,desktop_ipc,gateway_loop,telemetry,turn}.rs`.
+- **IPC server hardening (`src/desktop_pull.rs`)**:
+  `spawn_ipc_server` applies a 5s first-line read timeout, a 5s write timeout,
+  and a 32-connection concurrency cap (returning `{"ok":false,"error":"ipc_busy"}`
+  when saturated without spawning unbounded threads).
+- **macOS `newsyslog.d` log rotation (10 MB × 5 archives)**:
+  Drop the following example into `/etc/newsyslog.d/batonbird.conf` (replace
+  `<user>` with your macOS username) so `launchd` stdout/stderr logs never grow
+  unbounded:
+  ```text
+  # logfilename                                          [owner:group] mode count size when flags
+  /Users/<user>/Library/Logs/batonbird-center.stdout.log <user>:staff  600  5     10240 *   JN
+  /Users/<user>/Library/Logs/batonbird-center.stderr.log <user>:staff  600  5     10240 *   JN
+  ```
+
+### 10-Second Single-Lane Rollback (`lead-main`)
+
+1. Set `"mode": "disabled"` on `lead-main-solo` and `lead-main-collab` (and `"enabled": false` on `lead-main` in `bots[]` if desired).
+2. Reload `batonbird-daemon` (`batonbird` and `lead-ops` stay completely unaffected).
+3. Re-enable `lead-main`'s legacy binding in `legacy_config`; `check_daemon_legacy_guard` ignores `disabled` routes immediately.
+4. Any queued items remain safely persisted in `<queue_dir>/desktop-queue.json`.
+
+`--offline-check` validates `0600` file mode, schema, route/surface invariants,
+per-route legacy interlock, active executables, and bounded 2s `/Volumes/*`
+probes without reading Keychain or opening network sockets. `--check` adds
+per-bot Keychain identity verification and live solo/collab scope checks.
+
+## Minimal 0-Token Ephemeral Slash Commands
+
+Every enabled bot automatically syncs its Guild slash commands once on startup
+via Discord Bulk Overwrite (`PUT /applications/{bot}/guilds/{guild}/commands`),
+replacing and deleting any stale legacy commands (such as `/hub`, `/switch`, or
+old context-menu apps) in a single atomic request.
+
+- **Guild-wide single-entry routing & colored Embed cards (`BotSpec.slash_commands`, all Ephemeral `flags: 64`, owner-only)**:
+  - Slash commands can be registered on a single coordinator bot (e.g. `lead-main`) with sibling bots set to `slash_commands: []` to avoid duplicate `/` menus in multi-bot channels; handlers resolve target lanes across ALL `daemon.routes` by `channel_id` (including cross-bot `/stop` cancellers, `runtime-overrides.json`, and `collab_ledger`).
+  - `/status [scope: current|all]` — colored Embed card (green/amber/red) with human-readable titles, no internal lane/runtime jargon, inline colored-square 10-block progress bar (`🟩`/`🟨`/`🟥`/`⬜`) with zero-wrap multi-line layout & Beijing countdown (zero buttons; hides `fast: N/A` for AGY/desktop).
+  - `/model` — zero-parameter slash command (`options: []`) that opens a colored Embed card immediately with flat 2-row controls for headless lanes (`Row 1`: `StringSelect` dynamic base models with pool badges & active default; `Row 2`: `Low`/`Medium`/`High`/`XHigh` or Codex `⚡ Fast` + `恢复默认`), updating in place via `type=7`. Desktop lanes stay read-only with zero controls.
+  - `/quota` — colored Embed card with zero-wrap multi-line colored-square bars (`🟩`/`🟨`/`🟥`/`⬜`) + single flat 5-button row (`总览` | `AGY` | `Codex` | `Grok` | `🔄 刷新`, active view highlighted blue). Shared 60s TTL cache (`type=5` deferred ephemeral + webhook `PATCH` on miss; `🔄 刷新` forces refresh). AGY `usage`/`models` reuse `build_sandboxed_command` + internal `TMPDIR` (12s timeout). Codex collects live 0-Token quota via `codex app-server` (5s), falling back to latest `~/.codex/sessions/**/rollout-*.jsonl` and then external JSON caches. Grok collects live 0-Token quota over a native POSIX 120×40 PTY (`libc::openpty`, `quota.grok_executable` or `~/.grok/bin/grok`, 8s timeout with full process-group and session-dir cleanup), falling back to unexpired local JSON caches. Any snapshot with `reset_time < now` or `observed_at` older than 24h is marked stale (`⚪ 快照已过期`) and omitted from `/model` badges.
+  - `/stop` — interrupts active headless turn (including cross-lane) or triggers owner brake (`CollabLedger::trigger_owner_brake`) on collaboration channels; honest notice on `desktop_pull`.
+- **Guardrail 2.0 cross-solo refresh**:
+  - Verified owner messages in any `PrivateSolo` 1:1 channel call `CollabLedger::refresh_auto_turns_from_solo_owner()`, resetting `auto_turns_since_owner = 0` on non-braked collaboration surfaces without clearing `🟥` brakes, resetting per-chain `hop` counts (`max_hops = 10`), or unfreezing escalated chains.
+- **Optional config fields**:
+  - `bots[].display_name` — real display name used in reply quote headers (`format_quote_block_named`) and `/status`.
+  - `bots[].slash_commands` — subset of `["status", "model", "quota", "stop"]` (defaults to all 4; `[]` clears all commands for a bot).
+  - `quota` — optional `{ agy_executable, grok_cache_path, codex_cache_path, cache_ttl_secs }` (default TTL `60`, paths validated absolute with no `..`).
+- **Persistent runtime overrides (`<state_dir>/runtime-overrides.json`, `0600`)**:
+  - Headless switches never mutate `daemon.json`. Shared-conversation sibling lanes (e.g. `solo` + `collab`) update together atomically.
+  - AGY allowlist covers Gemini (orchestrators + direct models, `--effort`) and Claude 5.5 (`claude-opus-5-5-*`, `claude-sonnet-5-5-*`), always enforcing `useG1Credits: false` (`fast` is honestly reported as `N/A` and ignored).
+  - Codex reserves `model`/`effort`/`fast` while permanently blocking `fast: true` on `shared_locked` / restricted domains.
+  - Grok allowlist helper (`is_allowed_grok_model`) strictly restricts IDs to `grok-*`.
+  - `desktop_pull` lanes stay strictly read-only for `/model` and `/stop`.

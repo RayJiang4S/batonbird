@@ -1,0 +1,1364 @@
+//! CLI parsing and human-readable formatting for `batonbird-daemon` subcommands.
+use crate::{
+    desktop_pull::{DesktopIpcRequest, default_desktop_socket_path},
+    lane_runtime::Result,
+};
+use serde_json::Value;
+use std::{
+    io::{self, Read},
+    path::PathBuf,
+};
+
+pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, DesktopIpcRequest)> {
+    let sub = args.first().map(String::as_str).ok_or("usage")?;
+    if sub == "peer" {
+        return parse_cli_peer_command(args);
+    }
+    if sub == "clone" {
+        return parse_cli_clone_command(args).map(|(sock, req, _)| (sock, req));
+    }
+    let bot = args.get(1).ok_or("missing_bot")?.clone();
+    let mut socket = default_desktop_socket_path();
+    let mut i = 2usize;
+
+    match sub {
+        "wait" => {
+            let mut replace = false;
+            let mut timeout_secs = None;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--replace" => replace = true,
+                    "--timeout" => {
+                        i += 1;
+                        timeout_secs = Some(
+                            args.get(i)
+                                .ok_or("bad_arg")?
+                                .parse::<u64>()
+                                .map_err(|_| "bad_arg")?,
+                        );
+                    }
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::Wait {
+                    bot,
+                    replace,
+                    timeout_secs,
+                },
+            ))
+        }
+        "send" | "reply" => {
+            let mut channel = None;
+            let mut reply_to = None;
+            let mut react = None;
+            let mut mention_bot = None;
+            let mut silent = false;
+            let mut plain = false;
+            let mut read_stdin = false;
+            let mut text = None;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--channel" => {
+                        i += 1;
+                        channel = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--reply-to" => {
+                        i += 1;
+                        reply_to = Some(
+                            args.get(i)
+                                .ok_or("bad_arg")?
+                                .parse::<u64>()
+                                .map_err(|_| "bad_arg")?,
+                        );
+                    }
+                    "--react" => {
+                        i += 1;
+                        react = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--mention-bot" => {
+                        i += 1;
+                        mention_bot = Some(
+                            args.get(i)
+                                .ok_or("bad_arg")?
+                                .parse::<u64>()
+                                .map_err(|_| "bad_arg")?,
+                        );
+                    }
+                    "--silent" => silent = true,
+                    "--plain" => plain = true,
+                    "--stdin" => read_stdin = true,
+                    "--text" | "--body" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("bad_arg")?;
+                        if val == "-" {
+                            read_stdin = true;
+                        } else {
+                            text = Some(val.clone());
+                        }
+                    }
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            if read_stdin {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|_| "stdin_read")?;
+                text = Some(buf);
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::Send {
+                    bot,
+                    channel,
+                    reply_to,
+                    text,
+                    react,
+                    mention_bot,
+                    silent,
+                    plain,
+                    is_reply: sub == "reply",
+                },
+            ))
+        }
+        "progress" => {
+            let mut for_msg = None;
+            let mut text = None;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--for" => {
+                        i += 1;
+                        for_msg = Some(
+                            args.get(i)
+                                .ok_or("bad_arg")?
+                                .parse::<u64>()
+                                .map_err(|_| "bad_arg")?,
+                        );
+                    }
+                    "--text" => {
+                        i += 1;
+                        text = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::Progress {
+                    bot,
+                    for_msg: for_msg.ok_or("missing_for")?,
+                    text: text.ok_or("missing_text")?,
+                },
+            ))
+        }
+        "notify" => {
+            let mut from = None;
+            let mut text = None;
+            let mut read_stdin = false;
+            let mut silent = false;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--from" => {
+                        i += 1;
+                        from = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--stdin" => read_stdin = true,
+                    "--silent" => silent = true,
+                    "--text" | "--body" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("bad_arg")?;
+                        if val == "-" {
+                            read_stdin = true;
+                        } else {
+                            text = Some(val.clone());
+                        }
+                    }
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            if read_stdin {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|_| "stdin_read")?;
+                text = Some(buf);
+            }
+            let text = text
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing_text")?;
+            Ok((
+                socket,
+                DesktopIpcRequest::Notify {
+                    bot,
+                    from,
+                    text,
+                    silent,
+                },
+            ))
+        }
+        _ => Err("usage"),
+    }
+}
+
+fn parse_cli_peer_command(args: &[String]) -> Result<(PathBuf, DesktopIpcRequest)> {
+    let action = args.get(1).map(String::as_str).ok_or("usage")?;
+    if action != "send" {
+        return Err("usage");
+    }
+    let mut socket = default_desktop_socket_path();
+    let mut from = None;
+    let mut to = None;
+    let mut intent = None;
+    let mut thread = None;
+    let mut text = None;
+    let mut read_stdin = false;
+    let mut silent = false;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--from" => {
+                i += 1;
+                from = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--to" => {
+                i += 1;
+                to = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--intent" => {
+                i += 1;
+                intent = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--thread" => {
+                i += 1;
+                thread = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--body" | "--text" => {
+                i += 1;
+                let val = args.get(i).ok_or("bad_arg")?;
+                if val == "-" {
+                    read_stdin = true;
+                } else {
+                    text = Some(val.clone());
+                }
+            }
+            "--stdin" => read_stdin = true,
+            "--silent" => silent = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    if read_stdin {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|_| "stdin_read")?;
+        text = Some(buf);
+    }
+    let from = from
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("missing_from")?;
+    let to = to.filter(|s| !s.trim().is_empty()).ok_or("missing_to")?;
+    let intent = intent
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("missing_intent")?;
+    if !matches!(
+        intent.as_str(),
+        "dispatch" | "followup" | "handback" | "escalate" | "notify"
+    ) {
+        return Err("bad_intent");
+    }
+    if let Some(ref th) = thread
+        && (th.trim().is_empty() || th.len() > 128 || th.chars().any(char::is_control))
+    {
+        return Err("bad_thread");
+    }
+    let text = text
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("missing_text")?;
+    Ok((
+        socket,
+        DesktopIpcRequest::PeerSend {
+            from,
+            to,
+            intent,
+            thread,
+            text,
+            silent,
+        },
+    ))
+}
+
+pub(crate) fn parse_cli_clone_command(
+    args: &[String],
+) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
+    let action = args.get(1).map(String::as_str).ok_or("usage")?;
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    match action {
+        "spawn" => {
+            let mut owner = None;
+            let mut name = None;
+            let mut engine = None;
+            let mut model = None;
+            let mut effort = None;
+            let mut brief = None;
+            let mut read_stdin = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--owner" => {
+                        i += 1;
+                        owner = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--name" => {
+                        i += 1;
+                        name = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--engine" => {
+                        i += 1;
+                        engine = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--model" => {
+                        i += 1;
+                        model = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--effort" => {
+                        i += 1;
+                        effort = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--brief" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("bad_arg")?;
+                        if val == "-" {
+                            read_stdin = true;
+                        } else {
+                            brief = Some(val.clone());
+                        }
+                    }
+                    "--stdin" => read_stdin = true,
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            if read_stdin {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|_| "stdin_read")?;
+                brief = Some(buf);
+            }
+            let owner = owner
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing_owner")?;
+            let name = name
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing_name")?;
+            let engine = engine
+                .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "agy" | "codex" | "grok"))
+                .ok_or("bad_engine")?;
+            let brief = brief
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing_brief")?;
+            Ok((
+                socket,
+                DesktopIpcRequest::CloneSpawn {
+                    owner,
+                    name,
+                    engine,
+                    model,
+                    effort,
+                    brief,
+                },
+                true,
+            ))
+        }
+        "list" => {
+            let mut owner = None;
+            let mut all = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--owner" => {
+                        i += 1;
+                        owner = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--all" => all = true,
+                    "--json" => as_json = true,
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok((socket, DesktopIpcRequest::CloneList { owner, all }, as_json))
+        }
+        "link" | "unlink" => {
+            let clone_a = args.get(2).ok_or("missing_clone_a")?.clone();
+            let clone_b = args.get(3).ok_or("missing_clone_b")?.clone();
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            let req = if action == "link" {
+                DesktopIpcRequest::CloneLink { clone_a, clone_b }
+            } else {
+                DesktopIpcRequest::CloneUnlink { clone_a, clone_b }
+            };
+            Ok((socket, req, true))
+        }
+        "archive" => {
+            let clone_id = args.get(2).ok_or("missing_clone_id")?.clone();
+            let mut summary = None;
+            let mut read_stdin = false;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--summary" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("bad_arg")?;
+                        if val == "-" {
+                            read_stdin = true;
+                        } else {
+                            summary = Some(val.clone());
+                        }
+                    }
+                    "--stdin" => read_stdin = true,
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            if read_stdin {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|_| "stdin_read")?;
+                if !buf.trim().is_empty() {
+                    summary = Some(buf);
+                }
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::CloneArchive { clone_id, summary },
+                true,
+            ))
+        }
+        "revive" => {
+            let clone_id = args.get(2).ok_or("missing_clone_id")?.clone();
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok((socket, DesktopIpcRequest::CloneRevive { clone_id }, true))
+        }
+        "adopt" => {
+            let mut owner = None;
+            let mut name = None;
+            let mut thread_id = None;
+            let mut cwd = None;
+            let mut trust_domain = None;
+            let mut slug = None;
+            let mut engine = None;
+            let mut session_id = None;
+            let mut model = None;
+            let mut effort = None;
+            let mut fork = false;
+            let mut desktop_actor = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--owner" => {
+                        i += 1;
+                        owner = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--name" => {
+                        i += 1;
+                        name = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--thread-id" => {
+                        i += 1;
+                        let parsed = args
+                            .get(i)
+                            .ok_or("bad_arg")?
+                            .parse::<u64>()
+                            .map_err(|_| "bad_arg")?;
+                        if parsed == 0 {
+                            return Err("bad_arg");
+                        }
+                        thread_id = Some(parsed);
+                    }
+                    "--cwd" => {
+                        i += 1;
+                        cwd = Some(PathBuf::from(args.get(i).ok_or("bad_arg")?));
+                    }
+                    "--trust-domain" => {
+                        i += 1;
+                        trust_domain = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--slug" => {
+                        i += 1;
+                        slug = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--engine" => {
+                        i += 1;
+                        engine = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--session-id" => {
+                        i += 1;
+                        session_id = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--model" => {
+                        i += 1;
+                        model = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--effort" => {
+                        i += 1;
+                        effort = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--fork" => fork = true,
+                    "--desktop-actor" => {
+                        i += 1;
+                        desktop_actor = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            let owner = owner
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing_owner")?;
+            let name = name
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing_name")?;
+            if let Some(ref sl) = slug {
+                let valid = !sl.is_empty()
+                    && sl.len() <= 48
+                    && !sl.starts_with('-')
+                    && !sl.ends_with('-')
+                    && sl
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+                if !valid {
+                    return Err("bad_slug");
+                }
+            }
+            let has_headless = engine.is_some() || session_id.is_some() || fork;
+            if desktop_actor.is_some() && has_headless {
+                return Err("adopt_mode_conflict");
+            }
+            if desktop_actor.is_none() && engine.is_none() {
+                return Err("missing_adopt_mode");
+            }
+            if desktop_actor.is_none() {
+                let eng = engine.as_deref().unwrap_or("");
+                if !matches!(eng.to_ascii_lowercase().as_str(), "agy" | "codex" | "grok") {
+                    return Err("bad_engine");
+                }
+                if fork && eng.eq_ignore_ascii_case("agy") {
+                    return Err("fork_unsupported_for_agy");
+                }
+                if session_id
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+                {
+                    return Err("missing_session_id");
+                }
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::CloneAdopt {
+                    owner,
+                    name,
+                    thread_id,
+                    cwd,
+                    trust_domain,
+                    slug,
+                    engine,
+                    session_id,
+                    model,
+                    effort,
+                    fork,
+                    desktop_actor,
+                },
+                true,
+            ))
+        }
+        "switch" => {
+            let clone_id = args.get(2).ok_or("missing_clone_id")?.clone();
+            let mut engine = None;
+            let mut model = None;
+            let mut effort = None;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--engine" => {
+                        i += 1;
+                        engine = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--model" => {
+                        i += 1;
+                        model = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--effort" => {
+                        i += 1;
+                        effort = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            let engine = engine
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing_engine")?;
+            if !matches!(
+                engine.to_ascii_lowercase().as_str(),
+                "agy" | "codex" | "grok"
+            ) {
+                return Err("bad_engine");
+            }
+            if let Some(ref e) = effort
+                && !matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "none" | "low" | "medium" | "high" | "xhigh" | "max"
+                )
+            {
+                return Err("bad_effort");
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::CloneSwitch {
+                    clone_id,
+                    engine: engine.to_ascii_lowercase(),
+                    model,
+                    effort,
+                },
+                true,
+            ))
+        }
+        _ => Err("usage"),
+    }
+}
+
+pub(crate) fn format_clone_list_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "clone list failed: {}",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let Some(items) = resp["clones"].as_array() else {
+        return "no clones".to_owned();
+    };
+    if items.is_empty() {
+        return "clones: (empty)".to_owned();
+    }
+    let mut lines = vec![format!("clones ({}):", items.len())];
+    for c in items {
+        let id = c["clone_id"].as_str().unwrap_or("-");
+        let name = c["name"].as_str().unwrap_or("-");
+        let owner = c["owner_bot"].as_str().unwrap_or("-");
+        let status = c["status"].as_str().unwrap_or("-");
+        let engine = c["engine"].as_str().unwrap_or("-");
+        let tid = c["thread_id"].as_u64().unwrap_or(0);
+        let dom = c["trust_domain"].as_str().unwrap_or("-");
+        let links = c["linked_clones"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .map(|a| {
+                let s: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                format!(" links=[{}]", s.join(","))
+            })
+            .unwrap_or_default();
+        let desktop_suffix = c["desktop_actor"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|a| format!(" desktop={a}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  - {id} ({name}) owner={owner} status={status} engine={engine} domain={dom} thread={tid}{desktop_suffix}{links}"
+        ));
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn parse_cli_status_args(args: &[String]) -> Result<(PathBuf, bool, bool)> {
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    let mut show_stats = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--stats" => show_stats = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((socket, as_json, show_stats))
+}
+
+pub(crate) fn format_uptime(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem = secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m {rem}s")
+    } else if mins > 0 {
+        format!("{mins}m {rem}s")
+    } else {
+        format!("{rem}s")
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn format_status_human(resp: &Value) -> String {
+    format_status_human_ext(resp, false)
+}
+
+pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String {
+    let healthy = resp["healthy"].as_bool().unwrap_or(false);
+    let idle = resp["idle"].as_bool().unwrap_or(false);
+    let legacy_ok = resp["legacy_guard_ok"].as_bool().unwrap_or(false);
+    let pid = resp["pid"].as_u64().unwrap_or(0);
+    let uptime = format_uptime(resp["uptime_secs"].as_u64().unwrap_or(0));
+    let health_badge = if healthy { "HEALTHY" } else { "DEGRADED" };
+    let idle_badge = if idle { "IDLE" } else { "BUSY" };
+    let mut lines = vec![
+        format!(
+            "batonbird-daemon [{health_badge}] pid={pid} uptime={uptime} state={idle_badge} legacy_guard={}",
+            if legacy_ok { "ok" } else { "conflict" }
+        ),
+        format!("socket: {}", resp["socket"].as_str().unwrap_or("-")),
+    ];
+    if let Some(bots) = resp["bots"].as_array() {
+        lines.push("bots:".to_owned());
+        for b in bots {
+            let key = b["actor_key"].as_str().unwrap_or("-");
+            let status = if b["online"].as_bool().unwrap_or(false) {
+                "online"
+            } else {
+                "offline"
+            };
+            let live_flag = if b["has_live_route"].as_bool().unwrap_or(false) {
+                "live"
+            } else {
+                "standby"
+            };
+            let reconnects = b["reconnects"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "  - {key}: {status} ({live_flag}, reconnects={reconnects})"
+            ));
+        }
+    }
+    if let Some(lanes) = resp["lanes"].as_array() {
+        lines.push("lanes:".to_owned());
+        for l in lanes {
+            let key = l["lane_key"].as_str().unwrap_or("-");
+            let bot = l["bot"].as_str().unwrap_or("-");
+            let mode = l["mode"].as_str().unwrap_or("-");
+            let surface = l["surface"].as_str().unwrap_or("-");
+            let runtime = l["runtime"].as_str().unwrap_or("-");
+            let queued = l["queued"].as_u64().unwrap_or(0);
+            let in_flight = if l["in_flight"].as_bool().unwrap_or(false) {
+                "in_flight"
+            } else {
+                "idle"
+            };
+            let mut flags = Vec::new();
+            if l["require_mention"].as_bool().unwrap_or(false) {
+                flags.push("require_mention");
+            }
+            if l["sandbox"].as_bool().unwrap_or(false) {
+                flags.push("sandbox");
+            }
+            let suffix = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join(","))
+            };
+            let stats_suffix = if show_stats {
+                let ok = l["turns_ok"].as_u64().unwrap_or(0);
+                let err = l["turns_err"].as_u64().unwrap_or(0);
+                let streak = l["consecutive_err"].as_u64().unwrap_or(0);
+                format!(" ok={ok} err={err} streak={streak}")
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "  - {key} ({bot}): mode={mode} surface={surface} runtime={runtime} queued={queued} {in_flight}{suffix}{stats_suffix}"
+            ));
+        }
+    }
+    if let Some(desktop) = resp["desktop"].as_array()
+        && !desktop.is_empty()
+    {
+        lines.push("desktop_pull:".to_owned());
+        for d in desktop {
+            let bot = d["bot"].as_str().unwrap_or("-");
+            let consumer = if d["waiter_online"].as_bool().unwrap_or(false) {
+                "online"
+            } else {
+                "offline"
+            };
+            let pending = d["pending"].as_u64().unwrap_or(0);
+            let in_flight = d["in_flight"]
+                .as_u64()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "none".to_owned());
+            let trace = if d["active_trace"].as_bool().unwrap_or(false) {
+                "active"
+            } else {
+                "none"
+            };
+            lines.push(format!(
+                "  - {bot}: consumer={consumer} pending={pending} in_flight={in_flight} trace={trace}"
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn three_bot_config_with_desktop_pull_validates_and_parses_cli_commands() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-daemon-3bot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("daemon.json");
+        let transcript = dir.join("transcript.jsonl");
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "desktop_socket": dir.join("desktop.sock"),
+            "bots": [
+                {"actor_key": "batonbird", "bot": 2, "keychain_service": "svc", "keychain_account": "bb"},
+                {"actor_key": "lead-ops", "bot": 20, "keychain_service": "svc", "keychain_account": "vic"},
+                {"actor_key": "lead-main", "bot": 30, "keychain_service": "svc", "keychain_account": "aa"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "bb-solo",
+                    "channel": 100,
+                    "bot_actor": "batonbird",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "agy",
+                        "cwd": dir,
+                        "executable": "/usr/bin/true",
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "profile": 7,
+                        "worker": 6,
+                        "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"]
+                    }
+                },
+                {
+                    "lane_key": "vic-solo",
+                    "channel": 200,
+                    "bot_actor": "lead-ops",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "agy",
+                        "cwd": dir,
+                        "executable": "/usr/bin/true",
+                        "conversation": "22222222-3333-4444-5555-666666666666",
+                        "profile": 8,
+                        "worker": 9,
+                        "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"]
+                    }
+                },
+                {
+                    "lane_key": "lead-main-solo",
+                    "channel": 300,
+                    "bot_actor": "lead-main",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-lead-main"),
+                        "conversation": "33333333-4444-5555-6666-777777777777",
+                        "transcript_path": transcript,
+                        "workspace_root": dir,
+                        "offline_notice_delay_secs": 3
+                    }
+                },
+                {
+                    "lane_key": "lead-main-collab",
+                    "channel": 500,
+                    "bot_actor": "lead-main",
+                    "surface": {"kind": "private_collab", "peers": ["batonbird"]},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-lead-main"),
+                        "conversation": "33333333-4444-5555-6666-777777777777"
+                    }
+                }
+            ]
+        });
+        fs::write(&cfg_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let summary = super::super::check::offline_check(&cfg_path).unwrap();
+        assert_eq!(summary["bots"], 3);
+        assert_eq!(summary["active_routes"], 4);
+
+        let args_wait: Vec<String> = ["wait", "lead-main", "--replace", "--timeout", "30"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let (_, req_wait) = parse_cli_ipc_command(&args_wait).unwrap();
+        assert!(matches!(
+            req_wait,
+            DesktopIpcRequest::Wait {
+                ref bot,
+                replace: true,
+                timeout_secs: Some(30),
+            } if bot == "lead-main"
+        ));
+
+        let args_reply: Vec<String> = [
+            "reply",
+            "lead-main",
+            "--channel",
+            "collab",
+            "--reply-to",
+            "999",
+            "--mention-bot",
+            "2",
+            "--silent",
+            "--text",
+            "收到",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let (_, req_reply) = parse_cli_ipc_command(&args_reply).unwrap();
+        assert!(matches!(
+            req_reply,
+            DesktopIpcRequest::Send {
+                ref bot,
+                is_reply: true,
+                silent: true,
+                mention_bot: Some(2),
+                reply_to: Some(999),
+                ..
+            } if bot == "lead-main"
+        ));
+
+        let args_prog: Vec<String> = [
+            "progress",
+            "lead-main",
+            "--for",
+            "999",
+            "--text",
+            "正在核对",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let (_, req_prog) = parse_cli_ipc_command(&args_prog).unwrap();
+        assert!(matches!(
+            req_prog,
+            DesktopIpcRequest::Progress {
+                ref bot,
+                for_msg: 999,
+                ..
+            } if bot == "lead-main"
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_send_cli_parses_all_flags_and_rejects_bad_intent_or_thread() {
+        let args: Vec<String> = [
+            "peer",
+            "send",
+            "--from",
+            "lead-main",
+            "--to",
+            "batonbird",
+            "--intent",
+            "dispatch",
+            "--thread",
+            "task-phase-3",
+            "--body",
+            "请开始执行",
+            "--silent",
+            "--socket",
+            "/tmp/bb.sock",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let (sock, req) = parse_cli_ipc_command(&args).unwrap();
+        assert_eq!(sock, PathBuf::from("/tmp/bb.sock"));
+        assert!(matches!(
+            req,
+            DesktopIpcRequest::PeerSend {
+                ref from,
+                ref to,
+                ref intent,
+                ref thread,
+                ref text,
+                silent: true,
+            } if from == "lead-main"
+                && to == "batonbird"
+                && intent == "dispatch"
+                && thread.as_deref() == Some("task-phase-3")
+                && text == "请开始执行"
+        ));
+
+        let bad_intent: Vec<String> = [
+            "peer", "send", "--from", "a", "--to", "b", "--intent", "bogus", "--body", "hi",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(
+            parse_cli_ipc_command(&bad_intent).unwrap_err(),
+            "bad_intent"
+        );
+
+        let bad_thread: Vec<String> = [
+            "peer", "send", "--from", "a", "--to", "b", "--intent", "notify", "--thread",
+            "bad\nid", "--body", "hi",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert_eq!(
+            parse_cli_ipc_command(&bad_thread).unwrap_err(),
+            "bad_thread"
+        );
+    }
+
+    #[test]
+    fn clone_cli_parses_spawn_list_link_unlink_archive_revive() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, req, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "spawn",
+            "--owner",
+            "lead-main",
+            "--name",
+            "专项排查",
+            "--engine",
+            "codex",
+            "--model",
+            "gpt-6.3-astra",
+            "--effort",
+            "high",
+            "--brief",
+            "检查日志",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req,
+            DesktopIpcRequest::CloneSpawn {
+                ref owner,
+                ref name,
+                ref engine,
+                ref model,
+                ref effort,
+                ref brief,
+            } if owner == "lead-main"
+                && name == "专项排查"
+                && engine == "codex"
+                && model.as_deref() == Some("gpt-6.3-astra")
+                && effort.as_deref() == Some("high")
+                && brief == "检查日志"
+        ));
+
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone",
+                "spawn",
+                "--owner",
+                "lead-main",
+                "--name",
+                "x",
+                "--engine",
+                "invalid",
+                "--brief",
+                "hi"
+            ]))
+            .unwrap_err(),
+            "bad_engine"
+        );
+
+        let (_, list_req, as_json) =
+            parse_cli_clone_command(&args(&["clone", "list", "--owner", "lead-main", "--all"]))
+                .unwrap();
+        assert!(!as_json);
+        assert!(matches!(
+            list_req,
+            DesktopIpcRequest::CloneList { ref owner, all: true } if owner.as_deref() == Some("lead-main")
+        ));
+
+        let (_, link_req, _) =
+            parse_cli_clone_command(&args(&["clone", "link", "c1", "c2"])).unwrap();
+        assert!(matches!(
+            link_req,
+            DesktopIpcRequest::CloneLink { ref clone_a, ref clone_b } if clone_a == "c1" && clone_b == "c2"
+        ));
+
+        let (_, unlink_req, _) =
+            parse_cli_clone_command(&args(&["clone", "unlink", "c1", "c2"])).unwrap();
+        assert!(matches!(
+            unlink_req,
+            DesktopIpcRequest::CloneUnlink { ref clone_a, ref clone_b } if clone_a == "c1" && clone_b == "c2"
+        ));
+
+        let (_, arch_req, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "archive",
+            "c1",
+            "--summary",
+            "已完成并沉淀经验",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            arch_req,
+            DesktopIpcRequest::CloneArchive { ref clone_id, ref summary }
+                if clone_id == "c1" && summary.as_deref() == Some("已完成并沉淀经验")
+        ));
+
+        let (_, rev_req, _) = parse_cli_clone_command(&args(&["clone", "revive", "c1"])).unwrap();
+        assert!(matches!(
+            rev_req,
+            DesktopIpcRequest::CloneRevive { ref clone_id } if clone_id == "c1"
+        ));
+    }
+
+    #[test]
+    fn clone_adopt_cli_parses_both_modes_and_rejects_conflicts() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, req_a, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "adopt",
+            "--owner",
+            "lead-main",
+            "--name",
+            "DemoProject",
+            "--thread-id",
+            "1000000000000000001",
+            "--slug",
+            "demo-project",
+            "--engine",
+            "codex",
+            "--session-id",
+            "sess-abc-123",
+            "--fork",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_a,
+            DesktopIpcRequest::CloneAdopt {
+                ref owner,
+                ref name,
+                thread_id: Some(1000000000000000001),
+                ref slug,
+                ref engine,
+                ref session_id,
+                fork: true,
+                desktop_actor: None,
+                ..
+            } if owner == "lead-main"
+                && name == "DemoProject"
+                && slug.as_deref() == Some("demo-project")
+                && engine.as_deref() == Some("codex")
+                && session_id.as_deref() == Some("sess-abc-123")
+        ));
+
+        let (_, req_b, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "adopt",
+            "--owner",
+            "lead-work",
+            "--name",
+            "账单同步",
+            "--desktop-actor",
+            "billing-sync",
+            "--cwd",
+            "/tmp/billing",
+            "--trust-domain",
+            "company",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_b,
+            DesktopIpcRequest::CloneAdopt {
+                ref owner,
+                ref desktop_actor,
+                ref trust_domain,
+                engine: None,
+                fork: false,
+                ..
+            } if owner == "lead-work"
+                && desktop_actor.as_deref() == Some("billing-sync")
+                && trust_domain.as_deref() == Some("company")
+        ));
+
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone",
+                "adopt",
+                "--owner",
+                "lead-main",
+                "--name",
+                "bad",
+                "--desktop-actor",
+                "ai-matrix",
+                "--engine",
+                "codex",
+                "--session-id",
+                "s1",
+            ]))
+            .unwrap_err(),
+            "adopt_mode_conflict"
+        );
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone",
+                "adopt",
+                "--owner",
+                "lead-main",
+                "--name",
+                "bad"
+            ]))
+            .unwrap_err(),
+            "missing_adopt_mode"
+        );
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone",
+                "adopt",
+                "--owner",
+                "lead-main",
+                "--name",
+                "agy-fork",
+                "--engine",
+                "agy",
+                "--session-id",
+                "11111111-2222-3333-4444-555555555555",
+                "--fork",
+            ]))
+            .unwrap_err(),
+            "fork_unsupported_for_agy"
+        );
+    }
+
+    #[test]
+    fn clone_switch_cli_parses_and_validates() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, req, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "switch",
+            "clone-lead-main-abc123",
+            "--engine",
+            "codex",
+            "--model",
+            "gpt-5.4",
+            "--effort",
+            "high",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req,
+            DesktopIpcRequest::CloneSwitch {
+                ref clone_id,
+                ref engine,
+                ref model,
+                ref effort,
+            } if clone_id == "clone-lead-main-abc123"
+                && engine == "codex"
+                && model.as_deref() == Some("gpt-5.4")
+                && effort.as_deref() == Some("high")
+        ));
+        assert_eq!(
+            parse_cli_clone_command(&args(&["clone", "switch", "c1"])).unwrap_err(),
+            "missing_engine"
+        );
+        assert_eq!(
+            parse_cli_clone_command(&args(&["clone", "switch", "c1", "--engine", "openai"]))
+                .unwrap_err(),
+            "bad_engine"
+        );
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone", "switch", "c1", "--engine", "grok", "--effort", "turbo"
+            ]))
+            .unwrap_err(),
+            "bad_effort"
+        );
+    }
+}

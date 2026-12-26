@@ -4,8 +4,8 @@ use super::{
     overrides::RuntimeOverridesStore,
     quota::QuotaStore,
     slash::{
-        SlashContext, build_guild_command_defs, handle_component_interaction,
-        handle_slash_interaction, parse_slash_interaction,
+        SlashContext, build_guild_command_defs_with_prefix, handle_component_interaction,
+        handle_slash_interaction, is_component_interaction_authorized, parse_slash_interaction,
     },
     telemetry::DaemonTelemetry,
 };
@@ -915,7 +915,10 @@ fn run_bot_gateway(
         let connected_at = Instant::now();
         telemetry.set_bot_online(&spec.bot.actor_key, true);
         if !commands_synced {
-            let defs = build_guild_command_defs(&spec.bot.slash_commands);
+            let defs = build_guild_command_defs_with_prefix(
+                &spec.bot.slash_commands,
+                spec.bot.slash_description_prefix.as_deref(),
+            );
             let ok = spec.api.sync_guild_commands(daemon.config.guild, &defs);
             commands_synced = ok;
             let _ = super::emit(json!({
@@ -1063,6 +1066,7 @@ fn run_bot_gateway(
                     clones: Some(&spec.clones),
                     ipc_ctx: Some(&spec.ipc_ctx),
                     socket_path: &spec.socket_path,
+                    readonly_slash_viewers: &spec.bot.readonly_slash_viewers,
                 };
                 handle_slash_interaction(&slash_ctx, parsed);
                 return;
@@ -1073,7 +1077,7 @@ fn run_bot_gateway(
                 let locale = daemon
                     .locale_setting
                     .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
-                if !parsed.is_owner {
+                if !is_component_interaction_authorized(&parsed, &spec.bot.readonly_slash_viewers) {
                     let _ = spec.api.respond_interaction_ephemeral(
                         &parsed.interaction_id,
                         &parsed.token,
@@ -1287,6 +1291,7 @@ fn run_bot_gateway(
                             clones: Some(&spec.clones),
                             ipc_ctx: Some(&spec.ipc_ctx),
                             socket_path: &spec.socket_path,
+                            readonly_slash_viewers: &spec.bot.readonly_slash_viewers,
                         };
                         handle_component_interaction(&slash_ctx, parsed);
                     }

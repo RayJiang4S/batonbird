@@ -71,11 +71,37 @@ pub(crate) fn human_bot_title(bot: &BotSpec) -> String {
     }
 }
 
+const DISCORD_COMMAND_DESCRIPTION_MAX_CHARS: usize = 100;
+
+fn clip_discord_description(prefix: &str, base: &str) -> String {
+    let full = format!("{prefix}{base}");
+    if full.chars().count() <= DISCORD_COMMAND_DESCRIPTION_MAX_CHARS {
+        return full;
+    }
+    let mut clipped: String = full
+        .chars()
+        .take(DISCORD_COMMAND_DESCRIPTION_MAX_CHARS - 1)
+        .collect();
+    clipped.push('…');
+    clipped
+}
+
 /// Build Discord Guild application command definitions for `sync_guild_commands`.
 /// Primary descriptions use concise English; `description_localizations` and
 /// `name_localizations` supply `zh-CN` and `zh-TW` natively for Discord clients.
 pub fn build_guild_command_defs(cmds: &[SlashCommandKind]) -> Vec<Value> {
-    cmds.iter()
+    build_guild_command_defs_with_prefix(cmds, None)
+}
+
+/// Build Discord Guild application command definitions with an optional prefix
+/// prepended to each command's top-level `description` and `description_localizations`,
+/// clipped safely on UTF-8 character boundaries to Discord's 100-character limit.
+pub fn build_guild_command_defs_with_prefix(
+    cmds: &[SlashCommandKind],
+    prefix: Option<&str>,
+) -> Vec<Value> {
+    let mut defs: Vec<Value> = cmds
+        .iter()
         .map(|cmd| match cmd {
             SlashCommandKind::Status => json!({
                 "name": "status",
@@ -206,7 +232,26 @@ pub fn build_guild_command_defs(cmds: &[SlashCommandKind]) -> Vec<Value> {
                 ]
             }),
         })
-        .collect()
+        .collect();
+    if let Some(p) = prefix.filter(|s| !s.is_empty()) {
+        for def in &mut defs {
+            if let Some(desc) = def.get("description").and_then(Value::as_str) {
+                let updated = clip_discord_description(p, desc);
+                def["description"] = Value::String(updated);
+            }
+            if let Some(locs) = def
+                .get_mut("description_localizations")
+                .and_then(Value::as_object_mut)
+            {
+                for val in locs.values_mut() {
+                    if let Some(desc) = val.as_str() {
+                        *val = Value::String(clip_discord_description(p, desc));
+                    }
+                }
+            }
+        }
+    }
+    defs
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +267,7 @@ pub struct ParsedSlashInteraction {
     pub application_id: String,
     pub token: String,
     pub channel_id: u64,
+    pub user_id: Option<u64>,
     pub is_owner: bool,
     pub locale: Option<String>,
     pub guild_locale: Option<String>,
@@ -256,7 +302,10 @@ pub fn parse_slash_interaction(
         .pointer("/member/user")
         .or_else(|| d.get("user"))
         .filter(|v| v.is_object())?;
-    let is_owner = actor["bot"] != true && actor["id"].as_str() == Some(owner.to_string().as_str());
+    let user_id = (actor["bot"] != true)
+        .then(|| actor["id"].as_str().and_then(|s| s.parse::<u64>().ok()))
+        .flatten();
+    let is_owner = user_id == Some(owner.get());
     let command_name = d["data"]["name"].as_str()?.to_owned();
 
     let mut string_options = BTreeMap::new();
@@ -283,6 +332,7 @@ pub fn parse_slash_interaction(
         application_id,
         token,
         channel_id,
+        user_id,
         is_owner,
         locale: d["locale"].as_str().map(str::to_owned),
         guild_locale: d["guild_locale"].as_str().map(str::to_owned),
@@ -308,6 +358,59 @@ pub(crate) struct SlashContext<'a> {
     pub(crate) clones: Option<&'a Arc<super::clone::CloneRegistry>>,
     pub(crate) ipc_ctx: Option<&'a Arc<super::desktop_ipc::DesktopIpcContext>>,
     pub(crate) socket_path: &'a Path,
+    pub(crate) readonly_slash_viewers: &'a [Id],
+}
+
+pub(crate) fn is_readonly_slash_command(command_name: &str) -> bool {
+    matches!(command_name, "status" | "quota" | "jobs")
+}
+
+pub(crate) fn is_slash_interaction_authorized(
+    parsed: &ParsedSlashInteraction,
+    readonly_viewers: &[Id],
+) -> bool {
+    if parsed.is_owner {
+        return true;
+    }
+    if parsed.kind != SlashInteractionKind::Command {
+        return false;
+    }
+    parsed.user_id.is_some_and(|uid| {
+        is_readonly_slash_command(&parsed.command_name)
+            && readonly_viewers.iter().any(|v| v.get() == uid)
+    })
+}
+
+pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
+    match action {
+        ButtonAction::QuotaView { .. }
+        | ButtonAction::QuotaRefresh { .. }
+        | ButtonAction::JobsOwner { .. }
+        | ButtonAction::JobsView { .. }
+        | ButtonAction::JobsRefresh { .. } => true,
+        ButtonAction::PageTurn { namespace, .. } => namespace == "jobs",
+        ButtonAction::StopTurn { .. }
+        | ButtonAction::CollabResume { .. }
+        | ButtonAction::CollabClose { .. }
+        | ButtonAction::ModelSelect { .. }
+        | ButtonAction::ModelEngine { .. }
+        | ButtonAction::ModelEffort { .. }
+        | ButtonAction::ModelReset { .. }
+        | ButtonAction::ModelFastToggle { .. }
+        | ButtonAction::JobsDispatch { .. }
+        | ButtonAction::CloneArchive { .. }
+        | ButtonAction::OpenCloneModal { .. }
+        | ButtonAction::AskAnswer { .. } => false,
+    }
+}
+
+pub(crate) fn is_component_interaction_authorized(
+    parsed: &ParsedButtonInteraction,
+    readonly_viewers: &[Id],
+) -> bool {
+    parsed.is_owner
+        || (is_readonly_component_action(&parsed.action)
+            && readonly_viewers.iter().any(|v| v.get() == parsed.user_id))
 }
 
 /// Full-guild single-entry route lookup:
@@ -878,7 +981,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
         .daemon
         .locale_setting
         .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
-    if !parsed.is_owner {
+    if !is_slash_interaction_authorized(&parsed, ctx.readonly_slash_viewers) {
         match parsed.kind {
             SlashInteractionKind::Command => {
                 let _ = ctx.api.respond_interaction_ephemeral(
@@ -943,14 +1046,18 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .get("scope")
                 .map(String::as_str)
                 .unwrap_or("current");
-            let status_rows = status_action_rows_in(
-                ctx.daemon,
-                ctx.live_routes,
-                ctx.clones,
-                parsed.channel_id,
-                scope,
-                locale,
-            );
+            let status_rows = if parsed.is_owner {
+                status_action_rows_in(
+                    ctx.daemon,
+                    ctx.live_routes,
+                    ctx.clones,
+                    parsed.channel_id,
+                    scope,
+                    locale,
+                )
+            } else {
+                json!([])
+            };
             match ctx.quota_store.cached_latest() {
                 Some((snap, true)) => {
                     let embed = build_status_embed_with_quota_in(
@@ -1259,6 +1366,14 @@ pub(crate) fn handle_component_interaction(
         .daemon
         .locale_setting
         .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
+    if !is_component_interaction_authorized(&parsed, ctx.readonly_slash_viewers) {
+        let _ = ctx.api.respond_interaction_ephemeral(
+            &parsed.interaction_id,
+            &parsed.token,
+            locale.pick("Owner only.", "仅限主人操作此按钮。"),
+        );
+        return;
+    }
     match parsed.action {
         ButtonAction::QuotaView { view } => {
             let qv = QuotaView::parse(&view);
@@ -1970,6 +2085,7 @@ pub(crate) mod tests {
             clones: None,
             ipc_ctx: None,
             socket_path: &sock,
+            readonly_slash_viewers: &[],
         };
         let cur = build_status_embed_at(&ctx, 200, "current", now_epoch_secs());
         assert_eq!(cur["title"], "主控助理 · 运行状态");
@@ -2231,6 +2347,7 @@ pub(crate) mod tests {
             clones: None,
             ipc_ctx: None,
             socket_path: &sock,
+            readonly_slash_viewers: &[],
         };
         let parsed = ParsedButtonInteraction {
             interaction_id: "555".to_owned(),
@@ -2461,5 +2578,362 @@ pub(crate) mod tests {
         );
         assert!(zh_j["title"].as_str().unwrap().contains("自动化任务看板"));
         assert_eq!(zh_jc[1]["components"][0]["label"], "📊 总览");
+    }
+
+    #[test]
+    fn guild_command_defs_apply_prefix_and_truncate_utf8_safely() {
+        let prefix = "◆ [B] ";
+        let defs = build_guild_command_defs_with_prefix(&default_slash_commands(), Some(prefix));
+        assert_eq!(defs.len(), 7);
+        for def in &defs {
+            let desc = def["description"].as_str().unwrap();
+            assert!(desc.starts_with(prefix), "missing prefix in: {desc}");
+            assert!(
+                desc.chars().count() <= DISCORD_COMMAND_DESCRIPTION_MAX_CHARS,
+                "description exceeds 100 chars: {desc}"
+            );
+            for loc in ["zh-CN", "zh-TW"] {
+                let localized = def["description_localizations"][loc].as_str().unwrap();
+                assert!(
+                    localized.starts_with(prefix),
+                    "missing prefix in {loc}: {localized}"
+                );
+                assert!(
+                    localized.chars().count() <= DISCORD_COMMAND_DESCRIPTION_MAX_CHARS,
+                    "{loc} description exceeds 100 chars: {localized}"
+                );
+            }
+        }
+        // Option descriptions stay untouched.
+        let status_opt_desc = defs[0]["options"][0]["description"].as_str().unwrap();
+        assert!(!status_opt_desc.starts_with(prefix));
+
+        // Explicit multi-byte UTF-8 >100-char clipping preserves valid UTF-8 and trailing ellipsis.
+        let long_base = format!("{}{}", "中文描述".repeat(25), "abcdefghijklmnopqrstuvwxyz");
+        let clipped = clip_discord_description("◆ [B] ", &long_base);
+        assert_eq!(
+            clipped.chars().count(),
+            DISCORD_COMMAND_DESCRIPTION_MAX_CHARS
+        );
+        assert!(clipped.starts_with("◆ [B] "));
+        assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn readonly_slash_viewers_allow_diagnostic_commands_and_reject_mutations() {
+        let guild = Id::new(3).unwrap();
+        let owner = Id::new(1).unwrap();
+        let viewer = Id::new(99).unwrap();
+        let viewers = [viewer];
+
+        let make_frame = |typ: u64, user_id: &str, is_bot: bool, name: &str| {
+            json!({
+                "op": 0,
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "700",
+                    "application_id": "40",
+                    "token": "tok_ro",
+                    "type": typ,
+                    "guild_id": "3",
+                    "channel_id": "200",
+                    "locale": "en-US",
+                    "member": {"user": {"id": user_id, "bot": is_bot}},
+                    "data": {"name": name}
+                }
+            })
+        };
+
+        for cmd in ["status", "quota", "jobs"] {
+            let p_viewer =
+                parse_slash_interaction(&make_frame(2, "99", false, cmd), guild, owner).unwrap();
+            assert!(!p_viewer.is_owner);
+            assert_eq!(p_viewer.user_id, Some(99));
+            assert!(is_slash_interaction_authorized(&p_viewer, &viewers));
+
+            let p_stranger =
+                parse_slash_interaction(&make_frame(2, "88", false, cmd), guild, owner).unwrap();
+            assert!(!is_slash_interaction_authorized(&p_stranger, &viewers));
+
+            let p_bot =
+                parse_slash_interaction(&make_frame(2, "99", true, cmd), guild, owner).unwrap();
+            assert_eq!(p_bot.user_id, None);
+            assert!(!is_slash_interaction_authorized(&p_bot, &viewers));
+
+            let p_owner =
+                parse_slash_interaction(&make_frame(2, "1", false, cmd), guild, owner).unwrap();
+            assert!(is_slash_interaction_authorized(&p_owner, &viewers));
+        }
+
+        for cmd in ["stop", "model", "compact", "cmd"] {
+            let p_viewer =
+                parse_slash_interaction(&make_frame(2, "99", false, cmd), guild, owner).unwrap();
+            assert!(!is_slash_interaction_authorized(&p_viewer, &viewers));
+            let p_owner =
+                parse_slash_interaction(&make_frame(2, "1", false, cmd), guild, owner).unwrap();
+            assert!(is_slash_interaction_authorized(&p_owner, &viewers));
+        }
+        for cmd in ["model", "cmd"] {
+            let p_auto =
+                parse_slash_interaction(&make_frame(4, "99", false, cmd), guild, owner).unwrap();
+            assert!(!is_slash_interaction_authorized(&p_auto, &viewers));
+        }
+
+        // Read-only vs mutating component action checks.
+        let readonly_actions = [
+            ButtonAction::QuotaView {
+                view: "overview".to_owned(),
+            },
+            ButtonAction::QuotaRefresh {
+                view: "agy".to_owned(),
+            },
+            ButtonAction::JobsOwner {
+                view: "overview".to_owned(),
+                owner: "all".to_owned(),
+            },
+            ButtonAction::JobsView {
+                view: "cadence".to_owned(),
+                owner: "all".to_owned(),
+            },
+            ButtonAction::JobsRefresh {
+                view: "tier".to_owned(),
+                owner: "all".to_owned(),
+            },
+            ButtonAction::PageTurn {
+                namespace: "jobs".to_owned(),
+                token: "tok".to_owned(),
+                page: 1,
+            },
+        ];
+        for action in readonly_actions {
+            let p = ParsedButtonInteraction {
+                interaction_id: "1".to_owned(),
+                application_id: "40".to_owned(),
+                token: "tok".to_owned(),
+                guild_id: 3,
+                channel_id: 200,
+                message_id: 1,
+                user_id: 99,
+                is_owner: false,
+                locale: None,
+                guild_locale: None,
+                message_flags: 0,
+                original_content: String::new(),
+                action,
+            };
+            assert!(is_component_interaction_authorized(&p, &viewers));
+        }
+
+        let mutating_actions = [
+            ButtonAction::StopTurn {
+                lane_key: "l".to_owned(),
+                msg_id: 1,
+            },
+            ButtonAction::CollabResume { chain_root: 1 },
+            ButtonAction::CollabClose { chain_root: 1 },
+            ButtonAction::ModelSelect {
+                lane_key: "l".to_owned(),
+                value: "m".to_owned(),
+            },
+            ButtonAction::ModelEngine {
+                lane_key: "l".to_owned(),
+                engine: "codex".to_owned(),
+            },
+            ButtonAction::ModelEffort {
+                lane_key: "l".to_owned(),
+                effort: "high".to_owned(),
+            },
+            ButtonAction::ModelReset {
+                lane_key: "l".to_owned(),
+            },
+            ButtonAction::ModelFastToggle {
+                lane_key: "l".to_owned(),
+            },
+            ButtonAction::JobsDispatch {
+                view: "overview".to_owned(),
+                owner: "all".to_owned(),
+                job_id: "j1".to_owned(),
+            },
+            ButtonAction::CloneArchive {
+                clone_id: "c1".to_owned(),
+            },
+            ButtonAction::OpenCloneModal {
+                owner_bot: "b1".to_owned(),
+            },
+            ButtonAction::AskAnswer {
+                token: "t1".to_owned(),
+                value: "0".to_owned(),
+            },
+            ButtonAction::PageTurn {
+                namespace: "other".to_owned(),
+                token: "tok".to_owned(),
+                page: 1,
+            },
+        ];
+        for action in mutating_actions {
+            let p_viewer = ParsedButtonInteraction {
+                interaction_id: "1".to_owned(),
+                application_id: "40".to_owned(),
+                token: "tok".to_owned(),
+                guild_id: 3,
+                channel_id: 200,
+                message_id: 1,
+                user_id: 99,
+                is_owner: false,
+                locale: None,
+                guild_locale: None,
+                message_flags: 0,
+                original_content: String::new(),
+                action: action.clone(),
+            };
+            assert!(!is_component_interaction_authorized(&p_viewer, &viewers));
+            let p_owner = ParsedButtonInteraction {
+                user_id: 1,
+                is_owner: true,
+                action,
+                ..p_viewer
+            };
+            assert!(is_component_interaction_authorized(&p_owner, &viewers));
+        }
+
+        // End-to-end handler assertions: status returns ephemeral V2 without spawn-clone button;
+        // stop/autocomplete/JobsDispatch are rejected fail-closed.
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-ro-viewer-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let daemon = Arc::new(sample_daemon(&dir));
+        let live_routes = daemon.routes.clone();
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        let store = Arc::new(RuntimeOverridesStore::open(&dir.join("state")));
+        let quota_store = Arc::new(QuotaStore::new(
+            Duration::from_secs(60),
+            None,
+            dir.join("missing-grok.json"),
+            dir.join("missing-codex.json"),
+        ));
+        quota_store.seed_cache_for_test(QuotaSnapshot {
+            fetched_epoch: now_epoch_secs(),
+            ..QuotaSnapshot::default()
+        });
+        let model_catalog = Arc::new(ModelCatalogStore::new(Duration::from_secs(1200), None));
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_mw = Arc::clone(&captured);
+        struct CaptureJsonMw(Arc<Mutex<Vec<Value>>>);
+        impl ureq::middleware::Middleware for CaptureJsonMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                if req.uri().path().ends_with("/callback") {
+                    let mut buf = Vec::new();
+                    let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                    if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+                        self.0.lock().unwrap().push(v);
+                    }
+                }
+                let body = json!({"id":"40","bot":true}).to_string();
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(body.into_bytes()))?)
+            }
+        }
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(CaptureJsonMw(captured_mw)),
+                Id::new(40).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let cancellers = BTreeMap::new();
+        let pagination = Arc::new(super::super::pagination::PaginationStore::new());
+        let sock = dir.join("d.sock");
+        let ctx = SlashContext {
+            daemon: &daemon,
+            api: &api,
+            live_routes: &live_routes,
+            cancellers: &cancellers,
+            collab_ledger: None,
+            desktop_hub: None,
+            telemetry: &telemetry,
+            overrides: &store,
+            quota_store: &quota_store,
+            model_catalog: &model_catalog,
+            pagination: &pagination,
+            clones: None,
+            ipc_ctx: None,
+            socket_path: &sock,
+            readonly_slash_viewers: &viewers,
+        };
+
+        let status_parsed =
+            parse_slash_interaction(&make_frame(2, "99", false, "status"), guild, owner).unwrap();
+        handle_slash_interaction(&ctx, status_parsed);
+
+        let stop_parsed =
+            parse_slash_interaction(&make_frame(2, "99", false, "stop"), guild, owner).unwrap();
+        handle_slash_interaction(&ctx, stop_parsed);
+
+        let auto_parsed =
+            parse_slash_interaction(&make_frame(4, "99", false, "model"), guild, owner).unwrap();
+        handle_slash_interaction(&ctx, auto_parsed);
+
+        let dispatch_btn = ParsedButtonInteraction {
+            interaction_id: "701".to_owned(),
+            application_id: "40".to_owned(),
+            token: "tok_btn".to_owned(),
+            guild_id: 3,
+            channel_id: 200,
+            message_id: 1,
+            user_id: 99,
+            is_owner: false,
+            locale: Some("en-US".to_owned()),
+            guild_locale: None,
+            message_flags: 0,
+            original_content: String::new(),
+            action: ButtonAction::JobsDispatch {
+                view: "overview".to_owned(),
+                owner: "all".to_owned(),
+                job_id: "j1".to_owned(),
+            },
+        };
+        handle_component_interaction(&ctx, dispatch_btn);
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0]["type"], 4);
+        assert_ne!(calls[0]["data"]["flags"].as_u64().unwrap() & 64, 0);
+        assert!(!calls[0].to_string().contains("bb:clone_modal:"));
+
+        assert_eq!(calls[1]["type"], 4);
+        assert_eq!(calls[1]["data"]["flags"], 64);
+        assert!(
+            calls[1]["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Only the owner")
+        );
+
+        assert_eq!(calls[2]["type"], 8);
+        assert_eq!(calls[2]["data"]["choices"], json!([]));
+
+        assert_eq!(calls[3]["type"], 4);
+        assert_eq!(calls[3]["data"]["flags"], 64);
+        assert!(
+            calls[3]["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Owner only")
+        );
+        drop(calls);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

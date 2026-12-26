@@ -99,6 +99,10 @@ pub struct BotSpec {
     pub display_name: Option<String>,
     #[serde(default = "default_slash_commands")]
     pub slash_commands: Vec<SlashCommandKind>,
+    #[serde(default)]
+    pub slash_description_prefix: Option<String>,
+    #[serde(default)]
+    pub readonly_slash_viewers: Vec<Id>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -552,6 +556,23 @@ impl ValidatedDaemon {
             let mut seen_cmds = BTreeSet::new();
             for cmd in &bot.slash_commands {
                 if !seen_cmds.insert(*cmd) {
+                    return Err("daemon_bot_config");
+                }
+            }
+            if let Some(prefix) = &bot.slash_description_prefix
+                && (prefix.chars().any(char::is_control) || prefix.chars().count() > 16)
+            {
+                return Err("daemon_bot_config");
+            }
+        }
+
+        for bot in &cfg.bots {
+            let mut seen_viewers = BTreeSet::new();
+            for viewer in &bot.readonly_slash_viewers {
+                if !seen_viewers.insert(viewer.get())
+                    || *viewer == cfg.guild
+                    || bot_ids.contains(&viewer.get())
+                {
                     return Err("daemon_bot_config");
                 }
             }
@@ -1735,6 +1756,88 @@ mod tests {
             .unwrap_err(),
             "shared_senders_invalid"
         );
+    }
+
+    #[test]
+    fn bot_slash_prefix_and_readonly_viewers_validate_cleanly() {
+        let base = synthetic_multi_bot_json();
+        let compiled_default = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            compiled_default.bots["batonbird"]
+                .slash_description_prefix
+                .is_none()
+        );
+        assert!(
+            compiled_default.bots["batonbird"]
+                .readonly_slash_viewers
+                .is_empty()
+        );
+
+        // Valid multi-byte Unicode prefix (<= 16 chars) and valid viewers (including guild_owner).
+        let mut valid = synthetic_multi_bot_json();
+        valid["guild_owner"] = json!(99);
+        valid["bots"][0]["slash_description_prefix"] = json!("◆ [B] ");
+        valid["bots"][0]["readonly_slash_viewers"] = json!([99, 100]);
+        let compiled_valid = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&valid).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled_valid.bots["batonbird"]
+                .slash_description_prefix
+                .as_deref(),
+            Some("◆ [B] ")
+        );
+        assert_eq!(
+            compiled_valid.bots["batonbird"]
+                .readonly_slash_viewers
+                .iter()
+                .map(|id| id.get())
+                .collect::<Vec<_>>(),
+            vec![99, 100]
+        );
+
+        // Prefix > 16 chars rejected.
+        let mut too_long = synthetic_multi_bot_json();
+        too_long["bots"][0]["slash_description_prefix"] = json!("12345678901234567");
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&too_long).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_bot_config"
+        );
+
+        // Prefix with control characters rejected.
+        for bad_prefix in ["a\nb", "a\u{0000}b"] {
+            let mut bad = synthetic_multi_bot_json();
+            bad["bots"][0]["slash_description_prefix"] = json!(bad_prefix);
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad).unwrap()).unwrap()
+                )
+                .unwrap_err(),
+                "daemon_bot_config"
+            );
+        }
+
+        // Duplicate viewer, guild ID, and configured bot ID rejected.
+        let guild_id = base["guild"].as_u64().unwrap();
+        let sibling_bot_id = base["bots"][1]["bot"].as_u64().unwrap();
+        for bad_viewers in [json!([99, 99]), json!([guild_id]), json!([sibling_bot_id])] {
+            let mut bad = synthetic_multi_bot_json();
+            bad["bots"][0]["readonly_slash_viewers"] = bad_viewers;
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad).unwrap()).unwrap()
+                )
+                .unwrap_err(),
+                "daemon_bot_config"
+            );
+        }
     }
 
     #[test]

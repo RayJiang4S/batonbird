@@ -761,11 +761,13 @@ pub fn read_latest_transcript_model(path: &Path) -> Option<String> {
 
 /// Background 0-token live trace driver fed by manual `progress` events and
 /// optional Antigravity `transcript.jsonl` tailing (seeked to EOF on start).
+pub type TraceFinishOutcome = (Id, String, Option<String>);
+
 pub struct DesktopTraceSession {
     done: Arc<AtomicBool>,
     succeeded: Arc<AtomicBool>,
     tx: mpsc::SyncSender<LiveEvent>,
-    thread: Option<thread::JoinHandle<Option<(Id, String)>>>,
+    thread: Option<thread::JoinHandle<Option<TraceFinishOutcome>>>,
 }
 
 impl DesktopTraceSession {
@@ -1021,10 +1023,14 @@ impl DesktopTraceSession {
                 }
             }
 
+            let now = Instant::now();
             let ok = succeeded_bg.load(Ordering::Acquire);
             let ended_epoch = crate::live_trace::now_epoch_secs();
-            let summary = trace.render_final_summary(ended_epoch, Instant::now(), ok);
-            card.map(|id| (id, summary))
+            let summary = trace.render_final_summary(ended_epoch, now, ok);
+            let silent_receipt = ok
+                .then(|| trace.render_silent_completed_summary(now))
+                .flatten();
+            card.map(|id| (id, summary, silent_receipt))
         });
 
         Self {
@@ -1041,7 +1047,12 @@ impl DesktopTraceSession {
         });
     }
 
-    pub fn finish(mut self, succeeded: bool) -> Option<(Id, String)> {
+    pub fn finish(self, succeeded: bool) -> Option<(Id, String)> {
+        self.finish_with_receipt(succeeded)
+            .map(|(id, summary, _)| (id, summary))
+    }
+
+    pub fn finish_with_receipt(mut self, succeeded: bool) -> Option<(Id, String, Option<String>)> {
         self.succeeded.store(succeeded, Ordering::Release);
         self.done.store(true, Ordering::Release);
         self.thread.take().and_then(|h| h.join().ok().flatten())
@@ -1351,15 +1362,19 @@ fn finish_trace_session(
     sess: DesktopTraceSession,
     api: Option<Arc<DiscordPreview>>,
     succeeded: bool,
-    _delete_card: bool,
+    replied_in_channel: bool,
 ) -> Option<(Id, Id, String)> {
-    let (card_id, summary) = sess.finish(succeeded)?;
+    let (card_id, summary, silent_receipt) = sess.finish_with_receipt(succeeded)?;
     let api = api?;
     let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
         return None;
     };
     if succeeded {
-        let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+        if !replied_in_channel && let Some(ref receipt) = silent_receipt {
+            let _ = api.trace_collapse_v2(ch, orig, card_id, receipt);
+        } else {
+            let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+        }
     } else {
         let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
     }
@@ -1809,11 +1824,15 @@ impl DesktopHub {
         };
 
         if let Some((item, Some(sess), api)) = stale_turn {
-            let _ = finish_trace_session(&item, sess, api, true, true);
-        } else if let Some((sess, (ch, _orig, api))) = orphan_trace
-            && let Some((card_id, summary)) = sess.finish(true)
+            let _ = finish_trace_session(&item, sess, api, true, false);
+        } else if let Some((sess, (ch, orig, api))) = orphan_trace
+            && let Some((card_id, summary, silent_receipt)) = sess.finish_with_receipt(true)
         {
-            let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+            if let Some(ref receipt) = silent_receipt {
+                let _ = api.trace_collapse_v2(ch, orig, card_id, receipt);
+            } else {
+                let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+            }
         }
 
         let (generation, signal) = match next_step {
@@ -2064,7 +2083,7 @@ impl DesktopHub {
         bot: &str,
         msg_id: Option<u64>,
         succeeded: bool,
-        delete_card: bool,
+        replied_in_channel: bool,
     ) -> Option<(Id, Id, String)> {
         let (item, trace_sess, api) = {
             let mut inner = self.inner.lock().ok()?;
@@ -2078,7 +2097,7 @@ impl DesktopHub {
             (item, sess, cfg.map(|c| c.api))
         };
         if let Some(sess) = trace_sess {
-            return finish_trace_session(&item, sess, api, succeeded, delete_card);
+            return finish_trace_session(&item, sess, api, succeeded, replied_in_channel);
         }
         None
     }
@@ -3399,7 +3418,7 @@ mod tests {
                 Arc::clone(&api),
                 Some(transcript.clone()),
                 None,
-                Some("-# From Alpha".to_owned()),
+                None,
             )
             .unwrap();
         let stopping = AtomicBool::new(false);
@@ -3429,7 +3448,7 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
 
-        // Next `wait_for_next` without replying must DELETE the transient card & mark replied=false.
+        // Next `wait_for_next` without replying AND with no concrete subject must DELETE the transient card.
         let _ = hub
             .wait_for_next(
                 "lead-main",
@@ -3444,9 +3463,88 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|(m, p)| m == "DELETE" && p.ends_with("/9500")),
-            "expected DELETE for unreplied active trace card, got: {:?}",
+            "expected DELETE for subjectless silent trace card, got: {:?}",
             log.lock().unwrap()
         );
+
+        // Silent `wait_for_next` WITH concrete `header_note` must collapse via PATCH (not disappear).
+        log.lock().unwrap().clear();
+        let mut item_subj = DesktopQueueItem {
+            seq: 0,
+            bot: "lead-main".to_owned(),
+            lane_key: "lead-main-solo".to_owned(),
+            guild: 3,
+            channel: 100,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 9004,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: true,
+            sender_actor: Some("alpha".to_owned()),
+            sender_label: "Alpha".to_owned(),
+            content: "subject silent task".to_owned(),
+            prompt: "subject silent task".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 9004,
+            hop: 1,
+            effective_max_hops: 10,
+            one_way_wakeup: true,
+            received_epoch: 100,
+            trace_channel: 100,
+            trace_card_id: None,
+            offline_notified: true,
+        };
+        let _ = hub
+            .enqueue_local_notify_traced(
+                item_subj.clone(),
+                Arc::clone(&api),
+                Some(transcript.clone()),
+                None,
+                Some("-# From Alpha · Sync release".to_owned()),
+            )
+            .unwrap();
+        let got_subj = hub
+            .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+            .unwrap();
+        assert_eq!(got_subj["item"]["msg_id"], 9004);
+        thread::sleep(Duration::from_millis(120));
+        let mut fsj = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            fsj,
+            r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"read_file","args":{{"Path":"\"/tmp/s.rs\""}}}}]}}"#
+        )
+        .unwrap();
+        drop(fsj);
+        let deadline_s = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline_s {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "POST" && p.ends_with("/messages"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let _ = hub
+            .wait_for_next(
+                "lead-main",
+                true,
+                Some(Duration::from_millis(20)),
+                &stopping,
+            )
+            .unwrap();
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "PATCH" && p.ends_with("/9500")),
+            "expected PATCH receipt for silent trace card with concrete subject, got: {:?}",
+            log.lock().unwrap()
+        );
+        item_subj.msg_id = 9002;
 
         // Contrast: `finish_active_trace_for_channel(..., true)` deletes on clean success;
         // mismatched channel leaves trace untouched.

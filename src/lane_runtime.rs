@@ -2255,11 +2255,13 @@ fn reposition_trace_card_on_steer(
     }
 }
 
+pub type ProgressFinishOutcome = (Id, String, Option<String>);
+
 pub struct ProgressHandle {
     done: Arc<AtomicBool>,
     succeeded: Arc<AtomicBool>,
     tx: Option<mpsc::SyncSender<LiveEvent>>,
-    thread: Option<thread::JoinHandle<Option<(Id, String)>>>,
+    thread: Option<thread::JoinHandle<Option<ProgressFinishOutcome>>>,
 }
 
 impl ProgressHandle {
@@ -2454,12 +2456,13 @@ impl ProgressHandle {
             while let Ok(more) = rx.try_recv() {
                 trace.apply(more, Instant::now());
             }
-            let summary = trace.render_final_summary(
-                now_epoch_secs(),
-                Instant::now(),
-                succeeded_bg.load(Ordering::Acquire),
-            );
-            card.map(|id| (id, summary))
+            let now = Instant::now();
+            let ok = succeeded_bg.load(Ordering::Acquire);
+            let summary = trace.render_final_summary(now_epoch_secs(), now, ok);
+            let silent_receipt = ok
+                .then(|| trace.render_silent_completed_summary(now))
+                .flatten();
+            card.map(|id| (id, summary, silent_receipt))
         });
         Self {
             done,
@@ -2473,7 +2476,12 @@ impl ProgressHandle {
         self.tx.clone()
     }
 
-    pub fn finish(mut self, succeeded: bool) -> Option<(Id, String)> {
+    pub fn finish(self, succeeded: bool) -> Option<(Id, String)> {
+        self.finish_with_receipt(succeeded)
+            .map(|(id, summary, _)| (id, summary))
+    }
+
+    pub fn finish_with_receipt(mut self, succeeded: bool) -> Option<(Id, String, Option<String>)> {
         self.succeeded.store(succeeded, Ordering::Release);
         self.done.store(true, Ordering::Release);
         drop(self.tx.take());

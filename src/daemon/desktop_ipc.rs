@@ -1021,7 +1021,8 @@ pub(crate) fn handle_desktop_send_ex(
         .actor_solo_channel(bot)
         .is_some_and(|home| home == ch);
     if let Some(item) = active_item.as_ref().filter(|i| i.one_way_wakeup) {
-        let _ = hub.complete_turn_ex(bot, Some(item.msg_id), true, true);
+        let replied_in_trace_ch = item.trace_channel == ch.get();
+        let _ = hub.complete_turn_ex(bot, Some(item.msg_id), true, replied_in_trace_ch);
     } else if active_item.as_ref().is_some_and(|i| i.channel == ch.get()) {
         let _ = hub.finish_active_trace_ex(bot, true, true);
     } else if active_item.is_none() {

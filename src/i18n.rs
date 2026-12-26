@@ -525,6 +525,26 @@ pub fn passive_trigger_header(locale: Locale, kind: PassiveTriggerKind) -> &'sta
     }
 }
 
+pub fn is_generic_passive_trigger_header(header: &str) -> bool {
+    let trimmed = header.trim();
+    const ALL_KINDS: [PassiveTriggerKind; 6] = [
+        PassiveTriggerKind::PeerBus,
+        PassiveTriggerKind::LocalNotify,
+        PassiveTriggerKind::SubagentCallback,
+        PassiveTriggerKind::BackgroundTaskCallback,
+        PassiveTriggerKind::ScheduledTrigger,
+        PassiveTriggerKind::GenericSystem,
+    ];
+    for loc in [Locale::En, Locale::ZhCn] {
+        for kind in ALL_KINDS {
+            if passive_trigger_header(loc, kind) == trimmed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn adopted_finished_notice(locale: Locale) -> &'static str {
     locale.pick(
         "-# ✅ Completed (finished during restart)",

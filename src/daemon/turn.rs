@@ -784,15 +784,23 @@ pub(crate) fn execute_local_notify_agy(
             let _ = super::emit(json!({"local_notify_first_step": notify_id, "lane": lane_key}));
         },
     );
-    let progress_card = progress.finish(run_result.is_ok());
+    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
+        let t = out.text.trim();
+        t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
+    });
+    let progress_card = progress.finish_with_receipt(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
-    if let Some((card, ref summary)) = progress_card {
+    if let Some((card, ref summary, ref silent_receipt)) = progress_card {
         if run_result.is_ok() {
-            let _ = ctx
-                .api
-                .trace_delete_or_collapse_v2_by_id(channel, card, summary);
+            if is_silent_no_reply && let Some(receipt) = silent_receipt.as_deref() {
+                let _ = ctx.api.trace_collapse_v2(channel, synth_id, card, receipt);
+            } else {
+                let _ = ctx
+                    .api
+                    .trace_delete_or_collapse_v2_by_id(channel, card, summary);
+            }
         } else {
             let collapse_summary = select_collapse_summary_with_context(
                 summary,
@@ -920,15 +928,23 @@ pub(crate) fn execute_peer_bus_headless(
             let _ = super::emit(json!({"peer_bus_first_step": msg_id, "lane": lane_key}));
         },
     );
-    let progress_card = progress.finish(run_result.is_ok());
+    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
+        let t = out.text.trim();
+        t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
+    });
+    let progress_card = progress.finish_with_receipt(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
-    if let Some((card, ref summary)) = progress_card {
+    if let Some((card, ref summary, ref silent_receipt)) = progress_card {
         if run_result.is_ok() {
-            let _ = ctx
-                .api
-                .trace_delete_or_collapse_v2_by_id(channel, card, summary);
+            if is_silent_no_reply && let Some(receipt) = silent_receipt.as_deref() {
+                let _ = ctx.api.trace_collapse_v2(channel, synth_id, card, receipt);
+            } else {
+                let _ = ctx
+                    .api
+                    .trace_delete_or_collapse_v2_by_id(channel, card, summary);
+            }
         } else {
             let collapse_summary = select_collapse_summary_with_context(
                 summary,

@@ -595,6 +595,8 @@ pub(crate) struct PassiveObserverState {
     suppress_new_cards_this_turn: bool,
     recent_wait_fold_at: Option<Instant>,
     last_progress_gen: u64,
+    first_meaningful_at: Option<Instant>,
+    card_post_delay: Duration,
     stale_wait_timeout: Duration,
     stale_active_timeout: Duration,
 }
@@ -645,6 +647,9 @@ impl PassiveObserverState {
                     snap.trigger_kind
                         .map(|k| crate::i18n::passive_trigger_header(loc, k).to_owned())
                 });
+                let is_generic = restored_header
+                    .as_deref()
+                    .is_some_and(crate::i18n::is_generic_passive_trigger_header);
                 let recent_count = snap.recent_tool_calls.len();
                 let prior = snap.current_turn_step_count.saturating_sub(recent_count);
                 let mut t =
@@ -652,6 +657,7 @@ impl PassiveObserverState {
                         .with_locale(loc)
                         .with_adopted(true)
                         .with_header_note(restored_header)
+                        .with_generic_header(is_generic)
                         .with_prior_steps(prior);
                 if let Some(ref m) = snap.last_model {
                     t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
@@ -718,6 +724,8 @@ impl PassiveObserverState {
             suppress_new_cards_this_turn: false,
             recent_wait_fold_at: None,
             last_progress_gen: 0,
+            first_meaningful_at: None,
+            card_post_delay: crate::lane_runtime::PROGRESS_CARD_DELAY,
             stale_wait_timeout: STALE_WAIT_TIMEOUT,
             stale_active_timeout: STALE_ACTIVE_TIMEOUT,
         }
@@ -725,6 +733,12 @@ impl PassiveObserverState {
 
     pub(crate) fn with_initial_reply_gen(mut self, reply_gen: u64) -> Self {
         self.last_channel_reply_gen = reply_gen;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_card_delay(mut self, delay: Duration) -> Self {
+        self.card_post_delay = delay;
         self
     }
 
@@ -844,6 +858,7 @@ impl PassiveObserverState {
         self.adopted_awaiting_data = false;
         self.trace = None;
         self.last_rendered = None;
+        self.first_meaningful_at = None;
         self.reset_wait_state();
     }
 
@@ -875,6 +890,51 @@ impl PassiveObserverState {
         self.adopted_awaiting_data = false;
         self.trace = None;
         self.last_rendered = None;
+        self.first_meaningful_at = None;
+        self.reset_wait_state();
+    }
+
+    fn finish_silent_active(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        now: Instant,
+    ) {
+        if let Some(card_id) = self.active_card.take() {
+            if let Some(receipt) = self
+                .trace
+                .as_ref()
+                .and_then(|t| t.render_silent_completed_summary(now))
+            {
+                if self.active_card_is_v2 {
+                    let _ = api.trace_collapse_v2_by_id(self.channel, card_id, &receipt);
+                } else {
+                    let _ = api.trace_collapse_by_id(self.channel, card_id, &receipt);
+                }
+            } else {
+                let fallback = self
+                    .trace
+                    .as_ref()
+                    .map(|t| t.render_final_summary(now_epoch_secs(), now, true))
+                    .unwrap_or_else(|| {
+                        crate::i18n::process_locale()
+                            .pick("-# ✅ Completed", "-# ✅ 已完成")
+                            .to_owned()
+                    });
+                let _ = api.trace_delete_or_collapse_by_id(
+                    self.channel,
+                    card_id,
+                    self.active_card_is_v2,
+                    &fallback,
+                );
+            }
+            registry.unregister(card_id.get());
+        }
+        self.active_card_is_v2 = false;
+        self.adopted_awaiting_data = false;
+        self.trace = None;
+        self.last_rendered = None;
+        self.first_meaningful_at = None;
         self.reset_wait_state();
     }
 
@@ -941,9 +1001,10 @@ impl PassiveObserverState {
             } else {
                 self.recent_wait_fold_at = Some(now);
                 if self.active_card.is_some() {
-                    self.delete_active(api, registry, now);
+                    self.finish_silent_active(api, registry, now);
                 } else {
                     self.trace = None;
+                    self.first_meaningful_at = None;
                     self.reset_wait_state();
                 }
             }
@@ -1012,8 +1073,13 @@ impl PassiveObserverState {
                                 continue;
                             }
                             if self.active_card.is_some() {
-                                self.delete_active(api, registry, now);
+                                if self.suppress_new_cards_this_turn {
+                                    self.delete_active(api, registry, now);
+                                } else {
+                                    self.finish_silent_active(api, registry, now);
+                                }
                             } else {
+                                self.first_meaningful_at = None;
                                 self.reset_wait_state();
                             }
                             self.last_origin = new_origin;
@@ -1031,7 +1097,8 @@ impl PassiveObserverState {
                                     });
                                     let mut t = LiveTraceCard::new(self.workspace_root.clone())
                                         .with_locale(loc)
-                                        .with_header_note(hdr);
+                                        .with_header_note(hdr)
+                                        .with_generic_header(ev.trigger_kind.is_some());
                                     if let Some(ref m) = self.last_model {
                                         t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
                                     }
@@ -1118,7 +1185,10 @@ impl PassiveObserverState {
                             && !self.suppress_new_cards_this_turn
                             && !(ev.has_self_wait && recent_wait_race)
                         {
-                            self.post_or_patch_now(api, registry, now);
+                            let first_at = *self.first_meaningful_at.get_or_insert(now);
+                            if now.saturating_duration_since(first_at) >= self.card_post_delay {
+                                self.post_or_patch_now(api, registry, now);
+                            }
                         }
                         if ev.turn_finished {
                             if !self.pending_subagents.is_empty() || self.pending_background_task {
@@ -1138,9 +1208,14 @@ impl PassiveObserverState {
                                 self.last_activity_at = now;
                                 force_patch_wait = true;
                             } else if self.active_card.is_some() {
-                                self.delete_active(api, registry, now);
+                                if self.suppress_new_cards_this_turn {
+                                    self.delete_active(api, registry, now);
+                                } else {
+                                    self.finish_silent_active(api, registry, now);
+                                }
                             } else {
                                 self.trace = None;
+                                self.first_meaningful_at = None;
                                 self.reset_wait_state();
                             }
                         }
@@ -1168,6 +1243,20 @@ impl PassiveObserverState {
         }
 
         if force_patch_wait && !explicit_active {
+            self.post_or_patch_now(api, registry, now);
+            return;
+        }
+
+        if !explicit_active
+            && self.active_card.is_none()
+            && !self.suppress_new_cards_this_turn
+            && let Some(first_at) = self.first_meaningful_at
+            && now.saturating_duration_since(first_at) >= self.card_post_delay
+            && self
+                .trace
+                .as_ref()
+                .is_some_and(LiveTraceCard::has_meaningful_activity)
+        {
             self.post_or_patch_now(api, registry, now);
             return;
         }
@@ -1512,7 +1601,8 @@ mod tests {
             &reg,
             0,
             t0,
-        );
+        )
+        .with_card_delay(Duration::ZERO);
 
         // USER_INPUT turn -> strictly silent even with real tool calls.
         append_line(&tp, r#"{"type":"USER_INPUT","content":"private question"}"#);
@@ -1582,7 +1672,8 @@ mod tests {
             &reg,
             0,
             t0,
-        );
+        )
+        .with_card_delay(Duration::ZERO);
 
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"timer"}"#);
         append_line(
@@ -1751,7 +1842,8 @@ mod tests {
             &reg,
             0,
             t0,
-        );
+        )
+        .with_card_delay(Duration::ZERO);
 
         // USER turn + ERROR_MESSAGE must remain completely silent.
         append_line(&tp, r#"{"type":"USER_INPUT","content":"hi"}"#);
@@ -1834,7 +1926,8 @@ mod tests {
             0,
             t0,
         )
-        .with_stale_timeout(Duration::from_secs(30));
+        .with_stale_timeout(Duration::from_secs(30))
+        .with_card_delay(Duration::ZERO);
 
         // 1. Self-relay `batonbird wait --replace` + GENERIC RUNNING must NOT trigger Waiting.
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"timer"}"#);
@@ -2025,7 +2118,8 @@ mod tests {
             0,
             t0,
         )
-        .with_stale_timeout(Duration::from_secs(30));
+        .with_stale_timeout(Duration::from_secs(30))
+        .with_card_delay(Duration::ZERO);
 
         // 1. Self-relay `batonbird wait` with GENERIC DONE + marker must NOT enter Waiting.
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"timer"}"#);
@@ -2364,7 +2458,8 @@ mod tests {
             &reg,
             0,
             t0,
-        );
+        )
+        .with_card_delay(Duration::ZERO);
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
         append_line(
             &tp,
@@ -2459,7 +2554,8 @@ mod tests {
             &reg,
             0,
             t0,
-        );
+        )
+        .with_card_delay(Duration::ZERO);
         append_line(
             &tp,
             r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] SUPER_SECRET_PAYLOAD_XYZ"}"#,
@@ -2606,7 +2702,8 @@ mod tests {
             &reg,
             0,
             t0,
-        );
+        )
+        .with_card_delay(Duration::ZERO);
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
         append_line(
             &tp,
@@ -2664,7 +2761,8 @@ mod tests {
             &reg,
             0,
             t0,
-        );
+        )
+        .with_card_delay(Duration::ZERO);
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
         append_line(
             &tp,
@@ -2721,7 +2819,8 @@ mod tests {
             0,
             t0,
         )
-        .with_stale_active_timeout(Duration::from_secs(20));
+        .with_stale_active_timeout(Duration::from_secs(20))
+        .with_card_delay(Duration::ZERO);
 
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
         append_line(
@@ -2853,7 +2952,8 @@ mod tests {
             0,
             t0,
         )
-        .with_stale_timeout(Duration::from_secs(10));
+        .with_stale_timeout(Duration::from_secs(10))
+        .with_card_delay(Duration::ZERO);
         append_line(&tp3, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
         append_line(
             &tp3,
@@ -2915,6 +3015,192 @@ mod tests {
         assert!(obs4.active_card.is_none());
         assert_eq!(obs4.task_state, ObserverTaskState::Idle);
         assert!(calls.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_observer_3s_debounce_and_subject_gated_silent_receipt() {
+        let dir = temp_dir("debounce-4cell");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+
+        // Cell A: sub-3s generic turn finishes without ever flashing a card.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/fast.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(obs.active_card.is_none());
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_millis(2500),
+        );
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Cell B: >=3s generic silent turn WITH `focus` -> posts at 3s, collapses to 1-line PATCH with subject.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"update_focus","args":{"focus":"\"Audit queue health\""}},{"name":"read_file","args":{"Path":"\"/tmp/q.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(10),
+        );
+        assert!(obs.active_card.is_none());
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(13),
+        );
+        assert_eq!(obs.active_card.map(Id::get), Some(5001));
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(15),
+        );
+        assert!(obs.active_card.is_none());
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            assert_eq!(last.0, "PATCH");
+            let txt = last.2["components"][0]["content"].as_str().unwrap();
+            assert!(
+                txt.contains("✅") && txt.contains("Audit queue health"),
+                "expected 1-line receipt with focus subject, got: {txt}"
+            );
+            assert!(!txt.contains("gemini-4-neon-high"));
+        }
+
+        // Cell C: >=3s generic silent turn WITHOUT `focus`/`plan_steps` -> DELETE.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/g.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(20),
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(23),
+        );
+        assert!(obs.active_card.is_some());
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(24),
+        );
+        assert_eq!(calls.lock().unwrap().last().unwrap().0, "DELETE");
+
+        // Cell D: >=3s replied turn WITH `focus` -> DELETE (reply itself is the receipt).
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"update_focus","args":{"focus":"\"Answer owner\""}},{"name":"read_file","args":{"Path":"\"/tmp/r.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(30),
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(33),
+        );
+        assert!(obs.active_card.is_some());
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            1,
+            None,
+            t0 + Duration::from_secs(34),
+        );
+        assert!(obs.active_card.is_none());
+        assert_eq!(calls.lock().unwrap().last().unwrap().0, "DELETE");
         let _ = fs::remove_dir_all(&dir);
     }
 }

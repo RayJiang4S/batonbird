@@ -1046,6 +1046,7 @@ pub fn format_notice_with_context(notice: &str, header_note: Option<&str>) -> St
 pub struct LiveTraceCard {
     workspace_root: Option<PathBuf>,
     header_note: Option<String>,
+    header_is_generic: bool,
     adopted: bool,
     prior_steps_count: usize,
     #[allow(dead_code)]
@@ -1108,6 +1109,7 @@ impl LiveTraceCard {
         Self {
             workspace_root,
             header_note: None,
+            header_is_generic: false,
             adopted: false,
             prior_steps_count: 0,
             started_epoch,
@@ -1149,6 +1151,49 @@ impl LiveTraceCard {
         self.header_note = note.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         self.dirty = true;
         self
+    }
+
+    /// Mark `header_note` as a generic passive trigger placeholder (e.g.
+    /// `-# ⚙️ Background task`) so silent completion receipts only surface if
+    /// concrete task metadata (`focus` / `plan_steps`) is present.
+    pub fn with_generic_header(mut self, generic: bool) -> Self {
+        self.header_is_generic = generic;
+        self
+    }
+
+    pub fn concrete_subject(&self) -> Option<String> {
+        let from_header = (!self.header_is_generic)
+            .then_some(self.header_note.as_deref())
+            .flatten()
+            .map(|h| h.trim().strip_prefix("-# ").unwrap_or(h.trim()).trim())
+            .filter(|s| !s.is_empty());
+        let raw = from_header
+            .or_else(|| {
+                self.focus
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                self.plan_steps
+                    .first()
+                    .map(|s| s.title.trim())
+                    .filter(|s| !s.is_empty())
+            })?;
+        let clipped = clip_by_display_width(raw, 56);
+        (!clipped.trim().is_empty()).then_some(clipped)
+    }
+
+    /// Render a concise 1-line gray subtext receipt for clean silent turns
+    /// ONLY when a concrete readable subject exists (no step/model noise).
+    pub fn render_silent_completed_summary(&self, now: Instant) -> Option<String> {
+        let subj = self.concrete_subject()?;
+        let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
+        let line = match self.locale {
+            Locale::En => format!("✅ Completed · {subj} · {dur}"),
+            Locale::ZhCn => format!("✅ 已完成 · {subj} · 耗时 {dur}"),
+        };
+        Some(clip_utf16(to_subtext(&line), MAX_RENDER_UTF16))
     }
 
     pub fn with_adopted(mut self, adopted: bool) -> Self {
@@ -2594,5 +2639,66 @@ second line";
         let stale = dispatched.render_stale_summary(t0 + Duration::from_secs(30));
         assert!(stale.contains("From Alpha · Sync v0.8.1"), "got: {stale}");
         assert!(stale.contains("4 steps"), "got: {stale}");
+    }
+
+    #[test]
+    fn silent_completed_summary_requires_concrete_subject_and_omits_noise() {
+        let t0 = Instant::now();
+
+        let zh = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::ZhCn)
+            .with_header_note(Some("-# 来自 Alpha 派单 · 同步文档".to_owned()))
+            .with_prior_steps(5);
+        let zh_s = zh
+            .render_silent_completed_summary(t0 + Duration::from_secs(12))
+            .unwrap();
+        assert_eq!(zh_s, "-# ✅ 已完成 · 来自 Alpha 派单 · 同步文档 · 耗时 12s");
+        assert!(!zh_s.contains("5 步"));
+
+        let mut en = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::En)
+            .with_header_note(Some("-# ⚙️ Background task".to_owned()))
+            .with_generic_header(true);
+        en.apply(
+            LiveEvent::ModelInfo {
+                model: "test-model".to_owned(),
+            },
+            t0,
+        );
+        assert!(
+            en.render_silent_completed_summary(t0 + Duration::from_secs(4))
+                .is_none(),
+            "generic header without focus/plan_steps must return None"
+        );
+
+        en.apply(
+            LiveEvent::FocusUpdate {
+                focus: "Verify release checksum".to_owned(),
+            },
+            t0,
+        );
+        let en_focus = en
+            .render_silent_completed_summary(t0 + Duration::from_secs(4))
+            .unwrap();
+        assert_eq!(en_focus, "-# ✅ Completed · Verify release checksum · 4s");
+        assert!(!en_focus.contains("test-model"));
+
+        let mut plan_only = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::ZhCn)
+            .with_header_note(Some("-# ⏱️ 定时任务触发".to_owned()))
+            .with_generic_header(true);
+        plan_only.apply(
+            LiveEvent::StepsUpdate {
+                steps: vec![PlanStep {
+                    title: "巡检队列健康".to_owned(),
+                    status: "done".to_owned(),
+                }],
+            },
+            t0,
+        );
+        let plan_s = plan_only
+            .render_silent_completed_summary(t0 + Duration::from_secs(8))
+            .unwrap();
+        assert_eq!(plan_s, "-# ✅ 已完成 · 巡检队列健康 · 耗时 8s");
     }
 }

@@ -5790,6 +5790,7 @@ mod tests {
                 system_prompt_file: None,
                 sandbox: false,
                 linked_clones: std::collections::BTreeSet::new(),
+                linked_roots: std::collections::BTreeSet::new(),
                 created_epoch: 100,
                 archived_epoch: None,
                 watermark: 9999,

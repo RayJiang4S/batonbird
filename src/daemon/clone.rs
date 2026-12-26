@@ -178,6 +178,8 @@ pub struct CloneRecord {
     pub sandbox: bool,
     #[serde(default)]
     pub linked_clones: BTreeSet<String>,
+    #[serde(default)]
+    pub linked_roots: BTreeSet<String>,
     pub created_epoch: i64,
     #[serde(default)]
     pub archived_epoch: Option<i64>,
@@ -211,6 +213,23 @@ struct FlagGuard(Arc<AtomicBool>);
 impl Drop for FlagGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+    }
+}
+
+fn resolve_clone_transport(
+    engine: ActiveEngine,
+    is_desktop_proxy: bool,
+    explicit: Option<crate::daemon_config::TransportMode>,
+) -> Option<crate::daemon_config::TransportMode> {
+    if is_desktop_proxy {
+        return None;
+    }
+    match explicit {
+        Some(mode) => Some(mode),
+        None if matches!(engine, ActiveEngine::Codex | ActiveEngine::Agy) => {
+            Some(crate::daemon_config::TransportMode::Persistent)
+        }
+        None => None,
     }
 }
 
@@ -482,6 +501,84 @@ impl CloneRegistry {
         Ok(clean.to_owned())
     }
 
+    pub fn link_peer(&self, daemon: &ValidatedDaemon, peer_a: &str, peer_b: &str) -> Result<()> {
+        if peer_a == peer_b {
+            return Err("clone_link_self");
+        }
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        match (
+            state.clones.contains_key(peer_a),
+            state.clones.contains_key(peer_b),
+        ) {
+            (true, true) => {
+                let a = state.clones.get(peer_a).unwrap();
+                let b = state.clones.get(peer_b).unwrap();
+                if a.status != CloneStatus::Active || b.status != CloneStatus::Active {
+                    return Err("clone_archived");
+                }
+                if is_restricted_shared_domain(&a.trust_domain)
+                    || is_restricted_shared_domain(&b.trust_domain)
+                {
+                    return Err("clone_domain_restricted");
+                }
+                if a.trust_domain != b.trust_domain {
+                    return Err("clone_link_domain_mismatch");
+                }
+                state
+                    .clones
+                    .get_mut(peer_a)
+                    .unwrap()
+                    .linked_clones
+                    .insert(peer_b.to_owned());
+                state
+                    .clones
+                    .get_mut(peer_b)
+                    .unwrap()
+                    .linked_clones
+                    .insert(peer_a.to_owned());
+                self.persist_locked(&state)
+            }
+            (true, false) | (false, true) => {
+                let (clone_id, root_id) = if state.clones.contains_key(peer_a) {
+                    (peer_a, peer_b)
+                } else {
+                    (peer_b, peer_a)
+                };
+                let is_root_bot = daemon.bots.get(root_id).is_some_and(|b| b.enabled)
+                    && daemon.actor_solo_channel(root_id).is_some();
+                if !is_root_bot {
+                    return Err("clone_not_found");
+                }
+                let root_dom = daemon
+                    .actor_trust_domain(root_id)
+                    .ok_or("clone_not_found")?;
+                let c = state.clones.get(clone_id).unwrap();
+                if c.status != CloneStatus::Active {
+                    return Err("clone_archived");
+                }
+                if is_restricted_shared_domain(&c.trust_domain)
+                    || is_restricted_shared_domain(root_dom)
+                {
+                    return Err("clone_domain_restricted");
+                }
+                if c.trust_domain != root_dom {
+                    return Err("clone_link_domain_mismatch");
+                }
+                if root_id == c.owner_bot {
+                    return Ok(());
+                }
+                state
+                    .clones
+                    .get_mut(clone_id)
+                    .unwrap()
+                    .linked_roots
+                    .insert(root_id.to_owned());
+                self.persist_locked(&state)
+            }
+            (false, false) => Err("clone_not_found"),
+        }
+    }
+
     pub fn link(&self, clone_a: &str, clone_b: &str) -> Result<()> {
         if clone_a == clone_b {
             return Err("clone_link_self");
@@ -527,9 +624,11 @@ impl CloneRegistry {
         let mut changed = false;
         if let Some(a) = state.clones.get_mut(clone_a) {
             changed |= a.linked_clones.remove(clone_b);
+            changed |= a.linked_roots.remove(clone_b);
         }
         if let Some(b) = state.clones.get_mut(clone_b) {
             changed |= b.linked_clones.remove(clone_a);
+            changed |= b.linked_roots.remove(clone_a);
         }
         if changed {
             self.persist_locked(&state)?;
@@ -551,6 +650,7 @@ impl CloneRegistry {
                 rec.archived_epoch = Some(now);
                 let removed: Vec<String> = rec.linked_clones.iter().cloned().collect();
                 rec.linked_clones.clear();
+                rec.linked_roots.clear();
                 removed
             })
             .unwrap_or_default();
@@ -584,6 +684,7 @@ impl CloneRegistry {
                 r.archived_epoch = Some(now);
                 let removed: Vec<String> = r.linked_clones.iter().cloned().collect();
                 r.linked_clones.clear();
+                r.linked_roots.clear();
                 removed
             })
             .unwrap_or_default();
@@ -1643,13 +1744,14 @@ pub(crate) fn handle_clone_spawn(
             Some(v) => v,
             None => DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
         };
-        let transport = match transport_opt {
+        let explicit_transport = match transport_opt {
             Some(raw) => {
                 Some(crate::daemon_config::TransportMode::parse(raw).ok_or("bad_transport")?)
             }
             None => None,
         };
         let engine = ActiveEngine::parse(engine_raw).ok_or("clone_engine_invalid")?;
+        let transport = resolve_clone_transport(engine, false, explicit_transport);
         if let Some(e) = effort_opt
             && !is_valid_effort(e)
         {
@@ -1726,6 +1828,7 @@ pub(crate) fn handle_clone_spawn(
             system_prompt_file: inherited.system_prompt_file,
             sandbox: inherited.sandbox,
             linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
             created_epoch: now_epoch_secs(),
             archived_epoch: None,
             watermark: thread_id.get(),
@@ -1814,7 +1917,7 @@ pub(crate) fn handle_clone_list(
 
 pub(crate) fn handle_clone_link(ctx: &DesktopIpcContext, clone_a: &str, clone_b: &str) -> Value {
     ctx.clones
-        .link(clone_a.trim(), clone_b.trim())
+        .link_peer(&ctx.daemon, clone_a.trim(), clone_b.trim())
         .map(|_| {
             json!({
                 "ok": true,
@@ -2187,7 +2290,7 @@ pub(crate) fn handle_clone_adopt(
             Some(v) => v,
             None => DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
         };
-        let transport = match transport_opt {
+        let explicit_transport = match transport_opt {
             Some(raw) => {
                 Some(crate::daemon_config::TransportMode::parse(raw).ok_or("bad_transport")?)
             }
@@ -2227,90 +2330,100 @@ pub(crate) fn handle_clone_adopt(
             return Err("missing_adopt_mode");
         }
 
-        let (mode_label, engine, model, planner, effort, engine_sessions, pending_fork) =
-            if let Some(ref actor) = desktop_actor {
-                if resolve_desktop_actor_meta(&ctx.daemon, actor).is_none() {
-                    return Err("clone_desktop_actor_unknown");
+        let (
+            mode_label,
+            engine,
+            model,
+            planner,
+            effort,
+            engine_sessions,
+            pending_fork,
+            effective_transport,
+        ) = if let Some(ref actor) = desktop_actor {
+            if resolve_desktop_actor_meta(&ctx.daemon, actor).is_none() {
+                return Err("clone_desktop_actor_unknown");
+            }
+            (
+                "desktop_proxy",
+                ActiveEngine::Agy,
+                None,
+                None,
+                None,
+                BTreeMap::new(),
+                false,
+                resolve_clone_transport(ActiveEngine::Agy, true, explicit_transport),
+            )
+        } else {
+            let eng = ActiveEngine::parse(engine_opt.ok_or("clone_engine_invalid")?)
+                .ok_or("clone_engine_invalid")?;
+            let eff_transport = resolve_clone_transport(eng, false, explicit_transport);
+            if fork
+                && eng == ActiveEngine::Agy
+                && eff_transport != Some(crate::daemon_config::TransportMode::Persistent)
+            {
+                return Err("fork_unsupported_for_agy");
+            }
+            let sid = session_id_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .ok_or("missing_session_id")?;
+            if eng == ActiveEngine::Agy && !crate::neon::NeonRoot::valid_id(sid) {
+                return Err("clone_session_id_invalid");
+            }
+            if let Some(e) = effort_opt
+                && !is_valid_effort(e)
+            {
+                return Err("clone_effort_invalid");
+            }
+            if eng == ActiveEngine::Grok
+                && let Some(m) = model_opt
+                && !crate::neon::is_allowed_grok_model(m.trim())
+            {
+                return Err("grok_model_not_allowed");
+            }
+            let (m, p, e) = match eng {
+                ActiveEngine::Agy => {
+                    let m = model_opt
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| MODEL.to_owned());
+                    let p = default_planner_for_agy_model(&m).map(str::to_owned);
+                    (Some(m), p, None)
                 }
-                (
-                    "desktop_proxy",
-                    ActiveEngine::Agy,
-                    None,
-                    None,
-                    None,
-                    BTreeMap::new(),
-                    false,
-                )
-            } else {
-                let eng = ActiveEngine::parse(engine_opt.ok_or("clone_engine_invalid")?)
-                    .ok_or("clone_engine_invalid")?;
-                if fork
-                    && eng == ActiveEngine::Agy
-                    && transport != Some(crate::daemon_config::TransportMode::Persistent)
-                {
-                    return Err("fork_unsupported_for_agy");
-                }
-                let sid = session_id_opt
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-                    .ok_or("missing_session_id")?;
-                if eng == ActiveEngine::Agy && !crate::neon::NeonRoot::valid_id(sid) {
-                    return Err("clone_session_id_invalid");
-                }
-                if let Some(e) = effort_opt
-                    && !is_valid_effort(e)
-                {
-                    return Err("clone_effort_invalid");
-                }
-                if eng == ActiveEngine::Grok
-                    && let Some(m) = model_opt
-                    && !crate::neon::is_allowed_grok_model(m.trim())
-                {
-                    return Err("grok_model_not_allowed");
-                }
-                let (m, p, e) = match eng {
-                    ActiveEngine::Agy => {
-                        let m = model_opt
+                ActiveEngine::Codex => (
+                    Some(
+                        model_opt
                             .map(str::to_owned)
-                            .unwrap_or_else(|| MODEL.to_owned());
-                        let p = default_planner_for_agy_model(&m).map(str::to_owned);
-                        (Some(m), p, None)
-                    }
-                    ActiveEngine::Codex => (
-                        Some(
-                            model_opt
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| DEFAULT_CODEX_MODEL.to_owned()),
-                        ),
-                        None,
-                        Some(
-                            effort_opt
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| DEFAULT_CODEX_EFFORT.to_owned()),
-                        ),
+                            .unwrap_or_else(|| DEFAULT_CODEX_MODEL.to_owned()),
                     ),
-                    ActiveEngine::Grok => (
-                        Some(
-                            model_opt
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| DEFAULT_GROK_MODEL.to_owned()),
-                        ),
-                        None,
-                        Some(
-                            effort_opt
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| DEFAULT_GROK_EFFORT.to_owned()),
-                        ),
+                    None,
+                    Some(
+                        effort_opt
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| DEFAULT_CODEX_EFFORT.to_owned()),
                     ),
-                };
-                let mut sessions = BTreeMap::new();
-                sessions.insert(eng.as_str().to_owned(), sid.to_owned());
-                let p_fork = fork
-                    && (matches!(eng, ActiveEngine::Codex | ActiveEngine::Grok)
-                        || (eng == ActiveEngine::Agy
-                            && transport == Some(crate::daemon_config::TransportMode::Persistent)));
-                ("headless", eng, m, p, e, sessions, p_fork)
+                ),
+                ActiveEngine::Grok => (
+                    Some(
+                        model_opt
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| DEFAULT_GROK_MODEL.to_owned()),
+                    ),
+                    None,
+                    Some(
+                        effort_opt
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| DEFAULT_GROK_EFFORT.to_owned()),
+                    ),
+                ),
             };
+            let mut sessions = BTreeMap::new();
+            sessions.insert(eng.as_str().to_owned(), sid.to_owned());
+            let p_fork = fork
+                && (matches!(eng, ActiveEngine::Codex | ActiveEngine::Grok)
+                    || (eng == ActiveEngine::Agy
+                        && eff_transport == Some(crate::daemon_config::TransportMode::Persistent)));
+            ("headless", eng, m, p, e, sessions, p_fork, eff_transport)
+        };
 
         let clone_id = match slug_opt {
             Some(slug) => {
@@ -2364,12 +2477,13 @@ pub(crate) fn handle_clone_adopt(
             system_prompt_file: inherited.system_prompt_file,
             sandbox: inherited.sandbox,
             linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
             created_epoch: now_epoch_secs(),
             archived_epoch: None,
             watermark: thread_id.get(),
             desktop_actor: desktop_actor.clone(),
             pending_fork,
-            transport,
+            transport: effective_transport,
         };
         ctx.clones.insert(rec.clone())?;
         if desktop_actor.is_none() {
@@ -2665,6 +2779,7 @@ mod tests {
             system_prompt_file: None,
             sandbox: false,
             linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
             created_epoch: 100,
             archived_epoch: None,
             watermark: tid,
@@ -2750,6 +2865,7 @@ mod tests {
             system_prompt_file: None,
             sandbox: false,
             linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
             created_epoch: 100,
             archived_epoch: None,
             watermark: 9005,
@@ -3166,7 +3282,7 @@ mod tests {
             Some("codex-sess-999")
         );
 
-        // AGY --fork must fail-closed without inserting a clone record.
+        // AGY --fork with explicit one_shot must fail-closed without inserting a clone record.
         let agy_fork = handle_clone_adopt(
             &ctx,
             "lead-work",
@@ -3182,13 +3298,13 @@ mod tests {
             true,
             None,
             None,
-            None,
+            Some("one_shot"),
         );
         assert_eq!(agy_fork["ok"], false);
         assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
         assert!(clones.get("agy-fork-bad").is_none());
 
-        // AGY --fork with persistent ACP transport is accepted and sets pending_fork.
+        // AGY --fork with omitted transport defaults to Persistent and sets pending_fork.
         let agy_fork_acp = handle_clone_adopt(
             &ctx,
             "lead-work",
@@ -3204,7 +3320,7 @@ mod tests {
             true,
             None,
             None,
-            Some("persistent"),
+            None,
         );
         assert_eq!(agy_fork_acp["ok"], true);
         let rec_acp = clones.get("agy-fork-acp").unwrap();
@@ -3213,6 +3329,37 @@ mod tests {
             rec_acp.transport,
             Some(crate::daemon_config::TransportMode::Persistent)
         );
+        // Verify default transport resolution matrix.
+        assert_eq!(
+            resolve_clone_transport(ActiveEngine::Codex, false, None),
+            Some(crate::daemon_config::TransportMode::Persistent)
+        );
+        assert_eq!(
+            resolve_clone_transport(ActiveEngine::Agy, false, None),
+            Some(crate::daemon_config::TransportMode::Persistent)
+        );
+        assert_eq!(
+            resolve_clone_transport(
+                ActiveEngine::Codex,
+                false,
+                Some(crate::daemon_config::TransportMode::OneShot),
+            ),
+            Some(crate::daemon_config::TransportMode::OneShot)
+        );
+        assert_eq!(
+            resolve_clone_transport(ActiveEngine::Grok, false, None),
+            None
+        );
+        assert_eq!(resolve_clone_transport(ActiveEngine::Agy, true, None), None);
+        assert_eq!(
+            clones.get("demo-project").unwrap().transport,
+            Some(crate::daemon_config::TransportMode::Persistent)
+        );
+        // Verify clones.json backward-compat when `linked_roots` is omitted.
+        let mut legacy_val = serde_json::to_value(&rec_acp).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("linked_roots");
+        let parsed_legacy: CloneRecord = serde_json::from_value(legacy_val).unwrap();
+        assert!(parsed_legacy.linked_roots.is_empty());
 
         // clone switch cycles codex -> grok -> agy -> codex preserving engine_sessions.
         let sw_grok = handle_clone_switch(&ctx, "demo-project", "grok", None, Some("high"));

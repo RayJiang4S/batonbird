@@ -420,14 +420,22 @@ fn authorize_peer_bus_edge(
         (Some(c), None) => {
             let promoted_ok = c.desktop_actor.as_deref() == Some(c.clone_id.as_str())
                 && ctx.daemon.peer_bus_allowed(src, dst);
-            if c.owner_bot != dst && !promoted_ok && !is_auto_handback {
+            let linked_root_ok = c.trust_domain == dst_dom
+                && !is_restricted_shared_domain(dst_dom)
+                && ctx.daemon.actor_solo_channel(dst).is_some()
+                && c.linked_roots.contains(dst);
+            if c.owner_bot != dst && !promoted_ok && !linked_root_ok && !is_auto_handback {
                 return Err("peer_bus_cross_owner_clone_denied");
             }
         }
         (None, Some(c)) => {
             let promoted_ok = c.desktop_actor.as_deref() == Some(c.clone_id.as_str())
                 && ctx.daemon.peer_bus_allowed(src, dst);
-            if c.owner_bot != src && !promoted_ok && !is_auto_handback {
+            let linked_root_ok = c.trust_domain == src_dom
+                && !is_restricted_shared_domain(src_dom)
+                && ctx.daemon.actor_solo_channel(src).is_some()
+                && c.linked_roots.contains(src);
+            if c.owner_bot != src && !promoted_ok && !linked_root_ok && !is_auto_handback {
                 return Err("peer_bus_cross_owner_clone_denied");
             }
         }
@@ -1376,7 +1384,8 @@ mod tests {
             "bots": [
                 {"actor_key": "lead-main", "bot": 40, "keychain_service": "s", "keychain_account": "a"},
                 {"actor_key": "batonbird", "bot": 2, "keychain_service": "s", "keychain_account": "b"},
-                {"actor_key": "lead-work", "bot": 50, "keychain_service": "s", "keychain_account": "j"}
+                {"actor_key": "lead-work", "bot": 50, "keychain_service": "s", "keychain_account": "j"},
+                {"actor_key": "fam", "bot": 60, "keychain_service": "s", "keychain_account": "f"}
             ],
             "routes": [
                 {
@@ -1402,6 +1411,14 @@ mod tests {
                     "trust_domain": "company",
                     "surface": {"kind": "private_solo"},
                     "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-lead-work"), "conversation": "33333333-2222-3333-4444-555555555555"}
+                },
+                {
+                    "lane_key": "fam-solo",
+                    "channel": 400,
+                    "bot_actor": "fam",
+                    "trust_domain": "family_restricted",
+                    "surface": {"kind": "shared_locked", "allowed_senders": [1], "require_mention": true},
+                    "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-fam"), "conversation": "44444444-2222-3333-4444-555555555555"}
                 }
             ]
         });
@@ -1433,6 +1450,7 @@ mod tests {
             system_prompt_file: None,
             sandbox: false,
             linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
             created_epoch: 100,
             archived_epoch: None,
             watermark: tid,
@@ -1511,14 +1529,72 @@ mod tests {
             authorize_peer_bus_edge(&ctx, "c-a1", "c-b1", false).unwrap_err(),
             "peer_bus_cross_owner_clone_denied"
         );
-        // Archive auto-revokes links and blocks peer traffic.
+        // Clone <-> same-domain non-owner 1:1 root bot linking (both arg orders).
+        let ln_root = super::super::clone::handle_clone_link(&ctx, "c-a1", "batonbird");
+        assert_eq!(ln_root["ok"], true);
+        assert!(authorize_peer_bus_edge(&ctx, "c-a1", "batonbird", false).is_ok());
+        assert!(authorize_peer_bus_edge(&ctx, "batonbird", "c-a1", false).is_ok());
+        // Cross-domain root link denied.
+        let ln_cross = super::super::clone::handle_clone_link(&ctx, "lead-work", "c-a1");
+        assert_eq!(ln_cross["ok"], false);
+        assert_eq!(ln_cross["error"], "clone_link_domain_mismatch");
+        // Non-1:1 restricted shared_locked bot cannot be linked as a root peer.
+        let ln_fam = super::super::clone::handle_clone_link(&ctx, "c-a1", "fam");
+        assert_eq!(ln_fam["ok"], false);
+        assert_eq!(ln_fam["error"], "clone_not_found");
+        // Restricted clone itself is hard-rejected with clone_domain_restricted.
+        clones
+            .insert(mk("c-fam", "fam", 1005, "family_restricted"))
+            .unwrap();
+        let ln_fam_clone = super::super::clone::handle_clone_link(&ctx, "c-fam", "batonbird");
+        assert_eq!(ln_fam_clone["ok"], false);
+        assert_eq!(ln_fam_clone["error"], "clone_domain_restricted");
+        // Unlink revokes bilateral root access.
+        let ul_root = super::super::clone::handle_clone_unlink(&ctx, "batonbird", "c-a1");
+        assert_eq!(ul_root["ok"], true);
+        assert_eq!(ul_root["removed"], true);
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx, "c-a1", "batonbird", false).unwrap_err(),
+            "peer_bus_cross_owner_clone_denied"
+        );
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx, "batonbird", "c-a1", false).unwrap_err(),
+            "peer_bus_cross_owner_clone_denied"
+        );
+        // Reverse arg order link works too.
+        assert_eq!(
+            super::super::clone::handle_clone_link(&ctx, "batonbird", "c-a1")["ok"],
+            true
+        );
+        assert!(
+            clones
+                .get("c-a1")
+                .unwrap()
+                .linked_roots
+                .contains("batonbird")
+        );
+
+        // Archive auto-revokes BOTH linked_clones and linked_roots, and revive keeps them empty.
         clones.link("c-a1", "c-b1").unwrap();
         clones.archive("c-a1").unwrap();
         assert_eq!(
             authorize_peer_bus_edge(&ctx, "c-a1", "c-b1", false).unwrap_err(),
             "peer_bus_clone_archived"
         );
+        assert!(clones.get("c-a1").unwrap().linked_clones.is_empty());
+        assert!(clones.get("c-a1").unwrap().linked_roots.is_empty());
         assert!(clones.get("c-b1").unwrap().linked_clones.is_empty());
+        clones.revive("c-a1").unwrap();
+        assert!(clones.get("c-a1").unwrap().linked_roots.is_empty());
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx, "c-a1", "batonbird", false).unwrap_err(),
+            "peer_bus_cross_owner_clone_denied"
+        );
+        // Restricted domain remains hard-denied even if linked_roots were tampered.
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx, "c-a1", "fam", false).unwrap_err(),
+            "peer_bus_domain_restricted"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

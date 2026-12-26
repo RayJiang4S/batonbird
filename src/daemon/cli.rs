@@ -759,7 +759,7 @@ pub(crate) fn parse_cli_clone_command(
                 }
                 if fork
                     && eng.eq_ignore_ascii_case("agy")
-                    && transport.as_deref() != Some("persistent")
+                    && transport.as_deref() == Some("one_shot")
                 {
                     return Err("fork_unsupported_for_agy");
                 }
@@ -933,13 +933,21 @@ pub(crate) fn format_clone_list_human(resp: &Value) -> String {
                 format!(" links=[{}]", s.join(","))
             })
             .unwrap_or_default();
+        let roots = c["linked_roots"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .map(|a| {
+                let s: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+                format!(" roots=[{}]", s.join(","))
+            })
+            .unwrap_or_default();
         let desktop_suffix = c["desktop_actor"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(|a| format!(" desktop={a}"))
             .unwrap_or_default();
         lines.push(format!(
-            "  - {id} ({name}) owner={owner} status={status} engine={engine} domain={dom} thread={tid}{desktop_suffix}{links}"
+            "  - {id} ({name}) owner={owner} status={status} engine={engine} domain={dom} thread={tid}{desktop_suffix}{links}{roots}"
         ));
     }
     lines.join("\n")
@@ -1519,10 +1527,34 @@ mod tests {
                 "--session-id",
                 "11111111-2222-3333-4444-555555555555",
                 "--fork",
+                "--transport",
+                "one_shot",
             ]))
             .unwrap_err(),
             "fork_unsupported_for_agy"
         );
+        let (_, req_default_fork, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "adopt",
+            "--owner",
+            "lead-main",
+            "--name",
+            "agy-fork-default",
+            "--engine",
+            "agy",
+            "--session-id",
+            "11111111-2222-3333-4444-555555555555",
+            "--fork",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_default_fork,
+            DesktopIpcRequest::CloneAdopt {
+                fork: true,
+                transport: None,
+                ..
+            }
+        ));
         let (_, req_acp_fork, _) = parse_cli_clone_command(&args(&[
             "clone",
             "adopt",

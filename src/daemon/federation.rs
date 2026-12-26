@@ -577,8 +577,16 @@ pub(crate) fn format_federated_reply_envelope(
     )
 }
 
-fn format_federated_header(from_node: &str, from_actor: &str, label: &str) -> String {
-    format!("-# 🌐 来自 {from_node}:{from_actor} {label}")
+fn format_federated_header(
+    from_node: &str,
+    from_actor: &str,
+    label: &str,
+    locale: crate::i18n::Locale,
+) -> String {
+    match locale {
+        crate::i18n::Locale::En => format!("-# 🌐 From {from_node}:{from_actor} · {label}"),
+        crate::i18n::Locale::ZhCn => format!("-# 🌐 来自 {from_node}:{from_actor} {label}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -992,7 +1000,14 @@ fn notify_local_sender_federated(
     let Some(api) = ctx.clients.get(from) else {
         return;
     };
-    let notice = format!("-# 🌐 已跨机派单至 `{remote_node}:{remote_actor}`，等待一次性回传…");
+    let notice = match ctx.daemon.default_locale {
+        crate::i18n::Locale::En => format!(
+            "-# 🌐 Dispatched across federation to `{remote_node}:{remote_actor}`, awaiting one-shot reply…"
+        ),
+        crate::i18n::Locale::ZhCn => {
+            format!("-# 🌐 已跨机派单至 `{remote_node}:{remote_actor}`，等待一次性回传…")
+        }
+    };
     let _ = api.send_standalone_segment(
         ch,
         &notice,
@@ -1023,16 +1038,17 @@ fn deliver_inbound_message(
     let chain_root = thread_to_chain_root(Some(thread_id), msg_id);
     let now_epoch = now_epoch_secs();
     let sender_label = format!("{from_node}:{from_actor}");
+    let loc = ctx.daemon.default_locale;
     let header_note = format_federated_header(
         from_node,
         from_actor,
         if is_reply {
-            "回传"
+            loc.pick("reply", "回传")
         } else {
-            intent.label_zh()
+            intent.label_in(loc)
         },
+        loc,
     );
-    let loc = ctx.daemon.default_locale;
 
     let desktop_env = if is_reply {
         format_federated_reply_envelope(from_node, from_actor, thread_id, text, loc)
@@ -1155,9 +1171,9 @@ fn deliver_inbound_message(
             let guild = ctx.daemon.config.guild;
             let target_ch = route.spec.channel;
             let intent_lbl = if is_reply {
-                "回传"
+                loc.pick("reply", "回传")
             } else {
-                intent.label_zh()
+                intent.label_in(loc)
             };
             let _ = thread::Builder::new()
                 .name(format!("fed-turn-{to_actor}"))
@@ -1192,17 +1208,34 @@ fn deliver_inbound_message(
                                 let summary = extract_deterministic_summary(&reply_text, 220);
                                 let link = first_sent_id
                                     .map(|id| discord_jump_url(guild, target_ch, id))
-                                    .map(|u| format!("\n详情：<#{target_ch}>：[直达消息]({u})"))
+                                    .map(|u| match loc {
+                                        crate::i18n::Locale::En => {
+                                            format!(
+                                                "\nDetails: <#{target_ch}> · [Jump to message]({u})"
+                                            )
+                                        }
+                                        crate::i18n::Locale::ZhCn => {
+                                            format!("\n详情：<#{target_ch}>：[直达消息]({u})")
+                                        }
+                                    })
                                     .unwrap_or_default();
                                 if summary.is_empty() {
-                                    format!("已完成处理。{link}")
+                                    match loc {
+                                        crate::i18n::Locale::En => format!("Done.{link}"),
+                                        crate::i18n::Locale::ZhCn => format!("已完成处理。{link}"),
+                                    }
                                 } else {
                                     format!("{summary}{link}")
                                 }
                             }
-                            Err(reason) => {
-                                format!("执行异常（{reason}），详情频道：<#{target_ch}>。")
-                            }
+                            Err(reason) => match loc {
+                                crate::i18n::Locale::En => {
+                                    format!("Execution failed ({reason}). Channel: <#{target_ch}>.")
+                                }
+                                crate::i18n::Locale::ZhCn => {
+                                    format!("执行异常（{reason}），详情频道：<#{target_ch}>。")
+                                }
+                            },
                         };
                         let _ = fed_bg.handle_outbound_peer_send(
                             &ctx_bg,
@@ -2560,5 +2593,23 @@ mod tests {
             "federation_listen_addr_forbidden"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn federated_header_and_envelopes_en_mode_have_no_cjk() {
+        let hdr = format_federated_header("node-a", "ops", "reply", crate::i18n::Locale::En);
+        assert_eq!(hdr, "-# 🌐 From node-a:ops · reply");
+        assert!(!hdr.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        let env = format_federated_dispatch_envelope(
+            "node-a",
+            "ops",
+            "worker",
+            PeerIntent::Dispatch,
+            "t-1",
+            "check",
+            true,
+            crate::i18n::Locale::En,
+        );
+        assert!(!env.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
     }
 }

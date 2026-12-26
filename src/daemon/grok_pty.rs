@@ -21,7 +21,6 @@ use std::{
 
 pub const GROK_PTY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PTY_CAPTURE_BYTES: usize = 256 * 1024;
-const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GrokPtyQuota {
@@ -172,7 +171,14 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
-fn beijing_ymd_to_epoch(year: i64, month: i64, day: i64, hour: i64, min: i64) -> Option<i64> {
+fn ymd_to_epoch_with_offset(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    min: i64,
+    offset_secs: i64,
+) -> Option<i64> {
     if !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || !(0..=23).contains(&hour)
@@ -180,7 +186,65 @@ fn beijing_ymd_to_epoch(year: i64, month: i64, day: i64, hour: i64, min: i64) ->
     {
         return None;
     }
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 - BEIJING_OFFSET_SECS)
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 - offset_secs)
+}
+
+#[cfg(unix)]
+fn local_date_ymd(epoch_secs: i64) -> (i64, i64, i64) {
+    let t = epoch_secs as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: valid pointers; `localtime_r` populates `tm` in host local timezone.
+    let res = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+    if res.is_null() {
+        return civil_from_days(epoch_secs.div_euclid(86_400));
+    }
+    // SAFETY: initialized by `localtime_r`.
+    let tm = unsafe { tm.assume_init() };
+    (
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+    )
+}
+
+#[cfg(not(unix))]
+fn local_date_ymd(epoch_secs: i64) -> (i64, i64, i64) {
+    civil_from_days(epoch_secs.div_euclid(86_400))
+}
+
+#[cfg(unix)]
+fn local_ymd_to_epoch(year: i64, month: i64, day: i64, hour: i64, min: i64) -> Option<i64> {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+    {
+        return None;
+    }
+    let mut tm = libc::tm {
+        tm_sec: 0,
+        tm_min: i32::try_from(min).ok()?,
+        tm_hour: i32::try_from(hour).ok()?,
+        tm_mday: i32::try_from(day).ok()?,
+        tm_mon: i32::try_from(month - 1).ok()?,
+        tm_year: i32::try_from(year - 1900).ok()?,
+        tm_wday: 0,
+        tm_yday: 0,
+        tm_isdst: -1,
+        tm_gmtoff: 0,
+        tm_zone: std::ptr::null_mut(),
+    };
+    // SAFETY: `tm` is fully initialized with valid calendar fields and `tm_isdst = -1`.
+    let t = unsafe { libc::mktime(&mut tm) };
+    if t == -1 {
+        return None;
+    }
+    Some(t as i64)
+}
+
+#[cfg(not(unix))]
+fn local_ymd_to_epoch(year: i64, month: i64, day: i64, hour: i64, min: i64) -> Option<i64> {
+    ymd_to_epoch_with_offset(year, month, day, hour, min, 0)
 }
 
 fn parse_hm_ampm(tok: &str, ampm: Option<&str>) -> Option<(i64, i64)> {
@@ -203,8 +267,35 @@ fn parse_hm_ampm(tok: &str, ampm: Option<&str>) -> Option<(i64, i64)> {
     (0..=23).contains(&hour).then_some((hour, min))
 }
 
-/// Parse Grok TUI `Resets: ...` text in Beijing time (`UTC+8`).
+/// Parse Grok TUI `Resets: ...` text in the host OS local timezone.
 pub fn parse_grok_reset_text(raw: &str, now_epoch: i64) -> Option<i64> {
+    parse_grok_reset_text_inner(
+        raw,
+        now_epoch,
+        local_date_ymd(now_epoch),
+        local_ymd_to_epoch,
+    )
+}
+
+/// Parse Grok TUI `Resets: ...` text with an explicit fixed UTC offset (seconds).
+pub fn parse_grok_reset_text_with_offset(
+    raw: &str,
+    now_epoch: i64,
+    offset_secs: i64,
+) -> Option<i64> {
+    let shifted_days = (now_epoch + offset_secs).div_euclid(86_400);
+    let cur_ymd = civil_from_days(shifted_days);
+    parse_grok_reset_text_inner(raw, now_epoch, cur_ymd, |y, m, d, h, min| {
+        ymd_to_epoch_with_offset(y, m, d, h, min, offset_secs)
+    })
+}
+
+fn parse_grok_reset_text_inner(
+    raw: &str,
+    now_epoch: i64,
+    cur_ymd: (i64, i64, i64),
+    to_epoch: impl Fn(i64, i64, i64, i64, i64) -> Option<i64>,
+) -> Option<i64> {
     let mut cleaned = raw.trim();
     for marker in ["Tab switch", "Esc close", "scroll"] {
         if let Some(idx) = cleaned
@@ -224,9 +315,8 @@ pub fn parse_grok_reset_text(raw: &str, now_epoch: i64) -> Option<i64> {
         return Some(iso);
     }
 
-    let bj_now = now_epoch + BEIJING_OFFSET_SECS;
-    let now_days = bj_now.div_euclid(86_400);
-    let (cur_year, cur_month, cur_day) = civil_from_days(now_days);
+    let (cur_year, cur_month, cur_day) = cur_ymd;
+    let cur_days = days_from_civil(cur_year, cur_month, cur_day);
     let tokens: Vec<&str> = cleaned
         .split(|c: char| c.is_whitespace() || c == ',')
         .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("at"))
@@ -242,7 +332,7 @@ pub fn parse_grok_reset_text(raw: &str, now_epoch: i64) -> Option<i64> {
             .copied()
             .filter(|t| t.eq_ignore_ascii_case("AM") || t.eq_ignore_ascii_case("PM"));
         let (hour, min) = parse_hm_ampm(tokens[0], ampm)?;
-        let mut ep = beijing_ymd_to_epoch(cur_year, cur_month, cur_day, hour, min)?;
+        let mut ep = to_epoch(cur_year, cur_month, cur_day, hour, min)?;
         if ep < now_epoch - 60 {
             ep += 86_400;
         }
@@ -263,8 +353,8 @@ pub fn parse_grok_reset_text(raw: &str, now_epoch: i64) -> Option<i64> {
             .copied()
             .filter(|t| t.eq_ignore_ascii_case("AM") || t.eq_ignore_ascii_case("PM"));
         let (hour, min) = parse_hm_ampm(tokens[1], ampm)?;
-        let (y, m, d) = civil_from_days(now_days + day_offset);
-        return beijing_ymd_to_epoch(y, m, d, hour, min);
+        let (y, m, d) = civil_from_days(cur_days + day_offset);
+        return to_epoch(y, m, d, hour, min);
     }
 
     // Case 3: `Mon DD [YYYY] [at] HH:MM [AM|PM]`
@@ -286,14 +376,14 @@ pub fn parse_grok_reset_text(raw: &str, now_epoch: i64) -> Option<i64> {
             .copied()
             .filter(|t| t.eq_ignore_ascii_case("AM") || t.eq_ignore_ascii_case("PM"));
         let (hour, min) = parse_hm_ampm(time_tok, ampm)?;
-        let mut ep = beijing_ymd_to_epoch(year, month, day, hour, min)?;
+        let mut ep = to_epoch(year, month, day, hour, min)?;
         if explicit_year.is_none() {
             if ep < now_epoch - 30 * 86_400 {
                 year += 1;
-                ep = beijing_ymd_to_epoch(year, month, day, hour, min)?;
+                ep = to_epoch(year, month, day, hour, min)?;
             } else if ep > now_epoch + 335 * 86_400 {
                 year -= 1;
-                ep = beijing_ymd_to_epoch(year, month, day, hour, min)?;
+                ep = to_epoch(year, month, day, hour, min)?;
             }
         }
         return Some(ep);
@@ -741,8 +831,28 @@ mod tests {
         assert_eq!(q.remaining_pct, 82);
         assert_eq!(q.window_mins, 10_080);
         assert_eq!(q.plan_type.as_deref(), Some("SuperGrok Heavy"));
-        let expected_reset = beijing_ymd_to_epoch(2026, 12, 30, 20, 48).unwrap();
+        let expected_reset = local_ymd_to_epoch(2026, 12, 30, 20, 48).unwrap();
         assert_eq!(q.reset_epoch, Some(expected_reset));
+
+        // Multi-timezone offset parsing (UTC+0, UTC-5, UTC+8).
+        assert_eq!(
+            parse_grok_reset_text_with_offset("Dec 30, 8:48 PM", now, 0),
+            ymd_to_epoch_with_offset(2026, 12, 30, 20, 48, 0)
+        );
+        assert_eq!(
+            parse_grok_reset_text_with_offset("Dec 30, 8:48 PM", now, -5 * 3600),
+            ymd_to_epoch_with_offset(2026, 12, 30, 20, 48, -5 * 3600)
+        );
+        assert_eq!(
+            parse_grok_reset_text_with_offset("Dec 30, 8:48 PM", now, 8 * 3600),
+            ymd_to_epoch_with_offset(2026, 12, 30, 20, 48, 8 * 3600)
+        );
+        // Month/year rollover for "Tomorrow at 9:00 AM".
+        let nye = parse_iso8601_utc_epoch("2026-12-31T20:00:00Z").unwrap();
+        assert_eq!(
+            parse_grok_reset_text_with_offset("Tomorrow at 9:00 AM", nye, 0),
+            ymd_to_epoch_with_offset(2027, 1, 1, 9, 0, 0)
+        );
 
         // Monthly limit with explicit remaining unit.
         let monthly = "Monthly limit (SuperGrok) 65.4% remaining\nResets: Tomorrow at 9:00 AM\n";

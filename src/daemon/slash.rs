@@ -49,7 +49,7 @@ pub use super::quota::{
     build_quota_embed_at_in, build_quota_embed_in, build_quota_refresh_components,
     build_quota_view_components, build_quota_view_components_for_snapshot,
     build_quota_view_components_for_snapshot_in, build_quota_view_components_in,
-    format_beijing_compact_reset, format_beijing_mmdd_hhmm, format_beijing_slash_mmdd_hhmm,
+    format_local_compact_reset, format_local_mmdd_hhmm, format_local_slash_mmdd_hhmm,
     format_pool_badge, format_progress_bar, format_quota_card, format_quota_card_at,
     format_window_label, format_zh_countdown, is_pool_low, is_snapshot_stale, parse_agy_usage_json,
     parse_codex_app_server_response, parse_codex_cache_json, parse_codex_rollout_line,
@@ -787,6 +787,16 @@ pub fn build_model_autocomplete_choices(
     focused: &str,
     cached_quota: Option<&QuotaSnapshot>,
 ) -> Vec<Value> {
+    build_model_autocomplete_choices_in(route, catalog, focused, cached_quota, Locale::ZhCn)
+}
+
+pub fn build_model_autocomplete_choices_in(
+    route: &CompiledRoute,
+    catalog: &AgyModelCatalog,
+    focused: &str,
+    cached_quota: Option<&QuotaSnapshot>,
+    locale: Locale,
+) -> Vec<Value> {
     let q = focused.trim().to_ascii_lowercase();
     let mut choices = Vec::new();
     match &route.spec.runtime {
@@ -813,7 +823,10 @@ pub fn build_model_autocomplete_choices(
                 choices.push(json!({"name": name, "value": group.base_id}));
             }
             if q.is_empty() || "reset".contains(&q) || "恢复".contains(&q) {
-                choices.push(json!({"name": "reset（恢复默认基线）", "value": "reset"}));
+                choices.push(json!({
+                    "name": locale.pick("reset (restore baseline)", "reset（恢复默认基线）"),
+                    "value": "reset"
+                }));
             }
         }
         DaemonRuntimeSpec::Codex { model, .. } => {
@@ -835,12 +848,18 @@ pub fn build_model_autocomplete_choices(
                 }));
             }
             if q.is_empty() || "reset".contains(&q) {
-                choices.push(json!({"name": "reset（恢复默认基线）", "value": "reset"}));
+                choices.push(json!({
+                    "name": locale.pick("reset (restore baseline)", "reset（恢复默认基线）"),
+                    "value": "reset"
+                }));
             }
         }
         DaemonRuntimeSpec::DesktopPull { .. } => {
             choices.push(json!({
-                "name": "桌面会话只读（请在 Antigravity 客户端切换）",
+                "name": locale.pick(
+                    "Desktop session is read-only (switch in Antigravity client)",
+                    "桌面会话只读（请在 Antigravity 客户端切换）"
+                ),
                 "value": "readonly"
             }));
         }
@@ -857,6 +876,7 @@ fn effective_lane_model_and_pool(
     route: &CompiledRoute,
     ov: Option<&LaneRuntimeOverride>,
     catalog: &AgyModelCatalog,
+    locale: Locale,
 ) -> (String, String, Option<String>, QuotaPool, Option<bool>) {
     match &route.spec.runtime {
         DaemonRuntimeSpec::DesktopPull {
@@ -875,10 +895,13 @@ fn effective_lane_model_and_pool(
                         pool,
                     )
                 }
-                None => ("等待会话同步".to_owned(), QuotaPool::Gemini),
+                None => (
+                    locale.pick("Syncing session…", "等待会话同步").to_owned(),
+                    QuotaPool::Gemini,
+                ),
             };
             (
-                "桌面协同".to_owned(),
+                locale.pick("Desktop sync", "桌面协同").to_owned(),
                 label,
                 Some(short_id(conversation).to_owned()),
                 pool,
@@ -903,9 +926,9 @@ fn effective_lane_model_and_pool(
                         ov.and_then(|o| o.effort.as_deref()),
                     );
                     let rt_desc = if *sandbox {
-                        "💎 AGY 沙箱"
+                        locale.pick("💎 AGY sandbox", "💎 AGY 沙箱")
                     } else {
-                        "💎 AGY 直连"
+                        locale.pick("💎 AGY direct", "💎 AGY 直连")
                     };
                     (
                         rt_desc.to_owned(),
@@ -927,9 +950,9 @@ fn effective_lane_model_and_pool(
                         .and_then(|o| o.engine_sessions.get("codex"))
                         .map(|s| short_id(s).to_owned());
                     let rt_desc = if *sandbox {
-                        "⚡ Codex 沙箱"
+                        locale.pick("⚡ Codex sandbox", "⚡ Codex 沙箱")
                     } else {
-                        "⚡ Codex 直连"
+                        locale.pick("⚡ Codex direct", "⚡ Codex 直连")
                     };
                     (
                         rt_desc.to_owned(),
@@ -950,9 +973,9 @@ fn effective_lane_model_and_pool(
                         .and_then(|o| o.engine_sessions.get("grok"))
                         .map(|s| short_id(s).to_owned());
                     let rt_desc = if *sandbox {
-                        "🚀 Grok 沙箱"
+                        locale.pick("🚀 Grok sandbox", "🚀 Grok 沙箱")
                     } else {
-                        "🚀 Grok 直连"
+                        locale.pick("🚀 Grok direct", "🚀 Grok 直连")
                     };
                     (
                         rt_desc.to_owned(),
@@ -983,7 +1006,7 @@ fn effective_lane_model_and_pool(
                         .or(session_id.as_deref())
                         .map(|s| short_id(s).to_owned());
                     (
-                        "⚡ Codex 直连".to_owned(),
+                        locale.pick("⚡ Codex direct", "⚡ Codex 直连").to_owned(),
                         format!("{eff_model} · {eff_effort}"),
                         sid,
                         QuotaPool::Codex,
@@ -1004,7 +1027,7 @@ fn effective_lane_model_and_pool(
                         .and_then(|o| o.engine_sessions.get("agy"))
                         .map(|s| short_id(s).to_owned());
                     (
-                        "💎 AGY 直连".to_owned(),
+                        locale.pick("💎 AGY direct", "💎 AGY 直连").to_owned(),
                         label,
                         sid,
                         pool_for_model(eff_model, "agy"),
@@ -1022,7 +1045,7 @@ fn effective_lane_model_and_pool(
                         .and_then(|o| o.engine_sessions.get("grok"))
                         .map(|s| short_id(s).to_owned());
                     (
-                        "🚀 Grok 直连".to_owned(),
+                        locale.pick("🚀 Grok direct", "🚀 Grok 直连").to_owned(),
                         format!("{eff_model} · {eff_effort}"),
                         sid,
                         QuotaPool::Grok,
@@ -1185,7 +1208,7 @@ pub(crate) fn build_status_embed_with_quota_in(
             };
             let ov = overrides.get(&route.spec.lane_key);
             let (_, model_label, _, _, _) =
-                effective_lane_model_and_pool(route, ov.as_ref(), &catalog);
+                effective_lane_model_and_pool(route, ov.as_ref(), &catalog, locale);
             bot_lines.push(format!(
                 "{dot} **{}** · {state_text} · `{model_label}`",
                 human_bot_title(&route.bot)
@@ -1282,7 +1305,7 @@ pub(crate) fn build_status_embed_with_quota_in(
     let in_flight =
         lane_tel["in_flight"] == true || lane_in_flight(telemetry, clones, &target.spec.lane_key);
     let (rt_desc, model_label, conv_short, pool, fast_opt) =
-        effective_lane_model_and_pool(target, ov.as_ref(), &catalog);
+        effective_lane_model_and_pool(target, ov.as_ref(), &catalog, locale);
 
     let desktop_proxy_actor = clones
         .and_then(|reg| reg.get(&target.spec.lane_key))
@@ -1588,7 +1611,7 @@ pub fn build_model_panel_in(
 ) -> (Value, Value) {
     let catalog = model_catalog.cached_agy();
     let (rt_desc, model_label, _, pool, fast_opt) =
-        effective_lane_model_and_pool(target, ov, &catalog);
+        effective_lane_model_and_pool(target, ov, &catalog, locale);
     let override_active = has_active_override(target, ov);
     let title = match locale {
         Locale::En => format!("{} · Model Settings", human_bot_title(&target.bot)),
@@ -1982,8 +2005,9 @@ pub fn apply_model_command(
     let active_engine = effective_engine_for_route(target, current.as_ref());
     if model_arg.is_some_and(|m| m.trim().eq_ignore_ascii_case("reset")) {
         let (_, before_label, _, _, _) =
-            effective_lane_model_and_pool(target, current.as_ref(), catalog);
-        let (_, baseline_label, _, _, _) = effective_lane_model_and_pool(target, None, catalog);
+            effective_lane_model_and_pool(target, current.as_ref(), catalog, daemon.default_locale);
+        let (_, baseline_label, _, _, _) =
+            effective_lane_model_and_pool(target, None, catalog, daemon.default_locale);
         return match overrides.reset_for_lanes(&siblings) {
             Ok(true) => format!(
                 "✅ 已切换：{before_label} → {baseline_label}（已恢复默认，下一条消息生效）{busy_note}"
@@ -2025,7 +2049,13 @@ pub fn apply_model_command(
             if model_arg.is_none() && effort_arg.is_none() {
                 return format!("未产生有效变更{fast_note}");
             }
-            let resolved = match catalog.resolve_selection(model_arg, effort_arg, cur_m, cur_p) {
+            let resolved = match catalog.resolve_selection_in(
+                model_arg,
+                effort_arg,
+                cur_m,
+                cur_p,
+                daemon.default_locale,
+            ) {
                 Ok(r) => r,
                 Err(msg) => return msg,
             };
@@ -2322,11 +2352,12 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
             let catalog = ctx.model_catalog.cached_agy();
             find_target_route_or_clone(ctx.daemon, ctx.live_routes, ctx.clones, parsed.channel_id)
                 .map(|r| {
-                    build_model_autocomplete_choices(
+                    build_model_autocomplete_choices_in(
                         &r,
                         &catalog,
                         &parsed.focused_value,
                         quota.as_ref(),
+                        locale,
                     )
                 })
                 .unwrap_or_default()

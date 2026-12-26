@@ -1036,9 +1036,18 @@ fn handle_local_notify(
             let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
             let api = ctx.clients.get(bot).cloned().ok_or("desktop_bot_unknown")?;
             let header_note = if from == "jobs-panel" {
-                "-# 🔧 来自 `/jobs` 一键排查派发".to_owned()
+                ctx.daemon
+                    .default_locale
+                    .pick(
+                        "-# 🔧 Dispatched from `/jobs` troubleshooting panel",
+                        "-# 🔧 来自 `/jobs` 一键排查派发",
+                    )
+                    .to_owned()
             } else {
-                format!("-# 🔔 来自 {from} 唤醒")
+                match ctx.daemon.default_locale {
+                    crate::i18n::Locale::En => format!("-# 🔔 Wakeup from {from}"),
+                    crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 唤醒"),
+                }
             };
             let item = DesktopQueueItem {
                 seq: 0,

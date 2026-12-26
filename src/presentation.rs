@@ -55,7 +55,7 @@ pub fn render_for_discord(text: &str, ctx: &RenderContext<'_>) -> String {
 /// into native text attachments.
 pub fn render_for_discord_rich(text: &str, ctx: &RenderContext<'_>) -> RenderedMessage {
     let rendered = render_for_discord(text, ctx);
-    extract_long_code_blocks(&rendered)
+    extract_long_code_blocks(&rendered, crate::i18n::Locale::ZhCn)
 }
 
 fn find_balanced_paren_end(s: &str) -> Option<usize> {
@@ -96,7 +96,7 @@ fn code_lang_meta(open_line: &str, count: usize) -> (&'static str, &'static str)
     }
 }
 
-fn extract_long_code_blocks(text: &str) -> RenderedMessage {
+fn extract_long_code_blocks(text: &str, locale: crate::i18n::Locale) -> RenderedMessage {
     let trailing_nl = text.ends_with('\n');
     let lines: Vec<&str> = if trailing_nl {
         text[..text.len() - 1].split('\n').collect()
@@ -137,9 +137,14 @@ fn extract_long_code_blocks(text: &str) -> RenderedMessage {
                         content_type,
                         bytes,
                     });
-                    out_lines.push(format!(
-                        "📎 详见附件 `{filename}`（{line_count} 行，点击展开/复制）"
-                    ));
+                    out_lines.push(match locale {
+                        crate::i18n::Locale::En => format!(
+                            "📎 See attachment `{filename}` ({line_count} lines — click to expand/copy)"
+                        ),
+                        crate::i18n::Locale::ZhCn => {
+                            format!("📎 详见附件 `{filename}`（{line_count} 行，点击展开/复制）")
+                        }
+                    });
                 } else {
                     for orig in &lines[i..=end] {
                         out_lines.push((*orig).to_owned());
@@ -690,7 +695,7 @@ pub fn render_for_discord_delivery(
     let base = render_for_discord(text, ctx);
     let with_sources = append_compact_sources_bar(&base, locale);
     let overflow = build_overflow_package(&with_sources, locale);
-    let inline = extract_long_code_blocks(&with_sources);
+    let inline = extract_long_code_blocks(&with_sources, locale);
     DeliveryPlan { overflow, inline }
 }
 
@@ -1286,5 +1291,20 @@ and https://zeta.example/q.";
         // Unclosed fence in excerpt must be cleanly closed.
         assert!(diff_pkg.summary_text.contains("```diff\n"));
         assert!(diff_pkg.summary_text.contains("\n```\n\n-# 📎"));
+    }
+
+    #[test]
+    fn long_code_attachment_notice_respects_locale_without_cjk_in_en() {
+        use crate::i18n::Locale;
+        let big = format!("```rust\n{}\n```", "let x = 1;\n".repeat(30));
+        let en = extract_long_code_blocks(&big, Locale::En);
+        assert!(en.text.contains("See attachment `snippet-1.rs`"));
+        assert!(
+            !en.text
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        );
+        let zh = extract_long_code_blocks(&big, Locale::ZhCn);
+        assert!(zh.text.contains("详见附件 `snippet-1.rs`"));
     }
 }

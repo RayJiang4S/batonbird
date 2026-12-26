@@ -24,11 +24,11 @@ use crate::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, TURN_MARKER_MAX_KEEP,
         TURN_MARKER_RETENTION_SECS, apply_collab_directive, build_collab_escalation_components,
         build_prompt, discord_jump_url, download_attachments, extract_deterministic_summary,
-        failure_notice, format_bridge_receipt, format_escalation_notice,
-        format_failure_wakeup_notice, format_home_collab_header, format_quote_block_named,
-        leading_terminal_prefix, parse_collab_handoff, peer_display_label,
-        prune_turn_phase_markers, reserve_turn_phase, run_agy_turn_with_session, save_watermark,
-        strip_peer_bot_mentions, verify_authoritative_matches, verify_peer_target, wire_text,
+        format_bridge_receipt, format_escalation_notice, format_failure_wakeup_notice,
+        format_home_collab_header, format_quote_block_named, leading_terminal_prefix,
+        parse_collab_handoff, peer_display_label, prune_turn_phase_markers, reserve_turn_phase,
+        run_agy_turn_with_session, save_watermark, strip_peer_bot_mentions,
+        verify_authoritative_matches, verify_peer_target, wire_text,
     },
     live_trace::now_epoch_secs,
     presentation::{
@@ -711,10 +711,18 @@ pub(crate) fn execute_local_notify_agy(
     ctx.active_cancelled.store(false, Ordering::Release);
     let _reset = ActiveResetGuard(&ctx.active_cancelled);
 
+    let loc = ctx.daemon.default_locale;
     let note = if from == "jobs-panel" {
-        "-# 🔧 来自 `/jobs` 一键排查派发".to_owned()
+        loc.pick(
+            "-# 🔧 Dispatched from `/jobs` troubleshooting panel",
+            "-# 🔧 来自 `/jobs` 一键排查派发",
+        )
+        .to_owned()
     } else {
-        format!("-# 🔔 来自 {from} 后台哨兵唤醒")
+        match loc {
+            crate::i18n::Locale::En => format!("-# 🔔 Local sentinel wakeup from {from}"),
+            crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 后台哨兵唤醒"),
+        }
     };
     let progress = ProgressHandle::start_standalone_with_stop(
         Arc::clone(&ctx.api),
@@ -724,9 +732,11 @@ pub(crate) fn execute_local_notify_agy(
         Some(note),
         Some(ctx.route.spec.lane_key.clone()),
     );
-    let prompt = format!(
-        "[LOCAL_NOTIFY | from={from}]\n（提示：以下为本机哨兵唤醒通知，请直接处理并输出精简结果；若无需向 Discord 发送消息请仅回复 `NO_REPLY`。）\n\n{text}"
+    let prompt_hint = loc.pick(
+        "(Notice: local sentinel wakeup. Handle it directly and output a concise result; if no Discord message is needed, reply only `NO_REPLY`.)",
+        "（提示：以下为本机哨兵唤醒通知，请直接处理并输出精简结果；若无需向 Discord 发送消息请仅回复 `NO_REPLY`。）",
     );
+    let prompt = format!("[LOCAL_NOTIFY | from={from}]\n{prompt_hint}\n\n{text}");
     let lane_key = ctx.route.spec.lane_key.clone();
     let run_result = run_headless_engine_turn(
         ctx,
@@ -820,7 +830,10 @@ pub(crate) fn execute_peer_bus_headless(
 
     let _ = thread_id;
     let _ = hop;
-    let header_note = format!("-# 来自 {from_label} {intent_label}");
+    let header_note = match ctx.daemon.default_locale {
+        crate::i18n::Locale::En => format!("-# From {from_label} · {intent_label}"),
+        crate::i18n::Locale::ZhCn => format!("-# 来自 {from_label} {intent_label}"),
+    };
     let progress = ProgressHandle::start_standalone_with_stop(
         Arc::clone(&ctx.api),
         channel,
@@ -1840,7 +1853,11 @@ fn deliver_collab_to_home(
                                 mark("oversize")?;
                                 (
                                     vec![format!(
-                                        "{home_header}\n\n本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                                        "{home_header}\n\n{}",
+                                        ctx.daemon.default_locale.pick(
+                                            "Reply exceeded the auto-split limit. Please ask me for a shorter summary (no need to re-run the task).",
+                                            "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                                        )
                                     )],
                                     Vec::new(),
                                 )
@@ -1854,7 +1871,11 @@ fn deliver_collab_to_home(
                         mark("oversize")?;
                         (
                             vec![format!(
-                                "{home_header}\n\n本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                                "{home_header}\n\n{}",
+                                ctx.daemon.default_locale.pick(
+                                    "Reply exceeded the auto-split limit. Please ask me for a shorter summary (no need to re-run the task).",
+                                    "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                                )
                             )],
                             Vec::new(),
                         )
@@ -1920,7 +1941,10 @@ fn deliver_collab_to_home(
                 append_notice: None,
             };
             (
-                vec![format!("{home_header}\n\n{}", failure_notice(reason))],
+                vec![format!(
+                    "{home_header}\n\n{}",
+                    crate::lane_runtime::failure_notice_in(reason, ctx.daemon.default_locale)
+                )],
                 Vec::new(),
                 None,
                 directive,
@@ -2271,7 +2295,12 @@ fn deliver_inline_turn(
                         mark("oversize")?;
                         (
                             vec![
-                                "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                                ctx.daemon
+                                    .default_locale
+                                    .pick(
+                                        "Reply exceeded the auto-split limit. Please ask me for a shorter summary (no need to re-run the task).",
+                                        "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。",
+                                    )
                                     .to_owned(),
                             ],
                             Vec::new(),
@@ -2338,7 +2367,13 @@ fn deliver_inline_turn(
                     Vec::new(),
                 )
             } else {
-                (vec![failure_notice(reason).to_owned()], Vec::new())
+                (
+                    vec![
+                        crate::lane_runtime::failure_notice_in(reason, ctx.daemon.default_locale)
+                            .to_owned(),
+                    ],
+                    Vec::new(),
+                )
             }
         }
     };

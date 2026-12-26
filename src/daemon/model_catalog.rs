@@ -324,6 +324,23 @@ impl AgyModelCatalog {
         current_model: Option<&str>,
         current_planner: Option<&str>,
     ) -> std::result::Result<ResolvedAgyTarget, String> {
+        self.resolve_selection_in(
+            model_input,
+            effort_input,
+            current_model,
+            current_planner,
+            crate::i18n::Locale::ZhCn,
+        )
+    }
+
+    pub fn resolve_selection_in(
+        &self,
+        model_input: Option<&str>,
+        effort_input: Option<&str>,
+        current_model: Option<&str>,
+        current_planner: Option<&str>,
+        locale: crate::i18n::Locale,
+    ) -> std::result::Result<ResolvedAgyTarget, String> {
         let cur_cli = current_model.unwrap_or(MODEL);
         let (cur_base, cur_eff) = if is_agy_orchestrator(cur_cli) {
             let eff = current_planner
@@ -343,9 +360,14 @@ impl AgyModelCatalog {
 
         let (group, implied_effort) = match model_input.map(str::trim).filter(|s| !s.is_empty()) {
             None => {
-                let g = self
-                    .find_group(cur_base)
-                    .ok_or_else(|| format!("当前模型 `{cur_base}` 不在可用目录中。"))?;
+                let g = self.find_group(cur_base).ok_or_else(|| match locale {
+                    crate::i18n::Locale::En => {
+                        format!("Current model `{cur_base}` is not in the available catalog.")
+                    }
+                    crate::i18n::Locale::ZhCn => {
+                        format!("当前模型 `{cur_base}` 不在可用目录中。")
+                    }
+                })?;
                 (g, cur_eff)
             }
             Some(raw) => {
@@ -356,11 +378,23 @@ impl AgyModelCatalog {
                     if let Some(g) = self.find_group(base) {
                         (g, suffixed)
                     } else if is_allowed_grok_model(raw) {
-                        return Err(format!("当前是 AGY 车道，不支持切换 Grok 模型 `{raw}`。"));
+                        return Err(match locale {
+                            crate::i18n::Locale::En => format!(
+                                "This is an AGY lane; switching to Grok model `{raw}` is not supported."
+                            ),
+                            crate::i18n::Locale::ZhCn => {
+                                format!("当前是 AGY 车道，不支持切换 Grok 模型 `{raw}`。")
+                            }
+                        });
                     } else {
-                        return Err(format!(
-                            "模型 `{raw}` 不在 AGY 可用目录内（请从下拉候选选择）。"
-                        ));
+                        return Err(match locale {
+                            crate::i18n::Locale::En => format!(
+                                "Model `{raw}` is not in the AGY catalog (pick from autocomplete)."
+                            ),
+                            crate::i18n::Locale::ZhCn => {
+                                format!("模型 `{raw}` 不在 AGY 可用目录内（请从下拉候选选择）。")
+                            }
+                        });
                     }
                 }
             }
@@ -370,11 +404,18 @@ impl AgyModelCatalog {
             Some(req) => {
                 let lower = req.to_ascii_lowercase();
                 if !group.efforts.iter().any(|e| e == &lower) {
-                    return Err(format!(
-                        "{} 不支持 `{lower}`（可选：{}）。",
-                        group.display_name,
-                        group.efforts.join("/")
-                    ));
+                    return Err(match locale {
+                        crate::i18n::Locale::En => format!(
+                            "{} does not support `{lower}` (available: {}).",
+                            group.display_name,
+                            group.efforts.join("/")
+                        ),
+                        crate::i18n::Locale::ZhCn => format!(
+                            "{} 不支持 `{lower}`（可选：{}）。",
+                            group.display_name,
+                            group.efforts.join("/")
+                        ),
+                    });
                 }
                 lower
             }
@@ -395,18 +436,29 @@ impl AgyModelCatalog {
         };
 
         let (cli_model, planner) = if group.is_orchestrator {
-            let pb = group
-                .planner_base
-                .as_deref()
-                .ok_or_else(|| format!("编排模型 `{}` 缺少 planner 基座配置。", group.base_id))?;
+            let pb = group.planner_base.as_deref().ok_or_else(|| match locale {
+                crate::i18n::Locale::En => {
+                    format!(
+                        "Orchestrator `{}` is missing planner config.",
+                        group.base_id
+                    )
+                }
+                crate::i18n::Locale::ZhCn => {
+                    format!("编排模型 `{}` 缺少 planner 基座配置。", group.base_id)
+                }
+            })?;
             let planner_id = format!("{pb}-{effort}");
             if !self.raw_ids.iter().any(|r| r == &planner_id)
                 && !AGY_ALLOWED_MODELS.contains(&planner_id.as_str())
             {
-                return Err(format!(
-                    "未找到 `{}` 对应的 `{effort}` 档位。",
-                    group.display_name
-                ));
+                return Err(match locale {
+                    crate::i18n::Locale::En => {
+                        format!("No `{effort}` variant found for `{}`.", group.display_name)
+                    }
+                    crate::i18n::Locale::ZhCn => {
+                        format!("未找到 `{}` 对应的 `{effort}` 档位。", group.display_name)
+                    }
+                });
             }
             (group.base_id.clone(), Some(planner_id))
         } else {
@@ -416,10 +468,14 @@ impl AgyModelCatalog {
             } else if self.raw_ids.iter().any(|r| r == &group.base_id) {
                 group.base_id.clone()
             } else {
-                return Err(format!(
-                    "未找到 `{}` 对应的 `{effort}` 档位。",
-                    group.display_name
-                ));
+                return Err(match locale {
+                    crate::i18n::Locale::En => {
+                        format!("No `{effort}` variant found for `{}`.", group.display_name)
+                    }
+                    crate::i18n::Locale::ZhCn => {
+                        format!("未找到 `{}` 对应的 `{effort}` 档位。", group.display_name)
+                    }
+                });
             };
             (chosen, None)
         };
@@ -992,5 +1048,35 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
         let codex_str = parse_codex_models_json(r#"["gpt-5-codex"]"#);
         assert_eq!(codex_str.len(), 1);
         assert_eq!(codex_str[0].base_id, "gpt-5-codex");
+    }
+
+    #[test]
+    fn resolve_selection_in_en_emits_no_cjk_errors() {
+        let cat = parse_agy_models_output(SAMPLE_AGY_MODELS).unwrap();
+        for err in [
+            cat.resolve_selection_in(
+                Some("unknown-model"),
+                None,
+                None,
+                None,
+                crate::i18n::Locale::En,
+            )
+            .unwrap_err(),
+            cat.resolve_selection_in(Some("grok-4.7"), None, None, None, crate::i18n::Locale::En)
+                .unwrap_err(),
+            cat.resolve_selection_in(
+                Some("claude-opus-5-5"),
+                Some("xhigh"),
+                None,
+                None,
+                crate::i18n::Locale::En,
+            )
+            .unwrap_err(),
+        ] {
+            assert!(
+                !err.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "unexpected CJK in En error: {err}"
+            );
+        }
     }
 }

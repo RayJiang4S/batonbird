@@ -26,7 +26,6 @@ pub(crate) const LOW_QUOTA_PCT: u8 = 15;
 pub(crate) const WARN_QUOTA_PCT: u8 = 25;
 const HEALTHY_POOL_PCT: u8 = 80;
 const STALE_OBSERVATION_SECS: i64 = 24 * 3600;
-const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
 pub const COLOR_GREEN: u32 = 0x2ECC71;
 pub const COLOR_AMBER: u32 = 0xF39C12;
 pub const COLOR_RED: u32 = 0xE74C3C;
@@ -818,14 +817,51 @@ pub fn parse_iso8601_utc_epoch(raw: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs)
 }
 
-/// Format Unix epoch as Beijing time (`UTC+8`) `MM-DD HH:MM`.
-pub fn format_beijing_mmdd_hhmm(epoch_secs: i64) -> String {
-    let bj = epoch_secs + BEIJING_OFFSET_SECS;
-    let days = bj.div_euclid(86_400);
-    let secs_of_day = bj.rem_euclid(86_400);
+#[cfg(unix)]
+fn local_calendar_parts(epoch_secs: i64) -> (i64, i64, i64, i64, i64) {
+    let t = epoch_secs as libc::time_t;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: valid pointers; `localtime_r` writes into thread-local buffer `tm`.
+    let res = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
+    if res.is_null() {
+        let days = epoch_secs.div_euclid(86_400);
+        let secs_of_day = epoch_secs.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        return (y, m, d, secs_of_day / 3600, (secs_of_day % 3600) / 60);
+    }
+    // SAFETY: initialized by `localtime_r`.
+    let tm = unsafe { tm.assume_init() };
+    (
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+        i64::from(tm.tm_hour),
+        i64::from(tm.tm_min),
+    )
+}
+
+#[cfg(not(unix))]
+fn local_calendar_parts(epoch_secs: i64) -> (i64, i64, i64, i64, i64) {
+    let days = epoch_secs.div_euclid(86_400);
+    let secs_of_day = epoch_secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, secs_of_day / 3600, (secs_of_day % 3600) / 60)
+}
+
+/// Format Unix epoch with an explicit fixed UTC offset (seconds) as `MM-DD HH:MM`.
+pub fn format_mmdd_hhmm_with_offset(epoch_secs: i64, offset_secs: i64) -> String {
+    let shifted = epoch_secs + offset_secs;
+    let days = shifted.div_euclid(86_400);
+    let secs_of_day = shifted.rem_euclid(86_400);
     let (_, month, day) = civil_from_days(days);
     let hour = secs_of_day / 3600;
     let min = (secs_of_day % 3600) / 60;
+    format!("{month:02}-{day:02} {hour:02}:{min:02}")
+}
+
+/// Format Unix epoch in the host OS local timezone as `MM-DD HH:MM`.
+pub fn format_local_mmdd_hhmm(epoch_secs: i64) -> String {
+    let (_, month, day, hour, min) = local_calendar_parts(epoch_secs);
     format!("{month:02}-{day:02} {hour:02}:{min:02}")
 }
 
@@ -850,28 +886,49 @@ pub fn format_zh_countdown(now_epoch: i64, reset_epoch: i64) -> String {
     }
 }
 
-/// Format Unix epoch as Beijing time (`UTC+8`) `MM/DD HH:MM`.
-pub fn format_beijing_slash_mmdd_hhmm(epoch_secs: i64) -> String {
-    let bj = epoch_secs + BEIJING_OFFSET_SECS;
-    let days = bj.div_euclid(86_400);
-    let secs_of_day = bj.rem_euclid(86_400);
+/// Format Unix epoch with an explicit fixed UTC offset (seconds) as `MM/DD HH:MM`.
+pub fn format_slash_mmdd_hhmm_with_offset(epoch_secs: i64, offset_secs: i64) -> String {
+    let shifted = epoch_secs + offset_secs;
+    let days = shifted.div_euclid(86_400);
+    let secs_of_day = shifted.rem_euclid(86_400);
     let (_, month, day) = civil_from_days(days);
     let hour = secs_of_day / 3600;
     let min = (secs_of_day % 3600) / 60;
     format!("{month:02}/{day:02} {hour:02}:{min:02}")
 }
 
-/// Format reset time compactly: `HH:MM` when same Beijing calendar day, else `MM/DD HH:MM`.
-pub fn format_beijing_compact_reset(reset_epoch: i64, now_epoch: i64) -> String {
-    let bj_r = reset_epoch + BEIJING_OFFSET_SECS;
-    let bj_n = now_epoch + BEIJING_OFFSET_SECS;
-    if bj_r.div_euclid(86_400) == bj_n.div_euclid(86_400) {
-        let secs_of_day = bj_r.rem_euclid(86_400);
+/// Format Unix epoch in the host OS local timezone as `MM/DD HH:MM`.
+pub fn format_local_slash_mmdd_hhmm(epoch_secs: i64) -> String {
+    let (_, month, day, hour, min) = local_calendar_parts(epoch_secs);
+    format!("{month:02}/{day:02} {hour:02}:{min:02}")
+}
+
+/// Format reset time compactly with a fixed UTC offset: `HH:MM` if same day, else `MM/DD HH:MM`.
+pub fn format_compact_reset_with_offset(
+    reset_epoch: i64,
+    now_epoch: i64,
+    offset_secs: i64,
+) -> String {
+    let r = reset_epoch + offset_secs;
+    let n = now_epoch + offset_secs;
+    if r.div_euclid(86_400) == n.div_euclid(86_400) {
+        let secs_of_day = r.rem_euclid(86_400);
         let hour = secs_of_day / 3600;
         let min = (secs_of_day % 3600) / 60;
         format!("{hour:02}:{min:02}")
     } else {
-        format_beijing_slash_mmdd_hhmm(reset_epoch)
+        format_slash_mmdd_hhmm_with_offset(reset_epoch, offset_secs)
+    }
+}
+
+/// Format reset time compactly in host OS local timezone: `HH:MM` if same calendar day, else `MM/DD HH:MM`.
+pub fn format_local_compact_reset(reset_epoch: i64, now_epoch: i64) -> String {
+    let (ry, rm, rd, rh, rmin) = local_calendar_parts(reset_epoch);
+    let (ny, nm, nd, _, _) = local_calendar_parts(now_epoch);
+    if (ry, rm, rd) == (ny, nm, nd) {
+        format!("{rh:02}:{rmin:02}")
+    } else {
+        format!("{rm:02}/{rd:02} {rh:02}:{rmin:02}")
     }
 }
 
@@ -1310,7 +1367,7 @@ fn format_mobile_window_block_in(
             .as_deref()
             .and_then(parse_iso8601_utc_epoch)
     }) {
-        let stamp = format_beijing_slash_mmdd_hhmm(ep);
+        let stamp = format_local_slash_mmdd_hhmm(ep);
         let cd = locale.format_countdown(ep - now_epoch);
         lines.push(match locale {
             Locale::En => format!("Resets {stamp} · {cd}"),
@@ -1322,8 +1379,8 @@ fn format_mobile_window_block_in(
             .reset_epoch
             .or_else(|| f5.reset_time.as_deref().and_then(parse_iso8601_utc_epoch))
             .map(|ep| match locale {
-                Locale::En => format!(" · resets {}", format_beijing_compact_reset(ep, now_epoch)),
-                Locale::ZhCn => format!(" · {} 重置", format_beijing_compact_reset(ep, now_epoch)),
+                Locale::En => format!(" · resets {}", format_local_compact_reset(ep, now_epoch)),
+                Locale::ZhCn => format!(" · {} 重置", format_local_compact_reset(ep, now_epoch)),
             })
             .unwrap_or_default();
         lines.push(match locale {
@@ -1349,7 +1406,7 @@ fn format_stale_line_in(
 ) -> String {
     let stamp = observed_epoch
         .or(reset_epoch)
-        .map(format_beijing_mmdd_hhmm)
+        .map(format_local_mmdd_hhmm)
         .unwrap_or_else(|| locale.pick("unknown time", "未知时间").to_owned());
     match locale {
         Locale::En => format!("⚪ Snapshot stale ({stamp}, pending refresh)"),
@@ -1687,7 +1744,7 @@ pub fn build_quota_embed_at_in(
             if !snap.codex_stale
                 && let Some(obs) = snap.codex_observed_epoch
             {
-                let stamp = format_beijing_slash_mmdd_hhmm(obs);
+                let stamp = format_local_slash_mmdd_hhmm(obs);
                 desc.push_str(&match locale {
                     Locale::En => format!("\nSampled: {stamp}"),
                     Locale::ZhCn => format!("\n数据采样：{stamp}"),
@@ -1717,7 +1774,7 @@ pub fn build_quota_embed_at_in(
             if !snap.grok_stale
                 && let Some(obs) = snap.grok_observed_epoch
             {
-                let stamp = format_beijing_slash_mmdd_hhmm(obs);
+                let stamp = format_local_slash_mmdd_hhmm(obs);
                 desc.push_str(&match locale {
                     Locale::En => format!("\nSampled: {stamp}"),
                     Locale::ZhCn => format!("\n数据采样：{stamp}"),
@@ -1752,7 +1809,7 @@ fn format_bar_line(label: &str, bucket: &QuotaBucket, now_epoch: i64) -> String 
         .map(|ep| {
             format!(
                 " · {} 重置 · {}",
-                format_beijing_mmdd_hhmm(ep),
+                format_local_mmdd_hhmm(ep),
                 format_zh_countdown(now_epoch, ep)
             )
         })
@@ -1767,7 +1824,7 @@ fn format_bar_line(label: &str, bucket: &QuotaBucket, now_epoch: i64) -> String 
 fn format_stale_line(observed_epoch: Option<i64>, reset_epoch: Option<i64>) -> String {
     let stamp = observed_epoch
         .or(reset_epoch)
-        .map(format_beijing_mmdd_hhmm)
+        .map(format_local_mmdd_hhmm)
         .unwrap_or_else(|| "未知时间".to_owned());
     format!("⚪ 快照已过期（{stamp}，待重新采样）")
 }
@@ -1987,9 +2044,60 @@ mod tests {
     #[test]
     fn time_bar_codex_parsers_and_stale_snapshot_detection() {
         let ep = parse_iso8601_utc_epoch("2026-12-27T00:48:01Z").unwrap();
-        assert_eq!(format_beijing_mmdd_hhmm(ep), "12-27 08:48");
-        assert_eq!(format_beijing_slash_mmdd_hhmm(ep), "12/27 08:48");
+        assert_eq!(format_mmdd_hhmm_with_offset(ep, 8 * 3600), "12-27 08:48");
+        assert_eq!(
+            format_slash_mmdd_hhmm_with_offset(ep, 8 * 3600),
+            "12/27 08:48"
+        );
+        assert_eq!(format_mmdd_hhmm_with_offset(ep, 0), "12-27 00:48");
+        assert_eq!(format_slash_mmdd_hhmm_with_offset(ep, 0), "12/27 00:48");
+        assert_eq!(format_mmdd_hhmm_with_offset(ep, -5 * 3600), "12-26 19:48");
+        assert_eq!(
+            format_slash_mmdd_hhmm_with_offset(ep, -5 * 3600),
+            "12/26 19:48"
+        );
         let now = parse_iso8601_utc_epoch("2026-12-25T13:00:00Z").unwrap();
+        let same_day = parse_iso8601_utc_epoch("2026-12-27T02:30:00Z").unwrap();
+        assert_eq!(format_compact_reset_with_offset(same_day, ep, 0), "02:30");
+        assert_eq!(
+            format_compact_reset_with_offset(same_day, ep, -5 * 3600),
+            "21:30"
+        );
+        assert_eq!(
+            format_compact_reset_with_offset(same_day, ep, 8 * 3600),
+            "10:30"
+        );
+        let next_day_utc = parse_iso8601_utc_epoch("2026-12-27T23:30:00Z").unwrap();
+        assert_eq!(
+            format_compact_reset_with_offset(next_day_utc, ep, 0),
+            "23:30"
+        );
+        assert_eq!(
+            format_compact_reset_with_offset(next_day_utc, ep, 8 * 3600),
+            "12/28 07:30"
+        );
+        // Host-local formatters match local_calendar_parts on any timezone.
+        let (_, m, d, h, min) = local_calendar_parts(ep);
+        assert_eq!(
+            format_local_mmdd_hhmm(ep),
+            format!("{m:02}-{d:02} {h:02}:{min:02}")
+        );
+        assert_eq!(
+            format_local_slash_mmdd_hhmm(ep),
+            format!("{m:02}/{d:02} {h:02}:{min:02}")
+        );
+        let (_, m2, d2, h2, min2) = local_calendar_parts(same_day);
+        if (m, d) == (m2, d2) {
+            assert_eq!(
+                format_local_compact_reset(same_day, ep),
+                format!("{h2:02}:{min2:02}")
+            );
+        } else {
+            assert_eq!(
+                format_local_compact_reset(same_day, ep),
+                format!("{m2:02}/{d2:02} {h2:02}:{min2:02}")
+            );
+        }
         assert_eq!(format_zh_countdown(now, ep), "还剩 1天11小时");
         assert_eq!(format_zh_countdown(now, now - 10), "即将重置");
         assert_eq!(format_progress_bar(0), "⬜⬜⬜⬜⬜⬜⬜⬜⬜⬜");

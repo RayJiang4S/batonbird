@@ -24,7 +24,7 @@ use crate::{
     discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
     lane_runtime::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, build_prompt,
-        download_attachments, ensure_private_dir, failure_notice, format_quote_block_named,
+        download_attachments, ensure_private_dir, format_quote_block_named,
         run_agy_turn_with_session, verify_authoritative_matches,
     },
     live_trace::now_epoch_secs,
@@ -1114,21 +1114,41 @@ pub fn synthesize_compiled_route(
     })
 }
 
-pub fn build_clone_identity_prompt(rec: &CloneRecord, owner_label: &str) -> String {
-    format!(
-        "[CLONE_CONTEXT | clone_id={} | owner={}({}) | name={}]\n\
-         你是 {}（`{}`）针对「{}」孵化的独立分身（Clone Thread）。\n\
-         你继承了本尊同等级的工作目录（`{}`）、附加目录与系统守则权限，上下文与本尊完全独立。\n\
-         在结案回收前，请务必清晰总结：① 核心成果与证据；② 遇到的踩坑；③ 可沉淀的 Skill / 流程优化建议，供本尊吸收复盘。",
-        rec.clone_id,
-        rec.owner_bot,
-        owner_label,
-        rec.name,
-        owner_label,
-        rec.owner_bot,
-        rec.name,
-        rec.cwd.display()
-    )
+pub fn build_clone_identity_prompt(
+    rec: &CloneRecord,
+    owner_label: &str,
+    locale: crate::i18n::Locale,
+) -> String {
+    match locale {
+        crate::i18n::Locale::En => format!(
+            "[CLONE_CONTEXT | clone_id={} | owner={}({}) | name={}]\n\
+             You are an independent Clone Thread spawned by {} (`{}`) for \"{}\".\n\
+             You inherit the same workspace (`{}`), extra directories, and system rules, with an isolated context.\n\
+             Before archiving, summarize clearly: (1) core results and evidence; (2) pitfalls encountered; (3) reusable skill or workflow improvements for your owner.",
+            rec.clone_id,
+            rec.owner_bot,
+            owner_label,
+            rec.name,
+            owner_label,
+            rec.owner_bot,
+            rec.name,
+            rec.cwd.display()
+        ),
+        crate::i18n::Locale::ZhCn => format!(
+            "[CLONE_CONTEXT | clone_id={} | owner={}({}) | name={}]\n\
+             你是 {}（`{}`）针对「{}」孵化的独立分身（Clone Thread）。\n\
+             你继承了本尊同等级的工作目录（`{}`）、附加目录与系统守则权限，上下文与本尊完全独立。\n\
+             在结案回收前，请务必清晰总结：① 核心成果与证据；② 遇到的踩坑；③ 可沉淀的 Skill / 流程优化建议，供本尊吸收复盘。",
+            rec.clone_id,
+            rec.owner_bot,
+            owner_label,
+            rec.name,
+            owner_label,
+            rec.owner_bot,
+            rec.name,
+            rec.cwd.display()
+        ),
+    }
 }
 
 /// Match an owner `MESSAGE_CREATE` frame targeting an active Clone Thread owned by `bot_actor`.
@@ -1256,7 +1276,7 @@ pub(crate) fn execute_clone_turn(
     let base_prompt = if is_fresh {
         format!(
             "{}\n\n{prompt}",
-            build_clone_identity_prompt(&rec, &owner_label)
+            build_clone_identity_prompt(&rec, &owner_label, daemon.default_locale)
         )
     } else {
         prompt.to_owned()
@@ -1516,7 +1536,7 @@ pub(crate) fn execute_clone_turn(
             }
             let owner_uid = (!silent).then_some(daemon.config.owner.get());
             let notice = crate::lane_runtime::append_owner_subtext_mention(
-                failure_notice(reason),
+                crate::lane_runtime::failure_notice_in(reason, daemon.default_locale),
                 owner_uid,
             );
             let _ = api.send_standalone_segment(
@@ -1906,11 +1926,18 @@ pub(crate) fn handle_clone_spawn(
         );
 
         let owner_label = ctx.daemon.actor_display_name(owner);
-        let intro = format!(
-            "-# 🧬 分身已孵化 · `{clone_id}` · 归属 {owner_label} · {} {}\n**派单背景**\n{brief}",
-            engine.icon(),
-            engine.display_name(),
-        );
+        let intro = match ctx.daemon.default_locale {
+            crate::i18n::Locale::En => format!(
+                "-# 🧬 Clone spawned · `{clone_id}` · owner {owner_label} · {} {}\n**Brief**\n{brief}",
+                engine.icon(),
+                engine.display_name(),
+            ),
+            crate::i18n::Locale::ZhCn => format!(
+                "-# 🧬 分身已孵化 · `{clone_id}` · 归属 {owner_label} · {} {}\n**派单背景**\n{brief}",
+                engine.icon(),
+                engine.display_name(),
+            ),
+        };
         let first_msg =
             api.send_standalone_segment(thread_id, &intro, FLAG_SUPPRESS_NOTIFICATIONS, None, &[]);
         let trigger_id = first_msg.map(Id::get).unwrap_or(thread_id.get());
@@ -1926,7 +1953,10 @@ pub(crate) fn handle_clone_spawn(
         let live_bg = Arc::clone(&ctx.live);
         let cid_bg = clone_id.clone();
         let brief_bg = brief.to_owned();
-        let hdr_bg = format!("-# 来自 {owner_label} 派单");
+        let hdr_bg = match ctx.daemon.default_locale {
+            crate::i18n::Locale::En => format!("-# From {owner_label} · dispatch"),
+            crate::i18n::Locale::ZhCn => format!("-# 来自 {owner_label} 派单"),
+        };
         let _ = thread::Builder::new()
             .name(format!("clone-spawn-{clone_id}"))
             .spawn(move || {
@@ -3865,5 +3895,42 @@ mod tests {
         f_b.store(false, Ordering::Release);
         assert!(clones.in_flight_ids().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_clone_identity_prompt_en_has_no_cjk() {
+        let rec = CloneRecord {
+            clone_id: "c-en".to_owned(),
+            owner_bot: "owner".to_owned(),
+            thread_id: 12345,
+            parent_channel: 100,
+            name: "Audit".to_owned(),
+            engine: ActiveEngine::Agy,
+            model: None,
+            planner: None,
+            effort: None,
+            fast: None,
+            transport: None,
+            desktop_actor: None,
+            trust_domain: "personal".to_owned(),
+            cwd: PathBuf::from("/tmp"),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            status: CloneStatus::Active,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            pending_fork: false,
+            linked_clones: std::collections::BTreeSet::new(),
+            linked_roots: std::collections::BTreeSet::new(),
+            watermark: 0,
+            created_epoch: 1,
+            archived_epoch: None,
+        };
+        let en = build_clone_identity_prompt(&rec, "Owner", crate::i18n::Locale::En);
+        assert!(en.contains("independent Clone Thread"));
+        assert!(!en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+        let zh = build_clone_identity_prompt(&rec, "主人", crate::i18n::Locale::ZhCn);
+        assert!(zh.contains("独立分身"));
     }
 }

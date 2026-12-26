@@ -1411,15 +1411,22 @@ impl LiveTraceCard {
         if !self.plan_steps.is_empty() {
             let done = plan_done_count(&self.plan_steps);
             let total_plan = self.plan_steps.len();
-            lines.push(format!("进度（{done}/{total_plan}）"));
+            lines.push(match self.locale {
+                Locale::En => format!("Progress ({done}/{total_plan})"),
+                Locale::ZhCn => format!("进度（{done}/{total_plan}）"),
+            });
             for ps in self.plan_steps.iter().take(MAX_PLAN_STEPS_RENDER) {
                 lines.push(format!("{} {}", plan_step_symbol(&ps.status), ps.title));
             }
             if total_plan > MAX_PLAN_STEPS_RENDER {
-                lines.push(format!(
-                    "-# …另有 {} 项步骤",
-                    total_plan - MAX_PLAN_STEPS_RENDER
-                ));
+                lines.push(match self.locale {
+                    Locale::En => {
+                        format!("-# …and {} more steps", total_plan - MAX_PLAN_STEPS_RENDER)
+                    }
+                    Locale::ZhCn => {
+                        format!("-# …另有 {} 项步骤", total_plan - MAX_PLAN_STEPS_RENDER)
+                    }
+                });
             }
         }
 
@@ -1432,7 +1439,10 @@ impl LiveTraceCard {
             };
             let start = total.saturating_sub(cap);
             if start > 0 {
-                lines.push(format!("… 已完成前 {start} 步"));
+                lines.push(match self.locale {
+                    Locale::En => format!("… {start} earlier steps completed"),
+                    Locale::ZhCn => format!("… 已完成前 {start} 步"),
+                });
             }
             for step in &self.steps[start..] {
                 let icon = match step.ok {
@@ -1446,7 +1456,10 @@ impl LiveTraceCard {
                 let dur =
                     format_duration_compact(dur_end.saturating_duration_since(step.started_at));
                 let label = step_label(&step.kind, &step.detail);
-                lines.push(format!("{icon} `{offset}` {label}（{dur}）"));
+                lines.push(match self.locale {
+                    Locale::En => format!("{icon} `{offset}` {label} ({dur})"),
+                    Locale::ZhCn => format!("{icon} `{offset}` {label}（{dur}）"),
+                });
             }
         }
 
@@ -2233,5 +2246,45 @@ mod tests {
             true,
         );
         assert!(en_final.contains("2 retries"), "got: {en_final}");
+    }
+
+    #[test]
+    fn render_running_en_mode_emits_no_cjk_plan_or_step_headers() {
+        let t0 = Instant::now();
+        let mut card = LiveTraceCard::new(None).with_locale(Locale::En);
+        let plan_steps = (1..=9)
+            .map(|i| PlanStep {
+                title: format!("step {i}"),
+                status: if i <= 2 {
+                    "done".to_owned()
+                } else {
+                    "pending".to_owned()
+                },
+            })
+            .collect();
+        card.apply(LiveEvent::StepsUpdate { steps: plan_steps }, t0);
+        for i in 1..=6u64 {
+            card.apply(
+                LiveEvent::StepStart {
+                    step_index: Some(i),
+                    kind: "read_file".to_owned(),
+                    detail: Some(format!("src/f{i}.rs")),
+                },
+                t0 + Duration::from_secs(i),
+            );
+            card.apply(
+                LiveEvent::StepDone {
+                    step_index: Some(i),
+                    ok: true,
+                },
+                t0 + Duration::from_secs(i + 1),
+            );
+        }
+        let en = card.render_running(t0 + Duration::from_secs(10));
+        assert!(en.contains("Progress (2/9)"), "got: {en}");
+        assert!(
+            !en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+            "unexpected CJK in en render_running: {en}"
+        );
     }
 }

@@ -13,6 +13,7 @@ fn id(value: &Value) -> Option<u64> {
     decimal::<u64>(value.as_str()?).filter(|n| *n != 0)
 }
 
+#[cfg(test)]
 pub(crate) fn channel(
     guild: u64,
     channel: u64,
@@ -22,11 +23,29 @@ pub(crate) fn channel(
     member: &Value,
     room: &Value,
 ) -> Option<Value> {
+    channel_with_guild_owner(guild, channel, owner, owner, bot, server, member, room)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn channel_with_guild_owner(
+    guild: u64,
+    channel: u64,
+    owner: u64,
+    guild_owner: u64,
+    bot: u64,
+    server: &Value,
+    member: &Value,
+    room: &Value,
+) -> Option<Value> {
     let pins = BTreeSet::from([guild, channel, owner, bot]);
     if pins.len() != 4
         || pins.contains(&0)
+        || guild_owner == 0
+        || guild_owner == guild
+        || guild_owner == channel
+        || guild_owner == bot
         || id(&server["id"])? != guild
-        || id(&server["owner_id"])? != owner
+        || id(&server["owner_id"])? != guild_owner
         || server.get("unavailable").is_some_and(|v| v != false)
         || id(&room["guild_id"])? != guild
         || id(&room["id"])? != channel
@@ -46,7 +65,7 @@ pub(crate) fn channel(
     for role in server["roles"].as_array()? {
         let key = id(&role["id"])?;
         let bits = decimal::<u64>(role["permissions"].as_str()?)?;
-        if (key != guild && pins.contains(&key))
+        if (key != guild && (pins.contains(&key) || key == guild_owner))
             || bits & ADMIN != 0
             || roles.insert(key, bits).is_some()
         {
@@ -128,15 +147,44 @@ pub fn private_collab_channel(
     member: &Value,
     room: &Value,
 ) -> Option<Value> {
+    private_collab_channel_with_guild_owner(
+        guild,
+        channel,
+        owner,
+        owner,
+        self_bot,
+        allowed_bots,
+        server,
+        member,
+        room,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn private_collab_channel_with_guild_owner(
+    guild: u64,
+    channel: u64,
+    owner: u64,
+    guild_owner: u64,
+    self_bot: u64,
+    allowed_bots: &BTreeSet<u64>,
+    server: &Value,
+    member: &Value,
+    room: &Value,
+) -> Option<Value> {
     let base_pins = BTreeSet::from([guild, channel, owner]);
     if base_pins.len() != 3
         || base_pins.contains(&0)
+        || guild_owner == 0
+        || guild_owner == guild
+        || guild_owner == channel
+        || allowed_bots.contains(&guild_owner)
         || allowed_bots.len() < 2
         || !allowed_bots.contains(&self_bot)
         || allowed_bots.contains(&0)
         || allowed_bots.iter().any(|b| base_pins.contains(b))
         || id(&server["id"])? != guild
-        || id(&server["owner_id"])? != owner
+        || id(&server["owner_id"])? != guild_owner
         || server.get("unavailable").is_some_and(|v| v != false)
         || id(&room["guild_id"])? != guild
         || id(&room["id"])? != channel
@@ -154,7 +202,8 @@ pub fn private_collab_channel(
     for role in server["roles"].as_array()? {
         let key = id(&role["id"])?;
         let bits = decimal::<u64>(role["permissions"].as_str()?)?;
-        if (key != guild && (base_pins.contains(&key) || allowed_bots.contains(&key)))
+        if (key != guild
+            && (base_pins.contains(&key) || allowed_bots.contains(&key) || key == guild_owner))
             || bits & ADMIN != 0
             || roles.insert(key, bits).is_some()
         {
@@ -620,6 +669,175 @@ mod tests {
                 &parent_room,
                 &thread_room,
                 &members
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn shared_guild_owner_anchors_server_only_and_keeps_overwrites_strict() {
+        let mut data = fixture(11, 22, 33, 44);
+        // server.owner_id is 99 (guild_owner), while route owner is 33.
+        data[0]["owner_id"] = json!("99");
+        // Default single-owner check rejects server.owner_id != owner.
+        assert!(channel(11, 22, 33, 44, &data[0], &data[1], &data[2]).is_none());
+        // With guild_owner = 99 and overwrites containing only @everyone deny + bot, succeeds.
+        assert!(
+            channel_with_guild_owner(11, 22, 33, 99, 44, &data[0], &data[1], &data[2]).is_some()
+        );
+        // Allowing route owner 33 explicitly in overwrites also succeeds.
+        let mut with_owner = data.clone();
+        with_owner[2]["permission_overwrites"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "33", "type": 1, "allow": "1024", "deny": "0"}));
+        assert!(
+            channel_with_guild_owner(
+                11,
+                22,
+                33,
+                99,
+                44,
+                &with_owner[0],
+                &with_owner[1],
+                &with_owner[2]
+            )
+            .is_some()
+        );
+        // Mismatched server.owner_id (even when equal to route owner 33!) is rejected.
+        let mut owner_as_server = data.clone();
+        owner_as_server[0]["owner_id"] = json!("33");
+        assert!(
+            channel_with_guild_owner(
+                11,
+                22,
+                33,
+                99,
+                44,
+                &owner_as_server[0],
+                &owner_as_server[1],
+                &owner_as_server[2]
+            )
+            .is_none()
+        );
+        // Placing guild_owner (99) or any extra human/role into overwrites fails closed.
+        for extra in [
+            json!({"id": "99", "type": 1, "allow": "1024", "deny": "0"}),
+            json!({"id": "77", "type": 1, "allow": "1024", "deny": "0"}),
+        ] {
+            let mut bad = data.clone();
+            bad[2]["permission_overwrites"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra);
+            assert!(
+                channel_with_guild_owner(11, 22, 33, 99, 44, &bad[0], &bad[1], &bad[2]).is_none()
+            );
+        }
+        // Admin role anywhere in guild and missing @everyone VIEW deny still fail closed.
+        let mut admin_srv = data.clone();
+        admin_srv[0]["roles"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "88", "permissions": ADMIN.to_string()}));
+        assert!(
+            channel_with_guild_owner(
+                11,
+                22,
+                33,
+                99,
+                44,
+                &admin_srv[0],
+                &admin_srv[1],
+                &admin_srv[2]
+            )
+            .is_none()
+        );
+        let mut open_room = data;
+        open_room[2]["permission_overwrites"][0]["deny"] = json!("0");
+        assert!(
+            channel_with_guild_owner(
+                11,
+                22,
+                33,
+                99,
+                44,
+                &open_room[0],
+                &open_room[1],
+                &open_room[2]
+            )
+            .is_none()
+        );
+
+        // private_collab_channel_with_guild_owner honors guild_owner and rejects overwrites/mismatch.
+        let bots = BTreeSet::from([44, 55]);
+        let collab_srv = json!({
+            "id": "11",
+            "owner_id": "99",
+            "roles": [{"id": "11", "permissions": ACCESS.to_string()}]
+        });
+        let member = json!({"user": {"id": "44", "bot": true}, "roles": []});
+        let collab_room = json!({
+            "id": "22",
+            "guild_id": "11",
+            "type": 0,
+            "permission_overwrites": [
+                {"id": "11", "type": 0, "deny": "1024", "allow": "0"},
+                {"id": "33", "type": 1, "allow": "1024", "deny": "0"},
+                {"id": "44", "type": 1, "allow": "1024", "deny": "0"},
+                {"id": "55", "type": 1, "allow": "1024", "deny": "0"}
+            ]
+        });
+        assert!(
+            private_collab_channel(11, 22, 33, 44, &bots, &collab_srv, &member, &collab_room)
+                .is_none()
+        );
+        assert!(
+            private_collab_channel_with_guild_owner(
+                11,
+                22,
+                33,
+                99,
+                44,
+                &bots,
+                &collab_srv,
+                &member,
+                &collab_room
+            )
+            .is_some()
+        );
+        let mut collab_bad_srv = collab_srv.clone();
+        collab_bad_srv["owner_id"] = json!("33");
+        assert!(
+            private_collab_channel_with_guild_owner(
+                11,
+                22,
+                33,
+                99,
+                44,
+                &bots,
+                &collab_bad_srv,
+                &member,
+                &collab_room
+            )
+            .is_none()
+        );
+        let mut collab_extra = collab_room;
+        collab_extra["permission_overwrites"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "99", "type": 1, "allow": "1024", "deny": "0"}));
+        assert!(
+            private_collab_channel_with_guild_owner(
+                11,
+                22,
+                33,
+                99,
+                44,
+                &bots,
+                &collab_srv,
+                &member,
+                &collab_extra
             )
             .is_none()
         );

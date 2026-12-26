@@ -113,18 +113,21 @@ pub(crate) fn check_route_scope(
     api: &DiscordPreview,
     route: &CompiledRoute,
 ) -> bool {
+    let guild_owner = daemon.config.effective_guild_owner().get();
     match &route.spec.surface {
-        RouteSurfaceSpec::PrivateSolo => api.check_gateway_scope(
+        RouteSurfaceSpec::PrivateSolo => api.check_gateway_scope_with_guild_owner(
             daemon.config.guild.get(),
             route.spec.channel.get(),
             daemon.config.owner.get(),
+            guild_owner,
             route.bot.bot.get(),
         ),
         RouteSurfaceSpec::PrivateCollab { .. } => route.collab.as_ref().is_some_and(|cr| {
-            api.check_collab_scope(
+            api.check_collab_scope_with_guild_owner(
                 daemon.config.guild.get(),
                 route.spec.channel.get(),
                 daemon.config.owner.get(),
+                guild_owner,
                 route.bot.bot.get(),
                 &cr.allowed_bots,
             )

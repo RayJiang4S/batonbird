@@ -436,6 +436,8 @@ pub struct DaemonConfig {
     pub locale: String,
     pub guild: Id,
     pub owner: Id,
+    #[serde(default)]
+    pub guild_owner: Option<Id>,
     pub state_dir: PathBuf,
     pub legacy_config: Option<PathBuf>,
     #[serde(default)]
@@ -484,6 +486,12 @@ struct LegacyCenterConfig {
 }
 
 impl DaemonConfig {
+    /// Expected Discord server `owner_id` for fail-closed guild-scope checks.
+    /// Defaults to `self.owner` when `guild_owner` is omitted.
+    pub fn effective_guild_owner(&self) -> Id {
+        self.guild_owner.unwrap_or(self.owner)
+    }
+
     /// Parse either a native multi-bot `DaemonConfig` (`version` or `bots`
     /// present) or a legacy single-bot `center.json` (auto-upgraded).
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self> {
@@ -546,6 +554,7 @@ impl LegacyCenterConfig {
             locale: default_locale(),
             guild: self.guild,
             owner: self.owner,
+            guild_owner: None,
             state_dir: self.state_dir,
             legacy_config: self.legacy_config,
             probe_external_volumes: self.probe_external_volumes,
@@ -591,6 +600,9 @@ impl ValidatedDaemon {
         if cfg.version != 1 || cfg.bots.is_empty() || cfg.routes.is_empty() {
             return Err("daemon_config");
         }
+        if cfg.guild_owner == Some(cfg.guild) {
+            return Err("daemon_guild_owner_config");
+        }
         let locale_setting = crate::i18n::LocaleSetting::parse_config(&cfg.locale)?;
         let default_locale = locale_setting.resolve_background();
         let mut bots = BTreeMap::new();
@@ -606,6 +618,7 @@ impl ValidatedDaemon {
             if !probe.valid()
                 || bot.bot == cfg.owner
                 || bot.bot == cfg.guild
+                || cfg.guild_owner == Some(bot.bot)
                 || bot.keychain_service.trim().is_empty()
                 || bot.keychain_account.trim().is_empty()
                 || !bot_ids.insert(bot.bot.get())
@@ -738,6 +751,7 @@ impl ValidatedDaemon {
                 || spec.lane_key.chars().any(char::is_control)
                 || !seen_lanes.insert(spec.lane_key.clone())
                 || spec.trust_domain.trim().is_empty()
+                || cfg.guild_owner == Some(spec.channel)
             {
                 return Err("daemon_route_config");
             }
@@ -2127,5 +2141,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(compiled_omitted.routes.len(), 1);
+    }
+
+    #[test]
+    fn guild_owner_defaults_to_owner_and_rejects_collisions_and_zero() {
+        let base = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": "/private/tmp/bb-state",
+            "bots": [{"actor_key": "bot-a", "bot": 2, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "bot-a-solo",
+                "channel": 100,
+                "bot_actor": "bot-a",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "agy",
+                    "cwd": "/private/tmp/bb-cwd",
+                    "executable": "/usr/bin/true",
+                    "profile": 7,
+                    "worker": 6,
+                    "models": ["neon"]
+                }
+            }]
+        });
+
+        // Omitted -> defaults to owner.
+        let compiled_default = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled_default.config.guild_owner, None);
+        assert_eq!(compiled_default.config.effective_guild_owner().get(), 1);
+
+        // Explicit guild_owner distinct from owner/guild/bot/channel.
+        let mut with_other = base.clone();
+        with_other["guild_owner"] = json!(9);
+        let compiled_other = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&with_other).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled_other.config.effective_guild_owner().get(), 9);
+        assert_eq!(compiled_other.config.owner.get(), 1);
+
+        // Explicit guild_owner == owner is permitted.
+        let mut with_same = base.clone();
+        with_same["guild_owner"] = json!(1);
+        let compiled_same = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&with_same).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled_same.config.effective_guild_owner().get(), 1);
+
+        // Collisions with guild, bot, and route channel fail closed.
+        let mut col_guild = base.clone();
+        col_guild["guild_owner"] = json!(3);
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&col_guild).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_guild_owner_config"
+        );
+
+        let mut col_bot = base.clone();
+        col_bot["guild_owner"] = json!(2);
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&col_bot).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_bot_config"
+        );
+
+        let mut col_channel = base.clone();
+        col_channel["guild_owner"] = json!(100);
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&col_channel).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_route_config"
+        );
+
+        // Zero ID rejected during schema parse.
+        let mut zero_go = base;
+        zero_go["guild_owner"] = json!(0);
+        assert_eq!(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&zero_go).unwrap()).unwrap_err(),
+            "config_schema"
+        );
     }
 }

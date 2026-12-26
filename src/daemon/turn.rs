@@ -778,9 +778,13 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     }
     if route_to_home
         && let Some(home) = &ctx.home
-        && !ctx
-            .api
-            .check_gateway_scope(guild.get(), home.channel.get(), owner.get(), bot_id.get())
+        && !ctx.api.check_gateway_scope_with_guild_owner(
+            guild.get(),
+            home.channel.get(),
+            owner.get(),
+            ctx.daemon.config.effective_guild_owner().get(),
+            bot_id.get(),
+        )
     {
         return Err("validation");
     }
@@ -1820,10 +1824,11 @@ fn deliver_collab_to_home(
             seg_attachments,
             || {
                 active()
-                    && ctx.api.check_gateway_scope(
+                    && ctx.api.check_gateway_scope_with_guild_owner(
                         guild.get(),
                         home.channel.get(),
                         owner.get(),
+                        ctx.daemon.config.effective_guild_owner().get(),
                         bot_id.get(),
                     )
                     && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)

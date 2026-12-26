@@ -83,6 +83,7 @@ pub(crate) struct ScopeCacheKey {
     pub(crate) guild: u64,
     pub(crate) channel: u64,
     pub(crate) owner: u64,
+    pub(crate) guild_owner: u64,
     pub(crate) bot: u64,
     pub(crate) allowed_bots: Vec<u64>,
 }
@@ -2074,13 +2075,26 @@ impl DiscordPreview {
     /// clears cached entries for `(guild, channel)` and fails closed.
     #[cfg(unix)]
     pub fn check_gateway_scope(&self, guild: u64, channel: u64, owner: u64, bot: u64) -> bool {
-        if [guild, channel, owner, bot].contains(&0) {
+        self.check_gateway_scope_with_guild_owner(guild, channel, owner, owner, bot)
+    }
+
+    #[cfg(unix)]
+    pub fn check_gateway_scope_with_guild_owner(
+        &self,
+        guild: u64,
+        channel: u64,
+        owner: u64,
+        guild_owner: u64,
+        bot: u64,
+    ) -> bool {
+        if [guild, channel, owner, guild_owner, bot].contains(&0) {
             return false;
         }
         let key = ScopeCacheKey {
             guild,
             channel,
             owner,
+            guild_owner,
             bot,
             allowed_bots: Vec::new(),
         };
@@ -2089,8 +2103,15 @@ impl DiscordPreview {
         }
         match self.gateway_scope_checked(guild, channel, bot) {
             Ok([server, member, room])
-                if crate::gateway::audience::channel(
-                    guild, channel, owner, bot, &server, &member, &room,
+                if crate::gateway::audience::channel_with_guild_owner(
+                    guild,
+                    channel,
+                    owner,
+                    guild_owner,
+                    bot,
+                    &server,
+                    &member,
+                    &room,
                 )
                 .is_some() =>
             {
@@ -2116,7 +2137,28 @@ impl DiscordPreview {
         self_bot: u64,
         allowed_bots: &std::collections::BTreeSet<u64>,
     ) -> bool {
-        if [guild, channel, owner, self_bot].contains(&0)
+        self.check_collab_scope_with_guild_owner(
+            guild,
+            channel,
+            owner,
+            owner,
+            self_bot,
+            allowed_bots,
+        )
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_collab_scope_with_guild_owner(
+        &self,
+        guild: u64,
+        channel: u64,
+        owner: u64,
+        guild_owner: u64,
+        self_bot: u64,
+        allowed_bots: &std::collections::BTreeSet<u64>,
+    ) -> bool {
+        if [guild, channel, owner, guild_owner, self_bot].contains(&0)
             || allowed_bots.len() < 2
             || !allowed_bots.contains(&self_bot)
         {
@@ -2126,6 +2168,7 @@ impl DiscordPreview {
             guild,
             channel,
             owner,
+            guild_owner,
             bot: self_bot,
             allowed_bots: allowed_bots.iter().copied().collect(),
         };
@@ -2134,10 +2177,11 @@ impl DiscordPreview {
         }
         match self.gateway_scope_checked(guild, channel, self_bot) {
             Ok([server, member, room])
-                if crate::gateway::audience::private_collab_channel(
+                if crate::gateway::audience::private_collab_channel_with_guild_owner(
                     guild,
                     channel,
                     owner,
+                    guild_owner,
                     self_bot,
                     allowed_bots,
                     &server,
@@ -3508,6 +3552,68 @@ mod scope_tests {
         let t2 = std::thread::spawn(move || b.check_gateway_scope(3, 50, 1, 2));
         assert!(t1.join().unwrap());
         assert!(t2.join().unwrap());
+    }
+
+    #[test]
+    fn scope_cache_separates_guild_owner_and_fails_closed_on_mismatch() {
+        struct GuildOwnerFixture {
+            guild_owner: &'static str,
+            guild_hits: Arc<AtomicUsize>,
+        }
+        impl Middleware for GuildOwnerFixture {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                let body = match path.as_str() {
+                    "/api/v10/users/@me" => json!({"id":"2","bot":true}),
+                    "/api/v10/guilds/3" => {
+                        self.guild_hits.fetch_add(1, Ordering::AcqRel);
+                        json!({"id":"3","owner_id":self.guild_owner,"roles":[{"id":"3","permissions":"0"}]})
+                    }
+                    "/api/v10/guilds/3/members/2" => {
+                        json!({"user":{"id":"2","bot":true},"roles":[]})
+                    }
+                    "/api/v10/channels/50" => json!({
+                        "id":"50",
+                        "guild_id":"3",
+                        "type":0,
+                        "permission_overwrites":[
+                            {"id":"3","type":0,"deny":"1024","allow":"0"},
+                            {"id":"1","type":1,"allow":"1024","deny":"0"},
+                            {"id":"2","type":1,"allow":"68608","deny":"0"}
+                        ]
+                    }),
+                    _ => json!({}),
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(body.to_string().into_bytes()))?)
+            }
+        }
+        let hits = Arc::new(AtomicUsize::new(0));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(GuildOwnerFixture {
+                guild_owner: "99",
+                guild_hits: Arc::clone(&hits),
+            }),
+            NonZeroU64::new(2).unwrap(),
+            |_| false,
+        )
+        .unwrap()
+        .with_scope_tuning(Duration::from_secs(60), Duration::ZERO);
+
+        // Matching guild_owner = 99 succeeds and caches.
+        assert!(api.check_gateway_scope_with_guild_owner(3, 50, 1, 99, 2));
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+        assert!(api.check_gateway_scope_with_guild_owner(3, 50, 1, 99, 2));
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Different guild_owner = 1 misses cache, fetches fresh guild, and fails closed.
+        assert!(!api.check_gateway_scope_with_guild_owner(3, 50, 1, 1, 2));
+        assert_eq!(hits.load(Ordering::Acquire), 2);
     }
 
     #[test]

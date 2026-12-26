@@ -1928,6 +1928,10 @@ pub fn failure_notice_in(reason: &str, locale: crate::i18n::Locale) -> &'static 
             "Upstream AI API timed out or failed repeatedly across consecutive retries; stopped this turn safely without auto-retry. Consider retrying later, running /compact if context is very large, or switching models with /model.",
             "云端 AI 接口连续多次超时或报错重试仍未恢复，我已安全停止本轮且未自动重跑。可稍后重试；若上下文/原图较大，可先分批处理、执行 /compact 或用 /model 切换模型。",
         ),
+        "compact_timeout" => locale.pick(
+            "Context compaction timed out before Discord's 15-minute limit (session history or high-res images may be too large for one summary pass); stopped safely. Try switching to a lighter model with /model or handing off to a fresh session with a text summary.",
+            "上下文压缩超时（会话历史或高清原图过大，单次摘要耗时超出上限），已安全停止。建议临时用 /model 切至轻模型重试，或改用全新纯净会话带纯文字摘要接力。",
+        ),
         "exit_timeout" => locale.pick(
             "Received output, but the worker did not exit cleanly; stopped this turn without auto-retry. Please confirm the final state.",
             "已返回部分结果，但进程没有正常结束。我已停止本轮且未自动重试，请核对实际状态。",
@@ -3979,5 +3983,12 @@ let ignored = 1;
         assert!(retry_en.contains("consecutive retries"));
         assert!(retry_en.contains("/compact"));
         assert!(retry_en.contains("/model"));
+
+        let compact_zh = failure_notice_in("compact_timeout", crate::i18n::Locale::ZhCn);
+        assert!(compact_zh.contains("上下文压缩超时"));
+        assert!(compact_zh.contains("/model"));
+        let compact_en = failure_notice_in("compact_timeout", crate::i18n::Locale::En);
+        assert!(compact_en.contains("Context compaction timed out"));
+        assert!(compact_en.contains("15-minute"));
     }
 }

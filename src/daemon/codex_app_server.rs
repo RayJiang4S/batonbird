@@ -34,17 +34,76 @@ pub(crate) const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const COMPACT_MAX_WALL: Duration = Duration::from_secs(13 * 60 + 30);
 pub(crate) const DEFAULT_MAX_CONSECUTIVE_API_RETRIES: u32 = 6;
 const MAX_TRANSCRIPT_POLL_BYTES: u64 = 512 * 1024;
 const MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES: u64 = 64 * 1024;
 const MAX_TRANSCRIPT_PARTIAL_BYTES: usize = 64 * 1024;
 
+/// Parse AGY ACP server `CallWithRetry: attempt N failed (...), retrying ...` log lines.
+/// Deliberately ignores `machine_generate.go` / `Run: attempt` lines to avoid
+/// double-counting normal-turn retries already tracked via `transcript.jsonl`.
+pub(crate) fn parse_acp_log_retry_line(line: &str) -> Option<(Option<u32>, String)> {
+    let marker = "CallWithRetry: attempt ";
+    let pos = line.find(marker)?;
+    let rest = &line[pos + marker.len()..];
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let attempt = (digits_len > 0)
+        .then(|| rest[..digits_len].parse::<u32>().ok().filter(|&n| n > 0))
+        .flatten();
+    let after_num = &rest[digits_len..];
+    let raw_err = if let Some(fpos) = after_num.find("failed (") {
+        let inner = &after_num[fpos + "failed (".len()..];
+        if let Some(end) = inner.find("), retrying") {
+            inner[..end].trim()
+        } else if let Some(end) = inner.rfind(')') {
+            inner[..end].trim()
+        } else {
+            inner.trim()
+        }
+    } else {
+        after_num.trim()
+    };
+    let (_, clean_reason) = crate::live_trace::parse_upstream_retry_error(raw_err);
+    Some((attempt, clean_reason))
+}
+
+/// Find the newest `~/.gemini/antigravity-cli/log/acp-server-*-<pid>.log` for an AGY ACP server.
+pub(crate) fn discover_agy_acp_log_path(home: &std::path::Path, pid: i32) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    let dir = home.join(".gemini/antigravity-cli/log");
+    let suffix = format!("-{pid}.log");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("acp-server-") && name.ends_with(&suffix) {
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 /// Shared periodic liveness + transcript-activity + retry-transparency +
 /// silence watchdog for persistent engine loops (Codex `app-server` and AGY `acp`).
 ///
-/// Samples the child process group on `LivenessPolicy::sample_interval` so the
-/// baseline is captured early (instead of only after timeout expiry), tails
-/// `transcript.jsonl` from turn-start EOF for upstream API retries/recovery,
+/// Samples child-only CPU on `LivenessPolicy::sample_interval` so background
+/// server housekeeping cannot falsely renew idle turns, tails `transcript.jsonl`
+/// and optional `acp-server-*.log` from turn-start EOF for upstream API retries/recovery,
 /// and trips `Err("api_retry_loop")` if consecutive retries exceed the cap.
 pub(crate) struct PersistentTurnWatchdog {
     liveness: LivenessTracker,
@@ -57,6 +116,9 @@ pub(crate) struct PersistentTurnWatchdog {
     transcript_path: Option<PathBuf>,
     transcript_offset: u64,
     transcript_partial: String,
+    acp_log_path: Option<PathBuf>,
+    acp_log_offset: u64,
+    acp_log_partial: String,
     consecutive_api_retries: u32,
     max_consecutive_retries: u32,
     in_retry_state: bool,
@@ -64,9 +126,13 @@ pub(crate) struct PersistentTurnWatchdog {
 
 impl PersistentTurnWatchdog {
     pub(crate) fn new(now: Instant, transcript_path: Option<PathBuf>) -> Self {
+        let policy = LivenessPolicy {
+            child_only_cpu: true,
+            ..LivenessPolicy::default()
+        };
         Self::with_config(
             now,
-            LivenessPolicy::default(),
+            policy,
             FIRST_STEP_TIMEOUT,
             IDLE_TURN_TIMEOUT,
             transcript_path,
@@ -97,10 +163,28 @@ impl PersistentTurnWatchdog {
             transcript_path,
             transcript_offset,
             transcript_partial: String::new(),
+            acp_log_path: None,
+            acp_log_offset: 0,
+            acp_log_partial: String::new(),
             consecutive_api_retries: 0,
             max_consecutive_retries: DEFAULT_MAX_CONSECUTIVE_API_RETRIES,
             in_retry_state: false,
         }
+    }
+
+    pub(crate) fn with_acp_log(mut self, acp_log_path: Option<PathBuf>) -> Self {
+        self.acp_log_offset = acp_log_path
+            .as_deref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        self.acp_log_path = acp_log_path;
+        self
+    }
+
+    pub(crate) fn with_max_wall(mut self, max_wall: Duration) -> Self {
+        self.liveness.set_max_wall(max_wall);
+        self
     }
 
     #[cfg(test)]
@@ -250,6 +334,77 @@ impl PersistentTurnWatchdog {
         Ok(())
     }
 
+    fn poll_acp_log(
+        &mut self,
+        now: Instant,
+        engine: &str,
+        scope: &str,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) -> Result<()> {
+        let Some(path) = self.acp_log_path.clone() else {
+            return Ok(());
+        };
+        let Ok(meta) = fs::metadata(&path) else {
+            return Ok(());
+        };
+        let len = meta.len();
+        if len < self.acp_log_offset {
+            self.acp_log_offset = 0;
+            self.acp_log_partial.clear();
+        }
+        if len == self.acp_log_offset {
+            return Ok(());
+        }
+        let Ok(mut file) = fs::File::open(&path) else {
+            return Ok(());
+        };
+        let jumped = len.saturating_sub(self.acp_log_offset) > MAX_TRANSCRIPT_POLL_BYTES;
+        if jumped {
+            let start = len.saturating_sub(MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES);
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                return Ok(());
+            }
+            self.acp_log_partial.clear();
+        } else if file.seek(SeekFrom::Start(self.acp_log_offset)).is_err() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        let cap = if jumped {
+            MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES
+        } else {
+            MAX_TRANSCRIPT_POLL_BYTES
+        };
+        let Ok(read_n) = file.take(cap).read_to_end(&mut buf) else {
+            return Ok(());
+        };
+        if read_n == 0 {
+            return Ok(());
+        }
+        self.acp_log_offset = if jumped {
+            len
+        } else {
+            self.acp_log_offset.saturating_add(read_n as u64)
+        };
+        let chunk = String::from_utf8_lossy(&buf);
+        if jumped {
+            if let Some(nl) = chunk.find('\n') {
+                self.acp_log_partial.push_str(&chunk[nl + 1..]);
+            }
+        } else {
+            self.acp_log_partial.push_str(&chunk);
+        }
+        while let Some(nl) = self.acp_log_partial.find('\n') {
+            let line: String = self.acp_log_partial.drain(..=nl).collect();
+            if let Some((attempt, clean_reason)) = parse_acp_log_retry_line(&line) {
+                self.note_upstream_retry(now, engine, scope, attempt, &clean_reason, progress_tx)?;
+            }
+        }
+        if self.acp_log_partial.len() > MAX_TRANSCRIPT_PARTIAL_BYTES {
+            self.acp_log_partial.clear();
+        }
+        Ok(())
+    }
+
     pub(crate) fn mark_first_fired(&mut self) {
         self.first_fired = true;
     }
@@ -279,6 +434,7 @@ impl PersistentTurnWatchdog {
     ) -> Result<()> {
         if self.liveness.is_sample_due(now) {
             self.poll_transcript(now, engine, scope, progress_tx)?;
+            self.poll_acp_log(now, engine, scope, progress_tx)?;
             let snap = sample_process_group(pgid, pgid as u32);
             match self.liveness.evaluate(now, &snap, output_bytes) {
                 LivenessVerdict::ActiveRenew { active_cmd, .. } => {
@@ -1110,6 +1266,36 @@ impl EngineSessionPool {
         running: &dyn Fn() -> bool,
         on_first_step: impl FnMut(),
     ) -> Result<EngineTurnOutput> {
+        self.run_agy_turn_with_max_wall(
+            scope_id,
+            spec,
+            restricted,
+            prompt,
+            existing_sid,
+            fork_session,
+            system_prompt_append,
+            progress_tx,
+            running,
+            on_first_step,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_agy_turn_with_max_wall(
+        &self,
+        scope_id: &str,
+        spec: &crate::lane_runtime::AgyTurnSpec<'_>,
+        restricted: bool,
+        prompt: &str,
+        existing_sid: Option<&str>,
+        fork_session: bool,
+        system_prompt_append: Option<&str>,
+        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+        running: &dyn Fn() -> bool,
+        on_first_step: impl FnMut(),
+        max_wall: Option<Duration>,
+    ) -> Result<EngineTurnOutput> {
         super::agy_acp::run_agy_turn_on_pool(
             self,
             scope_id,
@@ -1122,6 +1308,7 @@ impl EngineSessionPool {
             progress_tx,
             running,
             on_first_step,
+            max_wall,
         )
     }
 
@@ -1390,7 +1577,8 @@ impl EngineSessionPool {
         let mut last_plan_message: Option<String> = None;
         let mut output_bytes: u64 = 0;
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), None);
+        let mut watchdog =
+            PersistentTurnWatchdog::new(Instant::now(), None).with_max_wall(COMPACT_MAX_WALL);
 
         loop {
             let now = Instant::now();
@@ -1701,7 +1889,8 @@ impl EngineSessionPool {
         let mut last_tokens: Option<(u64, u64)> = None;
         let mut compact_step_idx: Option<u64> = None;
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), None);
+        let mut watchdog =
+            PersistentTurnWatchdog::new(Instant::now(), None).with_max_wall(COMPACT_MAX_WALL);
 
         loop {
             let now = Instant::now();
@@ -1990,7 +2179,8 @@ impl EngineSessionPool {
         let mut last_review_message: Option<String> = None;
         let mut output_bytes: u64 = 0;
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), None);
+        let mut watchdog =
+            PersistentTurnWatchdog::new(Instant::now(), None).with_max_wall(COMPACT_MAX_WALL);
 
         loop {
             let now = Instant::now();
@@ -3023,6 +3213,7 @@ for raw in sys.stdin:
             max_wall: Duration::from_secs(10),
             min_cpu_delta_ns: 1_000_000,
             silent_before_renew: Duration::from_millis(100),
+            child_only_cpu: false,
         };
 
         // 1. Transcript growth refreshes activity and avoids idle_timeout past deadline.
@@ -3182,6 +3373,7 @@ for raw in sys.stdin:
             max_wall: Duration::from_secs(10),
             min_cpu_delta_ns: 1_000_000,
             silent_before_renew: Duration::from_millis(100),
+            child_only_cpu: false,
         };
         let t0 = Instant::now();
         let (tx, rx) = mpsc::sync_channel(16);
@@ -3332,6 +3524,116 @@ for raw in sys.stdin:
             (DEFAULT_MAX_CONSECUTIVE_API_RETRIES + 1) as usize
         );
         pool.shutdown_all();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_watchdog_tails_acp_call_with_retry_enforces_child_only_cpu_and_compact_wall_cap()
+    {
+        let dir = base_dir("watchdog-acp-log");
+        let log_path = dir.join("acp-server-20261226_120000-42.log");
+        // Pre-existing CallWithRetry line must never replay after turn start.
+        fs::write(
+            &log_path,
+            "I1226 17:00:00.000 100 retry.go:64] CallWithRetry: attempt 9 failed (stale error), retrying in 1s\n",
+        )
+        .unwrap();
+
+        // Parser accepts CallWithRetry only and ignores machine_generate.go lines.
+        assert_eq!(
+            parse_acp_log_retry_line(
+                "I1226 18:05:54.574 2301 retry.go:64] CallWithRetry: attempt 2 failed (request failed: stream idle timeout (5m0s): context deadline exceeded), retrying in 1.29s"
+            ),
+            Some((Some(2), "stream idle timeout (5m0s)".to_owned()))
+        );
+        assert_eq!(
+            parse_acp_log_retry_line(
+                "I1226 17:29:34.608 542 machine_generate.go:599] Run: attempt 1 failed (request failed: stream idle timeout (5m0s): context deadline exceeded), retrying in 4s"
+            ),
+            None
+        );
+
+        let t0 = Instant::now();
+        let mut wd = PersistentTurnWatchdog::new(t0, None)
+            .with_acp_log(Some(log_path.clone()))
+            .with_max_consecutive_retries(1)
+            .with_max_wall(Duration::from_secs(120));
+        assert!(wd.liveness.policy().child_only_cpu);
+        assert_eq!(COMPACT_MAX_WALL, Duration::from_secs(810));
+
+        let (tx, rx) = mpsc::sync_channel(8);
+        assert!(
+            wd.poll(
+                t0 + Duration::from_secs(16),
+                999_999_999,
+                0,
+                "agy",
+                "scope-acp",
+                Some(&tx)
+            )
+            .is_ok()
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Append one machine_generate line (ignored) and one CallWithRetry line (surfaced).
+        let mut content = fs::read_to_string(&log_path).unwrap();
+        content.push_str(
+            "I1226 18:00:00.000 542 machine_generate.go:599] Run: attempt 1 failed (ignored), retrying in 4s\n\
+             I1226 18:05:54.574 2301 retry.go:64] CallWithRetry: attempt 1 failed (request failed: stream idle timeout (5m0s): context deadline exceeded), retrying in 1s\n",
+        );
+        fs::write(&log_path, &content).unwrap();
+
+        assert!(
+            wd.poll(
+                t0 + Duration::from_secs(32),
+                999_999_999,
+                0,
+                "agy",
+                "scope-acp",
+                Some(&tx)
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LiveEvent::UpstreamRetry {
+                attempt: Some(1),
+                reason: "stream idle timeout (5m0s)".to_owned(),
+            }
+        );
+
+        // Second consecutive CallWithRetry exceeds cap=1 -> api_retry_loop.
+        content.push_str(
+            "I1226 18:10:56.027 2301 retry.go:64] CallWithRetry: attempt 2 failed (request failed: stream idle timeout (5m0s): context deadline exceeded), retrying in 2s\n",
+        );
+        fs::write(&log_path, &content).unwrap();
+        assert_eq!(
+            wd.poll(
+                t0 + Duration::from_secs(48),
+                999_999_999,
+                0,
+                "agy",
+                "scope-acp",
+                Some(&tx)
+            ),
+            Err("api_retry_loop")
+        );
+
+        // Compact wall-clock cap fires cleanly as active_wall_limit.
+        let mut wd_wall =
+            PersistentTurnWatchdog::new(t0, None).with_max_wall(Duration::from_secs(5));
+        assert_eq!(
+            wd_wall.poll(
+                t0 + Duration::from_secs(6),
+                999_999_999,
+                0,
+                "agy",
+                "scope-wall",
+                None
+            ),
+            Err("active_wall_limit")
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

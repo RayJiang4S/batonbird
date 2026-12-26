@@ -16,6 +16,8 @@ pub struct ProcessSample {
 pub struct GroupSnapshot {
     pub processes: Vec<ProcessSample>,
     pub total_cpu_ns: u64,
+    pub child_cpu_ns: u64,
+    pub child_live_count: usize,
     pub active_child: Option<String>,
     pub any_uninterruptible_hang: bool,
     pub live_count: usize,
@@ -28,6 +30,7 @@ pub struct LivenessPolicy {
     pub max_wall: Duration,
     pub min_cpu_delta_ns: u64,
     pub silent_before_renew: Duration,
+    pub child_only_cpu: bool,
 }
 
 impl Default for LivenessPolicy {
@@ -38,6 +41,7 @@ impl Default for LivenessPolicy {
             max_wall: Duration::from_secs(3600),
             min_cpu_delta_ns: 10_000_000, // 10ms CPU growth per interval
             silent_before_renew: Duration::from_secs(60),
+            child_only_cpu: false,
         }
     }
 }
@@ -85,6 +89,10 @@ impl LivenessTracker {
         self.policy
     }
 
+    pub fn set_max_wall(&mut self, max_wall: Duration) {
+        self.policy.max_wall = max_wall;
+    }
+
     /// Return true when a process-group sample or max-wall check is due.
     pub fn is_sample_due(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_sampled_at) >= self.policy.sample_interval
@@ -106,9 +114,20 @@ impl LivenessTracker {
         }
         self.last_sampled_at = now;
 
+        let effective_cpu_ns = if self.policy.child_only_cpu {
+            snap.child_cpu_ns
+        } else {
+            snap.total_cpu_ns
+        };
+        let effective_live = if self.policy.child_only_cpu {
+            snap.child_live_count
+        } else {
+            snap.live_count
+        };
+
         if !self.has_baseline {
             self.has_baseline = true;
-            self.last_cpu_ns = snap.total_cpu_ns;
+            self.last_cpu_ns = effective_cpu_ns;
             self.last_output_bytes = output_bytes;
             if snap.any_uninterruptible_hang {
                 self.consecutive_hang_samples = 1;
@@ -116,9 +135,9 @@ impl LivenessTracker {
             return LivenessVerdict::IdleNoGrowth;
         }
 
-        let cpu_delta_ns = snap.total_cpu_ns.saturating_sub(self.last_cpu_ns);
+        let cpu_delta_ns = effective_cpu_ns.saturating_sub(self.last_cpu_ns);
         let output_delta = output_bytes.saturating_sub(self.last_output_bytes);
-        self.last_cpu_ns = snap.total_cpu_ns;
+        self.last_cpu_ns = effective_cpu_ns;
         self.last_output_bytes = output_bytes;
 
         if snap.any_uninterruptible_hang
@@ -138,7 +157,8 @@ impl LivenessTracker {
         }
 
         self.consecutive_hang_samples = 0;
-        if snap.live_count > 0 && (cpu_delta_ns >= self.policy.min_cpu_delta_ns || output_delta > 0)
+        if (effective_live > 0 && cpu_delta_ns >= self.policy.min_cpu_delta_ns)
+            || (snap.live_count > 0 && output_delta > 0)
         {
             return LivenessVerdict::ActiveRenew {
                 active_cmd: snap
@@ -286,6 +306,8 @@ mod macos_proc {
         let count = (ret as usize / std::mem::size_of::<c_int>()).min(pids.len());
         let mut processes = Vec::new();
         let mut total_cpu_ns = 0u64;
+        let mut child_cpu_ns = 0u64;
+        let mut child_live_count = 0usize;
         let mut live_count = 0usize;
         let mut uninterruptible_count = 0usize;
         let mut best_child: Option<(u64, String)> = None;
@@ -362,8 +384,12 @@ mod macos_proc {
                 }
                 if pid as u32 == leader_pid {
                     leader_name = Some(name.clone());
-                } else if best_child.as_ref().is_none_or(|(best, _)| cpu_ns >= *best) {
-                    best_child = Some((cpu_ns, name.clone()));
+                } else {
+                    child_cpu_ns = child_cpu_ns.saturating_add(cpu_ns);
+                    child_live_count = child_live_count.saturating_add(1);
+                    if best_child.as_ref().is_none_or(|(best, _)| cpu_ns >= *best) {
+                        best_child = Some((cpu_ns, name.clone()));
+                    }
                 }
             }
             processes.push(ProcessSample {
@@ -380,6 +406,8 @@ mod macos_proc {
         GroupSnapshot {
             processes,
             total_cpu_ns,
+            child_cpu_ns,
+            child_live_count,
             active_child,
             any_uninterruptible_hang,
             live_count,
@@ -408,6 +436,8 @@ mod tests {
         GroupSnapshot {
             processes: Vec::new(),
             total_cpu_ns: cpu_ns,
+            child_cpu_ns: 0,
+            child_live_count: 0,
             active_child: Some(child.to_owned()),
             any_uninterruptible_hang: hang,
             live_count,
@@ -423,6 +453,7 @@ mod tests {
             max_wall: Duration::from_secs(100),
             min_cpu_delta_ns: 1_000,
             silent_before_renew: Duration::from_secs(60),
+            child_only_cpu: false,
         };
         let mut tr = LivenessTracker::new(policy, t0);
         // Too early.
@@ -502,5 +533,52 @@ mod tests {
         assert!(snap.live_count >= 1);
         assert!(snap.total_cpu_ns > 0);
         assert!(snap.active_child.is_some());
+    }
+
+    #[test]
+    fn child_only_cpu_ignores_leader_housekeeping_and_renews_on_active_child() {
+        let t0 = Instant::now();
+        let policy = LivenessPolicy {
+            sample_interval: Duration::from_secs(10),
+            renew_window: Duration::from_secs(180),
+            max_wall: Duration::from_secs(100),
+            min_cpu_delta_ns: 1_000,
+            silent_before_renew: Duration::from_secs(60),
+            child_only_cpu: true,
+        };
+        let mut tr = LivenessTracker::new(policy, t0);
+        let mk = |total_cpu_ns: u64, child_cpu_ns: u64, child_live_count: usize| GroupSnapshot {
+            processes: Vec::new(),
+            total_cpu_ns,
+            child_cpu_ns,
+            child_live_count,
+            active_child: Some("agy".to_owned()),
+            any_uninterruptible_hang: false,
+            live_count: 1 + child_live_count,
+        };
+        // Baseline.
+        assert_eq!(
+            tr.evaluate(t0 + Duration::from_secs(10), &mk(1_000, 0, 0), 0),
+            LivenessVerdict::IdleNoGrowth
+        );
+        // Leader housekeeping CPU grows massively, but zero child processes -> no renewal.
+        assert_eq!(
+            tr.evaluate(t0 + Duration::from_secs(20), &mk(500_000, 0, 0), 0),
+            LivenessVerdict::IdleNoGrowth
+        );
+        // Real active child CPU growth -> renews.
+        assert!(matches!(
+            tr.evaluate(t0 + Duration::from_secs(30), &mk(550_000, 20_000, 1), 0),
+            LivenessVerdict::ActiveRenew {
+                cpu_delta_ns: 20_000,
+                ..
+            }
+        ));
+        // Updating max_wall trips WallLimitExceeded early.
+        tr.set_max_wall(Duration::from_secs(35));
+        assert_eq!(
+            tr.evaluate(t0 + Duration::from_secs(40), &mk(560_000, 20_000, 1), 0),
+            LivenessVerdict::WallLimitExceeded
+        );
     }
 }

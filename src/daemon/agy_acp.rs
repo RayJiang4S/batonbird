@@ -724,6 +724,7 @@ pub(crate) fn run_agy_turn_on_pool(
     progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
     running: &dyn Fn() -> bool,
     mut on_first_step: impl FnMut(),
+    max_wall: Option<Duration>,
 ) -> Result<EngineTurnOutput> {
     let resolved = resolve_agy_acp_selection(spec)?;
     if !running() {
@@ -904,7 +905,14 @@ pub(crate) fn run_agy_turn_on_pool(
     let transcript_path = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|h| super::context_tokens::agy_headless_transcript_path(&h, &session_id));
-    let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), transcript_path);
+    let acp_log_path = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|h| super::codex_app_server::discover_agy_acp_log_path(&h, handle.pgid));
+    let mut watchdog =
+        PersistentTurnWatchdog::new(Instant::now(), transcript_path).with_acp_log(acp_log_path);
+    if let Some(mw) = max_wall {
+        watchdog = watchdog.with_max_wall(mw);
+    }
 
     loop {
         let now = Instant::now();

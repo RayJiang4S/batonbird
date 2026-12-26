@@ -537,6 +537,7 @@ mod tests {
             max_wall: Duration::from_secs(10),
             min_cpu_delta_ns: 5_000_000,
             silent_before_renew: Duration::from_millis(200),
+            child_only_cpu: false,
         };
         let alive_hits = Cell::new(0u32);
         let on_alive = |_: &str, renewed: bool| {
@@ -576,6 +577,7 @@ mod tests {
             max_wall: Duration::from_secs(10),
             min_cpu_delta_ns: 1_000_000,
             silent_before_renew: Duration::from_secs(60),
+            child_only_cpu: false,
         };
         let renewed_hits = Cell::new(0u32);
         let on_alive = |_: &str, renewed: bool| {

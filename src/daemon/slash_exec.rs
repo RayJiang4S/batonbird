@@ -714,6 +714,7 @@ fn run_agy_for_slash(
     progress_tx: Option<std::sync::mpsc::SyncSender<crate::live_trace::LiveEvent>>,
     running: &dyn Fn() -> bool,
     allow_empty: bool,
+    max_wall: Option<std::time::Duration>,
 ) -> crate::lane_runtime::Result<EngineTurnOutput> {
     let env = resolve_target_exec_env(daemon, target).ok_or("runtime_unsupported")?;
     ensure_private_dir(&env.state_dir)?;
@@ -809,7 +810,7 @@ fn run_agy_for_slash(
             } else {
                 None
             };
-            session_pool.run_agy_turn(
+            session_pool.run_agy_turn_with_max_wall(
                 scope_id,
                 &spec,
                 false,
@@ -820,6 +821,7 @@ fn run_agy_for_slash(
                 progress_tx,
                 running,
                 || {},
+                max_wall,
             )
         }
         TransportMode::OneShot => {
@@ -1178,6 +1180,7 @@ pub(crate) fn handle_compact_slash(
                         progress.sender(),
                         &running,
                         true,
+                        Some(super::codex_app_server::COMPACT_MAX_WALL),
                     )
                     .map(|_| ())
                 }
@@ -1271,13 +1274,18 @@ pub(crate) fn handle_compact_slash(
                     );
                 }
                 Err(reason) => {
+                    let mapped = if reason == "active_wall_limit" {
+                        "compact_timeout"
+                    } else {
+                        reason
+                    };
                     patch_notice_card(
                         &slash_api,
                         &app_id,
                         &tok,
                         COLOR_RED,
                         locale.pick("❌ Compact Failed", "❌ 压缩失败"),
-                        &format!("{}\n(`{reason}`)", failure_notice_in(reason, locale)),
+                        &format!("{}\n(`{mapped}`)", failure_notice_in(mapped, locale)),
                         locale,
                     );
                 }
@@ -1468,6 +1476,7 @@ pub(crate) fn handle_cmd_slash(
                         progress.sender(),
                         &running,
                         false,
+                        None,
                     )
                 }
                 ActiveEngine::Codex => {

@@ -39,6 +39,8 @@
 > 3. 干活中途随时补充需求——持久化 **Codex `app-server`** 与 **AGY `acp`** 会话通过原生 **Steer** 直接融入当前回合，无需取消重跑。
 > 4. 收到最终答复时亮起原生 Discord 小红点，临时进度卡自动删除清场，聊天流保持干净。
 
+<p align="center"><img src="docs/assets/01-live-trace-and-steer.png" alt="BatonBird 实时 Components V2 进度卡与忙时中途 Steer" width="100%"></p>
+
 ---
 
 ## 快速上手
@@ -123,6 +125,8 @@ batonbird --serve ~/.config/batonbird/daemon.json
 - **零打字互动（`batonbird ask` 与 `reaction_hooks`）**：支持仅主人可点的单选按钮/下拉与防重放高风险审批卡；可选 0-Token Emoji 钩子将主人反应以 stdin JSON 投递至本地脚本（可接 Reminders、Todoist、Webhook）。
 - **流式附件护栏（`v0.8.3`）**：单轮最多 20 个附件 / 单文件 25 MiB / 总量 100 MiB，64 KiB 分块流式落盘并在超限时立即删除半成品，单车道 256 MiB 滚动清理，纯附件失败返回 0-Token 双语提示，不再静默吞消息。
 
+<p align="center"><img src="docs/assets/02-zero-token-control-plane.png" alt="0-Token /quota 彩色条、/status 上下文水位与 7 大斜线命令" width="100%"></p>
+
 ### 3. 0-Token 桌面端对话镜像（`v0.8.2`）
 - 按需开启 `mirror_desktop_turns: true` 后，直接从桌面端发起的提问与最终答复会以 L3 静默消息镜像到 Discord，内置脱敏器自动清洗 Bearer Token、API Key、PEM 私钥与本地路径。
 - 严格从 EOF 起读（零历史回放），`mirror-cursors.json`（`0600`）保证幂等不重发，自动忽略 `SYSTEM_MESSAGE` / 斜杠命令 / 粘贴总线信封，并跳过已通过 `batonbird reply`/`send` 发送的答复。
@@ -159,6 +163,8 @@ flowchart TB
     Daemon <-->|"本地总线 + 护栏 2.0"| Local
     Daemon <-->|"HMAC-SHA256 + 一次性 reply_token"| Peer
 ```
+
+<p align="center"><img src="docs/assets/03-architecture-and-mirror.png" alt="BatonBird 单二进制架构、冻结 TCC 启动壳、桌面镜像与 Tailscale 联邦" width="100%"></p>
 
 延伸阅读：[`docs/architecture.md`](docs/architecture.md) · [`docs/daemon.md`](docs/daemon.md) · [`docs/collab.md`](docs/collab.md) · [`docs/federation.md`](docs/federation.md) · [`docs/shim.md`](docs/shim.md)。
 
@@ -241,7 +247,8 @@ TMPDIR=/tmp cargo test -- --test-threads=4
 
 - [x] 提供 `macos-arm64` 预编译 Release 附件
 - [ ] 提供 Homebrew 安装方式
-- [ ] 补充脱敏手机实拍截图与 20s GIF 演示（中途 `Steer`、`/quota` 与实时进度卡）
+- [x] 补充实时进度卡、中途 `Steer`、0-Token `/quota` 与 `/status` 及架构展示图
+- [ ] 20s 实操 GIF 演示（中途 `Steer`）
 - [ ] 可插拔桌面观察器接入 Codex 桌面 `rollout-*.jsonl`
 - [ ] 基于零依赖 `src/i18n.rs` 扩展更多社区语言（`ja`、`ko`、`de`）
 

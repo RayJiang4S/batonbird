@@ -290,11 +290,7 @@ impl DaemonTelemetry {
 
     pub(crate) fn dec_lane_queued(&self, lane_key: &str) {
         if let Some(l) = self.lanes.get(lane_key) {
-            let _ = l
-                .queued
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    Some(n.saturating_sub(1))
-                });
+            atomic_saturating_dec(&l.queued);
         }
     }
 
@@ -480,16 +476,23 @@ impl Drop for LaneQueuedGuard {
     }
 }
 
+fn atomic_saturating_dec(atom: &AtomicUsize) {
+    let mut cur = atom.load(Ordering::Acquire);
+    while let Err(next) = atom.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(1),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = next;
+    }
+}
+
 pub(crate) struct LaneInFlightGuard<'a>(pub(crate) &'a LaneTelemetry);
 
 impl Drop for LaneInFlightGuard<'_> {
     fn drop(&mut self) {
-        let _ = self
-            .0
-            .in_flight_count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                Some(n.saturating_sub(1))
-            });
+        atomic_saturating_dec(&self.0.in_flight_count);
     }
 }
 

@@ -39,6 +39,8 @@ Terminal AI agents are great at your desk and awkward on your phone. BatonBird c
 > 3. Send a follow-up while it works — persistent **Codex `app-server`** and **AGY `acp`** sessions absorb it mid-turn via native **Steer** without cancelling progress.
 > 4. Get the final reply with a native Discord red badge; the temporary progress card deletes itself automatically to keep chat clean.
 
+<p align="center"><img src="docs/assets/01-live-trace-and-steer.png" alt="BatonBird live Components V2 trace card and mid-turn Steer" width="100%"></p>
+
 ---
 
 ## Quick Start
@@ -123,6 +125,8 @@ Supporting mobile polish:
 - **One-tap interactions (`batonbird ask` & `reaction_hooks`)**: owner-only choice buttons/selects and single-use anti-replay approval cards, plus zero-token emoji hooks piping stdin JSON to local scripts (e.g., Reminders, Todoist, webhooks).
 - **Streaming attachments (`v0.8.3`)**: up to 20 files / 25 MiB per file / 100 MiB per turn streamed in 64 KiB chunks with unlink-on-overflow, 256 MiB per-lane disk retention, and 0-token bilingual notices when an attachment-only message cannot download.
 
+<p align="center"><img src="docs/assets/02-zero-token-control-plane.png" alt="Zero-token /quota bars, /status context watermark, and 7 slash commands" width="100%"></p>
+
 ### 3. Zero-Token Desktop Turn Mirroring (`v0.8.2`)
 - Opt-in `mirror_desktop_turns: true` mirrors direct desktop prompts and final assistant replies into Discord as quiet L3 messages with built-in scrubbing for bearer tokens, API keys, PEM blocks, and local filesystem paths.
 - Starts strictly at EOF (`backfill = 0`), persists `mirror-cursors.json` (`0600`) for idempotency, ignores `SYSTEM_MESSAGE` / slash commands / pasted bus envelopes, and skips mirroring replies already sent via `batonbird reply`/`send`.
@@ -159,6 +163,8 @@ flowchart TB
     Daemon <-->|"Local Peer Bus + Guardrail 2.0"| Local
     Daemon <-->|"HMAC-SHA256 + One-Shot reply_token"| Peer
 ```
+
+<p align="center"><img src="docs/assets/03-architecture-and-mirror.png" alt="BatonBird single-binary architecture, frozen TCC shim, desktop mirror, and Tailscale federation" width="100%"></p>
 
 See [`docs/architecture.md`](docs/architecture.md) for module-level design, [`docs/daemon.md`](docs/daemon.md) for configuration schemas, [`docs/collab.md`](docs/collab.md) for Guardrail 2.0 contracts, and [`docs/federation.md`](docs/federation.md) for the cross-host protocol.
 
@@ -243,7 +249,8 @@ The test suite includes **354 offline unit tests** (351 library + 3 `batonbird-s
 
 - [x] Prebuilt `macos-arm64` release artifacts
 - [ ] Homebrew formula
-- [ ] Redacted phone screenshots and 20s GIF demo of mid-turn `Steer`, `/quota`, and live trace cards
+- [x] Showcase visuals for live trace cards, mid-turn `Steer`, 0-token `/quota` & `/status`, and architecture
+- [ ] 20s GIF demo of live mid-turn `Steer`
 - [ ] Pluggable desktop transcript observer for Codex desktop `rollout-*.jsonl`
 - [ ] Additional community locales (`ja`, `ko`, `de`) via zero-dependency `src/i18n.rs`
 

@@ -2207,11 +2207,23 @@ where
                 if !peer_uid_matches(&stream) {
                     continue;
                 }
-                let reserved = active_conns
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                        (cur < cap).then_some(cur + 1)
-                    })
-                    .is_ok();
+                let reserved = {
+                    let mut cur = active_conns.load(Ordering::Acquire);
+                    loop {
+                        if cur >= cap {
+                            break false;
+                        }
+                        match active_conns.compare_exchange_weak(
+                            cur,
+                            cur + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        ) {
+                            Ok(_) => break true,
+                            Err(next) => cur = next,
+                        }
+                    }
+                };
                 if !reserved {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                     let _ = stream.write_all(b"{\"ok\":false,\"error\":\"ipc_busy\"}\n");

@@ -118,6 +118,9 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             ctx.telemetry
                 .snapshot(&ctx.daemon, ctx.hub.as_deref(), &ctx.socket_path)
         }
+        DesktopIpcRequest::SessionRotate { target, engine } => {
+            handle_session_rotate(ctx, &target, engine.as_deref())
+        }
         DesktopIpcRequest::Wait {
             bot,
             replace,
@@ -947,5 +950,349 @@ fn handle_local_notify(
                 "notify_id": synthetic_id,
             }))
         }
+    }
+}
+
+pub(crate) fn handle_session_rotate(
+    ctx: &Arc<DesktopIpcContext>,
+    target_raw: &str,
+    engine_arg: Option<&str>,
+) -> Value {
+    let target = target_raw.trim();
+    if target.is_empty() {
+        return json!({"ok": false, "error": "missing_target"});
+    }
+    let parsed_engine = match engine_arg.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => match super::engines::ActiveEngine::parse(raw) {
+            Some(e) => Some(e),
+            None => return json!({"ok": false, "error": "invalid_engine"}),
+        },
+        None => None,
+    };
+
+    // Match live routes first: exact lane_key, or bot_actor preferring PrivateSolo.
+    let matched_route = ctx
+        .daemon
+        .routes
+        .iter()
+        .find(|r| r.spec.mode.is_live() && r.spec.lane_key == target)
+        .or_else(|| {
+            ctx.daemon
+                .routes
+                .iter()
+                .find(|r| {
+                    r.spec.mode.is_live()
+                        && r.bot.actor_key == target
+                        && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                })
+                .or_else(|| {
+                    ctx.daemon
+                        .routes
+                        .iter()
+                        .find(|r| r.spec.mode.is_live() && r.bot.actor_key == target)
+                })
+        });
+
+    if let Some(route) = matched_route {
+        if matches!(route.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+            return json!({"ok": false, "error": "desktop_unsupported"});
+        }
+        let ov = ctx.overrides.get(&route.spec.lane_key);
+        let active_engine = parsed_engine
+            .unwrap_or_else(|| super::slash::effective_engine_for_route(route, ov.as_ref()));
+        let Some(_lock_guard) = ctx.conv_locks.try_lock("bot", &route.bot.actor_key) else {
+            return json!({"ok": false, "error": "session_busy"});
+        };
+        if ctx
+            .telemetry
+            .lanes
+            .get(&route.spec.lane_key)
+            .is_some_and(super::telemetry::LaneTelemetry::is_in_flight)
+        {
+            return json!({"ok": false, "error": "session_busy"});
+        }
+        let configured_prev = if ov
+            .as_ref()
+            .is_some_and(|o| o.fresh_engines.contains(active_engine.as_str()))
+        {
+            None
+        } else {
+            match (active_engine, &route.spec.runtime) {
+                (
+                    super::engines::ActiveEngine::Agy,
+                    DaemonRuntimeSpec::Agy { conversation, .. },
+                ) => super::slash::clean_session_id(conversation).map(str::to_owned),
+                (
+                    super::engines::ActiveEngine::Codex,
+                    DaemonRuntimeSpec::Codex {
+                        session_id: Some(s),
+                        ..
+                    },
+                ) => super::slash::clean_session_id(s).map(str::to_owned),
+                _ => None,
+            }
+        };
+        let siblings = super::slash::sibling_lane_keys(&ctx.daemon, route);
+        ctx.session_pool.evict_scope(&route.bot.actor_key);
+        let ov_prev = match ctx
+            .overrides
+            .rotate_engine_session(&siblings, active_engine)
+        {
+            Ok(prev) => prev,
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
+        let previous_session_id = ov_prev.or(configured_prev);
+        let _ = super::emit(json!({
+            "session_rotated": route.spec.lane_key,
+            "bot": route.bot.actor_key,
+            "engine": active_engine.as_str(),
+            "previous_session_id": previous_session_id,
+        }));
+        return json!({
+            "ok": true,
+            "kind": "route",
+            "lane_key": route.spec.lane_key,
+            "bot": route.bot.actor_key,
+            "engine": active_engine.as_str(),
+            "previous_session_id": previous_session_id,
+            "next_turn_fresh": true,
+            "old_session_preserved": true,
+        });
+    }
+
+    if let Some(clone) = ctx.clones.get(target) {
+        if clone.status == super::clone::CloneStatus::Archived {
+            return json!({"ok": false, "error": "clone_archived"});
+        }
+        if clone.desktop_actor.is_some() {
+            return json!({"ok": false, "error": "desktop_unsupported"});
+        }
+        if ctx.clones.is_in_flight(&clone.clone_id) {
+            return json!({"ok": false, "error": "session_busy"});
+        }
+        let Some(_lock_guard) = ctx.conv_locks.try_lock("clone", &clone.clone_id) else {
+            return json!({"ok": false, "error": "session_busy"});
+        };
+        let ov = ctx.overrides.get(&clone.clone_id);
+        let active_engine = parsed_engine
+            .or_else(|| ov.as_ref().and_then(|o| o.engine))
+            .unwrap_or(clone.engine);
+        ctx.session_pool.evict_scope(&clone.clone_id);
+        let clone_prev = match ctx
+            .clones
+            .clear_engine_session(&clone.clone_id, active_engine)
+        {
+            Ok(prev) => prev,
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
+        let ov_prev = match ctx
+            .overrides
+            .rotate_engine_session(std::slice::from_ref(&clone.clone_id), active_engine)
+        {
+            Ok(prev) => prev,
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
+        let previous_session_id = ov_prev.or(clone_prev);
+        let _ = super::emit(json!({
+            "session_rotated": clone.clone_id,
+            "clone_id": clone.clone_id,
+            "engine": active_engine.as_str(),
+            "previous_session_id": previous_session_id,
+        }));
+        return json!({
+            "ok": true,
+            "kind": "clone",
+            "clone_id": clone.clone_id,
+            "engine": active_engine.as_str(),
+            "previous_session_id": previous_session_id,
+            "next_turn_fresh": true,
+            "old_session_preserved": true,
+        });
+    }
+
+    json!({"ok": false, "error": "session_target_unknown"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon_config::{DaemonConfig, ValidatedDaemon};
+
+    fn make_ctx(dir: &std::path::Path) -> Arc<DesktopIpcContext> {
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "bot-a", "bot": 10, "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "bot-d", "bot": 20, "keychain_service": "s", "keychain_account": "d"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "bot-a-solo",
+                    "channel": 100,
+                    "bot_actor": "bot-a",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "agy",
+                        "cwd": dir,
+                        "executable": "/usr/bin/true",
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "profile": 7,
+                        "worker": 6,
+                        "models": ["neon"]
+                    }
+                },
+                {
+                    "lane_key": "bot-d-solo",
+                    "channel": 200,
+                    "bot_actor": "bot-d",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-d"),
+                        "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    }
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+        let overrides = Arc::new(super::super::slash::RuntimeOverridesStore::open(&state_dir));
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        Arc::new(DesktopIpcContext {
+            daemon,
+            hub: None,
+            telemetry,
+            socket_path: dir.join("test.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones,
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides,
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[test]
+    fn handle_session_rotate_covers_route_busy_desktop_clone_and_unknown() {
+        let dir = std::env::temp_dir().join(format!("batonbird-sess-rot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = make_ctx(&dir);
+
+        // Unknown target and invalid engine fail closed.
+        assert_eq!(
+            handle_session_rotate(&ctx, "missing", None)["error"],
+            "session_target_unknown"
+        );
+        assert_eq!(
+            handle_session_rotate(&ctx, "bot-a", Some("nope"))["error"],
+            "invalid_engine"
+        );
+        // Desktop pull route rejected fail-closed.
+        assert_eq!(
+            handle_session_rotate(&ctx, "bot-d", None)["error"],
+            "desktop_unsupported"
+        );
+        // Busy lock rejected fail-closed.
+        {
+            let _held = ctx.conv_locks.try_lock("bot", "bot-a").unwrap();
+            assert_eq!(
+                handle_session_rotate(&ctx, "bot-a", None)["error"],
+                "session_busy"
+            );
+        }
+        // Headless route rotates cleanly, preserves other engines, sets fresh_engines.
+        ctx.overrides
+            .record_engine_session(
+                &["bot-a-solo".to_owned()],
+                super::super::engines::ActiveEngine::Codex,
+                Some("keep-codex"),
+            )
+            .unwrap();
+        let ok_route = handle_session_rotate(&ctx, "bot-a", Some("agy"));
+        assert_eq!(ok_route["ok"], true);
+        assert_eq!(ok_route["kind"], "route");
+        assert_eq!(
+            ok_route["previous_session_id"],
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(ok_route["next_turn_fresh"], true);
+        let ov = ctx.overrides.get("bot-a-solo").unwrap();
+        assert!(ov.fresh_engines.contains("agy"));
+        assert_eq!(
+            ov.engine_sessions.get("codex").map(String::as_str),
+            Some("keep-codex")
+        );
+
+        // Active clone rotates cleanly and clears clones.json + overrides.
+        let mut sessions = BTreeMap::new();
+        sessions.insert("agy".to_owned(), "clone-old-agy".to_owned());
+        ctx.clones
+            .insert(super::super::clone::CloneRecord {
+                clone_id: "c-1".to_owned(),
+                owner_bot: "bot-a".to_owned(),
+                thread_id: 999,
+                name: "Test".to_owned(),
+                engine: super::super::engines::ActiveEngine::Agy,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: super::super::clone::CloneStatus::Active,
+                engine_sessions: sessions,
+                last_active_engine: Some(super::super::engines::ActiveEngine::Agy),
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: std::collections::BTreeSet::new(),
+                linked_roots: std::collections::BTreeSet::new(),
+                created_epoch: 100,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: None,
+                pending_fork: true,
+                parent_channel: 100,
+                transport: None,
+            })
+            .unwrap();
+        let ok_clone = handle_session_rotate(&ctx, "c-1", None);
+        assert_eq!(ok_clone["ok"], true);
+        assert_eq!(ok_clone["kind"], "clone");
+        assert_eq!(ok_clone["previous_session_id"], "clone-old-agy");
+        let rec = ctx.clones.get("c-1").unwrap();
+        assert!(!rec.engine_sessions.contains_key("agy"));
+        assert!(!rec.pending_fork);
+        assert!(
+            ctx.overrides
+                .get("c-1")
+                .unwrap()
+                .fresh_engines
+                .contains("agy")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

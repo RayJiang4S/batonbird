@@ -255,13 +255,23 @@ pub fn build_handoff_prompt(
         let recent = HandoffMemoryStore::load(state_dir, bot_actor);
         if !recent.is_empty() {
             let summary = format_handoff_entries(&recent);
-            sections.push(format!(
-                "[CROSS_ENGINE_HANDOFF | target={}]\n\
-                 （提示：你刚刚通过 /model 切换至 {} 引擎并开启新会话，原引擎会话已保留未删。以下是最近几轮对话摘要供无缝衔接：）\n\
-                 {summary}",
-                target_engine.as_str(),
-                target_engine.display_name()
-            ));
+            let is_cross = last_active_engine.is_some_and(|prev| prev != target_engine);
+            if is_cross {
+                sections.push(format!(
+                    "[CROSS_ENGINE_HANDOFF | target={}]\n\
+                     （提示：你刚刚通过 /model 切换至 {} 引擎并开启新会话，原引擎会话已保留未删。以下是最近几轮对话摘要供无缝衔接：）\n\
+                     {summary}",
+                    target_engine.as_str(),
+                    target_engine.display_name()
+                ));
+            } else {
+                sections.push(format!(
+                    "[SESSION_HANDOFF | engine={}]\n\
+                     （提示：你刚刚开启了一个全新纯净会话，原会话已只读保留未删。以下是最近几轮纯文字对话摘要供无缝衔接：）\n\
+                     {summary}",
+                    target_engine.as_str()
+                ));
+            }
         }
         if sections.is_empty() {
             return Ok(base_prompt.to_owned());
@@ -1539,6 +1549,22 @@ mod tests {
         assert!(fresh.contains("CROSS_ENGINE_HANDOFF"));
         assert!(fresh.contains("user-7"));
         assert!(fresh.ends_with("next step"));
+
+        // Same-engine fresh rotation uses SESSION_HANDOFF instead of CROSS_ENGINE_HANDOFF.
+        let rotated = build_handoff_prompt(
+            &dir,
+            "batonbird",
+            ActiveEngine::Agy,
+            true,
+            Some(ActiveEngine::Agy),
+            Some(&rules),
+            "after rotate",
+        )
+        .unwrap();
+        assert!(rotated.contains("RULE: Stay concise."));
+        assert!(rotated.contains("SESSION_HANDOFF | engine=agy"));
+        assert!(!rotated.contains("CROSS_ENGINE_HANDOFF"));
+        assert!(rotated.ends_with("after rotate"));
 
         // Returning to AGY includes only Codex delta turns (user-6, user-7).
         let delta = build_handoff_prompt(

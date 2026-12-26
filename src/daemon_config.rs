@@ -169,6 +169,7 @@ pub enum DaemonRuntimeSpec {
     Agy {
         cwd: PathBuf,
         executable: PathBuf,
+        #[serde(default)]
         conversation: String,
         profile: Id,
         worker: Id,
@@ -2085,5 +2086,46 @@ mod tests {
             .unwrap_err(),
             "daemon_reaction_hook_config"
         );
+    }
+
+    #[test]
+    fn agy_route_allows_empty_or_omitted_conversation() {
+        let mut doc_empty = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": "/private/tmp/bb-state",
+            "bots": [{"actor_key": "bot-a", "bot": 2, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "bot-a-solo",
+                "channel": 100,
+                "bot_actor": "bot-a",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "agy",
+                    "cwd": "/private/tmp/bb-cwd",
+                    "executable": "/usr/bin/true",
+                    "conversation": "",
+                    "profile": 7,
+                    "worker": 6,
+                    "models": ["neon"]
+                }
+            }]
+        });
+        let compiled_empty = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc_empty).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled_empty.routes.len(), 1);
+
+        doc_empty["routes"][0]["runtime"]
+            .as_object_mut()
+            .unwrap()
+            .remove("conversation");
+        let compiled_omitted = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc_empty).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled_omitted.routes.len(), 1);
     }
 }

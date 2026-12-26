@@ -25,7 +25,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
     num::NonZeroU64 as Id,
@@ -74,6 +74,11 @@ fn human_bot_title(bot: &BotSpec) -> String {
     }
 }
 
+pub(crate) fn clean_session_id(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty() && trimmed != super::clone::PLACEHOLDER_AGY_CONV_ID).then_some(trimmed)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneRuntimeOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +93,8 @@ pub struct LaneRuntimeOverride {
     pub fast: Option<bool>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub engine_sessions: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fresh_engines: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active_engine: Option<ActiveEngine>,
     pub updated_epoch: i64,
@@ -123,10 +130,13 @@ impl RuntimeOverridesStore {
 
     pub fn set_for_lanes(&self, lane_keys: &[String], mut ov: LaneRuntimeOverride) -> Result<()> {
         let mut map = self.state.lock().map_err(|_| "override_lock")?;
-        // Preserve per-engine sessions & last_active_engine if caller constructed a fresh struct.
+        // Preserve per-engine sessions, fresh markers & last_active_engine if caller constructed a fresh struct.
         if let Some(existing) = lane_keys.first().and_then(|k| map.get(k)) {
             if ov.engine_sessions.is_empty() && !existing.engine_sessions.is_empty() {
                 ov.engine_sessions = existing.engine_sessions.clone();
+            }
+            if ov.fresh_engines.is_empty() && !existing.fresh_engines.is_empty() {
+                ov.fresh_engines = existing.fresh_engines.clone();
             }
             if ov.last_active_engine.is_none() {
                 ov.last_active_engine = existing.last_active_engine;
@@ -158,6 +168,7 @@ impl RuntimeOverridesStore {
                 entry
                     .engine_sessions
                     .insert(engine.as_str().to_owned(), sid.to_owned());
+                entry.fresh_engines.remove(engine.as_str());
             }
             entry.last_active_engine = Some(engine);
             entry.updated_epoch = now;
@@ -165,8 +176,37 @@ impl RuntimeOverridesStore {
         self.persist_locked(&map)
     }
 
+    /// Mark `engine` to start a fresh clean session on the next turn while
+    /// preserving all other engines' saved sessions and active model overrides.
+    /// Returns the previously recorded override session ID if one existed.
+    pub fn rotate_engine_session(
+        &self,
+        lane_keys: &[String],
+        engine: ActiveEngine,
+    ) -> Result<Option<String>> {
+        let mut map = self.state.lock().map_err(|_| "override_lock")?;
+        let now = now_epoch_secs();
+        let eng_key = engine.as_str();
+        let mut prev_sid = None;
+        for k in lane_keys {
+            let entry = map.entry(k.clone()).or_insert_with(|| LaneRuntimeOverride {
+                updated_epoch: now,
+                ..LaneRuntimeOverride::default()
+            });
+            if let Some(old) = entry.engine_sessions.remove(eng_key)
+                && prev_sid.is_none()
+            {
+                prev_sid = Some(old);
+            }
+            entry.fresh_engines.insert(eng_key.to_owned());
+            entry.updated_epoch = now;
+        }
+        self.persist_locked(&map)?;
+        Ok(prev_sid)
+    }
+
     /// Reset active engine/model/effort/fast overrides to route defaults while
-    /// preserving saved `engine_sessions` so switching back later resumes seamlessly.
+    /// preserving saved `engine_sessions` and `fresh_engines` markers.
     pub fn reset_for_lanes(&self, lane_keys: &[String]) -> Result<bool> {
         let mut map = self.state.lock().map_err(|_| "override_lock")?;
         let mut changed = false;
@@ -184,7 +224,7 @@ impl RuntimeOverridesStore {
                 continue;
             }
             changed = true;
-            if existing.engine_sessions.is_empty() {
+            if existing.engine_sessions.is_empty() && existing.fresh_engines.is_empty() {
                 map.remove(k);
             } else {
                 map.insert(
@@ -196,6 +236,7 @@ impl RuntimeOverridesStore {
                         effort: None,
                         fast: None,
                         engine_sessions: existing.engine_sessions,
+                        fresh_engines: existing.fresh_engines,
                         last_active_engine: existing.last_active_engine,
                         updated_epoch: now,
                     },
@@ -702,11 +743,13 @@ pub fn has_active_override(route: &CompiledRoute, ov: Option<&LaneRuntimeOverrid
 
 pub(crate) fn sibling_lane_keys(daemon: &ValidatedDaemon, target: &CompiledRoute) -> Vec<String> {
     let target_conv = match &target.spec.runtime {
-        DaemonRuntimeSpec::Agy { conversation, .. } => Some(("agy", conversation.as_str())),
+        DaemonRuntimeSpec::Agy { conversation, .. } => {
+            clean_session_id(conversation).map(|s| ("agy", s))
+        }
         DaemonRuntimeSpec::Codex {
             session_id: Some(s),
             ..
-        } => Some(("codex", s.as_str())),
+        } => clean_session_id(s).map(|s| ("codex", s)),
         _ => None,
     };
     let Some((kind, conv)) = target_conv else {
@@ -1396,15 +1439,21 @@ fn saved_sessions_summary(
     ov: Option<&LaneRuntimeOverride>,
 ) -> Option<String> {
     let sessions = ov.map(|o| &o.engine_sessions);
-    let has_agy_saved = matches!(route.spec.runtime, DaemonRuntimeSpec::Agy { .. })
-        || sessions.is_some_and(|m| m.contains_key("agy"));
-    let has_codex_saved = matches!(
-        route.spec.runtime,
-        DaemonRuntimeSpec::Codex {
-            session_id: Some(_),
-            ..
-        }
-    ) || sessions.is_some_and(|m| m.contains_key("codex"));
+    let agy_fresh = ov.is_some_and(|o| o.fresh_engines.contains("agy"));
+    let codex_fresh = ov.is_some_and(|o| o.fresh_engines.contains("codex"));
+    let has_agy_saved = !agy_fresh
+        && (match &route.spec.runtime {
+            DaemonRuntimeSpec::Agy { conversation, .. } => clean_session_id(conversation).is_some(),
+            _ => false,
+        } || sessions.is_some_and(|m| m.contains_key("agy")));
+    let has_codex_saved = !codex_fresh
+        && (match &route.spec.runtime {
+            DaemonRuntimeSpec::Codex {
+                session_id: Some(s),
+                ..
+            } => clean_session_id(s).is_some(),
+            _ => false,
+        } || sessions.is_some_and(|m| m.contains_key("codex")));
     let has_grok_saved = sessions.is_some_and(|m| m.contains_key("grok"));
     let extra_count =
         usize::from(has_agy_saved) + usize::from(has_codex_saved) + usize::from(has_grok_saved);
@@ -1813,6 +1862,10 @@ pub fn apply_engine_switch(
             .as_ref()
             .map(|c| c.engine_sessions.clone())
             .unwrap_or_default(),
+        fresh_engines: current
+            .as_ref()
+            .map(|c| c.fresh_engines.clone())
+            .unwrap_or_default(),
         last_active_engine: current.and_then(|c| c.last_active_engine),
         updated_epoch: now_epoch_secs(),
     };
@@ -1990,6 +2043,10 @@ pub fn apply_model_command(
                 effort: None,
                 fast: None,
                 engine_sessions: preserved_sessions,
+                fresh_engines: current
+                    .as_ref()
+                    .map(|o| o.fresh_engines.clone())
+                    .unwrap_or_default(),
                 last_active_engine: preserved_last,
                 updated_epoch: now_epoch_secs(),
             };
@@ -4191,5 +4248,47 @@ mod tests {
             truncate_choice_name_with_limit("Short（当前）", 40),
             "Short（当前）"
         );
+    }
+
+    #[test]
+    fn runtime_overrides_rotate_marks_fresh_preserves_other_engines_and_clears_on_record() {
+        let dir = std::env::temp_dir().join(format!("batonbird-rot-ov-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = RuntimeOverridesStore::open(&dir);
+        let lanes = vec!["bot-a-solo".to_owned()];
+        store
+            .record_engine_session(&lanes, ActiveEngine::Agy, Some("old-agy-uuid"))
+            .unwrap();
+        store
+            .record_engine_session(&lanes, ActiveEngine::Codex, Some("old-codex-tid"))
+            .unwrap();
+
+        let prev = store
+            .rotate_engine_session(&lanes, ActiveEngine::Agy)
+            .unwrap();
+        assert_eq!(prev.as_deref(), Some("old-agy-uuid"));
+
+        // Reopen from disk to prove 0600 persistence.
+        let reopened = RuntimeOverridesStore::open(&dir);
+        let ov = reopened.get("bot-a-solo").unwrap();
+        assert!(ov.fresh_engines.contains("agy"));
+        assert!(!ov.engine_sessions.contains_key("agy"));
+        assert_eq!(
+            ov.engine_sessions.get("codex").map(String::as_str),
+            Some("old-codex-tid")
+        );
+
+        // Recording the newly minted session clears fresh_engines automatically.
+        reopened
+            .record_engine_session(&lanes, ActiveEngine::Agy, Some("new-agy-uuid"))
+            .unwrap();
+        let after = reopened.get("bot-a-solo").unwrap();
+        assert!(!after.fresh_engines.contains("agy"));
+        assert_eq!(
+            after.engine_sessions.get("agy").map(String::as_str),
+            Some("new-agy-uuid")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

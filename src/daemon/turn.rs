@@ -4,7 +4,7 @@ use super::{
         self, ActiveEngine, CodexTurnSpec, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL,
         DEFAULT_GROK_EFFORT, DEFAULT_GROK_MODEL, EngineTurnOutput, GrokTurnSpec,
     },
-    slash::{effective_engine_for_route, sibling_lane_keys},
+    slash::{clean_session_id, effective_engine_for_route, sibling_lane_keys},
 };
 use crate::{
     collab::{
@@ -26,7 +26,7 @@ use crate::{
         failure_notice, format_bridge_receipt, format_escalation_notice,
         format_failure_wakeup_notice, format_home_collab_header, format_quote_block_named,
         leading_terminal_prefix, parse_collab_handoff, peer_display_label,
-        prune_turn_phase_markers, reserve_turn_phase, run_agy_turn, save_watermark,
+        prune_turn_phase_markers, reserve_turn_phase, run_agy_turn_with_session, save_watermark,
         strip_peer_bot_mentions, verify_authoritative_matches, verify_peer_target, wire_text,
     },
     live_trace::now_epoch_secs,
@@ -321,21 +321,34 @@ fn run_headless_engine_turn(
     let last_active = ov.as_ref().and_then(|o| o.last_active_engine);
 
     let configured_agy_conv = match &ctx.route.spec.runtime {
-        DaemonRuntimeSpec::Agy { conversation, .. } => Some(conversation.as_str()),
+        DaemonRuntimeSpec::Agy { conversation, .. } => clean_session_id(conversation),
         _ => None,
     };
     let configured_codex_sid = match &ctx.route.spec.runtime {
-        DaemonRuntimeSpec::Codex { session_id, .. } => session_id.as_deref(),
+        DaemonRuntimeSpec::Codex { session_id, .. } => {
+            session_id.as_deref().and_then(clean_session_id)
+        }
         _ => None,
     };
-    let existing_sid: Option<String> = ov
+    let force_fresh = ov
         .as_ref()
-        .and_then(|o| o.engine_sessions.get(active_engine.as_str()).cloned())
-        .or_else(|| match active_engine {
-            ActiveEngine::Agy => configured_agy_conv.map(str::to_owned),
-            ActiveEngine::Codex => configured_codex_sid.map(str::to_owned),
-            ActiveEngine::Grok => None,
-        });
+        .is_some_and(|o| o.fresh_engines.contains(active_engine.as_str()));
+    let existing_sid: Option<String> = if force_fresh {
+        None
+    } else {
+        ov.as_ref()
+            .and_then(|o| {
+                o.engine_sessions
+                    .get(active_engine.as_str())
+                    .and_then(|s| clean_session_id(s))
+                    .map(str::to_owned)
+            })
+            .or_else(|| match active_engine {
+                ActiveEngine::Agy => configured_agy_conv.map(str::to_owned),
+                ActiveEngine::Codex => configured_codex_sid.map(str::to_owned),
+                ActiveEngine::Grok => None,
+            })
+    };
 
     let agy_persistent_fresh = active_engine == ActiveEngine::Agy
         && existing_sid.is_none()
@@ -364,7 +377,7 @@ fn run_headless_engine_turn(
         ActiveEngine::Agy => {
             let DaemonRuntimeSpec::Agy {
                 executable,
-                conversation,
+                conversation: _,
                 profile,
                 worker,
                 models,
@@ -385,7 +398,9 @@ fn run_headless_engine_turn(
                 channel,
                 profile: *profile,
                 worker: *worker,
-                conversation: existing_sid.as_deref().unwrap_or(conversation.as_str()),
+                conversation: existing_sid
+                    .as_deref()
+                    .unwrap_or(super::clone::PLACEHOLDER_AGY_CONV_ID),
                 models,
                 executable,
                 cwd,
@@ -400,10 +415,9 @@ fn run_headless_engine_turn(
             };
             match transport {
                 crate::daemon_config::TransportMode::Persistent => {
-                    let resume_sid = existing_sid.as_deref().or_else(|| {
-                        crate::neon::NeonRoot::valid_id(conversation)
-                            .then_some(conversation.as_str())
-                    });
+                    let resume_sid = existing_sid
+                        .as_deref()
+                        .filter(|s| crate::neon::NeonRoot::valid_id(s));
                     let sys_append = if resume_sid.is_none() {
                         crate::lane_runtime::load_system_prompt_prefix(system_prompt_file)?
                     } else {
@@ -423,17 +437,18 @@ fn run_headless_engine_turn(
                     )?
                 }
                 crate::daemon_config::TransportMode::OneShot => {
-                    let text = run_agy_turn(
+                    let (text, conv_id) = run_agy_turn_with_session(
                         &spec,
                         msg_id,
                         &effective_prompt,
+                        existing_sid.is_none(),
                         progress_tx,
                         running,
                         on_first_step,
                     )?;
                     EngineTurnOutput {
                         text,
-                        session_id: Some(spec.conversation.to_owned()),
+                        session_id: Some(conv_id),
                     }
                 }
             }
@@ -2808,5 +2823,215 @@ mod tests {
         assert!(locks.try_lock("bot", "b").is_some());
         drop(g1);
         assert!(locks.try_lock("bot", "a").is_some());
+    }
+
+    #[test]
+    fn headless_agy_persistent_handles_empty_conversation_and_rotation_without_policy_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-turn-empty-conv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let rules = dir.join("SYSTEM_RULES.md");
+        std::fs::write(&rules, "RULE: stay lean").unwrap();
+        let log_file = dir.join("mock-acp.log");
+        let seq_file = dir.join("mock-seq.txt");
+        let exe = dir.join("mock-agy.py");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+LOG = {log_path:?}
+SEQ = pathlib.Path({seq_path:?})
+def log(o):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(o) + "\n")
+def next_seq():
+    n = int(SEQ.read_text()) + 1 if SEQ.exists() else 1
+    SEQ.write_text(str(n))
+    return n
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+for raw in sys.stdin:
+    req = json.loads(raw)
+    m = req.get("method")
+    rid = req.get("id")
+    p = req.get("params") or {{}}
+    log({{"method": m, "params": p}})
+    if m == "initialize":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":1}}}})
+    elif m == "session/new":
+        n = next_seq()
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"sessionId":f"aaaaaaaa-0000-4000-8000-00000000000{{n}}","models":{{"currentModelId":"gemini-pro-orchestrator-neon"}}}}}})
+    elif m == "session/resume":
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"sessionId":p["sessionId"],"models":{{"currentModelId":"gemini-pro-orchestrator-neon"}}}}}})
+    elif m in ("session/set_model", "session/set_config_option"):
+        send({{"jsonrpc":"2.0","id":rid,"result":{{}}}})
+    elif m == "session/prompt":
+        sid = p["sessionId"]
+        send({{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":sid,"update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":f"ok:{{sid}}"}}}}}}}})
+        send({{"jsonrpc":"2.0","id":rid,"result":{{"stopReason":"end_turn"}}}})
+"#,
+            log_path = log_file,
+            seq_path = seq_file
+        );
+        std::fs::write(&exe, script).unwrap();
+        let mut perms = std::fs::metadata(&exe).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exe, perms).unwrap();
+
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": state_dir,
+            "bots": [{"actor_key": "bot-a", "bot": 10, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "bot-a-solo",
+                "channel": 100,
+                "bot_actor": "bot-a",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "agy",
+                    "cwd": dir,
+                    "executable": exe,
+                    "conversation": "",
+                    "profile": 7,
+                    "worker": 6,
+                    "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+                    "system_prompt_file": rules,
+                    "transport": "persistent"
+                }
+            }]
+        });
+        let daemon = Arc::new(
+            crate::daemon_config::ValidatedDaemon::compile(
+                crate::daemon_config::DaemonConfig::from_json_bytes(
+                    &serde_json::to_vec(&doc).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(
+                    |req: ureq::http::Request<ureq::SendBody>,
+                     _: ureq::middleware::MiddlewareNext| {
+                        let body = if req.uri().path() == "/api/v10/users/@me" {
+                            br#"{"id":"10","bot":true}"#.to_vec()
+                        } else {
+                            br#"{}"#.to_vec()
+                        };
+                        Ok(ureq::http::Response::builder()
+                            .status(200)
+                            .body(ureq::Body::builder().data(body))?)
+                    },
+                ),
+                Id::new(10).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let ctx = LaneContext {
+            route: daemon.routes[0].clone(),
+            daemon: Arc::clone(&daemon),
+            api,
+            state_dir: state_dir.clone(),
+            watermark: Arc::new(AtomicU64::new(0)),
+            home: None,
+            collab_ledger: None,
+            desktop_hub: None,
+            conv_locks: Arc::new(ConversationLocks::default()),
+            overrides: Arc::new(super::super::slash::RuntimeOverridesStore::open(&state_dir)),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            active_cancelled: Arc::new(AtomicBool::new(false)),
+            live: Arc::new(AtomicBool::new(true)),
+        };
+
+        // Turn 1 with empty configured conversation calls session/new (never Err("policy")).
+        let (out1, _) = run_headless_engine_turn(
+            &ctx,
+            Id::new(1).unwrap(),
+            Id::new(100).unwrap(),
+            "hello",
+            None,
+            &|| true,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            out1.session_id.as_deref(),
+            Some("aaaaaaaa-0000-4000-8000-000000000001")
+        );
+        assert_eq!(out1.text, "ok:aaaaaaaa-0000-4000-8000-000000000001");
+        assert_eq!(
+            ctx.overrides
+                .get("bot-a-solo")
+                .unwrap()
+                .engine_sessions
+                .get("agy")
+                .map(String::as_str),
+            Some("aaaaaaaa-0000-4000-8000-000000000001")
+        );
+
+        // Turn 2 resumes the minted session.
+        let (out2, _) = run_headless_engine_turn(
+            &ctx,
+            Id::new(2).unwrap(),
+            Id::new(100).unwrap(),
+            "second",
+            None,
+            &|| true,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            out2.session_id.as_deref(),
+            Some("aaaaaaaa-0000-4000-8000-000000000001")
+        );
+
+        // Rotate forces a brand-new session/new even if static config has a non-empty UUID.
+        ctx.session_pool.evict_scope("bot-a");
+        ctx.overrides
+            .rotate_engine_session(&["bot-a-solo".to_owned()], ActiveEngine::Agy)
+            .unwrap();
+        let (out3, _) = run_headless_engine_turn(
+            &ctx,
+            Id::new(3).unwrap(),
+            Id::new(100).unwrap(),
+            "after-rotate",
+            None,
+            &|| true,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(
+            out3.session_id.as_deref(),
+            Some("aaaaaaaa-0000-4000-8000-000000000002")
+        );
+        assert!(
+            !ctx.overrides
+                .get("bot-a-solo")
+                .unwrap()
+                .fresh_engines
+                .contains("agy")
+        );
+
+        // Also confirm systemPrompt.append was sent on session/new.
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        assert_eq!(logged.matches("\"session/new\"").count(), 2);
+        assert!(logged.contains("RULE: stay lean"));
+        assert!(logged.contains("\"aaaaaaaa-0000-4000-8000-000000000001\""));
+        assert!(logged.contains("\"aaaaaaaa-0000-4000-8000-000000000002\""));
+
+        ctx.session_pool.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

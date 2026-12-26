@@ -20,6 +20,9 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
     if sub == "clone" {
         return parse_cli_clone_command(args).map(|(sock, req, _)| (sock, req));
     }
+    if sub == "session" {
+        return parse_cli_session_command(args).map(|(sock, req, _)| (sock, req));
+    }
     let bot = args.get(1).ok_or("missing_bot")?.clone();
     let mut socket = default_desktop_socket_path();
     let mut i = 2usize;
@@ -1023,6 +1026,62 @@ pub(crate) fn format_federation_status_human(resp: &Value) -> String {
     lines.join("\n")
 }
 
+pub(crate) fn parse_cli_session_command(
+    args: &[String],
+) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
+    let action = args.get(1).map(String::as_str).ok_or("usage")?;
+    if action != "rotate" {
+        return Err("usage");
+    }
+    let target = args
+        .get(2)
+        .filter(|s| !s.starts_with('-'))
+        .cloned()
+        .ok_or("missing_target")?;
+    let mut engine = None;
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    let mut i = 3usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--engine" => {
+                i += 1;
+                engine = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            "--json" => as_json = true,
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((
+        socket,
+        DesktopIpcRequest::SessionRotate { target, engine },
+        as_json,
+    ))
+}
+
+pub(crate) fn format_session_rotate_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "session rotate: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let target = resp["lane_key"]
+        .as_str()
+        .or_else(|| resp["clone_id"].as_str())
+        .unwrap_or("-");
+    let engine = resp["engine"].as_str().unwrap_or("-");
+    let prev = resp["previous_session_id"].as_str().unwrap_or("(none)");
+    format!(
+        "session rotated: {target} [engine={engine}] previous={prev} (preserved read-only; next turn starts fresh)"
+    )
+}
+
 pub(crate) fn parse_cli_status_args(args: &[String]) -> Result<(PathBuf, bool, bool)> {
     let mut socket = default_desktop_socket_path();
     let mut as_json = false;
@@ -2013,5 +2072,51 @@ mod tests {
         assert!(active.contains("host-b"));
         assert!(active.contains("v0.6.0"));
         assert!(active.contains("bots=2/2"));
+    }
+
+    #[test]
+    fn session_rotate_cli_parses_and_formats() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (sock, req, as_json) = parse_cli_session_command(&args(&[
+            "session",
+            "rotate",
+            "bot-a",
+            "--engine",
+            "agy",
+            "--socket",
+            "/tmp/s.sock",
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(sock, PathBuf::from("/tmp/s.sock"));
+        assert!(as_json);
+        assert!(matches!(
+            req,
+            DesktopIpcRequest::SessionRotate {
+                ref target,
+                engine: Some(ref e),
+            } if target == "bot-a" && e == "agy"
+        ));
+        assert_eq!(
+            parse_cli_session_command(&args(&["session", "nope"])).unwrap_err(),
+            "usage"
+        );
+        assert_eq!(
+            parse_cli_session_command(&args(&["session", "rotate"])).unwrap_err(),
+            "missing_target"
+        );
+        assert_eq!(
+            parse_cli_session_command(&args(&["session", "rotate", "bot-a", "--bad"])).unwrap_err(),
+            "unknown_flag"
+        );
+        let msg = format_session_rotate_human(&json!({
+            "ok": true,
+            "lane_key": "bot-a-solo",
+            "engine": "agy",
+            "previous_session_id": "old-uuid"
+        }));
+        assert!(msg.contains("bot-a-solo"));
+        assert!(msg.contains("old-uuid"));
+        assert!(msg.contains("next turn starts fresh"));
     }
 }

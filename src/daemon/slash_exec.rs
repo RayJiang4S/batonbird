@@ -449,25 +449,29 @@ pub(crate) fn validate_compact_request(
                     )
                     .to_owned());
             }
-            let sid = ov
-                .as_ref()
-                .and_then(|o| o.engine_sessions.get("codex").cloned())
-                .or_else(|| match target {
-                    ExactSlashTarget::Clone(c) => c.engine_sessions.get("codex").cloned(),
-                    ExactSlashTarget::Route(r) => match &r.spec.runtime {
-                        DaemonRuntimeSpec::Codex { session_id, .. } => session_id.clone(),
-                        _ => None,
-                    },
-                })
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    locale
-                        .pick(
-                            "No Codex session exists yet on this channel. Send at least one message first.",
-                            "当前频道还没有可压缩的 Codex 会话，请先发送一条消息。",
-                        )
-                        .to_owned()
-                })?;
+            let codex_fresh = ov.as_ref().is_some_and(|o| o.fresh_engines.contains("codex"));
+            let sid = if codex_fresh {
+                None
+            } else {
+                ov.as_ref()
+                    .and_then(|o| o.engine_sessions.get("codex").cloned())
+                    .or_else(|| match target {
+                        ExactSlashTarget::Clone(c) => c.engine_sessions.get("codex").cloned(),
+                        ExactSlashTarget::Route(r) => match &r.spec.runtime {
+                            DaemonRuntimeSpec::Codex { session_id, .. } => session_id.clone(),
+                            _ => None,
+                        },
+                    })
+                    .filter(|s| !s.trim().is_empty())
+            }
+            .ok_or_else(|| {
+                locale
+                    .pick(
+                        "No Codex session exists yet on this channel. Send at least one message first.",
+                        "当前频道还没有可压缩的 Codex 会话，请先发送一条消息。",
+                    )
+                    .to_owned()
+            })?;
             Ok(CompactPlan {
                 engine,
                 transport,
@@ -476,25 +480,31 @@ pub(crate) fn validate_compact_request(
             })
         }
         ActiveEngine::Agy => {
-            let sid = ov
-                .as_ref()
-                .and_then(|o| o.engine_sessions.get("agy").cloned())
-                .or_else(|| match target {
-                    ExactSlashTarget::Clone(c) => c.engine_sessions.get("agy").cloned(),
-                    ExactSlashTarget::Route(r) => match &r.spec.runtime {
-                        DaemonRuntimeSpec::Agy { conversation, .. } => Some(conversation.clone()),
-                        _ => None,
-                    },
-                })
-                .filter(|s| !s.trim().is_empty() && s != PLACEHOLDER_AGY_CONV_ID)
-                .ok_or_else(|| {
-                    locale
-                        .pick(
-                            "No AGY session exists yet on this channel. Send at least one message first.",
-                            "当前频道还没有可压缩的 AGY 会话，请先发送一条消息。",
-                        )
-                        .to_owned()
-                })?;
+            let agy_fresh = ov.as_ref().is_some_and(|o| o.fresh_engines.contains("agy"));
+            let sid = if agy_fresh {
+                None
+            } else {
+                ov.as_ref()
+                    .and_then(|o| o.engine_sessions.get("agy").cloned())
+                    .or_else(|| match target {
+                        ExactSlashTarget::Clone(c) => c.engine_sessions.get("agy").cloned(),
+                        ExactSlashTarget::Route(r) => match &r.spec.runtime {
+                            DaemonRuntimeSpec::Agy { conversation, .. } => {
+                                Some(conversation.clone())
+                            }
+                            _ => None,
+                        },
+                    })
+                    .filter(|s| !s.trim().is_empty() && s != PLACEHOLDER_AGY_CONV_ID)
+            }
+            .ok_or_else(|| {
+                locale
+                    .pick(
+                        "No AGY session exists yet on this channel. Send at least one message first.",
+                        "当前频道还没有可压缩的 AGY 会话，请先发送一条消息。",
+                    )
+                    .to_owned()
+            })?;
             Ok(CompactPlan {
                 engine,
                 transport,
@@ -777,7 +787,10 @@ fn run_agy_for_slash(
     let effort_override = agy_ov
         .and_then(|o| o.effort.as_deref())
         .or_else(|| clone_rec.and_then(|c| c.effort.as_deref()));
-    let conv_str = existing_sid.unwrap_or(def_conv.as_str());
+    let conv_str = existing_sid
+        .and_then(super::slash::clean_session_id)
+        .or_else(|| super::slash::clean_session_id(&def_conv))
+        .unwrap_or(PLACEHOLDER_AGY_CONV_ID);
     let spec = AgyTurnSpec {
         guild: daemon.config.guild,
         owner: daemon.config.owner,
@@ -1445,19 +1458,23 @@ pub(crate) fn handle_cmd_slash(
             let ov = overrides.get(target.lane_key());
             let run_res: crate::lane_runtime::Result<EngineTurnOutput> = match plan.engine {
                 ActiveEngine::Agy => {
-                    let existing_sid = ov
-                        .as_ref()
-                        .and_then(|o| o.engine_sessions.get("agy").cloned())
-                        .or_else(|| match &target {
-                            ExactSlashTarget::Clone(c) => c.engine_sessions.get("agy").cloned(),
-                            ExactSlashTarget::Route(r) => match &r.spec.runtime {
-                                DaemonRuntimeSpec::Agy { conversation, .. } => {
-                                    Some(conversation.clone())
-                                }
-                                _ => None,
-                            },
-                        })
-                        .filter(|s| !s.trim().is_empty() && s != PLACEHOLDER_AGY_CONV_ID);
+                    let agy_fresh = ov.as_ref().is_some_and(|o| o.fresh_engines.contains("agy"));
+                    let existing_sid = if agy_fresh {
+                        None
+                    } else {
+                        ov.as_ref()
+                            .and_then(|o| o.engine_sessions.get("agy").cloned())
+                            .or_else(|| match &target {
+                                ExactSlashTarget::Clone(c) => c.engine_sessions.get("agy").cloned(),
+                                ExactSlashTarget::Route(r) => match &r.spec.runtime {
+                                    DaemonRuntimeSpec::Agy { conversation, .. } => {
+                                        Some(conversation.clone())
+                                    }
+                                    _ => None,
+                                },
+                            })
+                            .filter(|s| !s.trim().is_empty() && s != PLACEHOLDER_AGY_CONV_ID)
+                    };
                     let wire_prompt = if plan.prompt.is_empty() {
                         format!("/{}", plan.command)
                     } else {
@@ -1897,6 +1914,15 @@ mod tests {
         assert!(
             validate_cmd_request(agy_t.as_ref(), &ov, false, "plan", Some("x"), Locale::En)
                 .is_err()
+        );
+
+        // Rotated AGY route (fresh_engines contains "agy") refuses /compact fail-closed until first turn.
+        let ov_rot = super::super::slash::RuntimeOverridesStore::open(&dir.join("rot-ov"));
+        ov_rot
+            .rotate_engine_session(&["agy-solo".to_owned()], ActiveEngine::Agy)
+            .unwrap();
+        assert!(
+            validate_compact_request(agy_t.as_ref(), &ov_rot, false, None, Locale::En).is_err()
         );
 
         let _ = fs::remove_dir_all(&dir);

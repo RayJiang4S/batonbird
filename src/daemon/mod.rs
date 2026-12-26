@@ -197,6 +197,23 @@ fn start() -> Result<()> {
                 Err("permissions_failed")
             }
         }
+        "session" => {
+            let (socket, req, as_json) = cli::parse_cli_session_command(&args)?;
+            let resp = ipc_call(&socket, &req)?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_session_rotate_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ipc_failed")
+            }
+        }
         "federation" => {
             let (socket, as_json) = cli::parse_cli_federation_args(&args)?;
             let resp = ipc_call(&socket, &DesktopIpcRequest::FederationStatus)?;

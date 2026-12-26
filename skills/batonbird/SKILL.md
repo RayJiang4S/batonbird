@@ -29,6 +29,7 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
 ## 2. Everyday Operations
 
 - **Health & status**: `batonbird status [--json] [--stats]`
+- **Lossless session rotation (no restart, old session preserved read-only)**: `batonbird session rotate <bot|lane|clone> [--engine <agy|codex|grok>] [--json]`
 - **Discord slash commands (7 total, no `/new`)**: `/status [current|all]` (includes `<= 64 KiB` read-only context Token watermark), `/model`, `/quota`, `/stop`, `/jobs`, `/compact [focus]`, and `/cmd <command> [prompt]`:
   - `AGY headless` (`persistent`/`one_shot`): `/compact [focus]` supported; `/cmd` allows `goal`, `plan`, `grill-me`, `boost`, `learn`.
   - `Codex persistent` (`app-server`): `/compact` calls `thread/compact/start` (ignores custom `focus`); `/cmd` allows `review` (`uncommittedChanges` or `custom`) and `plan` (`collaborationMode`).

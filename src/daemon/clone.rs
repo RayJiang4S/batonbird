@@ -388,6 +388,21 @@ impl CloneRegistry {
         self.persist_locked(&state)
     }
 
+    pub fn clear_engine_session(
+        &self,
+        clone_id: &str,
+        engine: ActiveEngine,
+    ) -> Result<Option<String>> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        let prev = rec.engine_sessions.remove(engine.as_str());
+        rec.pending_fork = false;
+        self.persist_locked(&state)?;
+        Ok(prev)
+    }
+
     pub fn sync_override_from_slash(
         &self,
         clone_id: &str,
@@ -1848,6 +1863,7 @@ pub(crate) fn handle_clone_spawn(
                 effort,
                 fast: None,
                 engine_sessions: BTreeMap::new(),
+                fresh_engines: std::collections::BTreeSet::new(),
                 last_active_engine: None,
                 updated_epoch: now_epoch_secs(),
             },
@@ -2498,6 +2514,7 @@ pub(crate) fn handle_clone_adopt(
                     effort,
                     fast: None,
                     engine_sessions,
+                    fresh_engines: std::collections::BTreeSet::new(),
                     last_active_engine: Some(engine),
                     updated_epoch: now_epoch_secs(),
                 },
@@ -2558,6 +2575,7 @@ pub(crate) fn handle_clone_switch(
                 effort: rec.effort.clone(),
                 fast: rec.fast,
                 engine_sessions: rec.engine_sessions.clone(),
+                fresh_engines: std::collections::BTreeSet::new(),
                 last_active_engine: rec.last_active_engine,
                 updated_epoch: now_epoch_secs(),
             });

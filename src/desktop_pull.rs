@@ -1043,6 +1043,11 @@ pub enum DesktopIpcRequest {
     },
     FederationStatus,
     Status,
+    SessionRotate {
+        target: String,
+        #[serde(default)]
+        engine: Option<String>,
+    },
 }
 
 pub const WAIT_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
@@ -2109,6 +2114,7 @@ mod tests {
                 DesktopIpcRequest::Status => {
                     json!({"ok": true, "desktop": hub_srv.bot_statuses()})
                 }
+                DesktopIpcRequest::SessionRotate { .. } => json!({"ok": true}),
             }),
         )
         .unwrap();

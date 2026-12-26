@@ -296,13 +296,21 @@ pub fn resolve_target_context_tokens(
 
     match active_engine {
         ActiveEngine::Agy => {
+            if ov.is_some_and(|o| o.fresh_engines.contains("agy")) {
+                return None;
+            }
             let sid = ov
                 .and_then(|o| o.engine_sessions.get("agy").map(String::as_str))
+                .and_then(super::slash::clean_session_id)
                 .or_else(|| {
-                    clone_rec.and_then(|c| c.engine_sessions.get("agy").map(String::as_str))
+                    clone_rec
+                        .and_then(|c| c.engine_sessions.get("agy").map(String::as_str))
+                        .and_then(super::slash::clean_session_id)
                 })
-                .or(match &route.spec.runtime {
-                    DaemonRuntimeSpec::Agy { conversation, .. } => Some(conversation.as_str()),
+                .or_else(|| match &route.spec.runtime {
+                    DaemonRuntimeSpec::Agy { conversation, .. } => {
+                        super::slash::clean_session_id(conversation)
+                    }
                     _ => None,
                 })?;
             let h = home.as_deref()?;
@@ -310,13 +318,21 @@ pub fn resolve_target_context_tokens(
             read_agy_transcript_tokens(&path)
         }
         ActiveEngine::Codex => {
+            if ov.is_some_and(|o| o.fresh_engines.contains("codex")) {
+                return None;
+            }
             let tid = ov
                 .and_then(|o| o.engine_sessions.get("codex").map(String::as_str))
+                .and_then(super::slash::clean_session_id)
                 .or_else(|| {
-                    clone_rec.and_then(|c| c.engine_sessions.get("codex").map(String::as_str))
+                    clone_rec
+                        .and_then(|c| c.engine_sessions.get("codex").map(String::as_str))
+                        .and_then(super::slash::clean_session_id)
                 })
-                .or(match &route.spec.runtime {
-                    DaemonRuntimeSpec::Codex { session_id, .. } => session_id.as_deref(),
+                .or_else(|| match &route.spec.runtime {
+                    DaemonRuntimeSpec::Codex { session_id, .. } => session_id
+                        .as_deref()
+                        .and_then(super::slash::clean_session_id),
                     _ => None,
                 })?;
             if let DaemonRuntimeSpec::Codex { codex_home, .. } = &route.spec.runtime {
@@ -493,6 +509,11 @@ mod tests {
             ..Default::default()
         };
         assert!(resolve_target_context_tokens(&daemon.routes[0], Some(&grok_ov), None).is_none());
+        let mut rotated_ov = LaneRuntimeOverride::default();
+        rotated_ov.fresh_engines.insert("agy".to_owned());
+        assert!(
+            resolve_target_context_tokens(&daemon.routes[0], Some(&rotated_ov), None).is_none()
+        );
         assert!(resolve_target_context_tokens(&daemon.routes[0], None, None).is_none());
         let _ = fs::remove_dir_all(&dir);
     }

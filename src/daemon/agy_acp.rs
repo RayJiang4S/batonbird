@@ -3,13 +3,72 @@
 //! `end_turn` responses on superseded `session/prompt` calls), dynamic model sync,
 //! graceful `session/cancel`, and strict fail-closed disconnect semantics.
 use super::{
-    codex_app_server::{
-        EngineSessionPool, INTERRUPT_GRACE_TIMEOUT, MAX_OUTPUT_CHARS, PersistentTurnWatchdog,
-        RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT, SteerOutcome, kill_process_group,
-        read_bounded_line, send_raw_json,
-    },
+    codex_app_server::EngineSessionPool,
     engines::EngineTurnOutput,
+    persistent_watchdog::{
+        INTERRUPT_GRACE_TIMEOUT, MAX_OUTPUT_CHARS, PersistentTurnWatchdog, RPC_HANDSHAKE_TIMEOUT,
+        SIGTERM_GRACE_TIMEOUT, SteerOutcome, kill_process_group, read_bounded_line, send_raw_json,
+    },
 };
+
+/// Optional best-effort fail-open parser for AGY ACP server `CallWithRetry` log lines.
+/// Deliberately ignores `machine_generate.go` / `Run: attempt` lines to avoid
+/// double-counting normal-turn retries already tracked via `transcript.jsonl`.
+pub(crate) fn parse_acp_log_retry_line(line: &str) -> Option<(Option<u32>, String)> {
+    let marker = "CallWithRetry: attempt ";
+    let pos = line.find(marker)?;
+    let rest = &line[pos + marker.len()..];
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let attempt = (digits_len > 0)
+        .then(|| rest[..digits_len].parse::<u32>().ok().filter(|&n| n > 0))
+        .flatten();
+    let after_num = &rest[digits_len..];
+    let raw_err = if let Some(fpos) = after_num.find("failed (") {
+        let inner = &after_num[fpos + "failed (".len()..];
+        if let Some(end) = inner.find("), retrying") {
+            inner[..end].trim()
+        } else if let Some(end) = inner.rfind(')') {
+            inner[..end].trim()
+        } else {
+            inner.trim()
+        }
+    } else {
+        after_num.trim()
+    };
+    let (_, clean_reason) = crate::live_trace::parse_upstream_retry_error(raw_err);
+    Some((attempt, clean_reason))
+}
+
+/// Optional best-effort discovery of `~/.gemini/antigravity-cli/log/acp-server-*-<pid>.log`.
+/// Fails open (returns `None`) if the internal log layout changes.
+pub(crate) fn discover_agy_acp_log_path(home: &std::path::Path, pid: i32) -> Option<PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    let dir = home.join(".gemini/antigravity-cli/log");
+    let suffix = format!("-{pid}.log");
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("acp-server-") && name.ends_with(&suffix) {
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
 use crate::{
     i18n::Locale,
     lane_runtime::{
@@ -907,9 +966,9 @@ pub(crate) fn run_agy_turn_on_pool(
         .and_then(|h| super::context_tokens::agy_headless_transcript_path(&h, &session_id));
     let acp_log_path = std::env::var_os("HOME")
         .map(PathBuf::from)
-        .and_then(|h| super::codex_app_server::discover_agy_acp_log_path(&h, handle.pgid));
-    let mut watchdog =
-        PersistentTurnWatchdog::new(Instant::now(), transcript_path).with_acp_log(acp_log_path);
+        .and_then(|h| discover_agy_acp_log_path(&h, handle.pgid));
+    let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), transcript_path)
+        .with_retry_log(acp_log_path, parse_acp_log_retry_line);
     if let Some(mw) = max_wall {
         watchdog = watchdog.with_max_wall(mw);
     }
@@ -1809,6 +1868,31 @@ for raw in sys.stdin:
         );
 
         pool.shutdown_all();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_acp_log_probe_parses_call_with_retry_and_discovers_newest_log() {
+        assert_eq!(
+            parse_acp_log_retry_line(
+                "I1226 18:05:54.574 2301 retry.go:64] CallWithRetry: attempt 2 failed (request failed: stream idle timeout (5m0s): context deadline exceeded), retrying in 1.29s"
+            ),
+            Some((Some(2), "stream idle timeout (5m0s)".to_owned()))
+        );
+        assert_eq!(
+            parse_acp_log_retry_line(
+                "I1226 17:29:34.608 542 machine_generate.go:599] Run: attempt 1 failed (ignored), retrying in 4s"
+            ),
+            None
+        );
+        let dir = base_dir("log-probe");
+        let log_dir = dir.join(".gemini/antigravity-cli/log");
+        fs::create_dir_all(&log_dir).unwrap();
+        let p = log_dir.join("acp-server-20261226_120000-42.log");
+        fs::write(&p, "ok\n").unwrap();
+        assert_eq!(discover_agy_acp_log_path(&dir, 42), Some(p));
+        assert_eq!(discover_agy_acp_log_path(&dir, 99), None);
+        assert_eq!(discover_agy_acp_log_path(&dir, 0), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

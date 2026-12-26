@@ -1,4 +1,4 @@
-//! Declarative multi-bot configuration, legacy `center.json` upgrade,
+//! Declarative multi-bot configuration, fail-closed domain/audience validation,
 //! permanent `family_restricted`/`shared_room` hard lock, per-route legacy
 //! conflict interlock, and per-lane serial actor scheduling for
 //! `batonbird-daemon` (Phase 2.0).
@@ -6,8 +6,8 @@ use crate::{
     collab::{ActorKind, ActorRef, is_restricted_shared_domain},
     lane_runtime::{
         CollabChannelConfig, CollabPeerConfig, CollabRoute, Result, bot_token_ref_matches_self,
-        build_collab_route, default_actor_key, default_deliver_to_home, default_max_auto_turns,
-        default_max_hops, default_trust_domain,
+        build_collab_route, default_deliver_to_home, default_max_auto_turns, default_max_hops,
+        default_trust_domain,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -483,33 +483,6 @@ pub struct DaemonConfig {
     pub routes: Vec<RouteSpec>,
 }
 
-/// Legacy single-bot `center.json` format, upgraded deterministically into
-/// `DaemonConfig` (`version: 1`) without requiring manual migration.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LegacyCenterConfig {
-    bot: Id,
-    guild: Id,
-    owner: Id,
-    channel: Id,
-    #[serde(default = "default_actor_key")]
-    actor_key: String,
-    keychain_service: String,
-    keychain_account: String,
-    legacy_config: Option<PathBuf>,
-    state_dir: PathBuf,
-    cwd: PathBuf,
-    executable: PathBuf,
-    conversation: String,
-    profile: Id,
-    worker: Id,
-    models: Vec<String>,
-    #[serde(default)]
-    probe_external_volumes: Vec<PathBuf>,
-    #[serde(default)]
-    collab_channels: Vec<CollabChannelConfig>,
-}
-
 impl DaemonConfig {
     /// Expected Discord server `owner_id` for fail-closed guild-scope checks.
     /// Defaults to `self.owner` when `guild_owner` is omitted.
@@ -517,91 +490,9 @@ impl DaemonConfig {
         self.guild_owner.unwrap_or(self.owner)
     }
 
-    /// Parse either a native multi-bot `DaemonConfig` (`version` or `bots`
-    /// present) or a legacy single-bot `center.json` (auto-upgraded).
+    /// Parse a native multi-bot `DaemonConfig` (`version: 1`).
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self> {
-        let value: Value = serde_json::from_slice(raw).map_err(|_| "config_schema")?;
-        let Some(obj) = value.as_object() else {
-            return Err("config_schema");
-        };
-        if obj.contains_key("version") || obj.contains_key("bots") {
-            return serde_json::from_value(value).map_err(|_| "config_schema");
-        }
-        let legacy: LegacyCenterConfig =
-            serde_json::from_value(value).map_err(|_| "config_schema")?;
-        Ok(legacy.into_daemon_config())
-    }
-}
-
-impl LegacyCenterConfig {
-    fn into_daemon_config(self) -> DaemonConfig {
-        let base_runtime = DaemonRuntimeSpec::Agy {
-            cwd: self.cwd,
-            executable: self.executable,
-            conversation: self.conversation,
-            profile: self.profile,
-            worker: self.worker,
-            models: self.models,
-            add_dirs: Vec::new(),
-            system_prompt_file: None,
-            sandbox: false,
-            transport: TransportMode::OneShot,
-        };
-        let mut routes = vec![RouteSpec {
-            lane_key: format!("{}-solo", self.actor_key),
-            channel: self.channel,
-            bot_actor: self.actor_key.clone(),
-            trust_domain: default_trust_domain(),
-            mode: LaneMode::Active,
-            surface: RouteSurfaceSpec::PrivateSolo,
-            runtime: base_runtime.clone(),
-        }];
-        for cc in self.collab_channels {
-            routes.push(RouteSpec {
-                lane_key: format!("{}-collab-{}", self.actor_key, cc.channel),
-                channel: cc.channel,
-                bot_actor: self.actor_key.clone(),
-                trust_domain: cc.trust_domain,
-                mode: LaneMode::Active,
-                surface: RouteSurfaceSpec::PrivateCollab {
-                    peers: Vec::new(),
-                    external_peers: cc.peers,
-                    max_hops: cc.max_hops,
-                    max_auto_turns: cc.max_auto_turns,
-                    deliver_to_home: cc.deliver_to_home,
-                    escalation_channel_id: cc.escalation_channel_id,
-                },
-                runtime: base_runtime.clone(),
-            });
-        }
-        DaemonConfig {
-            version: 1,
-            locale: default_locale(),
-            guild: self.guild,
-            owner: self.owner,
-            guild_owner: None,
-            notify_replied_user: true,
-            state_dir: self.state_dir,
-            legacy_config: self.legacy_config,
-            probe_external_volumes: self.probe_external_volumes,
-            desktop_socket: None,
-            quota: QuotaConfig::default(),
-            watchdog: WatchdogConfig::default(),
-            peer_bus: PeerBusConfig::default(),
-            local_peers: Vec::new(),
-            reaction_hooks: Vec::new(),
-            federation: None,
-            bots: vec![BotSpec {
-                actor_key: self.actor_key,
-                bot: self.bot,
-                keychain_service: self.keychain_service,
-                keychain_account: self.keychain_account,
-                enabled: true,
-                display_name: None,
-                slash_commands: default_slash_commands(),
-            }],
-            routes,
-        }
+        serde_json::from_slice(raw).map_err(|_| "config_schema")
     }
 }
 
@@ -1434,39 +1325,6 @@ mod tests {
                 }
             ]
         })
-    }
-
-    #[test]
-    fn upgrades_legacy_center_json_into_equivalent_daemon_config() {
-        let legacy = json!({
-            "bot": 2,
-            "guild": 3,
-            "owner": 1,
-            "channel": 4,
-            "keychain_service": "svc",
-            "keychain_account": "acct",
-            "state_dir": "/private/tmp/bb-state",
-            "cwd": "/private/tmp/bb-cwd",
-            "executable": "/usr/bin/true",
-            "conversation": "11111111-2222-3333-4444-555555555555",
-            "profile": 7,
-            "worker": 6,
-            "models": ["neon"],
-            "collab_channels": [
-                {
-                    "channel": 50,
-                    "peers": [{"actor_key": "peer_a", "bot": 70}]
-                }
-            ]
-        });
-        let raw = serde_json::to_vec(&legacy).unwrap();
-        let cfg = DaemonConfig::from_json_bytes(&raw).unwrap();
-        assert_eq!(cfg.version, 1);
-        assert_eq!(cfg.bots.len(), 1);
-        assert_eq!(cfg.bots[0].actor_key, "batonbird");
-        assert_eq!(cfg.routes.len(), 2);
-        let compiled = ValidatedDaemon::compile(cfg).unwrap();
-        assert!(compiled.routes[1].collab.is_some());
     }
 
     #[test]

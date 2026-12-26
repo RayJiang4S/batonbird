@@ -576,12 +576,14 @@ pub fn retry_ms(raw: &[u8], headers: &ureq::http::HeaderMap) -> Option<u64> {
 
 /// Validate a normalized message against an independently pinned route
 /// and the expected text. Inspect any nested original and nonce first.
+#[cfg(test)]
 pub(crate) fn reply_id(ack: Value, root: &Value, answer: &str) -> Option<u64> {
     reply_id_with_flags(ack, root, answer, 0)
 }
 
 /// Validate a normalized reply message with explicit expected Discord `flags`
 /// (e.g. `4096` for silent intermediate collaboration hops).
+#[cfg(test)]
 pub(crate) fn reply_id_with_flags(
     ack: Value,
     root: &Value,

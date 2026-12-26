@@ -37,8 +37,6 @@ const OBSERVER_STAT_INTERVAL: Duration = Duration::from_secs(1);
 const INITIAL_TAIL_SCAN_BYTES: u64 = 64 * 1024;
 const ADOPTED_FRESH_MAX_AGE_SECS: u64 = 60;
 pub(crate) const STALE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-pub const RESTART_INTERRUPTED_NOTICE: &str = "-# ⚠️ 后台服务热重启，本轮任务已中断";
-pub const ADOPTED_FINISHED_NOTICE: &str = "-# ✅ 已完成（重启期间已收尾）";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -175,7 +173,7 @@ pub fn unregister_global_trace(card_msg_id: u64) {
 }
 
 /// Reconcile any leftover trace cards recorded before a daemon restart.
-/// - `Headless` and `Clone` orphans collapse immediately to `RESTART_INTERRUPTED_NOTICE`.
+/// - `Headless` and `Clone` orphans collapse immediately to `i18n::restart_orphan_notice`.
 /// - `Desktop` entries return keyed by `actor_key` so passive observers adopt the latest card.
 pub(crate) fn reconcile_startup_traces(
     daemon: &ValidatedDaemon,

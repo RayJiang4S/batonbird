@@ -1193,7 +1193,7 @@ pub(crate) fn handle_compact_slash(
                         progress.sender(),
                         &running,
                         true,
-                        Some(super::codex_app_server::COMPACT_MAX_WALL),
+                        Some(super::persistent_watchdog::COMPACT_MAX_WALL),
                     )
                     .map(|_| ())
                 }

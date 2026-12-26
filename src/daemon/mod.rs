@@ -21,6 +21,7 @@ pub mod model_catalog;
 pub mod pagination;
 pub mod peer_bus;
 pub mod permissions;
+pub mod persistent_watchdog;
 pub mod quota;
 pub mod reaction_hooks;
 pub mod slash;

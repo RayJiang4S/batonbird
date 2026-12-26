@@ -1,5 +1,6 @@
 //! Unified multi-engine runtime adapters for headless lanes (AGY, Codex, Grok Build)
 //! plus bounded cross-engine handoff memory stored under `<state_dir>/handoff/`.
+use super::persistent_watchdog::read_bounded_line;
 use crate::{
     lane_runtime::{Result, build_sandboxed_command, ensure_private_dir, resolve_tmpdir},
     live_trace::{LiveEvent, PlanStep, now_epoch_secs, redact_and_clip},
@@ -14,7 +15,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -29,7 +30,6 @@ const MAX_HANDOFF_TURNS: usize = 6;
 const MAX_HANDOFF_USER_CHARS: usize = 320;
 const MAX_HANDOFF_REPLY_CHARS: usize = 480;
 const MAX_HANDOFF_BLOCK_CHARS: usize = 2400;
-const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
 const MAX_OUTPUT_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -344,43 +344,6 @@ fn generate_uuid_v4() -> String {
         bytes[14],
         bytes[15]
     )
-}
-
-fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
-    out.clear();
-    let mut buf = Vec::new();
-    let mut total = 0usize;
-    let mut overflow = false;
-    loop {
-        let avail = reader.fill_buf()?;
-        if avail.is_empty() {
-            break;
-        }
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            let chunk = &avail[..=pos];
-            if !overflow && buf.len() + chunk.len() <= MAX_STREAM_LINE_BYTES {
-                buf.extend_from_slice(chunk);
-            } else {
-                overflow = true;
-            }
-            let n = chunk.len();
-            reader.consume(n);
-            total += n;
-            break;
-        }
-        let n = avail.len();
-        if !overflow && buf.len() + n <= MAX_STREAM_LINE_BYTES {
-            buf.extend_from_slice(avail);
-        } else {
-            overflow = true;
-        }
-        reader.consume(n);
-        total += n;
-    }
-    if !overflow && !buf.is_empty() {
-        out.push_str(&String::from_utf8_lossy(&buf));
-    }
-    Ok(total)
 }
 
 fn read_nonempty_output_file(path: &Path) -> Option<String> {

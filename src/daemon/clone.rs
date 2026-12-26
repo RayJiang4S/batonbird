@@ -1682,7 +1682,7 @@ pub(crate) fn spawn_owner_clone_turn(
                     Instant::now(),
                 )
                 && session_pool.try_steer(&cid, &prompt, daemon.default_locale)
-                    == super::codex_app_server::SteerOutcome::Steered
+                    == super::persistent_watchdog::SteerOutcome::Steered
             {
                 clones.update_watermark(&cid, msg.id.get());
                 let _ = super::emit(json!({"clone_steered": cid, "msg_id": msg.id}));

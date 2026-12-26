@@ -1,66 +1,8 @@
-//! Trusted supervisor side of a private progress exchange. The endpoint,
+//! Trusted supervisor side of the Discord HTTP client. The endpoint,
 //! bot and limits come from the host. Never accept them from a worker.
 //! The host still owns the live audience check and shared rate limiter.
-use super::Activity;
 use crate::presentation::CodeAttachment;
 use serde_json::{Value, json};
-
-// Reject unsafe summaries wholesale. Never scan later lines for a fallback,
-// truncate a secret into a plausible title, or echo rejected input in errors.
-fn safe_summary(input: &str, limit: usize) -> Option<String> {
-    let line = input.trim().split('\n').next()?.trim();
-    if line.encode_utf16().count() > limit
-        || !line.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '\u{1f600}'..='\u{1f64f}')
-                || matches!(
-                    c,
-                    '一'..='鿿' | ' ' | '，' | '。' | '、' | '！' | '？' | ',' | '!' | '?'
-                )
-        })
-    {
-        return None;
-    }
-    if line.is_empty() {
-        return None;
-    }
-    let compact = line.replace(' ', "").to_ascii_lowercase();
-    const BLOCKED: &str = "
-        token secret password passwd credential bearer cookie authorization apikey
-        privatekey accesskey sessionid webhook http www ssh debug trace stdout stderr
-        reasoning analysis chainofthought systemprompt rawlog
-        暗号 私钥 密文 密码 口令 密钥 秘钥 凭据 令牌 验证码 身份证 手机号 账号 账户
-        推理 思维链 思考过程 日志 内部指令 系统提示
-    ";
-    if BLOCKED
-        .split_ascii_whitespace()
-        .any(|term| compact.contains(term))
-        || line.split(|c: char| !c.is_ascii_alphabetic()).any(|word| {
-            matches!(
-                word.to_ascii_lowercase().as_str(),
-                "log"
-                    | "info"
-                    | "warn"
-                    | "error"
-                    | "fatal"
-                    | "bash"
-                    | "curl"
-                    | "sudo"
-                    | "cargo"
-                    | "git"
-            )
-        })
-        || compact
-            .split(|c: char| !c.is_ascii_digit())
-            .any(|s| s.len() >= 7)
-        || compact
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|s| s.len() >= 20)
-    {
-        return None;
-    }
-    Some(line.to_owned())
-}
 use std::{
     collections::BTreeMap,
     num::NonZeroU64,
@@ -232,97 +174,6 @@ impl PreviewHttp {
         ScopeGetOutcome::Transient
     }
 
-    /// One operation, with an independently pinned target. Use None for a
-    /// create and the previously verified progress ID for edits or reads.
-    /// A null response means hold or read back, never resend on timeout.
-    pub fn once(
-        &self,
-        channel: NonZeroU64,
-        original: NonZeroU64,
-        card: Option<NonZeroU64>,
-        reviewed_note: Option<&str>,
-        request: &Value,
-    ) -> Value {
-        self.exchange(channel, original, card, reviewed_note, request)
-            .unwrap_or(Value::Null)
-    }
-
-    fn exchange(
-        &self,
-        channel: NonZeroU64,
-        original: NonZeroU64,
-        card: Option<NonZeroU64>,
-        reviewed_note: Option<&str>,
-        request: &Value,
-    ) -> Option<Value> {
-        let method = request["method"].as_str()?;
-        let path = format!("/channels/{channel}/messages");
-        let path = match (method, card) {
-            ("POST", None) => path,
-            ("PATCH" | "GET", Some(id)) if id > original && id != channel => format!("{path}/{id}"),
-            _ => return None,
-        };
-        let body = if method == "GET" {
-            if *request != json!({"method":"GET","path":path}) {
-                return None;
-            }
-            Vec::new()
-        } else {
-            let content = request["body"]["content"].as_str()?;
-            let label = match content.split_once('\n') {
-                Some((note, label))
-                    if Some(note) == reviewed_note
-                        && safe_summary(note, 180).as_deref() == Some(note) =>
-                {
-                    label
-                }
-                Some(_) => return None,
-                None if Some(content) == reviewed_note
-                    && safe_summary(content, 180).as_deref() == Some(content) =>
-                {
-                    Activity::Working.label()
-                }
-                None => content,
-            };
-            use Activity::*;
-            if ![
-                Received,
-                Working,
-                Thinking,
-                Reading,
-                Searching,
-                Running,
-                StepDone,
-                StepFailed,
-                Writing,
-                Added,
-                Stopping,
-                Stopped,
-                Generated,
-                Unconfirmed,
-            ]
-            .iter()
-            .any(|s| s.label() == label)
-            {
-                return None;
-            }
-            let expected = if method == "POST" {
-                let mut post =
-                    crate::discord_projection::post(channel.get(), original.get(), content, true);
-                post["body"]["nonce"] = json!(format!("bb:p:{original}"));
-                post["body"]["enforce_nonce"] = json!(true);
-                post
-            } else {
-                json!({"method":"PATCH","path":path,"body":{"content":content,"allowed_mentions":{"parse":[],"replied_user":false}}})
-            };
-            if *request != expected {
-                return None;
-            }
-            serde_json::to_vec(&expected["body"]).ok()?
-        };
-        self.send(method, &path, body)
-    }
-
     /// Read-only GET helper for bounded message list sweeps (512 KiB limit, 5s timeout).
     fn send_list_get(&self, path: &str) -> Option<Value> {
         let agent = self.scope_agent.as_ref().unwrap_or(&self.agent);
@@ -465,6 +316,7 @@ pub struct DiscordPreview {
     scope_cache: Mutex<BTreeMap<ScopeCacheKey, Instant>>,
     scope_cache_ttl: Duration,
     scope_retry_backoff: Duration,
+    #[expect(dead_code)]
     review: fn(&str) -> bool,
 }
 
@@ -545,11 +397,6 @@ impl DiscordPreview {
 
     pub(crate) fn matches(&self, root: &Value) -> bool {
         root["bot"] == self.bot.to_string()
-    }
-
-    #[expect(dead_code)]
-    pub(crate) fn approve(&self, note: &str) -> bool {
-        safe_summary(note, 180).as_deref() == Some(note) && (self.review)(note)
     }
 
     #[cfg(unix)]
@@ -887,42 +734,6 @@ impl DiscordPreview {
     /// Rename a Discord Thread (`PATCH /channels/{thread}` with `{"name": ...}`).
     pub fn rename_thread(&self, thread: NonZeroU64, name: &str) -> bool {
         self.rename_thread_ex(thread, name) == ThreadRenameOutcome::Renamed
-    }
-
-    /// Create a single silent temporary progress card replying to `original`.
-    pub fn progress_post(
-        &self,
-        channel: NonZeroU64,
-        original: NonZeroU64,
-        activity: Activity,
-    ) -> Option<NonZeroU64> {
-        let mut req =
-            crate::discord_projection::post(channel.get(), original.get(), activity.label(), true);
-        req["body"]["nonce"] = json!(format!("bb:p:{original}"));
-        req["body"]["enforce_nonce"] = json!(true);
-        let resp = self.once(channel, original, None, None, &req);
-        let body = success(&resp)?;
-        body["id"]
-            .as_str()?
-            .parse::<NonZeroU64>()
-            .ok()
-            .filter(|id| *id > original && *id != channel)
-    }
-
-    /// Update an existing temporary progress card with a known activity label.
-    pub fn progress_patch(
-        &self,
-        channel: NonZeroU64,
-        original: NonZeroU64,
-        card: NonZeroU64,
-        activity: Activity,
-    ) -> bool {
-        let req = json!({
-            "method":"PATCH",
-            "path":format!("/channels/{channel}/messages/{card}"),
-            "body":{"content":activity.label(),"allowed_mentions":{"parse":[],"replied_user":false}}
-        });
-        self.once(channel, original, Some(card), None, &req)["status"] == 200
     }
 
     /// Post a silent trace/progress card replying to `original` (arbitrary redacted
@@ -1945,20 +1756,6 @@ impl DiscordPreview {
         self.guarded(|| self.http.send_with_post_agent("PATCH", &path, bytes))["status"] == 200
     }
 
-    /// Delete a temporary progress card created for this turn.
-    pub fn progress_delete(
-        &self,
-        channel: NonZeroU64,
-        original: NonZeroU64,
-        card: NonZeroU64,
-    ) -> bool {
-        if card <= original || card == channel {
-            return false;
-        }
-        let path = format!("/channels/{channel}/messages/{card}");
-        self.guarded(|| self.http.send("DELETE", &path, Vec::new()))["status"] == 204
-    }
-
     /// Fetch an owner message authoritatively (plain or reply, with optional attachments).
     pub fn fetch_verified_message(
         &self,
@@ -2285,17 +2082,6 @@ impl DiscordPreview {
             .ok()
             .and_then(|gate| *gate)
             .filter(|end| *end > Instant::now())
-    }
-
-    pub(crate) fn once(
-        &self,
-        channel: NonZeroU64,
-        original: NonZeroU64,
-        card: Option<NonZeroU64>,
-        note: Option<&str>,
-        params: &Value,
-    ) -> Value {
-        self.guarded(|| self.http.exchange(channel, original, card, note, params))
     }
 
     /// An optional display must not abort a turn or wait behind a hold.
@@ -2637,54 +2423,6 @@ impl DiscordPreview {
         }
         result
     }
-
-    /// Read-only operator diagnostic for a previously recorded plain bot
-    /// reply. This checks the envelope only. Never use it to mark delivery,
-    /// match answer text, repair a queue or authorize subsequent work.
-    pub fn check_reference(
-        &self,
-        guild: NonZeroU64,
-        channel: NonZeroU64,
-        owner: NonZeroU64,
-        original: NonZeroU64,
-        reply: NonZeroU64,
-    ) -> bool {
-        let root = json!({"guild":guild.to_string(),"channel":channel.to_string(),"owner":owner.to_string(),"message":original.to_string(),"bot":self.bot.to_string()});
-        let response = self.once(
-            channel,
-            original,
-            Some(reply),
-            None,
-            &json!({"method":"GET","path":format!("/channels/{channel}/messages/{reply}")}),
-        );
-        let Some(mut ack) = success(&response) else {
-            return false;
-        };
-        let Some(message) = ack
-            .as_object_mut()
-            .and_then(|m| m.remove("referenced_message"))
-        else {
-            return false;
-        };
-        if message["id"] != root["message"]
-            || message["author"]["id"] != root["owner"]
-            || message["channel_id"] != root["channel"]
-            || message.get("guild_id").is_some_and(|v| v != &root["guild"])
-            || message["type"] != 0
-            || message.get("webhook_id").is_some()
-            || message["author"].get("bot").is_some_and(|v| v != false)
-        {
-            return false;
-        }
-        let Some(answer) = ack["content"]
-            .as_str()
-            .filter(|v| !v.trim().is_empty())
-            .map(str::to_owned)
-        else {
-            return false;
-        };
-        crate::discord_projection::reply_id(ack, &root, &answer) == Some(reply.get())
-    }
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -2779,105 +2517,6 @@ mod tests {
         http::Response,
         middleware::{Middleware, MiddlewareNext},
     };
-
-    #[derive(Clone, Default)]
-    struct Sink(Arc<Mutex<Vec<String>>>);
-    impl Middleware for Sink {
-        fn handle(
-            &self,
-            request: Request<SendBody>,
-            _: MiddlewareNext,
-        ) -> Result<Response<Body>, ureq::Error> {
-            let auth = &request.headers()["authorization"];
-            assert!(auth.is_sensitive());
-            assert_eq!(auth, "Bot fixture");
-            let method = request.method().to_string();
-            let url = request.uri().to_string();
-            self.0.lock().unwrap().push(format!("{method} {url}"));
-            let mut data = Vec::new();
-            request.into_body().into_reader().read_to_end(&mut data)?;
-            if method == "GET" {
-                assert!(data.is_empty());
-                return Ok(Response::builder()
-                    .status(429)
-                    .header("Retry-After", "4")
-                    .body(Body::builder().data(br#"{"retry_after":2.1}"#.to_vec()))?);
-            }
-            let body: Value = serde_json::from_slice(&data).unwrap();
-            assert_eq!(body["allowed_mentions"]["parse"], json!([]));
-            assert_eq!(
-                body["content"],
-                if method == "POST" {
-                    "已收到，正在连接"
-                } else {
-                    "正在检查"
-                }
-            );
-            Ok(Response::builder()
-                .status(200)
-                .body(Body::builder().data(b"{}".to_vec()))?)
-        }
-    }
-
-    #[test]
-    fn preview_http_only_sends_pinned_silent_operations_and_never_follows_user_paths() {
-        let sink = Sink::default();
-        let mut api = PreviewHttp::new(HeaderValue::from_static("Bot fixture")).unwrap();
-        // Terminal middleware never forwards the request to the network.
-        api.agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .middleware(sink.clone())
-            .build()
-            .into();
-        let ch = NonZeroU64::new(22).unwrap();
-        let anchor = NonZeroU64::new(101).unwrap();
-        let card = NonZeroU64::new(102).unwrap();
-        let mut post = crate::discord_projection::post(22, 101, "已收到，正在连接", true);
-        post["body"]["nonce"] = json!("bb:p:101");
-        post["body"]["enforce_nonce"] = json!(true);
-        for (k, v) in [
-            ("/path", json!("https://example.invalid/")),
-            ("/body/flags", json!(0)),
-            ("/body/allowed_mentions/parse", json!(["users"])),
-            ("/body/content", json!("unapproved")),
-            ("/body/enforce_nonce", json!(false)),
-        ] {
-            let mut invalid = post.clone();
-            *invalid.pointer_mut(k).unwrap() = v;
-            assert_eq!(api.once(ch, anchor, None, None, &invalid), Value::Null);
-        }
-        assert_eq!(api.once(ch, anchor, None, None, &post)["status"], 200);
-        let patch = json!({
-            "method": "PATCH",
-            "path": "/channels/22/messages/102",
-            "body": {
-                "content": "正在检查",
-                "allowed_mentions": {"parse": [], "replied_user": false}
-            }
-        });
-        assert!(api.once(ch, anchor, Some(card), None, &patch).is_null());
-        assert!(
-            api.once(ch, anchor, Some(card), Some("其他"), &patch)
-                .is_null()
-        );
-        assert_eq!(
-            api.once(ch, anchor, Some(card), Some("正在检查"), &patch)["status"],
-            200
-        );
-        let get = json!({"method":"GET","path":patch["path"]});
-        assert!(api.once(ch, anchor, Some(anchor), None, &get).is_null());
-        let result = api.once(ch, anchor, Some(card), None, &get);
-        assert_eq!(result["status"], 429);
-        assert_eq!(result["retry_after"], "4");
-        assert_eq!(
-            *sink.0.lock().unwrap(),
-            [
-                "POST https://discord.com/api/v10/channels/22/messages",
-                "PATCH https://discord.com/api/v10/channels/22/messages/102",
-                "GET https://discord.com/api/v10/channels/22/messages/102"
-            ]
-        );
-    }
 
     #[cfg(unix)]
     struct Route {
@@ -3045,11 +2684,6 @@ mod tests {
         let (guild, ch, owner, orig) =
             (n(8).unwrap(), n(22).unwrap(), n(9).unwrap(), n(42).unwrap());
         assert!(api.trigger_typing(ch));
-        let card = api.progress_post(ch, orig, Activity::Thinking).unwrap();
-        assert_eq!(card.get(), 102);
-        assert!(api.progress_patch(ch, orig, card, Activity::Running));
-        assert!(!api.progress_delete(ch, orig, orig));
-        assert!(api.progress_delete(ch, orig, card));
         assert!(api.check_rich_input(guild, ch, owner, orig, "hi"));
         assert!(!api.check_rich_input(guild, ch, owner, orig, "other"));
         assert_eq!(api.channel_head_id(ch), Some(88));

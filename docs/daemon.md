@@ -23,10 +23,8 @@ backwards compatibility for single-bot config JSON auto-upgrade.
 
 ## `batonbird-daemon` Config Contract (`src/daemon_config.rs`)
 
-- **Auto-upgrade**: `DaemonConfig::from_json_bytes` accepts either native
-  `version: 1` multi-bot JSON (`bots` + `routes`) or legacy single-bot
-  `center.json` (deterministically upgraded into 1 bot + 1 `PrivateSolo` + any
-  `collab_channels`).
+- **Schema**: `DaemonConfig::from_json_bytes` parses native `version: 1`
+  multi-bot JSON (`bots` + `routes`).
 - **`bots[]`**: Independent `actor_key`, numeric `bot` ID, `keychain_service`,
   `keychain_account`, and `enabled` flag.
 - **`routes[]`**: Per-lane `lane_key`, `channel`, `bot_actor`, `trust_domain`,

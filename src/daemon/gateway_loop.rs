@@ -336,7 +336,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     }
     let reaper_handle = session_pool.start_reaper(
         Arc::clone(&ipc_stopping),
-        super::codex_app_server::DEFAULT_IDLE_REAP_TTL,
+        super::persistent_watchdog::DEFAULT_IDLE_REAP_TTL,
     );
     let ipc_ctx_for_srv = Arc::clone(&ipc_ctx);
     let ipc_handle = spawn_ipc_server(
@@ -699,7 +699,7 @@ fn dispatch_inbound_message(
                             let text = prompt.trim();
                             if !text.is_empty()
                                 && sp_bg.try_steer(&actor_bg, text, d_bg.default_locale)
-                                    == super::codex_app_server::SteerOutcome::Steered
+                                    == super::persistent_watchdog::SteerOutcome::Steered
                             {
                                 if let Some(dir) = lane_dir_bg {
                                     super::turn::bump_watermark(&wm_bg, &dir, event.id);

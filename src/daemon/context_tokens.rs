@@ -243,7 +243,7 @@ pub fn read_codex_session_tokens(
     None
 }
 
-fn agy_headless_transcript_path(home: &Path, sid: &str) -> Option<PathBuf> {
+pub(crate) fn agy_headless_transcript_path(home: &Path, sid: &str) -> Option<PathBuf> {
     let clean = sid.trim();
     if !is_safe_thread_id(clean) {
         return None;

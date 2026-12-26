@@ -4,9 +4,9 @@
 //! graceful `session/cancel`, and strict fail-closed disconnect semantics.
 use super::{
     codex_app_server::{
-        EngineSessionPool, FIRST_STEP_TIMEOUT, IDLE_TURN_TIMEOUT, INTERRUPT_GRACE_TIMEOUT,
-        MAX_OUTPUT_CHARS, RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT, SteerOutcome,
-        kill_process_group, read_bounded_line, send_raw_json,
+        EngineSessionPool, INTERRUPT_GRACE_TIMEOUT, MAX_OUTPUT_CHARS, PersistentTurnWatchdog,
+        RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT, SteerOutcome, kill_process_group,
+        read_bounded_line, send_raw_json,
     },
     engines::EngineTurnOutput,
 };
@@ -16,7 +16,6 @@ use crate::{
         AgyTurnSpec, Result, build_sandboxed_command, resolve_agy_acp_selection, resolve_tmpdir,
     },
     live_trace::{LiveEvent, PlanStep, redact_and_clip},
-    liveness::{LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_group},
     neon::is_agy_orchestrator,
 };
 use serde_json::{Value, json};
@@ -900,12 +899,12 @@ pub(crate) fn run_agy_turn_on_pool(
     let mut next_step: u64 = 1;
     let mut output = String::new();
     let mut need_segment_sep = false;
-    let mut first_fired = false;
     let mut output_bytes: u64 = 0;
-    let mut last_event_at = Instant::now();
-    let turn_started_at = last_event_at;
     let mut cancel_sent_at: Option<Instant> = None;
-    let mut liveness = LivenessTracker::new(LivenessPolicy::default(), last_event_at);
+    let transcript_path = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|h| super::context_tokens::agy_headless_transcript_path(&h, &session_id));
+    let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), transcript_path);
 
     loop {
         let now = Instant::now();
@@ -927,45 +926,21 @@ pub(crate) fn run_agy_turn_on_pool(
                 }
                 Some(_) => {}
             }
-        } else {
-            let limit = if first_fired {
-                IDLE_TURN_TIMEOUT
-            } else {
-                FIRST_STEP_TIMEOUT
-            };
-            if now.saturating_duration_since(last_event_at) >= limit {
-                let snap = sample_process_group(handle.pgid, handle.pgid as u32);
-                match liveness.evaluate(now, &snap, output_bytes) {
-                    LivenessVerdict::ActiveRenew { active_cmd, .. } => {
-                        last_event_at = now;
-                        if let Some(ref tx) = progress_tx {
-                            let _ = tx.try_send(LiveEvent::SubprocessAlive {
-                                cmd: active_cmd,
-                                renewed: true,
-                            });
-                        }
-                    }
-                    _ => {
-                        let stage = if first_fired {
-                            "idle_timeout"
-                        } else {
-                            "first_timeout"
-                        };
-                        let _ = super::emit(json!({
-                            "engine_timeout": true,
-                            "engine": "agy",
-                            "stage": stage,
-                            "elapsed_secs": now.saturating_duration_since(turn_started_at).as_secs(),
-                            "silent_secs": now.saturating_duration_since(last_event_at).as_secs(),
-                            "first_fired": first_fired,
-                            "scope": scope_id,
-                        }));
-                        drop(_inflight);
-                        pool.evict_scope(scope_id);
-                        return Err(stage);
-                    }
-                }
-            }
+        } else if let Err(stage) =
+            watchdog.poll(now, handle.pgid, output_bytes, progress_tx.as_ref())
+        {
+            let _ = super::emit(json!({
+                "engine_timeout": true,
+                "engine": "agy",
+                "stage": stage,
+                "elapsed_secs": watchdog.elapsed_secs(now),
+                "silent_secs": watchdog.silent_secs(now),
+                "first_fired": watchdog.first_fired(),
+                "scope": scope_id,
+            }));
+            drop(_inflight);
+            pool.evict_scope(scope_id);
+            return Err(stage);
         }
 
         match event_rx.recv_timeout(Duration::from_millis(150)) {
@@ -976,7 +951,7 @@ pub(crate) fn run_agy_turn_on_pool(
                 return Err("stream");
             }
             Ok(AgyTurnEvent::PromptSuperseded) => {
-                last_event_at = Instant::now();
+                watchdog.note_rpc_event(Instant::now());
                 handle.touch();
                 need_segment_sep = true;
             }
@@ -987,13 +962,13 @@ pub(crate) fn run_agy_turn_on_pool(
                 if !ev_sid.is_empty() && ev_sid != session_id {
                     continue;
                 }
-                last_event_at = Instant::now();
+                watchdog.note_rpc_event(Instant::now());
                 handle.touch();
                 let kind_tag = update["sessionUpdate"].as_str().unwrap_or("");
                 match kind_tag {
                     "tool_call" => {
-                        if !first_fired {
-                            first_fired = true;
+                        if !watchdog.first_fired() {
+                            watchdog.mark_first_fired();
                             on_first_step();
                         }
                         let call_id = update["toolCallId"]
@@ -1039,8 +1014,8 @@ pub(crate) fn run_agy_turn_on_pool(
                         }
                     }
                     "agent_message_chunk" => {
-                        if !first_fired {
-                            first_fired = true;
+                        if !watchdog.first_fired() {
+                            watchdog.mark_first_fired();
                             on_first_step();
                         }
                         if let Some(chunk) = extract_chunk_text(&update) {
@@ -1067,8 +1042,8 @@ pub(crate) fn run_agy_turn_on_pool(
                     }
                     "agent_thought_chunk" => {
                         // Heartbeat only; never expose private thought text.
-                        if !first_fired {
-                            first_fired = true;
+                        if !watchdog.first_fired() {
+                            watchdog.mark_first_fired();
                             on_first_step();
                         }
                     }

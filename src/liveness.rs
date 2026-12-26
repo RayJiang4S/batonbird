@@ -85,6 +85,12 @@ impl LivenessTracker {
         self.policy
     }
 
+    /// Return true when a process-group sample or max-wall check is due.
+    pub fn is_sample_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_sampled_at) >= self.policy.sample_interval
+            || now.saturating_duration_since(self.started_at) >= self.policy.max_wall
+    }
+
     pub fn evaluate(
         &mut self,
         now: Instant,

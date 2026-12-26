@@ -31,8 +31,137 @@ pub(crate) const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const SIGTERM_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(180);
-pub(crate) const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(240);
+pub(crate) const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+
+fn transcript_signature(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((meta.len(), modified))
+}
+
+/// Shared periodic liveness + transcript-activity + silence watchdog for
+/// persistent engine loops (Codex `app-server` and AGY `acp`).
+///
+/// Samples the child process group on `LivenessPolicy::sample_interval` so the
+/// baseline is captured early (instead of only after timeout expiry), and
+/// optionally treats `transcript.jsonl` growth as an active heartbeat.
+pub(crate) struct PersistentTurnWatchdog {
+    liveness: LivenessTracker,
+    turn_started_at: Instant,
+    last_rpc_event_at: Instant,
+    last_activity_at: Instant,
+    first_timeout: Duration,
+    idle_timeout: Duration,
+    first_fired: bool,
+    transcript_path: Option<PathBuf>,
+    last_transcript_sig: Option<(u64, std::time::SystemTime)>,
+}
+
+impl PersistentTurnWatchdog {
+    pub(crate) fn new(now: Instant, transcript_path: Option<PathBuf>) -> Self {
+        Self::with_config(
+            now,
+            LivenessPolicy::default(),
+            FIRST_STEP_TIMEOUT,
+            IDLE_TURN_TIMEOUT,
+            transcript_path,
+        )
+    }
+
+    pub(crate) fn with_config(
+        now: Instant,
+        policy: LivenessPolicy,
+        first_timeout: Duration,
+        idle_timeout: Duration,
+        transcript_path: Option<PathBuf>,
+    ) -> Self {
+        let last_transcript_sig = transcript_path.as_deref().and_then(transcript_signature);
+        Self {
+            liveness: LivenessTracker::new(policy, now),
+            turn_started_at: now,
+            last_rpc_event_at: now,
+            last_activity_at: now,
+            first_timeout,
+            idle_timeout,
+            first_fired: false,
+            transcript_path,
+            last_transcript_sig,
+        }
+    }
+
+    pub(crate) fn note_rpc_event(&mut self, now: Instant) {
+        self.last_rpc_event_at = now;
+        self.last_activity_at = now;
+    }
+
+    pub(crate) fn mark_first_fired(&mut self) {
+        self.first_fired = true;
+    }
+
+    pub(crate) fn first_fired(&self) -> bool {
+        self.first_fired
+    }
+
+    pub(crate) fn elapsed_secs(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.turn_started_at)
+            .as_secs()
+    }
+
+    pub(crate) fn silent_secs(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.last_activity_at)
+            .as_secs()
+    }
+
+    pub(crate) fn poll(
+        &mut self,
+        now: Instant,
+        pgid: i32,
+        output_bytes: u64,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) -> Result<()> {
+        if self.liveness.is_sample_due(now) {
+            if let Some(ref tp) = self.transcript_path {
+                let sig = transcript_signature(tp);
+                if sig.is_some() && sig != self.last_transcript_sig {
+                    self.last_transcript_sig = sig;
+                    self.last_activity_at = now;
+                }
+            }
+            let snap = sample_process_group(pgid, pgid as u32);
+            match self.liveness.evaluate(now, &snap, output_bytes) {
+                LivenessVerdict::ActiveRenew { active_cmd, .. } => {
+                    self.last_activity_at = now;
+                    if now.saturating_duration_since(self.last_rpc_event_at)
+                        >= self.liveness.policy().silent_before_renew
+                        && let Some(tx) = progress_tx
+                    {
+                        let _ = tx.try_send(LiveEvent::SubprocessAlive {
+                            cmd: active_cmd,
+                            renewed: true,
+                        });
+                    }
+                }
+                LivenessVerdict::KernelIoHang { .. } => return Err("kernel_io_hang"),
+                LivenessVerdict::WallLimitExceeded => return Err("active_wall_limit"),
+                LivenessVerdict::IdleNoGrowth | LivenessVerdict::NotDue => {}
+            }
+        }
+        let limit = if self.first_fired {
+            self.idle_timeout
+        } else {
+            self.first_timeout
+        };
+        if now.saturating_duration_since(self.last_activity_at) >= limit {
+            return Err(if self.first_fired {
+                "idle_timeout"
+            } else {
+                "first_timeout"
+            });
+        }
+        Ok(())
+    }
+}
 const MAX_LINE_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_OUTPUT_CHARS: usize = 128 * 1024;
 
@@ -1108,12 +1237,9 @@ impl EngineSessionPool {
         let mut last_agent_message: Option<String> = None;
         let mut last_final_agent_message: Option<String> = None;
         let mut last_plan_message: Option<String> = None;
-        let mut first_fired = false;
         let mut output_bytes: u64 = 0;
-        let mut last_event_at = Instant::now();
-        let turn_started_at = last_event_at;
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut liveness = LivenessTracker::new(LivenessPolicy::default(), last_event_at);
+        let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), None);
 
         loop {
             let now = Instant::now();
@@ -1136,45 +1262,21 @@ impl EngineSessionPool {
                     }
                     Some(_) => {}
                 }
-            } else {
-                let limit = if first_fired {
-                    IDLE_TURN_TIMEOUT
-                } else {
-                    FIRST_STEP_TIMEOUT
-                };
-                if now.saturating_duration_since(last_event_at) >= limit {
-                    let snap = sample_process_group(handle.pgid, handle.pgid as u32);
-                    match liveness.evaluate(now, &snap, output_bytes) {
-                        LivenessVerdict::ActiveRenew { active_cmd, .. } => {
-                            last_event_at = now;
-                            if let Some(ref tx) = progress_tx {
-                                let _ = tx.try_send(LiveEvent::SubprocessAlive {
-                                    cmd: active_cmd,
-                                    renewed: true,
-                                });
-                            }
-                        }
-                        _ => {
-                            let stage = if first_fired {
-                                "idle_timeout"
-                            } else {
-                                "first_timeout"
-                            };
-                            let _ = super::emit(json!({
-                                "engine_timeout": true,
-                                "engine": "codex",
-                                "stage": stage,
-                                "elapsed_secs": now.saturating_duration_since(turn_started_at).as_secs(),
-                                "silent_secs": now.saturating_duration_since(last_event_at).as_secs(),
-                                "first_fired": first_fired,
-                                "scope": scope_id,
-                            }));
-                            drop(_inflight);
-                            self.evict_scope(scope_id);
-                            return Err(stage);
-                        }
-                    }
-                }
+            } else if let Err(stage) =
+                watchdog.poll(now, handle.pgid, output_bytes, progress_tx.as_ref())
+            {
+                let _ = super::emit(json!({
+                    "engine_timeout": true,
+                    "engine": "codex",
+                    "stage": stage,
+                    "elapsed_secs": watchdog.elapsed_secs(now),
+                    "silent_secs": watchdog.silent_secs(now),
+                    "first_fired": watchdog.first_fired(),
+                    "scope": scope_id,
+                }));
+                drop(_inflight);
+                self.evict_scope(scope_id);
+                return Err(stage);
             }
 
             match event_rx.recv_timeout(Duration::from_millis(150)) {
@@ -1192,7 +1294,7 @@ impl EngineSessionPool {
                     {
                         continue;
                     }
-                    last_event_at = Instant::now();
+                    watchdog.note_rpc_event(Instant::now());
                     handle.touch();
                     match method.as_str() {
                         "item/started" => {
@@ -1201,8 +1303,8 @@ impl EngineSessionPool {
                             if matches!(raw_type, "userMessage" | "user_message") {
                                 continue;
                             }
-                            if !first_fired {
-                                first_fired = true;
+                            if !watchdog.first_fired() {
+                                watchdog.mark_first_fired();
                                 on_first_step();
                             }
                             if matches!(
@@ -1238,8 +1340,8 @@ impl EngineSessionPool {
                             }
                         }
                         "item/agentMessage/delta" | "item/plan/delta" => {
-                            if !first_fired {
-                                first_fired = true;
+                            if !watchdog.first_fired() {
+                                watchdog.mark_first_fired();
                                 on_first_step();
                             }
                             let item_id = params["itemId"].as_str().unwrap_or("");
@@ -1405,11 +1507,8 @@ impl EngineSessionPool {
         let mut compact_turn_id: Option<String> = None;
         let mut last_tokens: Option<(u64, u64)> = None;
         let mut compact_step_idx: Option<u64> = None;
-        let mut first_fired = false;
-        let mut last_event_at = Instant::now();
-        let turn_started_at = last_event_at;
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut liveness = LivenessTracker::new(LivenessPolicy::default(), last_event_at);
+        let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), None);
 
         loop {
             let now = Instant::now();
@@ -1434,36 +1533,19 @@ impl EngineSessionPool {
                     }
                     Some(_) => {}
                 }
-            } else {
-                let limit = if first_fired {
-                    IDLE_TURN_TIMEOUT
-                } else {
-                    FIRST_STEP_TIMEOUT
-                };
-                if now.saturating_duration_since(last_event_at) >= limit {
-                    let snap = sample_process_group(handle.pgid, handle.pgid as u32);
-                    match liveness.evaluate(now, &snap, 0) {
-                        LivenessVerdict::ActiveRenew { active_cmd, .. } => {
-                            last_event_at = now;
-                            if let Some(ref tx) = progress_tx {
-                                let _ = tx.try_send(LiveEvent::SubprocessAlive {
-                                    cmd: active_cmd,
-                                    renewed: true,
-                                });
-                            }
-                        }
-                        _ => {
-                            let stage = if first_fired {
-                                "idle_timeout"
-                            } else {
-                                "first_timeout"
-                            };
-                            drop(_inflight);
-                            self.evict_scope(scope_id);
-                            return Err(stage);
-                        }
-                    }
-                }
+            } else if let Err(stage) = watchdog.poll(now, handle.pgid, 0, progress_tx.as_ref()) {
+                let _ = super::emit(json!({
+                    "engine_timeout": true,
+                    "engine": "codex",
+                    "stage": stage,
+                    "elapsed_secs": watchdog.elapsed_secs(now),
+                    "silent_secs": watchdog.silent_secs(now),
+                    "first_fired": watchdog.first_fired(),
+                    "scope": scope_id,
+                }));
+                drop(_inflight);
+                self.evict_scope(scope_id);
+                return Err(stage);
             }
 
             match event_rx.recv_timeout(Duration::from_millis(150)) {
@@ -1478,7 +1560,7 @@ impl EngineSessionPool {
                     {
                         continue;
                     }
-                    last_event_at = Instant::now();
+                    watchdog.note_rpc_event(Instant::now());
                     handle.touch();
                     match method.as_str() {
                         "turn/started" => {
@@ -1491,8 +1573,8 @@ impl EngineSessionPool {
                         }
                         "item/started" => {
                             if params["item"]["type"].as_str() == Some("contextCompaction") {
-                                if !first_fired {
-                                    first_fired = true;
+                                if !watchdog.first_fired() {
+                                    watchdog.mark_first_fired();
                                     on_first_step();
                                 }
                                 compact_step_idx = Some(1);
@@ -1552,7 +1634,7 @@ impl EngineSessionPool {
                                     let _ = super::emit(json!({
                                         "codex_compacted": scope_id,
                                         "thread_id": thread_id,
-                                        "elapsed_secs": Instant::now().saturating_duration_since(turn_started_at).as_secs(),
+                                        "elapsed_secs": watchdog.elapsed_secs(Instant::now()),
                                     }));
                                     Ok(CodexCompactOutput {
                                         thread_id,
@@ -1674,11 +1756,9 @@ impl EngineSessionPool {
         let mut last_agent_message: Option<String> = None;
         let mut last_final_agent_message: Option<String> = None;
         let mut last_review_message: Option<String> = None;
-        let mut first_fired = false;
         let mut output_bytes: u64 = 0;
-        let mut last_event_at = Instant::now();
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut liveness = LivenessTracker::new(LivenessPolicy::default(), last_event_at);
+        let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), None);
 
         loop {
             let now = Instant::now();
@@ -1701,36 +1781,21 @@ impl EngineSessionPool {
                     }
                     Some(_) => {}
                 }
-            } else {
-                let limit = if first_fired {
-                    IDLE_TURN_TIMEOUT
-                } else {
-                    FIRST_STEP_TIMEOUT
-                };
-                if now.saturating_duration_since(last_event_at) >= limit {
-                    let snap = sample_process_group(handle.pgid, handle.pgid as u32);
-                    match liveness.evaluate(now, &snap, output_bytes) {
-                        LivenessVerdict::ActiveRenew { active_cmd, .. } => {
-                            last_event_at = now;
-                            if let Some(ref tx) = progress_tx {
-                                let _ = tx.try_send(LiveEvent::SubprocessAlive {
-                                    cmd: active_cmd,
-                                    renewed: true,
-                                });
-                            }
-                        }
-                        _ => {
-                            let stage = if first_fired {
-                                "idle_timeout"
-                            } else {
-                                "first_timeout"
-                            };
-                            drop(_inflight);
-                            self.evict_scope(scope_id);
-                            return Err(stage);
-                        }
-                    }
-                }
+            } else if let Err(stage) =
+                watchdog.poll(now, handle.pgid, output_bytes, progress_tx.as_ref())
+            {
+                let _ = super::emit(json!({
+                    "engine_timeout": true,
+                    "engine": "codex",
+                    "stage": stage,
+                    "elapsed_secs": watchdog.elapsed_secs(now),
+                    "silent_secs": watchdog.silent_secs(now),
+                    "first_fired": watchdog.first_fired(),
+                    "scope": scope_id,
+                }));
+                drop(_inflight);
+                self.evict_scope(scope_id);
+                return Err(stage);
             }
 
             match event_rx.recv_timeout(Duration::from_millis(150)) {
@@ -1751,7 +1816,7 @@ impl EngineSessionPool {
                     {
                         continue;
                     }
-                    last_event_at = Instant::now();
+                    watchdog.note_rpc_event(Instant::now());
                     handle.touch();
                     match method.as_str() {
                         "item/started" => {
@@ -1763,8 +1828,8 @@ impl EngineSessionPool {
                             ) {
                                 continue;
                             }
-                            if !first_fired {
-                                first_fired = true;
+                            if !watchdog.first_fired() {
+                                watchdog.mark_first_fired();
                                 on_first_step();
                             }
                             if matches!(
@@ -1800,8 +1865,8 @@ impl EngineSessionPool {
                             }
                         }
                         "item/agentMessage/delta" => {
-                            if !first_fired {
-                                first_fired = true;
+                            if !watchdog.first_fired() {
+                                watchdog.mark_first_fired();
                                 on_first_step();
                             }
                             let item_id = params["itemId"].as_str().unwrap_or("");
@@ -2521,8 +2586,9 @@ for raw in sys.stdin:
     }
 
     #[test]
-    fn first_step_timeout_is_180_seconds() {
-        assert_eq!(FIRST_STEP_TIMEOUT, Duration::from_secs(180));
+    fn persistent_timeouts_handle_heavy_multimodal_inference() {
+        assert_eq!(FIRST_STEP_TIMEOUT, Duration::from_secs(600));
+        assert_eq!(IDLE_TURN_TIMEOUT, Duration::from_secs(600));
     }
 
     #[test]
@@ -2660,6 +2726,134 @@ for raw in sys.stdin:
         assert_eq!(turns[2]["params"]["collaborationMode"]["mode"], "default");
 
         pool.shutdown_all();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_watchdog_samples_periodically_tracks_transcript_and_times_out() {
+        let dir = base_dir("watchdog-poll");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "{\"step\":1}\n").unwrap();
+
+        let fast_policy = LivenessPolicy {
+            sample_interval: Duration::from_millis(80),
+            renew_window: Duration::from_millis(300),
+            max_wall: Duration::from_secs(10),
+            min_cpu_delta_ns: 1_000_000,
+            silent_before_renew: Duration::from_millis(100),
+        };
+
+        // 1. Transcript growth refreshes activity and avoids idle_timeout past deadline.
+        let t0 = Instant::now();
+        let mut wd_tr = PersistentTurnWatchdog::with_config(
+            t0,
+            fast_policy,
+            Duration::from_millis(320),
+            Duration::from_millis(320),
+            Some(tp.clone()),
+        );
+        wd_tr.mark_first_fired();
+        fs::write(&tp, "{\"step\":1}\n{\"step\":2,\"tool\":\"read_file\"}\n").unwrap();
+        let t_r1 = t0 + Duration::from_millis(140);
+        let r1 = wd_tr.poll(t_r1, 999_999_999, 0, None);
+        assert!(
+            r1.is_ok(),
+            "unexpected error after transcript growth: {r1:?}"
+        );
+        // Past original t0 + 320ms, yet still within 320ms of transcript growth.
+        let t_r2 = t_r1 + Duration::from_millis(210);
+        assert!(t_r2.saturating_duration_since(t0) >= Duration::from_millis(320));
+        let r2 = wd_tr.poll(t_r2, 999_999_999, 0, None);
+        assert!(
+            r2.is_ok(),
+            "transcript growth should have extended idle deadline past original start + 320ms: {r2:?}"
+        );
+        // After another 150ms with no new transcript write (360ms since t_r1), idle_timeout fires.
+        let t_r3 = t_r2 + Duration::from_millis(150);
+        assert_eq!(wd_tr.poll(t_r3, 999_999_999, 0, None), Err("idle_timeout"));
+
+        // 2. Completely silent bogus pgid hits first_timeout and idle_timeout cleanly.
+        let t1 = Instant::now();
+        let mut wd_first = PersistentTurnWatchdog::with_config(
+            t1,
+            fast_policy,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            None,
+        );
+        assert!(
+            wd_first
+                .poll(t1 + Duration::from_millis(90), 0, 0, None)
+                .is_ok()
+        );
+        assert_eq!(
+            wd_first.poll(t1 + Duration::from_millis(240), 0, 0, None),
+            Err("first_timeout")
+        );
+
+        let t2 = Instant::now();
+        let mut wd_idle = PersistentTurnWatchdog::with_config(
+            t2,
+            fast_policy,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            None,
+        );
+        wd_idle.mark_first_fired();
+        assert_eq!(
+            wd_idle.poll(t2 + Duration::from_millis(240), 0, 0, None),
+            Err("idle_timeout")
+        );
+
+        // 3. Real CPU-active child process group renews past short idle_timeout (baseline bug regression).
+        #[cfg(target_os = "macos")]
+        {
+            let mut busy = std::process::Command::new("/bin/sh");
+            busy.args(["-c", "i=0; while [ $i -lt 400000 ]; do i=$((i+1)); done"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // SAFETY: setpgid(0, 0) is async-signal-safe.
+            unsafe {
+                busy.pre_exec(|| {
+                    if libc::setpgid(0, 0) == 0 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    }
+                });
+            }
+            let mut child = busy.spawn().unwrap();
+            let pgid = child.id() as i32;
+            let (tx, rx) = mpsc::sync_channel(4);
+            let mut wd_cpu = PersistentTurnWatchdog::with_config(
+                Instant::now(),
+                fast_policy,
+                Duration::from_millis(320),
+                Duration::from_millis(320),
+                None,
+            );
+            wd_cpu.mark_first_fired();
+            let mut renewed = false;
+            let deadline = Instant::now() + Duration::from_millis(550);
+            while Instant::now() < deadline {
+                assert!(
+                    wd_cpu.poll(Instant::now(), pgid, 0, Some(&tx)).is_ok(),
+                    "CPU-active child should renew instead of hitting idle_timeout"
+                );
+                if let Ok(LiveEvent::SubprocessAlive { renewed: true, .. }) = rx.try_recv() {
+                    renewed = true;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(
+                renewed,
+                "expected periodic sampling to emit SubprocessAlive renewal"
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

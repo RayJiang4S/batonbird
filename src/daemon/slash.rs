@@ -2046,6 +2046,59 @@ pub fn build_guild_command_defs(cmds: &[SlashCommandKind]) -> Vec<Value> {
                     "zh-TW": "0-Token 查看全機自動化排程任務多維看板（按助理/週期/檔位/異常）"
                 }
             }),
+            SlashCommandKind::Compact => json!({
+                "name": "compact",
+                "type": 1,
+                "description": "Compact the current session context natively (owner-only, idle session)",
+                "description_localizations": {
+                    "zh-CN": "原生压缩当前会话上下文（仅主人，需会话空闲）",
+                    "zh-TW": "原生壓縮目前工作階段上下文（僅主人，需工作階段空閒）"
+                },
+                "options": [
+                    {
+                        "name": "focus",
+                        "description": "Optional note on what to preserve (supported on AGY; ignored by Codex)",
+                        "description_localizations": {
+                            "zh-CN": "可选保留说明（AGY 支持；Codex 原生压缩会忽略）",
+                            "zh-TW": "可選保留說明（AGY 支援；Codex 原生壓縮會忽略）"
+                        },
+                        "type": 3,
+                        "required": false
+                    }
+                ]
+            }),
+            SlashCommandKind::Cmd => json!({
+                "name": "cmd",
+                "type": 1,
+                "description": "Run a native engine command (candidates dynamically match this channel's engine)",
+                "description_localizations": {
+                    "zh-CN": "执行当前引擎原生命令（候选列表随当前频道引擎动态切换）",
+                    "zh-TW": "執行目前引擎原生命令（候選清單隨目前頻道引擎動態切換）"
+                },
+                "options": [
+                    {
+                        "name": "command",
+                        "description": "Native command for the current engine",
+                        "description_localizations": {
+                            "zh-CN": "当前引擎支持的原生命令",
+                            "zh-TW": "目前引擎支援的原生命令"
+                        },
+                        "type": 3,
+                        "required": true,
+                        "autocomplete": true
+                    },
+                    {
+                        "name": "prompt",
+                        "description": "Optional or required prompt depending on the command",
+                        "description_localizations": {
+                            "zh-CN": "命令说明或指令（视命令而定是否必填）",
+                            "zh-TW": "命令說明或指令（視命令而定是否必填）"
+                        },
+                        "type": 3,
+                        "required": false
+                    }
+                ]
+            }),
         })
         .collect()
 }
@@ -2147,6 +2200,7 @@ pub(crate) struct SlashContext<'a> {
     pub(crate) model_catalog: &'a Arc<ModelCatalogStore>,
     pub(crate) pagination: &'a Arc<super::pagination::PaginationStore>,
     pub(crate) clones: Option<&'a Arc<super::clone::CloneRegistry>>,
+    pub(crate) ipc_ctx: Option<&'a Arc<super::desktop_ipc::DesktopIpcContext>>,
     pub(crate) socket_path: &'a Path,
 }
 
@@ -2953,17 +3007,39 @@ pub(crate) fn build_status_embed_with_quota_in(
         (Some(cid), Locale::ZhCn) => format!("会话 {cid} · 0-Token · 仅自己可见"),
         (None, Locale::ZhCn) => "0-Token · 仅自己可见".to_owned(),
     };
+    let clone_rec = clones.and_then(|reg| reg.get(&target.spec.lane_key));
+    let ctx_usage = super::context_tokens::resolve_target_context_tokens(
+        target,
+        ov.as_ref(),
+        clone_rec.as_ref(),
+    );
+    let mut fields = vec![
+        json!({"name": locale.pick("Status", "运行状态"), "value": status_val, "inline": true}),
+        json!({"name": locale.pick("Model", "当前模型"), "value": model_val, "inline": true}),
+    ];
+    if let Some(usage) = ctx_usage {
+        let mut val = format!("`{}`", usage.format_compact());
+        if usage.post_checkpoint {
+            val.push_str(locale.pick(" · compacted", " · 已压缩"));
+        }
+        fields.push(json!({
+            "name": locale.pick("Context", "上下文水位"),
+            "value": val,
+            "inline": true
+        }));
+    }
+    fields.push(json!({
+        "name": locale.pick("Quota Pool", "所属额度池"),
+        "value": pool_val,
+        "inline": false
+    }));
     json!({
         "title": match locale {
             Locale::En => format!("{} · Status", human_bot_title(&target.bot)),
             Locale::ZhCn => format!("{} · 运行状态", human_bot_title(&target.bot)),
         },
         "color": color,
-        "fields": [
-            {"name": locale.pick("Status", "运行状态"), "value": status_val, "inline": true},
-            {"name": locale.pick("Model", "当前模型"), "value": model_val, "inline": true},
-            {"name": locale.pick("Quota Pool", "所属额度池"), "value": pool_val, "inline": false}
-        ],
+        "fields": fields,
         "footer": {"text": footer_text}
     })
 }
@@ -3870,6 +3946,15 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                     )
                 })
                 .unwrap_or_default()
+        } else if parsed.command_name == "cmd" {
+            super::slash_exec::build_cmd_autocomplete_choices(
+                ctx.daemon,
+                ctx.clones,
+                ctx.overrides,
+                parsed.channel_id,
+                &parsed.focused_value,
+                locale,
+            )
         } else {
             Vec::new()
         };
@@ -4227,6 +4312,12 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 &parsed.token,
                 &v2,
             );
+        }
+        "compact" => {
+            super::slash_exec::handle_compact_slash(ctx, parsed, locale);
+        }
+        "cmd" => {
+            super::slash_exec::handle_cmd_slash(ctx, parsed, locale);
         }
         _ => {
             let _ = ctx.api.respond_interaction_ephemeral(
@@ -4760,11 +4851,15 @@ mod tests {
     }
 
     #[test]
-    fn command_defs_match_four_minimal_ephemeral_commands() {
+    fn command_defs_match_seven_minimal_ephemeral_commands() {
         let defs = build_guild_command_defs(&default_slash_commands());
         let names: Vec<&str> = defs.iter().map(|d| d["name"].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["status", "model", "quota", "stop"]);
+        assert_eq!(
+            names,
+            vec!["status", "model", "quota", "stop", "jobs", "compact", "cmd"]
+        );
         assert!(defs[1].get("options").is_none());
+        assert_eq!(defs[6]["options"][0]["autocomplete"], true);
         assert!(build_guild_command_defs(&[]).is_empty());
 
         let all_defs = build_guild_command_defs(&[
@@ -4773,6 +4868,8 @@ mod tests {
             SlashCommandKind::Quota,
             SlashCommandKind::Stop,
             SlashCommandKind::Jobs,
+            SlashCommandKind::Compact,
+            SlashCommandKind::Cmd,
         ]);
         for def in &all_defs {
             let desc = def["description"].as_str().unwrap();
@@ -5277,6 +5374,7 @@ mod tests {
             model_catalog: &model_catalog,
             pagination: &pagination,
             clones: None,
+            ipc_ctx: None,
             socket_path: &sock,
         };
         let cur = build_status_embed_at(&ctx, 200, "current", now_epoch_secs());
@@ -5638,6 +5736,7 @@ mod tests {
             model_catalog: &model_catalog,
             pagination: &pagination,
             clones: None,
+            ipc_ctx: None,
             socket_path: &sock,
         };
         let parsed = ParsedButtonInteraction {

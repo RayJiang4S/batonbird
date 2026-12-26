@@ -28,12 +28,24 @@ A compact, fail-closed single-process Rust router that turns Discord into a tran
 
 - **Single Rust Daemon, Multi-Bot Routing**: Host multiple Discord bots in one lightweight process with independent Keychain credentials, Gateway TLS connections, per-lane watermarks, and `ConversationLocks` serialization.
 - **3 Headless Engines + Hot Switching**: Native adapters for **AGY**, **Codex** (`codex exec --json`), and **Grok Build** (`grok -p --output-format stream-json`). Switch engines live via `/model` or `batonbird clone switch` with bounded handoff memory while keeping each engine's session ID intact.
-- **5 Zero-Token Ephemeral Slash Commands**:
+- **7 Zero-Token Ephemeral Slash Commands** (intentionally no `/new` to avoid clone confusion or accidental memory resets):
   - `/quota` — colored 10-block bars for AGY (Gemini + Claude/GPT), Codex (live `app-server`), and Grok (native POSIX PTY `/usage`) with SWR 5-minute keepalive.
-  - `/status [current|all]` — live model, session state, uptime, pool balance, and an embedded `🧬 Spawn Clone` modal button on main solo channels (still strictly 5 slash commands).
+  - `/status [current|all]` — live model, session state, **0-Token context Token watermark** (`<= 64 KiB` read-only transcript tail), uptime, pool balance, and an embedded `🧬 Spawn Clone` modal button on main solo channels.
   - `/model` — zero-parameter Embed card for headless model/effort/engine switching (read-only for desktop lanes).
   - `/stop` — interrupts active turns or triggers owner brake.
   - `/jobs` — multi-dimensional dashboard over local scheduled jobs (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with one-click owner troubleshooting dispatch.
+  - `/compact [focus]` — owner-only native session compaction on idle private 1:1 channels and active clone threads, reporting before/after context watermarks.
+  - `/cmd <command> [prompt]` — owner-only native engine command runner with per-channel dynamic autocomplete strictly filtered by the active engine.
+
+### Slash Command Engine Compatibility Matrix
+
+| Mode / Engine | `/status` Context Watermark | `/compact [focus]` | `/cmd <command> [prompt]` |
+| --- | --- | --- | --- |
+| **AGY Headless** (`persistent` / `one_shot`) | ✅ `input + cache_read` | ✅ Native `/compact [focus]` + checkpoint report | ✅ `goal`, `plan`, `grill-me`, `boost`, `learn` |
+| **Codex Persistent** (`app-server`) | ✅ `last_token_usage / window` | ✅ Native `thread/compact/start` (`focus` ignored) | ✅ `review` (`uncommittedChanges` / `custom`), `plan` (`collaborationMode`) |
+| **Codex OneShot** (`codex exec`) | ✅ `last_token_usage / window` | ❌ Requires `persistent` | ❌ Requires `persistent` |
+| **Grok Headless** (`grok -p`) | ➖ Omitted | ❌ Fail-closed (CLI treats as chat) | ❌ Fail-closed |
+| **Desktop Pull** (`desktop_pull`) | ✅ `input + cache_read` | ❌ Run in desktop UI | ❌ Fail-closed |
 - **Transparent Live Progress Cards**: Tech-blue Embed card (`0x3498DB`) showing task checklists, current tool heartbeat, and elapsed time — collapsing cleanly to a single subtext summary line when finished. Restart-safe via `active-traces.json` (`0600`).
 - **Clone (`分身`) Thread Lifecycle**: `spawn`, `adopt` (existing Threads, headless sessions with `--fork` on Codex/Grok, or desktop proxies), `switch`, `link` / `unlink`, `archive` (adds `✅ ` prefix, locks Thread, sends auto-handback summary), and lossless `revive` (restores clean title). Defaults to 7-day auto-archive (`10080` mins; configurable via `--auto-archive <60|1440|4320|10080>`). Bidirectional Discord `THREAD_UPDATE` sync treats `Close Thread` as cold standby (`Active`), `Lock Thread` as archive + owner handback, and `Unlock` as auto-revive. `batonbird ask`, `--mention owner`, errors, and escalations mention `<@owner>` inside Clone Threads so left threads pop back into Joined.
 - **Structured Local Peer Bus & Guardrail 2.0**: Fast Unix-socket inter-agent messaging (`dispatch` / `followup` / `handback` / `escalate` / `notify`) with `trust_domain` isolation, per-chain hop/turn limits (independent tasks never exhaust a global cap), 60s ping-pong breaker, repeated-output detection, explicit `handback` deduplication, and owner `🟥` brake.

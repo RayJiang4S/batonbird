@@ -1012,6 +1012,7 @@ fn run_bot_gateway(
                     model_catalog: &spec.model_catalog,
                     pagination: &spec.pagination,
                     clones: Some(&spec.clones),
+                    ipc_ctx: Some(&spec.ipc_ctx),
                     socket_path: &spec.socket_path,
                 };
                 handle_slash_interaction(&slash_ctx, parsed);
@@ -1235,6 +1236,7 @@ fn run_bot_gateway(
                             model_catalog: &spec.model_catalog,
                             pagination: &spec.pagination,
                             clones: Some(&spec.clones),
+                            ipc_ctx: Some(&spec.ipc_ctx),
                             socket_path: &spec.socket_path,
                         };
                         handle_component_interaction(&slash_ctx, parsed);

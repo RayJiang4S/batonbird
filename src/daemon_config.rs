@@ -33,6 +33,8 @@ pub enum SlashCommandKind {
     Quota,
     Stop,
     Jobs,
+    Compact,
+    Cmd,
 }
 
 pub fn default_slash_commands() -> Vec<SlashCommandKind> {
@@ -41,6 +43,9 @@ pub fn default_slash_commands() -> Vec<SlashCommandKind> {
         SlashCommandKind::Model,
         SlashCommandKind::Quota,
         SlashCommandKind::Stop,
+        SlashCommandKind::Jobs,
+        SlashCommandKind::Compact,
+        SlashCommandKind::Cmd,
     ]
 }
 

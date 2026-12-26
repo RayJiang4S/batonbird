@@ -28,12 +28,24 @@
 
 - **单 Rust 进程多 Bot 路由**：一个轻量常驻进程同时托管多路 Discord Bot，各自独立 Keychain 凭证、TLS Gateway 连接、水位线与 `ConversationLocks` 会话级互斥锁。
 - **三引擎原生适配 + 热切换**：内置 **AGY**、**Codex**（`codex exec --json`）、**Grok Build**（`grok -p --output-format stream-json`）三套适配器。支持通过 `/model` 或 `batonbird clone switch` 跨引擎热切，各自独立保留 `session_id` 并自动注入精简记忆交接，切回原引擎无缝续聊。
-- **5 大 0-Token 仅自己可见斜线命令**：
+- **7 大 0-Token 仅自己可见斜线命令**（刻意不提供 `/new`，避免与分身线程混淆及误清记忆）：
   - `/quota`：10 格彩色方块进度条，实时展示 AGY（Gemini + Claude/GPT）、Codex（`app-server`）与 Grok（原生 POSIX PTY `/usage`）额度，后台每 5 分钟静默 SWR 保活。
-  - `/status [current|all]`：查看当前频道或全机运行状态、模型、在线态与所属额度池余量，主频道卡片底部内嵌 `🧬 新建分身` 原生弹窗按钮（仍保持 5 个极简斜线命令）。
+  - `/status [current|all]`：查看当前频道或全机运行状态、模型、**0-Token 上下文 Token 水位**（`<= 64 KiB` 只读尾段扫描）、在线态与所属额度池余量，主频道卡片底部内嵌 `🧬 新建分身` 原生弹窗按钮。
   - `/model`：零参数直弹彩色选型 Embed 卡，无头车道原地切换引擎/模型/思考强度，桌面车道诚实只读提示。
   - `/stop`：即时强停在途无头回合，或在协作频道触发主人急刹。
   - `/jobs`：多维度只读定时任务看板（读取 `quota.jobs_dir` 或 `BATONBIRD_JOBS_DIR`），支持异常置顶与一键派对应负责人排查。
+  - `/compact [focus]`：仅主人、需会话空闲，在私人 1:1 主频道或活跃分身线程触发原生上下文压缩并对比压缩前后水位。
+  - `/cmd <command> [prompt]`：仅主人，按当前频道/分身实际引擎动态过滤补全候选项并原生执行对应引擎命令。
+
+### 斜线命令各引擎兼容矩阵
+
+| 模式 / 引擎 | `/status` 上下文水位 | `/compact [focus]` | `/cmd <command> [prompt]` |
+| --- | --- | --- | --- |
+| **AGY 无头**（`persistent` / `one_shot`） | ✅ `input + cache_read` | ✅ 原生 `/compact [focus]` + checkpoint 说明 | ✅ `goal`、`plan`、`grill-me`、`boost`、`learn` |
+| **Codex 持久**（`app-server`） | ✅ `last_token_usage / window` | ✅ 原生 `thread/compact/start`（忽略 `focus`） | ✅ `review`（未提交改动 / 自定义）、`plan`（`collaborationMode`） |
+| **Codex 单次**（`codex exec`） | ✅ `last_token_usage / window` | ❌ 需启用 `persistent` | ❌ 需启用 `persistent` |
+| **Grok 无头**（`grok -p`） | ➖ 优雅省略 | ❌ Fail-closed（CLI 会当普通聊天发出） | ❌ Fail-closed |
+| **桌面协同**（`desktop_pull`） | ✅ `input + cache_read` | ❌ 请在桌面端直接输入 `/compact` | ❌ Fail-closed |
 - **蓝条 Embed 实时进度卡**：执行中以科技蓝竖条卡片呈现任务清单、当前动作心跳与累计耗时；完工瞬间优雅坍缩为 1 行清爽灰小字；配合 `active-traces.json`（`0600`）防止重启留下僵尸卡。
 - **完整分身（Clone）Thread 生命周期**：支持 `spawn`（孵化隔离分身）、`adopt`（无损纳管已有 Thread、Codex/Grok `--fork` 或桌面实时代理）、`switch`（三引擎热切保会话）、`link` / `unlink`（同安全域双向协作）、`archive`（标题自动加 `✅ ` 前缀、锁定并回传摘要）与无损 `revive`（还原干净标题）。默认 7 天自动隐藏（`10080` 分钟，支持 `--auto-archive <60|1440|4320|10080>`）。双向同步 Discord 原生 `THREAD_UPDATE`：`Close Thread` 视作冷备休眠保持 `Active`，`Lock Thread` 自动归档并回传本尊，`Unlock` 自动复活并恢复原会话。分身 Thread 内仅在 `batonbird ask`、`--mention owner`、失败告警与升级通知时 `@owner`，把收在 Active 托盘的线程弹回 Joined。
 - **统一本地结构化总线与护栏 2.0**：走本机 Unix Socket 直投 `dispatch` / `followup` / `handback` / `escalate` / `notify`，按 `trust_domain` 强隔离（永久锁死 `family_restricted` / `shared_room`）；按链核算 `max_hops` / `max_auto_turns`（无关新任务永不互相消耗全局额度），配套 60s 乒乓熔断、重复输出检测、显式回传去重与 `🟥` 急刹。

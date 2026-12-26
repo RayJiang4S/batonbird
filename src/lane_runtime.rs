@@ -2563,7 +2563,32 @@ pub fn run_agy_turn_with_session(
     fresh: bool,
     progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
     running: &dyn Fn() -> bool,
+    on_first_step: impl FnMut(),
+) -> Result<(String, String)> {
+    run_agy_turn_with_session_ext(
+        spec,
+        msg_id,
+        prompt,
+        fresh,
+        progress_tx,
+        running,
+        on_first_step,
+        false,
+    )
+}
+
+/// Same as `run_agy_turn_with_session`, allowing opt-in empty responses
+/// (used exclusively for native `/compact` commands whose server reply is empty).
+#[allow(clippy::too_many_arguments)]
+pub fn run_agy_turn_with_session_ext(
+    spec: &AgyTurnSpec<'_>,
+    msg_id: Id,
+    prompt: &str,
+    fresh: bool,
+    progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+    running: &dyn Fn() -> bool,
     mut on_first_step: impl FnMut(),
+    allow_empty_response: bool,
 ) -> Result<(String, String)> {
     let (args, route, root) = build_agy_args_with_mode(spec, fresh)?;
     let full_prompt = match load_system_prompt_prefix(spec.system_prompt_file)? {
@@ -2615,7 +2640,7 @@ pub fn run_agy_turn_with_session(
         });
     }
     let answer = watch::execute(&mut cmd, payload.as_bytes(), &clock, |output| {
-        let completed = stream::normalize_observed(
+        let completed = stream::normalize_observed_with_empty(
             BufReader::new(output),
             msg_id.get(),
             target,
@@ -2683,6 +2708,7 @@ pub fn run_agy_turn_with_session(
                     stream::Observation::Finished => {}
                 }
             },
+            allow_empty_response,
         )
         .map_err(|_| "stream")?;
         let text = completed["result"]["text"]

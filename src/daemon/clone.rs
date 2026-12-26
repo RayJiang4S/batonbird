@@ -52,7 +52,7 @@ use std::{
 
 const CLONES_FILE: &str = "clones.json";
 const MAX_CLONE_ID_LEN: usize = 48;
-const PLACEHOLDER_AGY_CONV_ID: &str = "00000000-0000-4000-8000-000000000001";
+pub(crate) const PLACEHOLDER_AGY_CONV_ID: &str = "00000000-0000-4000-8000-000000000001";
 pub const DEFAULT_THREAD_AUTO_ARCHIVE_MINS: u32 = 10080;
 pub const ARCHIVED_THREAD_PREFIX: &str = "✅ ";
 
@@ -208,7 +208,7 @@ pub struct CloneRegistry {
     thread_sync_guards: Mutex<BTreeMap<u64, ThreadSyncGuard>>,
 }
 
-struct FlagGuard(Arc<AtomicBool>);
+pub(crate) struct FlagGuard(pub(crate) Arc<AtomicBool>);
 
 impl Drop for FlagGuard {
     fn drop(&mut self) {
@@ -858,7 +858,7 @@ pub struct InheritedCloneContext {
     pub models: Vec<String>,
 }
 
-fn fallback_agy_executable(daemon: &ValidatedDaemon) -> PathBuf {
+pub(crate) fn fallback_agy_executable(daemon: &ValidatedDaemon) -> PathBuf {
     if let Some(exe) = daemon.config.quota.agy_executable.clone()
         && exe.is_file()
     {
@@ -887,7 +887,10 @@ fn fallback_agy_executable(daemon: &ValidatedDaemon) -> PathBuf {
     PathBuf::from("agy")
 }
 
-fn fallback_agy_ids(daemon: &ValidatedDaemon, owner_bot_id: Id) -> (Id, Id, Vec<String>) {
+pub(crate) fn fallback_agy_ids(
+    daemon: &ValidatedDaemon,
+    owner_bot_id: Id,
+) -> (Id, Id, Vec<String>) {
     if let Some((profile, worker, models)) =
         daemon.routes.iter().find_map(|r| match &r.spec.runtime {
             DaemonRuntimeSpec::Agy {
@@ -1170,7 +1173,7 @@ pub fn select_clone_thread_inbound(
     Some((rec, msg))
 }
 
-fn clone_state_dir(daemon: &ValidatedDaemon, clone_id: &str) -> PathBuf {
+pub(crate) fn clone_state_dir(daemon: &ValidatedDaemon, clone_id: &str) -> PathBuf {
     daemon.config.state_dir.join("clones").join(clone_id)
 }
 

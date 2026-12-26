@@ -91,6 +91,29 @@ impl ConversationLocks {
         drop(held);
         ConversationLockGuard { slot }
     }
+
+    pub fn try_lock(
+        &self,
+        runtime_kind: &str,
+        conversation_id: &str,
+    ) -> Option<ConversationLockGuard> {
+        let key = (runtime_kind.to_owned(), conversation_id.to_owned());
+        let slot = {
+            let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(key)
+                    .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))),
+            )
+        };
+        let (lock, _) = &*slot;
+        let mut held = lock.lock().ok()?;
+        if *held {
+            return None;
+        }
+        *held = true;
+        drop(held);
+        Some(ConversationLockGuard { slot })
+    }
 }
 
 pub(crate) struct HomeTarget {
@@ -2776,5 +2799,16 @@ mod tests {
             segment_flags(FLAG_SUPPRESS_NOTIFICATIONS, 0, "silent"),
             FLAG_SUPPRESS_NOTIFICATIONS
         );
+    }
+
+    #[test]
+    fn conversation_locks_try_lock_fails_when_held_and_releases_cleanly() {
+        let locks = ConversationLocks::default();
+        let g1 = locks.try_lock("bot", "a");
+        assert!(g1.is_some());
+        assert!(locks.try_lock("bot", "a").is_none());
+        assert!(locks.try_lock("bot", "b").is_some());
+        drop(g1);
+        assert!(locks.try_lock("bot", "a").is_some());
     }
 }

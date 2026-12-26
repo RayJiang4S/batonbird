@@ -245,11 +245,22 @@ fn final_response_text<'a>(full: &'a str, steps: &[(u64, String)]) -> &'a str {
 }
 
 pub fn normalize_observed(
+    input: impl BufRead,
+    message: u64,
+    target: Target<'_>,
+    sink: impl FnMut(Value) -> Result<(), Rejection>,
+    observe: impl FnMut(Observation<'_>),
+) -> Result<Value, Rejection> {
+    normalize_observed_with_empty(input, message, target, sink, observe, false)
+}
+
+pub fn normalize_observed_with_empty(
     mut input: impl BufRead,
     message: u64,
     target: Target<'_>,
     mut sink: impl FnMut(Value) -> Result<(), Rejection>,
     mut observe: impl FnMut(Observation<'_>),
+    allow_empty_response: bool,
 ) -> Result<Value, Rejection> {
     use Rejection::*;
     let first = read_record(&mut input)?.ok_or(Incomplete)?;
@@ -353,10 +364,10 @@ pub fn normalize_observed(
                 if result["status"] != "SUCCESS" || !result["error"].is_null() {
                     return Err(Failed);
                 }
-                let raw_text = result["response"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or(Incomplete)?;
+                let raw_text = result["response"].as_str().unwrap_or("");
+                if !allow_empty_response && raw_text.trim().is_empty() {
+                    return Err(Incomplete);
+                }
                 let text = final_response_text(raw_text, &response_steps);
                 observe(Observation::Finished);
                 if read_record(&mut input)?.is_some() {
@@ -374,5 +385,70 @@ pub fn normalize_observed(
             }
             _ => return Err(OutOfOrder),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::neon::{MODEL, PLANNER};
+    use std::io::Cursor;
+
+    #[test]
+    fn normalize_observed_allows_empty_response_only_when_opted_in() {
+        use crate::private_root::{Engine, Grant};
+        let cid = "11111111-2222-3333-4444-555555555555";
+        let lines = format!(
+            "{{\"event\":\"init\",\"conversation_id\":\"{cid}\",\"init\":{{\"model\":\"{MODEL}\"}},\"error\":null}}\n\
+             {{\"event\":\"result\",\"result\":{{\"conversation_id\":\"{cid}\",\"status\":\"SUCCESS\",\"response\":\"\",\"error\":null}}}}\n"
+        );
+        let grant = Grant {
+            owner: 1,
+            guild: 2,
+            parent: 3,
+            channel: 4,
+            engine: Engine::Antigravity,
+            worker: 5,
+            version: 6,
+        };
+        let root = Root {
+            grant: Some(grant),
+            enabled: true,
+            unique: true,
+            owner_only: true,
+            inherits_threads: true,
+            isolated: true,
+            worker_enabled: true,
+        };
+        let route = RootRoute {
+            grant,
+            profile: 11,
+            conversation: cid,
+        };
+        let both = &[MODEL, PLANNER];
+        let plan = NeonRoot::prepare_selected(route, root, MODEL, Some(PLANNER), None, both, both)
+            .unwrap();
+
+        assert_eq!(
+            normalize_observed(
+                Cursor::new(lines.as_bytes()),
+                1,
+                Target::Resume(&plan, root, route),
+                |_| Ok(()),
+                |_| {},
+            )
+            .unwrap_err(),
+            Rejection::Incomplete
+        );
+        let ok = normalize_observed_with_empty(
+            Cursor::new(lines.as_bytes()),
+            1,
+            Target::Resume(&plan, root, route),
+            |_| Ok(()),
+            |_| {},
+            true,
+        )
+        .unwrap();
+        assert_eq!(ok["result"]["text"], "");
     }
 }

@@ -687,6 +687,31 @@ impl DiscordPreview {
         notify_replied_user: bool,
         attachments: &[CodeAttachment],
     ) -> Option<NonZeroU64> {
+        self.send_reply_segment_with_mention(
+            channel,
+            reply_to,
+            text,
+            flags,
+            notify_replied_user,
+            None,
+            attachments,
+        )
+    }
+
+    /// Like `send_reply_segment`, optionally adding one explicit user/bot ID in
+    /// `allowed_mentions.users` (used for L2 `--badge-only` owner replies and
+    /// explicit peer-bot mentions on reply segments).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_reply_segment_with_mention(
+        &self,
+        channel: NonZeroU64,
+        reply_to: NonZeroU64,
+        text: &str,
+        flags: u64,
+        notify_replied_user: bool,
+        mention_user: Option<u64>,
+        attachments: &[CodeAttachment],
+    ) -> Option<NonZeroU64> {
         if text.trim().is_empty()
             || text.encode_utf16().count() > 2000
             || text.contains('\0')
@@ -701,6 +726,15 @@ impl DiscordPreview {
             flags,
             notify_replied_user,
         );
+        if let Some(uid) = mention_user.filter(|id| *id != 0) {
+            let eff_ping = notify_replied_user
+                && (flags & crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS == 0);
+            req["body"]["allowed_mentions"] = json!({
+                "parse": [],
+                "users": [uid.to_string()],
+                "replied_user": eff_ping
+            });
+        }
         req["body"]["message_reference"]["fail_if_not_exists"] = json!(false);
         let raw = self.send_json_or_multipart(&req, attachments)?;
         let ack = crate::turn_stream::decode_json(&raw).ok()?;

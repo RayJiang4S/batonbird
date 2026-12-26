@@ -1291,6 +1291,8 @@ struct TraceConfig {
     header_note: Option<String>,
 }
 
+const RECENT_DISPATCHED_CAP: usize = 16;
+
 type ActiveTraceMeta = (Id, Id, Arc<DiscordPreview>);
 
 struct HubInner {
@@ -1299,9 +1301,22 @@ struct HubInner {
     traces: BTreeMap<String, DesktopTraceSession>,
     trace_meta: BTreeMap<String, ActiveTraceMeta>,
     trace_configs: BTreeMap<String, TraceConfig>,
+    recent_items: BTreeMap<String, VecDeque<DesktopQueueItem>>,
     passive_fold_gen: BTreeMap<String, u64>,
     passive_progress: BTreeMap<String, (u64, String)>,
     next_gen: u64,
+}
+
+fn record_recent_item_locked(inner: &mut HubInner, item: &DesktopQueueItem) {
+    if item.one_way_wakeup {
+        return;
+    }
+    let buf = inner.recent_items.entry(item.bot.clone()).or_default();
+    buf.retain(|existing| existing.msg_id != item.msg_id);
+    buf.push_back(item.clone());
+    while buf.len() > RECENT_DISPATCHED_CAP {
+        buf.pop_front();
+    }
 }
 
 /// Coordinates persistent queues, blocking `wait` consumers, 3s offline notices,
@@ -1319,6 +1334,7 @@ impl DesktopHub {
                 traces: BTreeMap::new(),
                 trace_meta: BTreeMap::new(),
                 trace_configs: BTreeMap::new(),
+                recent_items: BTreeMap::new(),
                 passive_fold_gen: BTreeMap::new(),
                 passive_progress: BTreeMap::new(),
                 next_gen: 1,
@@ -1396,6 +1412,7 @@ impl DesktopHub {
                         &waiter.signal,
                         WaitOutcome::Delivered(Box::new(claimed.clone())),
                     ) {
+                        record_recent_item_locked(&mut inner, &claimed);
                         if let Some(orig) = orig_id {
                             let lazy = claimed.one_way_wakeup;
                             let sess = DesktopTraceSession::start_with_actor(
@@ -1605,6 +1622,7 @@ impl DesktopHub {
                 .ok_or("desktop_bot_unknown")?
                 .claim_next(bot)?;
             if let Some(item) = claimed {
+                record_recent_item_locked(&mut inner, &item);
                 self.start_trace_locked(&mut inner, &item);
                 (
                     stale_turn,
@@ -1744,6 +1762,18 @@ impl DesktopHub {
         self.inner.lock().ok()?.queues.get(bot)?.in_flight(bot)
     }
 
+    pub fn recent_item(&self, bot: &str, msg_id: u64) -> Option<DesktopQueueItem> {
+        self.inner
+            .lock()
+            .ok()?
+            .recent_items
+            .get(bot)?
+            .iter()
+            .rev()
+            .find(|i| i.msg_id == msg_id)
+            .cloned()
+    }
+
     pub fn bot_statuses(&self) -> Vec<Value> {
         let Ok(inner) = self.inner.lock() else {
             return Vec::new();
@@ -1803,6 +1833,7 @@ impl DesktopHub {
         else {
             return Ok(None);
         };
+        record_recent_item_locked(inner, &item);
         let sess = inner.traces.remove(bot);
         inner.trace_meta.remove(bot);
         let cfg = inner
@@ -2957,6 +2988,79 @@ mod tests {
             entries.iter().all(|e| e.actor_key == "lead-main"),
             "actor_key must be bot_key, got: {entries:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recent_item_cache_survives_wait_replace_evicts_past_cap_and_skips_one_way() {
+        let dir = std::env::temp_dir().join(format!("batonbird-recent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "lead-main".to_owned(),
+            DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        let stopping = AtomicBool::new(false);
+
+        let make_item = |msg_id: u64, one_way: bool| DesktopQueueItem {
+            seq: 0,
+            bot: "lead-main".to_owned(),
+            lane_key: "lead-main-solo".to_owned(),
+            guild: 3,
+            channel: 100,
+            channel_alias: Some("solo".to_owned()),
+            msg_id,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: format!("msg {msg_id}"),
+            prompt: format!("msg {msg_id}"),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: msg_id,
+            hop: 0,
+            effective_max_hops: 0,
+            one_way_wakeup: one_way,
+            received_epoch: 100,
+            trace_channel: 100,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+
+        // Enqueue 18 normal items + 1 one_way_wakeup item, consuming each via wait_for_next.
+        for id in 1..=18u64 {
+            let _ = hub.enqueue_local_notify(make_item(id, false)).unwrap();
+            let got = hub
+                .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+                .unwrap();
+            assert_eq!(got["item"]["msg_id"], id);
+        }
+        let _ = hub.enqueue_local_notify(make_item(999, true)).unwrap();
+        let got_ow = hub
+            .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+            .unwrap();
+        assert_eq!(got_ow["item"]["msg_id"], 999);
+
+        // Next idle wait clears in_flight, but recent 16 normal items remain cached.
+        let idle = hub
+            .wait_for_next(
+                "lead-main",
+                true,
+                Some(Duration::from_millis(20)),
+                &stopping,
+            )
+            .unwrap();
+        assert_eq!(idle["error"], "timeout");
+        assert!(hub.in_flight("lead-main").is_none());
+        assert!(hub.recent_item("lead-main", 1).is_none());
+        assert!(hub.recent_item("lead-main", 2).is_none());
+        assert_eq!(hub.recent_item("lead-main", 3).unwrap().msg_id, 3);
+        assert_eq!(hub.recent_item("lead-main", 18).unwrap().msg_id, 18);
+        assert!(hub.recent_item("lead-main", 999).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

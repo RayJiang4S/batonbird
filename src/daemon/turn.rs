@@ -197,14 +197,14 @@ pub(crate) fn send_standalone_with_options(
     mention_owner: Option<u64>,
     reply_anchor: Option<(Id, bool)>,
 ) -> Result<Vec<Id>> {
-    let eff_owner = mention_owner.filter(|id| *id != 0);
-    let eff_mention = if reply_anchor.is_some() {
+    let suppress_owner_text = reply_anchor.is_some_and(|(_, ping)| ping);
+    let eff_owner = if suppress_owner_text {
         None
     } else {
-        eff_owner.or(mention_bot.filter(|id| *id != 0))
+        mention_owner.filter(|id| *id != 0)
     };
+    let eff_mention = eff_owner.or(mention_bot.filter(|id| *id != 0));
     let suffix_utf16 = eff_owner
-        .filter(|_| reply_anchor.is_none())
         .map(|uid| {
             crate::lane_runtime::owner_subtext_mention(uid)
                 .encode_utf16()
@@ -214,20 +214,18 @@ pub(crate) fn send_standalone_with_options(
         .unwrap_or(0);
 
     if let Some(ref pkg) = plan.overflow {
-        let sum_text = if reply_anchor.is_none() {
-            crate::lane_runtime::append_owner_subtext_mention(&pkg.summary_text, eff_owner)
-        } else {
-            pkg.summary_text.clone()
-        };
+        let sum_text =
+            crate::lane_runtime::append_owner_subtext_mention(&pkg.summary_text, eff_owner);
         if sum_text.encode_utf16().count() <= 2000 {
             let seg_flags = segment_flags(base_flags, 0, &sum_text);
             let sent = if let Some((anchor, ping)) = reply_anchor {
-                api.send_reply_segment(
+                api.send_reply_segment_with_mention(
                     channel,
                     anchor,
                     &sum_text,
                     seg_flags,
                     ping,
+                    eff_mention,
                     std::slice::from_ref(&pkg.attachment),
                 )
                 .or_else(|| {
@@ -235,7 +233,7 @@ pub(crate) fn send_standalone_with_options(
                         channel,
                         &sum_text,
                         seg_flags,
-                        None,
+                        eff_mention,
                         std::slice::from_ref(&pkg.attachment),
                     )
                 })
@@ -258,11 +256,7 @@ pub(crate) fn send_standalone_with_options(
         2000usize.saturating_sub(suffix_utf16),
     )
     .map_err(|_| "split_reply_failed")?;
-    let parts = if reply_anchor.is_none() {
-        crate::lane_runtime::append_owner_subtext_to_first_segment(raw_parts, eff_owner)
-    } else {
-        raw_parts
-    };
+    let parts = crate::lane_runtime::append_owner_subtext_to_first_segment(raw_parts, eff_owner);
     let mut sent_ids = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
         let seg_flags = segment_flags(base_flags, idx, part);
@@ -275,13 +269,29 @@ pub(crate) fn send_standalone_with_options(
         let sent = if idx == 0
             && let Some((anchor, ping)) = reply_anchor
         {
-            api.send_reply_segment(channel, anchor, part, seg_flags, ping, seg_att)
-                .or_else(|| {
-                    (!seg_att.is_empty()).then(|| {
-                        api.send_reply_segment(channel, anchor, part, seg_flags, ping, &[])
-                    })?
-                })
-                .or_else(|| api.send_standalone_segment(channel, part, seg_flags, None, &[]))
+            api.send_reply_segment_with_mention(
+                channel,
+                anchor,
+                part,
+                seg_flags,
+                ping,
+                seg_mention,
+                seg_att,
+            )
+            .or_else(|| {
+                (!seg_att.is_empty()).then(|| {
+                    api.send_reply_segment_with_mention(
+                        channel,
+                        anchor,
+                        part,
+                        seg_flags,
+                        ping,
+                        seg_mention,
+                        &[],
+                    )
+                })?
+            })
+            .or_else(|| api.send_standalone_segment(channel, part, seg_flags, seg_mention, &[]))
         } else {
             api.send_standalone_segment(channel, part, seg_flags, seg_mention, seg_att)
                 .or_else(|| {

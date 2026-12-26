@@ -410,12 +410,11 @@ pub(crate) fn handle_desktop_send_ex(
     is_reply: bool,
 ) -> Result<Value> {
     let active_item = hub.in_flight(bot);
-    let clone_target = resolve_desktop_clone_target(
-        ctx,
-        bot,
-        channel_arg,
-        is_reply.then_some(active_item.as_ref()).flatten(),
-    );
+    let cached_item = reply_to_arg.and_then(|mid| hub.recent_item(bot, mid));
+    let route_hint = is_reply
+        .then_some(active_item.as_ref().or(cached_item.as_ref()))
+        .flatten();
+    let clone_target = resolve_desktop_clone_target(ctx, bot, channel_arg, route_hint);
     let (api, route_owned, scope_route_opt, clone_rec): (
         &Arc<DiscordPreview>,
         CompiledRoute,
@@ -429,12 +428,7 @@ pub(crate) fn handle_desktop_send_ex(
         (owner_api, synth_route, Some(scope_route), Some(rec))
     } else {
         let api = ctx.clients.get(bot).ok_or("desktop_bot_unknown")?;
-        let route = resolve_desktop_target_route(
-            &ctx.daemon,
-            bot,
-            channel_arg,
-            is_reply.then_some(active_item.as_ref()).flatten(),
-        )?;
+        let route = resolve_desktop_target_route(&ctx.daemon, bot, channel_arg, route_hint)?;
         if !super::check::check_route_scope(&ctx.daemon, api, route) {
             return Err("scope");
         }
@@ -522,12 +516,16 @@ pub(crate) fn handle_desktop_send_ex(
     let matching_item = active_item
         .as_ref()
         .filter(|i| target_msg_id.is_some_and(|m| m.get() == i.msg_id && i.channel == ch.get()));
+    let collab_home_item = active_item
+        .as_ref()
+        .or(cached_item.as_ref())
+        .filter(|i| target_msg_id.is_some_and(|m| m.get() == i.msg_id && i.channel == ch.get()));
 
     // Reply path with deliver_to_home for collab turns.
     if is_collab
         && let Some(cr) = &route.collab
         && cr.deliver_to_home
-        && let Some(item) = matching_item
+        && let Some(item) = collab_home_item
         && let Some((home_ch, home_dir_state, home_wm)) = ctx.homes.get(bot)
         && let Some(orig) = Id::new(item.msg_id)
         && let Some(sender_id) = Id::new(item.sender_id)
@@ -891,35 +889,84 @@ pub(crate) fn handle_desktop_send_ex(
         }));
     }
 
-    // Proactive send (no active in-flight turn for this message).
-    // L1 (`--mention owner`) & L2 (`--badge-only`) append bottom `-# <@owner_id>` on segment 0.
-    // Peer bot `--mention-bot <uid>` keeps leading `<@bot_id> ` prefix unchanged.
-    let proactive_owner_mention = want_owner_badge.then_some(owner_uid);
-    let proactive_bot_mention = if proactive_owner_mention.is_some() {
-        None
+    // Explicit `--reply-to <msg_id>` after `wait --replace` cleared `in_flight`
+    // (or across daemon restart / repeated reply), OR proactive standalone send.
+    // Preserves native `message_reference` and L1/L2/L3 badge semantics.
+    if let Some(orig) = target_msg_id {
+        let cached_match = cached_item
+            .as_ref()
+            .filter(|i| i.msg_id == orig.get() && i.channel == ch.get());
+        let sender_is_bot = cached_match
+            .map(|i| i.sender_is_bot)
+            .unwrap_or(is_collab && !mention_owner_opt);
+        let use_l2_owner_reply = badge_only && !sender_is_bot;
+        let use_l1_replied_user =
+            ctx.daemon.config.notify_replied_user && !sender_is_bot && !silent_opt && !badge_only;
+        let reply_owner_mention = use_l2_owner_reply.then_some(owner_uid);
+        let reply_bot_mention = if use_l2_owner_reply || use_l1_replied_user {
+            None
+        } else if is_collab && terminal_prefix == Some("[完结]") && sender_is_bot {
+            cached_match.map(|i| i.sender_id).or(allowed_mention)
+        } else {
+            allowed_mention
+        };
+        let prepared_text = if use_l2_owner_reply || use_l1_replied_user {
+            formatted.clone()
+        } else {
+            ensure_mention_prefix(&formatted, reply_bot_mention)
+        };
+        let reply_plan = crate::presentation::DeliveryPlan {
+            overflow: overflow_pkg.map(|mut pkg| {
+                if !use_l2_owner_reply && !use_l1_replied_user {
+                    pkg.summary_text = ensure_mention_prefix(&pkg.summary_text, reply_bot_mention);
+                }
+                pkg
+            }),
+            inline: crate::presentation::RenderedMessage {
+                text: prepared_text,
+                attachments,
+            },
+        };
+        sent_ids.extend(super::turn::send_standalone_with_options(
+            api,
+            ch,
+            &reply_plan,
+            base_flags,
+            reply_bot_mention,
+            reply_owner_mention,
+            Some((orig, use_l1_replied_user)),
+        )?);
     } else {
-        allowed_mention
-    };
-    let prepared_text = ensure_mention_prefix(&formatted, proactive_bot_mention);
-    let proactive_plan = crate::presentation::DeliveryPlan {
-        overflow: overflow_pkg.map(|mut pkg| {
-            pkg.summary_text = ensure_mention_prefix(&pkg.summary_text, proactive_bot_mention);
-            pkg
-        }),
-        inline: crate::presentation::RenderedMessage {
-            text: prepared_text,
-            attachments,
-        },
-    };
-    sent_ids.extend(super::turn::send_standalone_with_options(
-        api,
-        ch,
-        &proactive_plan,
-        base_flags,
-        proactive_bot_mention,
-        proactive_owner_mention,
-        None,
-    )?);
+        // Proactive send (no target reply message ID).
+        // L1 (`--mention owner`) & L2 (`--badge-only`) append bottom `-# <@owner_id>` on segment 0.
+        // Peer bot `--mention-bot <uid>` keeps leading `<@bot_id> ` prefix unchanged.
+        let proactive_owner_mention = want_owner_badge.then_some(owner_uid);
+        let proactive_bot_mention = if proactive_owner_mention.is_some() {
+            None
+        } else {
+            allowed_mention
+        };
+        let prepared_text = ensure_mention_prefix(&formatted, proactive_bot_mention);
+        let proactive_plan = crate::presentation::DeliveryPlan {
+            overflow: overflow_pkg.map(|mut pkg| {
+                pkg.summary_text = ensure_mention_prefix(&pkg.summary_text, proactive_bot_mention);
+                pkg
+            }),
+            inline: crate::presentation::RenderedMessage {
+                text: prepared_text,
+                attachments,
+            },
+        };
+        sent_ids.extend(super::turn::send_standalone_with_options(
+            api,
+            ch,
+            &proactive_plan,
+            base_flags,
+            proactive_bot_mention,
+            proactive_owner_mention,
+            None,
+        )?);
+    }
     if is_collab
         && let Some(ledger_m) = &ctx.collab_ledger
         && let Ok(mut ledger) = ledger_m.lock()
@@ -938,14 +985,25 @@ pub(crate) fn handle_desktop_send_ex(
         ctx.clones.update_watermark(&rec.clone_id, last.get());
     }
     hub.bump_passive_fold(bot);
-    Ok(json!({
-        "ok": true,
-        "bot": bot,
-        "channel": ch,
-        "sent": sent_ids.first(),
-        "parts": sent_ids.len(),
-        "reacted": reacted,
-    }))
+    if target_msg_id.is_some() {
+        Ok(json!({
+            "ok": true,
+            "bot": bot,
+            "channel": ch,
+            "reply": sent_ids.first(),
+            "parts": sent_ids.len(),
+            "reacted": reacted,
+        }))
+    } else {
+        Ok(json!({
+            "ok": true,
+            "bot": bot,
+            "channel": ch,
+            "sent": sent_ids.first(),
+            "parts": sent_ids.len(),
+            "reacted": reacted,
+        }))
+    }
 }
 
 fn handle_local_notify(
@@ -1644,6 +1702,320 @@ mod tests {
             let p = posts.lock().unwrap();
             assert_eq!(p[0]["content"], "proactive status\n-# <@1>");
             assert_eq!(p[0]["allowed_mentions"]["users"], json!(["1"]));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_reply_after_wait_replace_preserves_reference_and_replied_user_badge() {
+        use std::io::Read as _;
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-desktop-reply-replace-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let posts = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seq = Arc::new(AtomicU64::new(900));
+        struct CapturePost(Arc<Mutex<Vec<Value>>>, Arc<AtomicU64>);
+        impl Middleware for CapturePost {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                let method = req.method().as_str().to_owned();
+                let body = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/v10/users/@me") => json!({"id":"20","bot":true}),
+                    ("GET", "/api/v10/guilds/3") => {
+                        json!({"id":"3","owner_id":"1","roles":[{"id":"3","permissions":"0"}]})
+                    }
+                    ("GET", "/api/v10/guilds/3/members/20") => {
+                        json!({"user":{"id":"20","bot":true},"roles":[]})
+                    }
+                    ("GET", "/api/v10/channels/200") => json!({
+                        "id":"200","guild_id":"3","type":0,
+                        "permission_overwrites":[
+                            {"id":"3","type":0,"deny":"1024","allow":"0"},
+                            {"id":"1","type":1,"allow":"1024","deny":"0"},
+                            {"id":"20","type":1,"allow":"68608","deny":"0"}
+                        ]
+                    }),
+                    ("POST", "/api/v10/channels/200/messages") => {
+                        let mut buf = Vec::new();
+                        let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                        let payload: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                        self.0.lock().unwrap().push(payload);
+                        let id = self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        json!({"id": id.to_string(), "channel_id": "200"})
+                    }
+                    _ => {
+                        let id = self.1.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        json!({"id": id.to_string(), "channel_id": "200"})
+                    }
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(body.to_string().into_bytes()))?)
+            }
+        }
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(CapturePost(Arc::clone(&posts), seq)),
+                Id::new(20).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let template = make_ctx(&dir);
+        let mut clients = BTreeMap::new();
+        clients.insert("bot-d".to_owned(), Arc::clone(&api));
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "bot-d".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-r")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        let base = DesktopIpcContext {
+            daemon: Arc::clone(&template.daemon),
+            hub: Some(Arc::clone(&hub)),
+            telemetry: Arc::clone(&template.telemetry),
+            socket_path: template.socket_path.clone(),
+            clients,
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&template.clones),
+            conv_locks: Arc::clone(&template.conv_locks),
+            overrides: Arc::clone(&template.overrides),
+            model_catalog: Arc::clone(&template.model_catalog),
+            explicit_handbacks: Arc::clone(&template.explicit_handbacks),
+            ask_store: Arc::clone(&template.ask_store),
+            session_pool: Arc::clone(&template.session_pool),
+            federation: None,
+            live: Arc::clone(&template.live),
+            stopping: Arc::clone(&template.stopping),
+        };
+
+        let mk_item = |msg_id: u64, sender_id: u64, sender_is_bot: bool| DesktopQueueItem {
+            seq: 0,
+            bot: "bot-d".to_owned(),
+            lane_key: "bot-d-solo".to_owned(),
+            guild: 3,
+            channel: 200,
+            channel_alias: Some("solo".to_owned()),
+            msg_id,
+            reference_id: None,
+            sender_id,
+            sender_is_bot,
+            sender_actor: None,
+            sender_label: "Sender".to_owned(),
+            content: "ping".to_owned(),
+            prompt: "ping".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: msg_id,
+            hop: 0,
+            effective_max_hops: 0,
+            one_way_wakeup: false,
+            received_epoch: 100,
+            trace_channel: 200,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+
+        // Case 1: Human message claimed, then `wait --replace` clears `in_flight`.
+        let _ = hub.enqueue_local_notify(mk_item(500, 1, false)).unwrap();
+        let claimed = hub
+            .wait_for_next("bot-d", true, Some(Duration::from_secs(1)), &base.stopping)
+            .unwrap();
+        assert_eq!(claimed["item"]["msg_id"], 500);
+        let cleared = hub
+            .wait_for_next(
+                "bot-d",
+                true,
+                Some(Duration::from_millis(20)),
+                &base.stopping,
+            )
+            .unwrap();
+        assert_eq!(cleared["error"], "timeout");
+        assert!(hub.in_flight("bot-d").is_none());
+
+        let r1 = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            Some(500),
+            Some("reply after wait replace"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(r1["ok"], true);
+        assert!(r1.get("reply").is_some());
+        {
+            let p = posts.lock().unwrap();
+            assert_eq!(p[0]["message_reference"]["message_id"], "500");
+            assert_eq!(
+                p[0]["allowed_mentions"],
+                json!({"parse":[], "replied_user":true})
+            );
+            assert_eq!(p[0]["flags"], 0);
+            assert_eq!(p[0]["content"], "reply after wait replace");
+        }
+        posts.lock().unwrap().clear();
+
+        // Case 2: Second explicit reply to the same message succeeds with reference + badge.
+        let r2 = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            Some(500),
+            Some("follow-up reply"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(r2["ok"], true);
+        {
+            let p = posts.lock().unwrap();
+            assert_eq!(p[0]["message_reference"]["message_id"], "500");
+            assert_eq!(
+                p[0]["allowed_mentions"],
+                json!({"parse":[], "replied_user":true})
+            );
+        }
+        posts.lock().unwrap().clear();
+
+        // Case 3: Cache-miss explicit `--reply-to 999` (e.g. post-restart) across L1/L2/L3.
+        let _ = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            Some(999),
+            Some("l1 miss"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        let _ = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            Some(999),
+            Some("l2 miss"),
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        let _ = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            Some(999),
+            Some("l3 miss"),
+            None,
+            None,
+            true,
+            false,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        {
+            let p = posts.lock().unwrap();
+            assert_eq!(p[0]["message_reference"]["message_id"], "999");
+            assert_eq!(p[0]["flags"], 0);
+            assert_eq!(
+                p[0]["allowed_mentions"],
+                json!({"parse":[], "replied_user":true})
+            );
+            assert_eq!(p[0]["content"], "l1 miss");
+
+            assert_eq!(p[1]["message_reference"]["message_id"], "999");
+            assert_eq!(p[1]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert_eq!(
+                p[1]["allowed_mentions"],
+                json!({"parse":[], "users":["1"], "replied_user":false})
+            );
+            assert_eq!(p[1]["content"], "l2 miss\n-# <@1>");
+
+            assert_eq!(p[2]["message_reference"]["message_id"], "999");
+            assert_eq!(p[2]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert_eq!(
+                p[2]["allowed_mentions"],
+                json!({"parse":[], "replied_user":false})
+            );
+            assert_eq!(p[2]["content"], "l3 miss");
+        }
+        posts.lock().unwrap().clear();
+
+        // Case 4: Bot message after `wait --replace` keeps reference and `replied_user: false`.
+        let _ = hub.enqueue_local_notify(mk_item(600, 77, true)).unwrap();
+        let _ = hub.wait_for_next("bot-d", true, Some(Duration::from_secs(1)), &base.stopping);
+        let _ = hub.wait_for_next(
+            "bot-d",
+            true,
+            Some(Duration::from_millis(20)),
+            &base.stopping,
+        );
+        let r4 = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            Some(600),
+            Some("ack bot"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(r4["ok"], true);
+        {
+            let p = posts.lock().unwrap();
+            assert_eq!(p[0]["message_reference"]["message_id"], "600");
+            assert_eq!(
+                p[0]["allowed_mentions"],
+                json!({"parse":[], "replied_user":false})
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

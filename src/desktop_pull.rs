@@ -932,6 +932,8 @@ pub enum DesktopIpcRequest {
         effort: Option<String>,
         #[serde(default)]
         auto_archive_mins: Option<u32>,
+        #[serde(default)]
+        transport: Option<String>,
         brief: String,
     },
     CloneList {
@@ -981,6 +983,8 @@ pub enum DesktopIpcRequest {
         desktop_actor: Option<String>,
         #[serde(default)]
         auto_archive_mins: Option<u32>,
+        #[serde(default)]
+        transport: Option<String>,
     },
     CloneSwitch {
         clone_id: String,
@@ -993,6 +997,10 @@ pub enum DesktopIpcRequest {
     CloneRename {
         clone_id: String,
         name: String,
+    },
+    CloneTransport {
+        clone_id: String,
+        transport: String,
     },
     Ask {
         actor: String,
@@ -2044,6 +2052,7 @@ mod tests {
                 DesktopIpcRequest::CloneAdopt { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneSwitch { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneRename { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CloneTransport { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Ask { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Status => {
                     json!({"ok": true, "desktop": hub_srv.bot_statuses()})

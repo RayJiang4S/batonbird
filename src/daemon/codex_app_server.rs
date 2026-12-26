@@ -1,0 +1,1544 @@
+//! Persistent Codex `app-server --stdio` session pool with process-group
+//! isolation, idle reaping, config-fingerprint invalidation, native `turn/steer`,
+//! graceful `turn/interrupt`, and strict fail-closed disconnect semantics.
+use super::engines::{CodexTurnSpec, EngineTurnOutput};
+use crate::{
+    collab::is_restricted_shared_domain,
+    i18n::Locale,
+    lane_runtime::{Result, build_sandboxed_command, resolve_tmpdir},
+    live_trace::{LiveEvent, redact_and_clip},
+    liveness::{LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_group},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::{Child, ChildStdin, Stdio},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub const DEFAULT_IDLE_REAP_TTL: Duration = Duration::from_secs(480);
+const REAPER_TICK: Duration = Duration::from_secs(30);
+const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(4);
+const SIGTERM_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(75);
+const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(240);
+const MAX_LINE_BYTES: usize = 256 * 1024;
+const MAX_OUTPUT_CHARS: usize = 128 * 1024;
+
+/// Enforce all 4 Steer security fences:
+/// 1. Allowed surface (`PrivateSolo` or non-restricted Clone Thread)
+/// 2. Non-restricted `trust_domain`
+/// 3. Direct Owner sender (never peer bots, `peer_bus`, or cron sentinels)
+/// 4. No unresolved `batonbird ask` prompt active in the channel/thread
+pub fn can_attempt_owner_steer(
+    surface_allowed: bool,
+    trust_domain: &str,
+    is_owner_sender: bool,
+    channel_id: u64,
+    ask_store: &super::ask::AskStore,
+    now: Instant,
+) -> bool {
+    surface_allowed
+        && !is_restricted_shared_domain(trust_domain)
+        && is_owner_sender
+        && !ask_store.has_pending_for_channel(channel_id, now)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexSessionFingerprint {
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    pub codex_home: Option<PathBuf>,
+    pub sandbox: bool,
+    pub restricted: bool,
+    pub add_dirs: Vec<PathBuf>,
+}
+
+impl CodexSessionFingerprint {
+    pub fn from_spec(spec: &CodexTurnSpec<'_>) -> Self {
+        Self {
+            executable: spec.executable.to_path_buf(),
+            cwd: spec.cwd.to_path_buf(),
+            codex_home: spec.codex_home.map(PathBuf::from),
+            sandbox: spec.sandbox,
+            restricted: spec.restricted,
+            add_dirs: spec.add_dirs.to_vec(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SteerOutcome {
+    Steered,
+    NotSteerable,
+}
+
+enum ServerTurnEvent {
+    Notification { method: String, params: Value },
+    Eof,
+}
+
+struct ActiveTurnState {
+    thread_id: String,
+    turn_id: Option<String>,
+    event_tx: mpsc::Sender<ServerTurnEvent>,
+    progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+}
+
+struct RpcWaiter {
+    response: Option<Value>,
+}
+
+type RpcSlot = Arc<(Mutex<RpcWaiter>, Condvar)>;
+
+struct CodexAppServerHandle {
+    fingerprint: CodexSessionFingerprint,
+    pgid: i32,
+    child: Mutex<Option<Child>>,
+    stdin: Mutex<Option<ChildStdin>>,
+    alive: AtomicBool,
+    next_id: AtomicU64,
+    pending_rpc: Mutex<HashMap<u64, RpcSlot>>,
+    loaded_thread_id: Mutex<Option<String>>,
+    active_turn: Mutex<Option<ActiveTurnState>>,
+    in_flight: AtomicBool,
+    last_active_at: Mutex<Instant>,
+    shutting_down: AtomicBool,
+    reader_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
+    out.clear();
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    let mut overflow = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = &avail[..=pos];
+            if !overflow && buf.len() + chunk.len() <= MAX_LINE_BYTES {
+                buf.extend_from_slice(chunk);
+            } else {
+                overflow = true;
+            }
+            let n = chunk.len();
+            reader.consume(n);
+            total += n;
+            break;
+        }
+        let n = avail.len();
+        if !overflow && buf.len() + n <= MAX_LINE_BYTES {
+            buf.extend_from_slice(avail);
+        } else {
+            overflow = true;
+        }
+        reader.consume(n);
+        total += n;
+    }
+    if !overflow && !buf.is_empty() {
+        out.push_str(&String::from_utf8_lossy(&buf));
+    }
+    Ok(total)
+}
+
+fn send_raw_json(stdin: &Mutex<Option<ChildStdin>>, payload: &Value) -> bool {
+    let Ok(mut line) = serde_json::to_string(payload) else {
+        return false;
+    };
+    line.push('\n');
+    let Ok(mut guard) = stdin.lock() else {
+        return false;
+    };
+    let Some(w) = guard.as_mut() else {
+        return false;
+    };
+    w.write_all(line.as_bytes()).is_ok() && w.flush().is_ok()
+}
+
+fn kill_process_group(pgid: i32, sig: libc::c_int) {
+    if pgid > 0 {
+        // SAFETY: `kill(-pgid, sig)` targets only the isolated process group created via `setpgid(0, 0)`.
+        unsafe {
+            libc::kill(-pgid, sig);
+        }
+    }
+}
+
+fn shutdown_handle(handle: Arc<CodexAppServerHandle>, sigterm_grace: Duration) {
+    if handle.shutting_down.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    handle.alive.store(false, Ordering::Release);
+    if let Ok(mut guard) = handle.stdin.lock() {
+        guard.take();
+    }
+    // Wake all pending RPC calls immediately.
+    if let Ok(mut pending) = handle.pending_rpc.lock() {
+        for (_, slot) in pending.drain() {
+            let (lk, cv) = &*slot;
+            if let Ok(mut w) = lk.lock() {
+                w.response = Some(Value::Null);
+                cv.notify_all();
+            }
+        }
+    }
+    if let Ok(mut active) = handle.active_turn.lock()
+        && let Some(turn) = active.take()
+    {
+        let _ = turn.event_tx.send(ServerTurnEvent::Eof);
+    }
+
+    kill_process_group(handle.pgid, libc::SIGTERM);
+    let deadline = Instant::now() + sigterm_grace;
+    let mut exited = false;
+    while Instant::now() < deadline {
+        if let Ok(mut cg) = handle.child.lock() {
+            match cg.as_mut() {
+                Some(child) => match child.try_wait() {
+                    Ok(Some(_)) => {
+                        cg.take();
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        exited = true;
+                        break;
+                    }
+                },
+                None => {
+                    exited = true;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !exited {
+        kill_process_group(handle.pgid, libc::SIGKILL);
+        if let Ok(mut cg) = handle.child.lock()
+            && let Some(mut child) = cg.take()
+        {
+            let _ = child.wait();
+        }
+    }
+    // Final sweep ensures no detached grandchild lingers inside the group.
+    kill_process_group(handle.pgid, libc::SIGKILL);
+    if let Ok(mut rg) = handle.reader_thread.lock()
+        && let Some(jh) = rg.take()
+    {
+        let _ = jh.join();
+    }
+}
+
+impl CodexAppServerHandle {
+    fn spawn(spec: &CodexTurnSpec<'_>) -> Result<Arc<Self>> {
+        let fingerprint = CodexSessionFingerprint::from_spec(spec);
+        let mut cmd = build_sandboxed_command(spec.executable, true)?;
+        cmd.current_dir(spec.cwd).env_clear();
+        for name in ["HOME", "PATH", "LANG"] {
+            if let Some(val) = std::env::var_os(name) {
+                cmd.env(name, val);
+            }
+        }
+        let tmpdir = std::env::var_os("TMPDIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| resolve_tmpdir(Some(spec.state_dir)));
+        cmd.env("TMPDIR", tmpdir);
+        if let Some(ch) = spec.codex_home {
+            cmd.env("CODEX_HOME", ch);
+        }
+        cmd.arg("app-server")
+            .arg("--stdio")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the app-server
+        // and all descendants into their own process group for clean reaping.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        let mut child = cmd.spawn().map_err(|_| "spawn")?;
+        let pgid = i32::try_from(child.id()).map_err(|_| "spawn")?;
+        let stdin = child.stdin.take().ok_or("spawn")?;
+        let stdout = child.stdout.take().ok_or("spawn")?;
+        let stderr = child.stderr.take();
+
+        if let Some(err_pipe) = stderr {
+            let _ = thread::Builder::new()
+                .name(format!("codex-stderr-{pgid}"))
+                .spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let mut r = err_pipe;
+                    while let Ok(n) = r.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                });
+        }
+
+        let handle = Arc::new(Self {
+            fingerprint,
+            pgid,
+            child: Mutex::new(Some(child)),
+            stdin: Mutex::new(Some(stdin)),
+            alive: AtomicBool::new(true),
+            next_id: AtomicU64::new(1),
+            pending_rpc: Mutex::new(HashMap::new()),
+            loaded_thread_id: Mutex::new(None),
+            active_turn: Mutex::new(None),
+            in_flight: AtomicBool::new(false),
+            last_active_at: Mutex::new(Instant::now()),
+            shutting_down: AtomicBool::new(false),
+            reader_thread: Mutex::new(None),
+        });
+
+        let reader_handle = Arc::clone(&handle);
+        let jh = thread::Builder::new()
+            .name(format!("codex-rpc-{pgid}"))
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    match read_bounded_line(&mut reader, &mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim();
+                            if !trimmed.starts_with('{') {
+                                continue;
+                            }
+                            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                                continue;
+                            };
+                            let has_method = val.get("method").and_then(Value::as_str);
+                            let has_id = val.get("id");
+                            match (has_id, has_method) {
+                                (Some(id_val), None) => {
+                                    if let Some(id_num) = id_val.as_u64()
+                                        && let Ok(mut pending) = reader_handle.pending_rpc.lock()
+                                        && let Some(slot) = pending.remove(&id_num)
+                                    {
+                                        let (lk, cv) = &*slot;
+                                        if let Ok(mut w) = lk.lock() {
+                                            w.response = Some(val);
+                                            cv.notify_all();
+                                        }
+                                    }
+                                }
+                                (Some(id_val), Some(_)) => {
+                                    // Never stall if server sends an unexpected client request.
+                                    let reply = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": id_val,
+                                        "error": {"code": -32601, "message": "unsupported"}
+                                    });
+                                    let _ = send_raw_json(&reader_handle.stdin, &reply);
+                                }
+                                (None, Some(method)) => {
+                                    let params = val.get("params").cloned().unwrap_or(Value::Null);
+                                    if let Ok(active) = reader_handle.active_turn.lock()
+                                        && let Some(turn) = active.as_ref()
+                                    {
+                                        let _ = turn.event_tx.send(ServerTurnEvent::Notification {
+                                            method: method.to_owned(),
+                                            params,
+                                        });
+                                    }
+                                }
+                                (None, None) => {}
+                            }
+                        }
+                    }
+                }
+                reader_handle.alive.store(false, Ordering::Release);
+                if let Ok(mut pending) = reader_handle.pending_rpc.lock() {
+                    for (_, slot) in pending.drain() {
+                        let (lk, cv) = &*slot;
+                        if let Ok(mut w) = lk.lock() {
+                            w.response = Some(Value::Null);
+                            cv.notify_all();
+                        }
+                    }
+                }
+                if let Ok(active) = reader_handle.active_turn.lock()
+                    && let Some(turn) = active.as_ref()
+                {
+                    let _ = turn.event_tx.send(ServerTurnEvent::Eof);
+                }
+            })
+            .map_err(|_| {
+                shutdown_handle(Arc::clone(&handle), SIGTERM_GRACE_TIMEOUT);
+                "spawn"
+            })?;
+        if let Ok(mut rg) = handle.reader_thread.lock() {
+            *rg = Some(jh);
+        }
+
+        // Perform JSON-RPC `initialize` handshake.
+        let init_res = handle.rpc_call(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "batonbird",
+                    "title": "BatonBird",
+                    "version": "0.2"
+                }
+            }),
+            RPC_HANDSHAKE_TIMEOUT,
+        );
+        if init_res.is_err() {
+            shutdown_handle(Arc::clone(&handle), SIGTERM_GRACE_TIMEOUT);
+            return Err("codex_init_failed");
+        }
+        let _ = send_raw_json(
+            &handle.stdin,
+            &json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
+        );
+        Ok(handle)
+    }
+
+    fn rpc_call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err("stream");
+        }
+        let id = self.next_id.fetch_add(1, Ordering::AcqRel);
+        let slot = Arc::new((Mutex::new(RpcWaiter { response: None }), Condvar::new()));
+        {
+            let mut pending = self.pending_rpc.lock().map_err(|_| "lock")?;
+            pending.insert(id, Arc::clone(&slot));
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if !send_raw_json(&self.stdin, &req) {
+            if let Ok(mut pending) = self.pending_rpc.lock() {
+                pending.remove(&id);
+            }
+            return Err("stream");
+        }
+        let (lk, cv) = &*slot;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lk.lock().map_err(|_| "lock")?;
+        while guard.response.is_none() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                drop(guard);
+                if let Ok(mut pending) = self.pending_rpc.lock() {
+                    pending.remove(&id);
+                }
+                return Err("rpc_timeout");
+            }
+            let (g, _) = cv.wait_timeout(guard, rem).map_err(|_| "lock")?;
+            guard = g;
+        }
+        let resp = guard.response.take().unwrap_or(Value::Null);
+        if resp.is_null() {
+            return Err("stream");
+        }
+        if resp.get("error").is_some_and(|e| !e.is_null()) {
+            return Err("rpc_error");
+        }
+        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    fn touch(&self) {
+        if let Ok(mut ts) = self.last_active_at.lock() {
+            *ts = Instant::now();
+        }
+    }
+
+    fn is_idle_expired(&self, ttl: Duration, now: Instant) -> bool {
+        if self.in_flight.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.alive.load(Ordering::Acquire) {
+            return true;
+        }
+        self.last_active_at
+            .lock()
+            .map(|ts| now.saturating_duration_since(*ts) >= ttl)
+            .unwrap_or(false)
+    }
+}
+
+fn item_summary(item: &Value) -> (String, Option<String>) {
+    let raw_type = item["type"].as_str().unwrap_or("item");
+    match raw_type {
+        "commandExecution" | "command_execution" => {
+            let cmd = item["command"]
+                .as_str()
+                .map(|s| redact_and_clip(s, None, 96));
+            ("command_execution".to_owned(), cmd)
+        }
+        "fileChange" | "file_change" => {
+            let files: Vec<String> = item["changes"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|c| c["path"].as_str().or_else(|| c.as_str()))
+                        .map(|s| redact_and_clip(s, None, 40))
+                        .take(3)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let detail = (!files.is_empty()).then(|| files.join(", "));
+            ("file_change".to_owned(), detail)
+        }
+        "mcpToolCall" | "mcp_tool_call" => {
+            let tool = item["tool"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("mcp_tool_call")
+                .to_owned();
+            let detail = item["server"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            (tool, detail)
+        }
+        "webSearch" | "web_search" => {
+            let query = item["query"].as_str().map(|s| redact_and_clip(s, None, 96));
+            ("web_search".to_owned(), query)
+        }
+        // Keep raw names and never expose private reasoning text.
+        other => (other.to_owned(), None),
+    }
+}
+
+fn extract_agent_text(item: &Value) -> Option<String> {
+    if let Some(s) = item["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_owned());
+    }
+    let parts = item["content"].as_array()?;
+    let joined: String = parts
+        .iter()
+        .filter(|p| p["type"].as_str() == Some("text") || p["type"].as_str() == Some("output_text"))
+        .filter_map(|p| p["text"].as_str())
+        .collect();
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[derive(Default)]
+pub struct EngineSessionPool {
+    sessions: Mutex<BTreeMap<String, Arc<CodexAppServerHandle>>>,
+}
+
+impl EngineSessionPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_active_turn(&self, scope_id: &str) -> bool {
+        let handle = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(scope_id).cloned());
+        let Some(h) = handle else {
+            return false;
+        };
+        if !h.alive.load(Ordering::Acquire) || !h.in_flight.load(Ordering::Acquire) {
+            return false;
+        }
+        h.active_turn
+            .lock()
+            .ok()
+            .and_then(|a| a.as_ref().and_then(|t| t.turn_id.as_ref()).map(|_| ()))
+            .is_some()
+    }
+
+    pub fn try_steer(&self, scope_id: &str, text: &str, _locale: Locale) -> SteerOutcome {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return SteerOutcome::NotSteerable;
+        }
+        let handle = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(scope_id).cloned());
+        let Some(h) = handle else {
+            return SteerOutcome::NotSteerable;
+        };
+        if !h.alive.load(Ordering::Acquire) || !h.in_flight.load(Ordering::Acquire) {
+            return SteerOutcome::NotSteerable;
+        }
+        let (thread_id, turn_id, progress_tx) = {
+            let Ok(guard) = h.active_turn.lock() else {
+                return SteerOutcome::NotSteerable;
+            };
+            let Some(turn) = guard.as_ref() else {
+                return SteerOutcome::NotSteerable;
+            };
+            let Some(ref tid) = turn.turn_id else {
+                return SteerOutcome::NotSteerable;
+            };
+            (
+                turn.thread_id.clone(),
+                tid.clone(),
+                turn.progress_tx.clone(),
+            )
+        };
+        let params = json!({
+            "threadId": thread_id,
+            "expectedTurnId": turn_id,
+            "input": [{"type": "text", "text": trimmed}],
+        });
+        if h.rpc_call("turn/steer", params, STEER_RPC_TIMEOUT).is_ok() {
+            h.touch();
+            if let Some(tx) = progress_tx {
+                let excerpt = redact_and_clip(trimmed, None, 56);
+                let _ = tx.try_send(LiveEvent::SteerInjected {
+                    excerpt: (!excerpt.is_empty()).then_some(excerpt),
+                });
+            }
+            SteerOutcome::Steered
+        } else {
+            SteerOutcome::NotSteerable
+        }
+    }
+
+    pub fn evict_scope(&self, scope_id: &str) {
+        let removed = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(scope_id));
+        if let Some(h) = removed {
+            shutdown_handle(h, SIGTERM_GRACE_TIMEOUT);
+        }
+    }
+
+    pub fn reap_idle(&self, idle_ttl: Duration, now: Instant) -> usize {
+        let stale: Vec<Arc<CodexAppServerHandle>> = {
+            let Ok(mut map) = self.sessions.lock() else {
+                return 0;
+            };
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, h)| h.is_idle_expired(idle_ttl, now))
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        let count = stale.len();
+        for h in stale {
+            shutdown_handle(h, SIGTERM_GRACE_TIMEOUT);
+        }
+        count
+    }
+
+    pub fn shutdown_all(&self) {
+        let all: Vec<Arc<CodexAppServerHandle>> = {
+            let Ok(mut map) = self.sessions.lock() else {
+                return;
+            };
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        for h in all {
+            shutdown_handle(h, SIGTERM_GRACE_TIMEOUT);
+        }
+    }
+
+    pub fn start_reaper(
+        self: &Arc<Self>,
+        stopping: Arc<AtomicBool>,
+        idle_ttl: Duration,
+    ) -> JoinHandle<()> {
+        let pool = Arc::clone(self);
+        thread::Builder::new()
+            .name("codex-session-reaper".to_owned())
+            .spawn(move || {
+                while !stopping.load(Ordering::Acquire) {
+                    let deadline = Instant::now() + REAPER_TICK;
+                    while !stopping.load(Ordering::Acquire) && Instant::now() < deadline {
+                        thread::sleep(Duration::from_millis(250));
+                    }
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = pool.reap_idle(idle_ttl, Instant::now());
+                }
+            })
+            .expect("spawn codex session reaper")
+    }
+
+    fn acquire_or_spawn(
+        &self,
+        scope_id: &str,
+        spec: &CodexTurnSpec<'_>,
+    ) -> Result<Arc<CodexAppServerHandle>> {
+        let want_fp = CodexSessionFingerprint::from_spec(spec);
+        let stale = {
+            let mut map = self.sessions.lock().map_err(|_| "lock")?;
+            match map.get(scope_id).cloned() {
+                Some(h)
+                    if h.alive.load(Ordering::Acquire)
+                        && h.fingerprint == want_fp
+                        && !h.in_flight.swap(true, Ordering::AcqRel) =>
+                {
+                    h.touch();
+                    return Ok(h);
+                }
+                Some(h) if !h.in_flight.load(Ordering::Acquire) => map.remove(scope_id),
+                Some(_) => return Err("codex_session_busy"),
+                None => None,
+            }
+        };
+        if let Some(old) = stale {
+            shutdown_handle(old, SIGTERM_GRACE_TIMEOUT);
+        }
+        let spawned = CodexAppServerHandle::spawn(spec)?;
+        spawned.in_flight.store(true, Ordering::Release);
+        let mut map = self.sessions.lock().map_err(|_| {
+            shutdown_handle(Arc::clone(&spawned), SIGTERM_GRACE_TIMEOUT);
+            "lock"
+        })?;
+        map.insert(scope_id.to_owned(), Arc::clone(&spawned));
+        Ok(spawned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_codex_turn(
+        &self,
+        scope_id: &str,
+        spec: &CodexTurnSpec<'_>,
+        prompt: &str,
+        developer_instructions: Option<&str>,
+        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+        running: &dyn Fn() -> bool,
+        mut on_first_step: impl FnMut(),
+    ) -> Result<EngineTurnOutput> {
+        if spec.model.trim().is_empty()
+            || spec.model.starts_with('-')
+            || spec.model.chars().any(char::is_control)
+        {
+            return Err("policy");
+        }
+        if !running() {
+            return Err("inactive");
+        }
+        let handle = self.acquire_or_spawn(scope_id, spec)?;
+        struct InFlightReset<'a>(&'a CodexAppServerHandle);
+        impl Drop for InFlightReset<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut active) = self.0.active_turn.lock() {
+                    active.take();
+                }
+                self.0.in_flight.store(false, Ordering::Release);
+                self.0.touch();
+            }
+        }
+        let _inflight = InFlightReset(&handle);
+
+        let sandbox_mode = if spec.sandbox || spec.restricted {
+            "read-only"
+        } else {
+            "danger-full-access"
+        };
+        let service_tier = (spec.fast && !spec.restricted).then_some("fast");
+        let existing_sid = spec.session_id.map(str::trim).filter(|s| !s.is_empty());
+        let loaded = handle.loaded_thread_id.lock().ok().and_then(|g| g.clone());
+
+        let thread_id = if spec.fork_session
+            && let Some(sid) = existing_sid
+        {
+            let mut params = json!({
+                "threadId": sid,
+                "cwd": spec.cwd.to_string_lossy(),
+                "sandbox": sandbox_mode,
+                "approvalPolicy": "never",
+                "model": spec.model.trim(),
+            });
+            if let Some(st) = service_tier {
+                params["serviceTier"] = json!(st);
+            }
+            let res = handle.rpc_call("thread/fork", params, RPC_HANDSHAKE_TIMEOUT);
+            match res {
+                Ok(v) => v["thread"]["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("codex_thread_missing")?,
+                Err(e) => {
+                    self.evict_scope(scope_id);
+                    return Err(e);
+                }
+            }
+        } else if let Some(sid) = existing_sid {
+            if loaded.as_deref() == Some(sid) {
+                sid.to_owned()
+            } else {
+                let mut params = json!({
+                    "threadId": sid,
+                    "cwd": spec.cwd.to_string_lossy(),
+                    "sandbox": sandbox_mode,
+                    "approvalPolicy": "never",
+                    "model": spec.model.trim(),
+                });
+                if let Some(st) = service_tier {
+                    params["serviceTier"] = json!(st);
+                }
+                let res = handle.rpc_call("thread/resume", params, RPC_HANDSHAKE_TIMEOUT);
+                match res {
+                    Ok(v) => v["thread"]["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| sid.to_owned()),
+                    Err(e) => {
+                        self.evict_scope(scope_id);
+                        return Err(e);
+                    }
+                }
+            }
+        } else {
+            let mut params = json!({
+                "cwd": spec.cwd.to_string_lossy(),
+                "sandbox": sandbox_mode,
+                "approvalPolicy": "never",
+                "model": spec.model.trim(),
+            });
+            if let Some(st) = service_tier {
+                params["serviceTier"] = json!(st);
+            }
+            if let Some(dev) = developer_instructions
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                params["developerInstructions"] = json!(dev);
+            }
+            let res = handle.rpc_call("thread/start", params, RPC_HANDSHAKE_TIMEOUT);
+            match res {
+                Ok(v) => v["thread"]["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or("codex_thread_missing")?,
+                Err(e) => {
+                    self.evict_scope(scope_id);
+                    return Err(e);
+                }
+            }
+        };
+        if let Ok(mut g) = handle.loaded_thread_id.lock() {
+            *g = Some(thread_id.clone());
+        }
+
+        // Register turn event channel BEFORE `turn/start` so zero notifications are missed.
+        let (event_tx, event_rx) = mpsc::channel();
+        if let Ok(mut active) = handle.active_turn.lock() {
+            *active = Some(ActiveTurnState {
+                thread_id: thread_id.clone(),
+                turn_id: None,
+                event_tx,
+                progress_tx: progress_tx.clone(),
+            });
+        }
+
+        let mut start_params = json!({
+            "threadId": thread_id,
+            "input": [{"type": "text", "text": prompt}],
+            "model": spec.model.trim(),
+            "approvalPolicy": "never",
+        });
+        if !spec.effort.trim().is_empty() {
+            start_params["effort"] = json!(spec.effort.trim());
+        }
+        if let Some(st) = service_tier {
+            start_params["serviceTier"] = json!(st);
+            start_params["serviceTierForTurn"] = json!(st);
+        }
+        let start_res = match handle.rpc_call("turn/start", start_params, RPC_HANDSHAKE_TIMEOUT) {
+            Ok(v) => v,
+            Err(e) => {
+                self.evict_scope(scope_id);
+                return Err(e);
+            }
+        };
+        let active_turn_id = start_res["turn"]["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                self.evict_scope(scope_id);
+                "codex_turn_id_missing"
+            })?;
+        if let Ok(mut active) = handle.active_turn.lock()
+            && let Some(t) = active.as_mut()
+        {
+            t.turn_id = Some(active_turn_id.clone());
+        }
+        if let Some(ref tx) = progress_tx {
+            let _ = tx.try_send(LiveEvent::ModelInfo {
+                model: spec.model.trim().to_owned(),
+            });
+        }
+
+        // Per-turn state reset.
+        let mut step_map: HashMap<String, u64> = HashMap::new();
+        let mut next_step: u64 = 1;
+        let mut item_deltas: HashMap<String, String> = HashMap::new();
+        let mut last_agent_message: Option<String> = None;
+        let mut first_fired = false;
+        let mut output_bytes: u64 = 0;
+        let mut last_event_at = Instant::now();
+        let mut interrupt_sent_at: Option<Instant> = None;
+        let mut liveness = LivenessTracker::new(LivenessPolicy::default(), last_event_at);
+
+        loop {
+            let now = Instant::now();
+            if !running() {
+                match interrupt_sent_at {
+                    None => {
+                        interrupt_sent_at = Some(now);
+                        let _ = handle.rpc_call(
+                            "turn/interrupt",
+                            json!({"threadId": thread_id, "turnId": active_turn_id}),
+                            STEER_RPC_TIMEOUT,
+                        );
+                    }
+                    Some(sent)
+                        if now.saturating_duration_since(sent) >= INTERRUPT_GRACE_TIMEOUT =>
+                    {
+                        drop(_inflight);
+                        self.evict_scope(scope_id);
+                        return Err("cancelled");
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                let limit = if first_fired {
+                    IDLE_TURN_TIMEOUT
+                } else {
+                    FIRST_STEP_TIMEOUT
+                };
+                if now.saturating_duration_since(last_event_at) >= limit {
+                    let snap = sample_process_group(handle.pgid, handle.pgid as u32);
+                    match liveness.evaluate(now, &snap, output_bytes) {
+                        LivenessVerdict::ActiveRenew { active_cmd, .. } => {
+                            last_event_at = now;
+                            if let Some(ref tx) = progress_tx {
+                                let _ = tx.try_send(LiveEvent::SubprocessAlive {
+                                    cmd: active_cmd,
+                                    renewed: true,
+                                });
+                            }
+                        }
+                        _ => {
+                            drop(_inflight);
+                            self.evict_scope(scope_id);
+                            return Err(if first_fired {
+                                "idle_timeout"
+                            } else {
+                                "first_timeout"
+                            });
+                        }
+                    }
+                }
+            }
+
+            match event_rx.recv_timeout(Duration::from_millis(150)) {
+                Ok(ServerTurnEvent::Eof) => {
+                    // Fail-closed: NEVER replay in-flight prompt or steered messages.
+                    drop(_inflight);
+                    self.evict_scope(scope_id);
+                    return Err("stream");
+                }
+                Ok(ServerTurnEvent::Notification { method, params }) => {
+                    if let Some(ev_turn) = params["turnId"]
+                        .as_str()
+                        .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
+                        && ev_turn != active_turn_id
+                    {
+                        continue;
+                    }
+                    last_event_at = Instant::now();
+                    handle.touch();
+                    match method.as_str() {
+                        "item/started" => {
+                            if !first_fired {
+                                first_fired = true;
+                                on_first_step();
+                            }
+                            let item = &params["item"];
+                            let raw_type = item["type"].as_str().unwrap_or("item");
+                            let item_id = item["id"].as_str().unwrap_or("");
+                            let idx = if !item_id.is_empty() {
+                                *step_map.entry(item_id.to_owned()).or_insert_with(|| {
+                                    let id = next_step;
+                                    next_step += 1;
+                                    id
+                                })
+                            } else {
+                                let id = next_step;
+                                next_step += 1;
+                                id
+                            };
+                            if raw_type != "agentMessage" && raw_type != "agent_message" {
+                                let (kind, detail) = item_summary(item);
+                                if let Some(ref tx) = progress_tx {
+                                    let _ = tx.try_send(LiveEvent::StepStart {
+                                        step_index: Some(idx),
+                                        kind,
+                                        detail,
+                                    });
+                                }
+                            }
+                        }
+                        "item/commandExecution/outputDelta" => {
+                            if let Some(delta) = params["delta"].as_str() {
+                                output_bytes = output_bytes.saturating_add(delta.len() as u64);
+                            }
+                        }
+                        "item/agentMessage/delta" => {
+                            if !first_fired {
+                                first_fired = true;
+                                on_first_step();
+                            }
+                            let item_id = params["itemId"].as_str().unwrap_or("");
+                            if let Some(delta) = params["delta"].as_str() {
+                                output_bytes = output_bytes.saturating_add(delta.len() as u64);
+                                if !item_id.is_empty() {
+                                    let buf = item_deltas.entry(item_id.to_owned()).or_default();
+                                    if buf.len() + delta.len() <= MAX_OUTPUT_CHARS {
+                                        buf.push_str(delta);
+                                    }
+                                }
+                                if let Some(ref tx) = progress_tx {
+                                    let _ = tx.try_send(LiveEvent::StreamPreview {
+                                        text: delta.to_owned(),
+                                    });
+                                }
+                            }
+                        }
+                        "item/completed" => {
+                            let item = &params["item"];
+                            let raw_type = item["type"].as_str().unwrap_or("item");
+                            let item_id = item["id"].as_str().unwrap_or("");
+                            if raw_type == "agentMessage" || raw_type == "agent_message" {
+                                let msg = extract_agent_text(item).or_else(|| {
+                                    item_deltas
+                                        .get(item_id)
+                                        .map(|s| s.trim().to_owned())
+                                        .filter(|s| !s.is_empty())
+                                });
+                                if let Some(m) = msg {
+                                    last_agent_message = Some(m);
+                                }
+                            } else if let Some(idx) = step_map.get(item_id).copied() {
+                                let status_str = item["status"].as_str().unwrap_or("");
+                                let ok = !matches!(status_str, "failed" | "declined" | "error")
+                                    && item
+                                        .get("exitCode")
+                                        .and_then(Value::as_i64)
+                                        .is_none_or(|c| c == 0);
+                                if let Some(ref tx) = progress_tx {
+                                    let _ = tx.try_send(LiveEvent::StepDone {
+                                        step_index: Some(idx),
+                                        ok,
+                                    });
+                                }
+                            }
+                        }
+                        "thread/tokenUsage/updated" => {
+                            // Heartbeat only; resets idle timer above.
+                        }
+                        "turn/completed" => {
+                            let status = params
+                                .pointer("/turn/status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("completed");
+                            return match status {
+                                "interrupted" => Err("cancelled"),
+                                "failed" => Err("codex_turn_failed"),
+                                _ => {
+                                    let text = last_agent_message.unwrap_or_default();
+                                    Ok(EngineTurnOutput {
+                                        text,
+                                        session_id: Some(thread_id),
+                                    })
+                                }
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(_inflight);
+                    self.evict_scope(scope_id);
+                    return Err("stream");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    fn write_mock_codex(dir: &std::path::Path, mode: &str) -> PathBuf {
+        let script = dir.join(format!("mock-codex-{mode}.py"));
+        let log_file = dir.join(format!("mock-codex-{mode}.log"));
+        let pid_file = dir.join(format!("mock-child-{mode}.pid"));
+        let code = format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess, sys, threading, time
+
+LOG = {log_path:?}
+MODE = {mode:?}
+PID_FILE = {pid_path:?}
+send_lock = threading.Lock()
+active_turn = None
+steered = []
+
+def log(obj):
+    with open(LOG, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+def send(obj):
+    with send_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def run_turn(tid, turn_id, prompt):
+    global active_turn
+    if MODE == "eof":
+        time.sleep(0.08)
+        os._exit(1)
+    if MODE == "ignore_interrupt":
+        send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":1,"item":{{"id":"cmd1","type":"commandExecution","command":"sleep 10"}}}}}})
+        time.sleep(30)
+        return
+    send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":1,"item":{{"id":"cmd1","type":"commandExecution","command":"echo hi"}}}}}})
+    send({{"method":"item/commandExecution/outputDelta","params":{{"threadId":tid,"turnId":turn_id,"itemId":"cmd1","delta":"hi\n"}}}})
+    send({{"method":"thread/tokenUsage/updated","params":{{"threadId":tid,"turnId":turn_id,"tokenUsage":{{"last":{{"inputTokens":1,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":2}},"total":{{"inputTokens":1,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":2}}}}}}}})
+    if MODE == "wait_steer":
+        deadline = time.time() + 4.0
+        while time.time() < deadline and len(steered) < 2:
+            time.sleep(0.03)
+    elif MODE == "reject_steer":
+        time.sleep(1.0)
+    elif MODE == "interruptible":
+        time.sleep(4.0)
+        if active_turn != turn_id:
+            return
+    elif MODE == "spawn_grandchild":
+        p = subprocess.Popen(["sleep", "60"])
+        with open(PID_FILE, "w") as pf:
+            pf.write(str(p.pid))
+    send({{"method":"item/completed","params":{{"threadId":tid,"turnId":turn_id,"completedAtMs":2,"item":{{"id":"cmd1","type":"commandExecution","status":"completed","exitCode":0}}}}}})
+    text = f"done:{{prompt}}|steered={{','.join(steered)}}"
+    send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":3,"item":{{"id":"msg1","type":"agentMessage"}}}}}})
+    send({{"method":"item/agentMessage/delta","params":{{"threadId":tid,"turnId":turn_id,"itemId":"msg1","delta":text}}}})
+    send({{"method":"item/completed","params":{{"threadId":tid,"turnId":turn_id,"completedAtMs":4,"item":{{"id":"msg1","type":"agentMessage","text":text}}}}}})
+    send({{"method":"turn/completed","params":{{"threadId":tid,"turn":{{"id":turn_id,"status":"completed"}}}}}})
+    active_turn = None
+
+if sys.argv[1:3] != ["app-server", "--stdio"]:
+    sys.exit(2)
+
+log({{"event": "boot", "pid": os.getpid()}})
+turn_seq = 0
+for raw in sys.stdin:
+    req = json.loads(raw)
+    log({{"method": req.get("method"), "params": req.get("params")}})
+    m = req.get("method")
+    rid = req.get("id")
+    p = req.get("params") or {{}}
+    if m == "initialize":
+        send({{"id": rid, "result": {{"serverInfo": {{"name": "mock"}}}}}})
+    elif m == "thread/start":
+        send({{"id": rid, "result": {{"thread": {{"id": "thr-fresh-1"}}}}}})
+    elif m == "thread/resume":
+        send({{"id": rid, "result": {{"thread": {{"id": p["threadId"]}}}}}})
+    elif m == "thread/fork":
+        send({{"id": rid, "result": {{"thread": {{"id": "thr-fork-1"}}}}}})
+    elif m == "turn/start":
+        turn_seq += 1
+        tid = p["threadId"]
+        turn_id = f"turn-{{turn_seq}}"
+        active_turn = turn_id
+        steered.clear()
+        prompt = p["input"][0]["text"]
+        send({{"id": rid, "result": {{"turn": {{"id": turn_id, "status": "inProgress"}}}}}})
+        threading.Thread(target=run_turn, args=(tid, turn_id, prompt), daemon=True).start()
+    elif m == "turn/steer":
+        if MODE == "reject_steer" or p.get("expectedTurnId") != active_turn:
+            send({{"id": rid, "error": {{"code": -32000, "message": "activeTurnNotSteerable"}}}})
+        else:
+            steered.append(p["input"][0]["text"])
+            send({{"id": rid, "result": {{"turnId": active_turn}}}})
+    elif m == "turn/interrupt":
+        if MODE == "ignore_interrupt":
+            send({{"id": rid, "result": {{}}}})
+        else:
+            tid = p["threadId"]
+            turn_id = p["turnId"]
+            active_turn = None
+            send({{"id": rid, "result": {{}}}})
+            send({{"method":"turn/completed","params":{{"threadId":tid,"turn":{{"id":turn_id,"status":"interrupted"}}}}}})
+"#,
+            log_path = log_file,
+            mode = mode,
+            pid_path = pid_file,
+        );
+        fs::write(&script, code).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    fn base_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-codex-as-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn persistent_resume_start_double_steer_reject_and_fences() {
+        let dir = base_dir("steer");
+        let exe = write_mock_codex(&dir, "wait_steer");
+        let log_file = dir.join("mock-codex-wait_steer.log");
+        let pool = Arc::new(EngineSessionPool::new());
+        let (tx, rx) = mpsc::sync_channel(64);
+        let pool_bg = Arc::clone(&pool);
+        let exe_bg = exe.clone();
+        let dir_bg = dir.clone();
+        let t = thread::spawn(move || {
+            let s = CodexTurnSpec {
+                executable: &exe_bg,
+                cwd: &dir_bg,
+                state_dir: &dir_bg,
+                add_dirs: &[],
+                codex_home: None,
+                model: "gpt-6.3-astra",
+                effort: "high",
+                fast: true,
+                sandbox: false,
+                restricted: false,
+                session_id: Some("legacy-exec-sid-1"),
+                fork_session: false,
+            };
+            pool_bg.run_codex_turn("clone-1", &s, "initial", None, Some(tx), &|| true, || {})
+        });
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while !pool.has_active_turn("clone-1") && Instant::now() < wait_deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pool.has_active_turn("clone-1"));
+        assert_eq!(
+            pool.try_steer("clone-1", "follow-1", Locale::ZhCn),
+            SteerOutcome::Steered
+        );
+        assert_eq!(
+            pool.try_steer("clone-1", "follow-2", Locale::ZhCn),
+            SteerOutcome::Steered
+        );
+        let out = t.join().unwrap().unwrap();
+        assert_eq!(out.session_id.as_deref(), Some("legacy-exec-sid-1"));
+        assert_eq!(out.text, "done:initial|steered=follow-1,follow-2");
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        let steer_count = events
+            .iter()
+            .filter(|e| matches!(e, LiveEvent::SteerInjected { .. }))
+            .count();
+        assert_eq!(steer_count, 2);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LiveEvent::StepStart { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LiveEvent::StepDone { ok: true, .. }))
+        );
+
+        let logs = fs::read_to_string(&log_file).unwrap();
+        assert!(logs.contains("\"thread/resume\""));
+        assert!(logs.contains("\"legacy-exec-sid-1\""));
+        assert!(logs.contains("\"turn/steer\""));
+
+        // Verify all 4 security fences.
+        let ask = super::super::ask::AskStore::new();
+        assert!(can_attempt_owner_steer(
+            true,
+            "personal",
+            true,
+            777,
+            &ask,
+            Instant::now()
+        ));
+        assert!(!can_attempt_owner_steer(
+            false,
+            "personal",
+            true,
+            777,
+            &ask,
+            Instant::now()
+        ));
+        assert!(!can_attempt_owner_steer(
+            true,
+            "family_restricted",
+            true,
+            777,
+            &ask,
+            Instant::now()
+        ));
+        assert!(!can_attempt_owner_steer(
+            true,
+            "personal",
+            false,
+            777,
+            &ask,
+            Instant::now()
+        ));
+        ask.register(
+            super::super::ask::AskPrompt::new(
+                String::new(),
+                "clone-1".to_owned(),
+                777,
+                "Approve?".to_owned(),
+                None,
+                super::super::ask::AskKind::Confirm { danger: true },
+                Locale::En,
+                60,
+                Instant::now(),
+            ),
+            Instant::now(),
+        );
+        assert!(!can_attempt_owner_steer(
+            true,
+            "personal",
+            true,
+            777,
+            &ask,
+            Instant::now()
+        ));
+
+        // Fresh session + developerInstructions on thread/start, plus sandbox fingerprint rebuild.
+        let exe_norm = write_mock_codex(&dir, "normal");
+        let log_norm = dir.join("mock-codex-normal.log");
+        let fresh_spec = CodexTurnSpec {
+            executable: &exe_norm,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            codex_home: None,
+            model: "gpt-6.3-astra",
+            effort: "high",
+            fast: true,
+            sandbox: true,
+            restricted: false,
+            session_id: None,
+            fork_session: false,
+        };
+        let out2 = pool
+            .run_codex_turn(
+                "clone-2",
+                &fresh_spec,
+                "hello",
+                Some("Be concise"),
+                None,
+                &|| true,
+                || {},
+            )
+            .unwrap();
+        assert_eq!(out2.session_id.as_deref(), Some("thr-fresh-1"));
+        let logs2 = fs::read_to_string(&log_norm).unwrap();
+        assert!(logs2.contains("\"thread/start\""));
+        assert!(logs2.contains("Be concise"));
+        assert_eq!(logs2.matches("\"event\": \"boot\"").count(), 1);
+
+        // Changing sandbox fingerprint respawns a fresh process.
+        let unsandboxed = CodexTurnSpec {
+            sandbox: false,
+            ..fresh_spec
+        };
+        let _ = pool
+            .run_codex_turn("clone-2", &unsandboxed, "next", None, None, &|| true, || {})
+            .unwrap();
+        let logs3 = fs::read_to_string(&log_norm).unwrap();
+        assert_eq!(logs3.matches("\"event\": \"boot\"").count(), 2);
+
+        // Idle reap clears expired handles cleanly.
+        let reaped = pool.reap_idle(
+            Duration::from_secs(0),
+            Instant::now() + Duration::from_secs(1),
+        );
+        assert_eq!(reaped, 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reject_steer_eof_fail_closed_and_interrupt_recovery() {
+        let dir = base_dir("edge");
+        let pool = Arc::new(EngineSessionPool::new());
+
+        // 1. Unexpected EOF fails closed with no replay.
+        let exe_eof = write_mock_codex(&dir, "eof");
+        let s_eof = CodexTurnSpec {
+            executable: &exe_eof,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            codex_home: None,
+            model: "gpt-6.3-astra",
+            effort: "medium",
+            fast: false,
+            sandbox: false,
+            restricted: false,
+            session_id: None,
+            fork_session: false,
+        };
+        let err = pool
+            .run_codex_turn("eof-1", &s_eof, "once", None, None, &|| true, || {})
+            .unwrap_err();
+        assert_eq!(err, "stream");
+
+        // 2. activeTurnNotSteerable returns NotSteerable (caller falls back to FIFO).
+        let exe_rej = write_mock_codex(&dir, "reject_steer");
+        let pool_rej = Arc::clone(&pool);
+        let dir_rej = dir.clone();
+        let t_rej = thread::spawn(move || {
+            let s = CodexTurnSpec {
+                executable: &exe_rej,
+                cwd: &dir_rej,
+                state_dir: &dir_rej,
+                add_dirs: &[],
+                codex_home: None,
+                model: "gpt-6.3-astra",
+                effort: "medium",
+                fast: false,
+                sandbox: false,
+                restricted: false,
+                session_id: None,
+                fork_session: false,
+            };
+            pool_rej.run_codex_turn("rej-1", &s, "base", None, None, &|| true, || {})
+        });
+        let wd = Instant::now() + Duration::from_secs(3);
+        while !pool.has_active_turn("rej-1") && Instant::now() < wd {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            pool.try_steer("rej-1", "late", Locale::En),
+            SteerOutcome::NotSteerable
+        );
+        let out_rej = t_rej.join().unwrap().unwrap();
+        assert_eq!(out_rej.text, "done:base|steered=");
+
+        // 3. Graceful turn/interrupt cancels turn cleanly.
+        let exe_int = write_mock_codex(&dir, "interruptible");
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_flag);
+        let pool_bg = Arc::clone(&pool);
+        let dir_bg = dir.clone();
+        let t = thread::spawn(move || {
+            let s = CodexTurnSpec {
+                executable: &exe_int,
+                cwd: &dir_bg,
+                state_dir: &dir_bg,
+                add_dirs: &[],
+                codex_home: None,
+                model: "gpt-6.3-astra",
+                effort: "medium",
+                fast: false,
+                sandbox: false,
+                restricted: false,
+                session_id: None,
+                fork_session: false,
+            };
+            pool_bg.run_codex_turn(
+                "int-1",
+                &s,
+                "long",
+                None,
+                None,
+                &|| !stop_bg.load(Ordering::Acquire),
+                || {},
+            )
+        });
+        let wd = Instant::now() + Duration::from_secs(3);
+        while !pool.has_active_turn("int-1") && Instant::now() < wd {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(pool.has_active_turn("int-1"));
+        stop_flag.store(true, Ordering::Release);
+        assert_eq!(t.join().unwrap().unwrap_err(), "cancelled");
+
+        // 4. Grandchild inside isolated -pgid is reaped when handle is reaped.
+        let exe_gc = write_mock_codex(&dir, "spawn_grandchild");
+        let s_gc = CodexTurnSpec {
+            executable: &exe_gc,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            codex_home: None,
+            model: "gpt-6.3-astra",
+            effort: "medium",
+            fast: false,
+            sandbox: false,
+            restricted: false,
+            session_id: None,
+            fork_session: false,
+        };
+        let _ = pool
+            .run_codex_turn("gc-1", &s_gc, "spawn", None, None, &|| true, || {})
+            .unwrap();
+        let child_pid: i32 = fs::read_to_string(dir.join("mock-child-spawn_grandchild.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        pool.evict_scope("gc-1");
+        thread::sleep(Duration::from_millis(150));
+        // SAFETY: signal 0 only checks whether PID exists.
+        let alive = unsafe { libc::kill(child_pid, 0) == 0 };
+        assert!(
+            !alive,
+            "grandchild pid {child_pid} should be reaped with -pgid"
+        );
+
+        pool.shutdown_all();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

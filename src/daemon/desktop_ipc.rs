@@ -47,6 +47,7 @@ pub(crate) struct DesktopIpcContext {
     pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
     pub(crate) explicit_handbacks: Arc<super::peer_bus::ExplicitHandbackTracker>,
     pub(crate) ask_store: Arc<super::ask::AskStore>,
+    pub(crate) session_pool: Arc<super::codex_app_server::EngineSessionPool>,
     pub(crate) live: Arc<AtomicBool>,
     pub(crate) stopping: Arc<AtomicBool>,
 }
@@ -162,6 +163,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             model,
             effort,
             auto_archive_mins,
+            transport,
             brief,
         } => super::clone::handle_clone_spawn(
             ctx,
@@ -171,6 +173,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             model.as_deref(),
             effort.as_deref(),
             auto_archive_mins,
+            transport.as_deref(),
             &brief,
         ),
         DesktopIpcRequest::CloneList { owner, all } => {
@@ -202,6 +205,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             fork,
             desktop_actor,
             auto_archive_mins,
+            transport,
         } => super::clone::handle_clone_adopt(
             ctx,
             &owner,
@@ -217,7 +221,12 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             fork,
             desktop_actor.as_deref(),
             auto_archive_mins,
+            transport.as_deref(),
         ),
+        DesktopIpcRequest::CloneTransport {
+            clone_id,
+            transport,
+        } => super::clone::handle_clone_transport(ctx, &clone_id, &transport),
         DesktopIpcRequest::CloneSwitch {
             clone_id,
             engine,
@@ -472,12 +481,7 @@ pub(crate) fn handle_desktop_send(
         let parts = split_reply_owned(wire_text(&full_home)).map_err(|_| "oversize")?;
         let mut prev_home = orig;
         for (idx, part) in parts.iter().enumerate() {
-            let seg_flags = base_flags
-                | if suppress_embeds_for_text(part) {
-                    FLAG_SUPPRESS_EMBEDS
-                } else {
-                    0
-                };
+            let seg_flags = super::turn::segment_flags(base_flags, idx, part);
             let seg_att: &[CodeAttachment] = if idx == 0 { &attachments } else { &[] };
             let req = post_followup_with_flags(home_ch.get(), part, seg_flags);
             let receipt = ReservedHomeSegment {
@@ -635,12 +639,7 @@ pub(crate) fn handle_desktop_send(
         };
         let mut prev: Option<Id> = None;
         for (idx, part) in parts.iter().enumerate() {
-            let seg_flags = base_flags
-                | if suppress_embeds_for_text(part) {
-                    FLAG_SUPPRESS_EMBEDS
-                } else {
-                    0
-                };
+            let seg_flags = super::turn::segment_flags(base_flags, idx, part);
             let receipt_res = if idx == 0 {
                 if is_collab || out_mention.is_some() {
                     let req =
@@ -714,13 +713,8 @@ pub(crate) fn handle_desktop_send(
                     let fb_text = overflow_fallback_text.take().unwrap();
                     let fb_parts =
                         split_reply_owned(wire_text(&fb_text)).map_err(|_| "oversize")?;
-                    for fb_part in &fb_parts {
-                        let fb_flags = base_flags
-                            | if suppress_embeds_for_text(fb_part) {
-                                FLAG_SUPPRESS_EMBEDS
-                            } else {
-                                0
-                            };
+                    for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
+                        let fb_flags = super::turn::segment_flags(base_flags, fb_idx, fb_part);
                         let mid = api
                             .send_standalone_segment(ch, fb_part, fb_flags, out_mention, &[])
                             .ok_or("discord_send_failed")?;

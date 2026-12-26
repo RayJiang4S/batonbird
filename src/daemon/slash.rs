@@ -5795,6 +5795,7 @@ mod tests {
                 watermark: 9999,
                 desktop_actor: None,
                 pending_fork: false,
+                transport: None,
             })
             .unwrap();
         let overrides = Arc::new(RuntimeOverridesStore::open(&dir.join("state")));

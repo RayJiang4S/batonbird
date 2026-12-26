@@ -702,6 +702,7 @@ pub(crate) fn dispatch_peer_send_inner(
                     &ctx_bg.conv_locks,
                     &ctx_bg.overrides,
                     &ctx_bg.model_catalog,
+                    &ctx_bg.session_pool,
                     &ctx_bg.live,
                     &to_owned,
                     msg_id,
@@ -1166,6 +1167,7 @@ mod tests {
             model_catalog,
             explicit_handbacks: Arc::new(ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         })
@@ -1436,6 +1438,7 @@ mod tests {
             watermark: tid,
             desktop_actor: None,
             pending_fork: false,
+            transport: None,
         };
         clones
             .insert(mk("c-a1", "lead-main", 1001, "personal"))
@@ -1472,6 +1475,7 @@ mod tests {
             model_catalog,
             explicit_handbacks: Arc::new(ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         });
@@ -1579,6 +1583,7 @@ mod tests {
             model_catalog: Arc::clone(&base_ctx.model_catalog),
             explicit_handbacks: Arc::clone(&base_ctx.explicit_handbacks),
             ask_store: Arc::clone(&base_ctx.ask_store),
+            session_pool: Arc::clone(&base_ctx.session_pool),
             live: Arc::clone(&base_ctx.live),
             stopping: Arc::clone(&base_ctx.stopping),
         });

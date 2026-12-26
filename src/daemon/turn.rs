@@ -111,6 +111,7 @@ pub(crate) struct LaneContext {
     pub(crate) conv_locks: Arc<ConversationLocks>,
     pub(crate) overrides: Arc<super::slash::RuntimeOverridesStore>,
     pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
+    pub(crate) session_pool: Arc<super::codex_app_server::EngineSessionPool>,
     pub(crate) active_cancelled: Arc<AtomicBool>,
     pub(crate) live: Arc<AtomicBool>,
 }
@@ -121,6 +122,23 @@ impl Drop for ActiveResetGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+/// Compute Discord message flags for one segment of a reply.
+/// Continuation segments (`part_index > 0`) always add `FLAG_SUPPRESS_NOTIFICATIONS`
+/// (`4096`) so one turn produces at most one phone notification.
+pub(crate) fn segment_flags(base_flags: u64, part_index: usize, text: &str) -> u64 {
+    base_flags
+        | if part_index > 0 {
+            FLAG_SUPPRESS_NOTIFICATIONS
+        } else {
+            0
+        }
+        | if suppress_embeds_for_text(text) {
+            FLAG_SUPPRESS_EMBEDS
+        } else {
+            0
+        }
 }
 
 /// Send a final standalone message using `DeliveryPlan`.
@@ -135,12 +153,7 @@ pub(crate) fn send_standalone_with_overflow_fallback(
     mention_bot: Option<u64>,
 ) -> Result<Vec<Id>> {
     if let Some(ref pkg) = plan.overflow {
-        let seg_flags = base_flags
-            | if suppress_embeds_for_text(&pkg.summary_text) {
-                FLAG_SUPPRESS_EMBEDS
-            } else {
-                0
-            };
+        let seg_flags = segment_flags(base_flags, 0, &pkg.summary_text);
         if let Some(sent) = api.send_standalone_segment(
             channel,
             &pkg.summary_text,
@@ -155,12 +168,7 @@ pub(crate) fn send_standalone_with_overflow_fallback(
         split_reply_owned(wire_text(&plan.inline.text)).map_err(|_| "split_reply_failed")?;
     let mut sent_ids = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
-        let seg_flags = base_flags
-            | if suppress_embeds_for_text(part) {
-                FLAG_SUPPRESS_EMBEDS
-            } else {
-                0
-            };
+        let seg_flags = segment_flags(base_flags, idx, part);
         let seg_mention = if idx == 0 { mention_bot } else { None };
         let seg_att: &[CodeAttachment] = if idx == 0 && plan.overflow.is_none() {
             &plan.inline.attachments
@@ -367,23 +375,33 @@ fn run_headless_engine_turn(
             }
         }
         ActiveEngine::Codex => {
-            let (cfg_exe, cfg_home, def_m, def_e, def_f) = match &ctx.route.spec.runtime {
-                DaemonRuntimeSpec::Codex {
-                    executable,
-                    codex_home,
-                    model,
-                    effort,
-                    fast,
-                    ..
-                } => (
-                    Some(executable.as_path()),
-                    Some(codex_home.as_path()),
-                    model.as_str(),
-                    effort.as_str(),
-                    *fast,
-                ),
-                _ => (None, None, DEFAULT_CODEX_MODEL, DEFAULT_CODEX_EFFORT, false),
-            };
+            let (cfg_exe, cfg_home, def_m, def_e, def_f, cfg_transport) =
+                match &ctx.route.spec.runtime {
+                    DaemonRuntimeSpec::Codex {
+                        executable,
+                        codex_home,
+                        model,
+                        effort,
+                        fast,
+                        transport,
+                        ..
+                    } => (
+                        Some(executable.as_path()),
+                        Some(codex_home.as_path()),
+                        model.as_str(),
+                        effort.as_str(),
+                        *fast,
+                        *transport,
+                    ),
+                    _ => (
+                        None,
+                        None,
+                        DEFAULT_CODEX_MODEL,
+                        DEFAULT_CODEX_EFFORT,
+                        false,
+                        crate::daemon_config::TransportMode::OneShot,
+                    ),
+                };
             let exe = engines::resolve_codex_executable(cfg_exe);
             let model = ov
                 .as_ref()
@@ -408,13 +426,31 @@ fn run_headless_engine_turn(
                 session_id: existing_sid.as_deref(),
                 fork_session: false,
             };
-            engines::run_codex_turn(
-                &spec,
-                &effective_prompt,
-                progress_tx,
-                running,
-                on_first_step,
-            )?
+            match cfg_transport {
+                crate::daemon_config::TransportMode::Persistent => {
+                    let dev_inst = if existing_sid.is_none() {
+                        crate::lane_runtime::load_system_prompt_prefix(system_prompt_file)?
+                    } else {
+                        None
+                    };
+                    ctx.session_pool.run_codex_turn(
+                        &ctx.route.bot.actor_key,
+                        &spec,
+                        &effective_prompt,
+                        dev_inst.as_deref(),
+                        progress_tx,
+                        running,
+                        on_first_step,
+                    )?
+                }
+                crate::daemon_config::TransportMode::OneShot => engines::run_codex_turn(
+                    &spec,
+                    &effective_prompt,
+                    progress_tx,
+                    running,
+                    on_first_step,
+                )?,
+            }
         }
         ActiveEngine::Grok => {
             let exe = engines::resolve_grok_executable(None);
@@ -1678,12 +1714,7 @@ fn deliver_collab_to_home(
             }
             return Err("inactive");
         }
-        let seg_flags = base_flags
-            | if suppress_embeds_for_text(part_text) {
-                FLAG_SUPPRESS_EMBEDS
-            } else {
-                0
-            };
+        let seg_flags = segment_flags(base_flags, idx, part_text);
         let seg_attachments: &[CodeAttachment] = if idx == 0 {
             home_attachments.as_slice()
         } else {
@@ -2088,12 +2119,7 @@ fn deliver_inline_turn(
             }
             return Err("inactive");
         }
-        let seg_flags = base_flags
-            | if suppress_embeds_for_text(part_text) {
-                FLAG_SUPPRESS_EMBEDS
-            } else {
-                0
-            };
+        let seg_flags = segment_flags(base_flags, idx, part_text);
         let part_res = if idx == 0 {
             if !mark("posting")? {
                 return Err("inactive");
@@ -2218,13 +2244,8 @@ fn deliver_inline_turn(
                 let fb_text = overflow_fallback_text.take().unwrap();
                 if let Ok(fb_parts) = split_reply_owned(wire_text(&fb_text)) {
                     let mut fb_prev: Option<Id> = None;
-                    for fb_part in &fb_parts {
-                        let fb_flags = base_flags
-                            | if suppress_embeds_for_text(fb_part) {
-                                FLAG_SUPPRESS_EMBEDS
-                            } else {
-                                0
-                            };
+                    for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
+                        let fb_flags = segment_flags(base_flags, fb_idx, fb_part);
                         let Some(fid) = ctx.api.send_standalone_segment(
                             msg.channel,
                             fb_part,
@@ -2559,6 +2580,7 @@ mod tests {
                 Duration::from_secs(1200),
                 None,
             )),
+            session_pool: Arc::new(crate::daemon::codex_app_server::EngineSessionPool::new()),
             active_cancelled: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(true)),
         };
@@ -2701,6 +2723,17 @@ mod tests {
         assert!(
             recorded[1..].iter().all(|m| !m),
             "fallback segments must be plain JSON without failing attachments"
+        );
+    }
+
+    #[test]
+    fn segment_flags_silence_only_continuations_while_preserving_first_part() {
+        assert_eq!(segment_flags(0, 0, "hello"), 0);
+        assert_eq!(segment_flags(0, 1, "part 2"), FLAG_SUPPRESS_NOTIFICATIONS);
+        assert_eq!(segment_flags(0, 3, "part 4"), FLAG_SUPPRESS_NOTIFICATIONS);
+        assert_eq!(
+            segment_flags(FLAG_SUPPRESS_NOTIFICATIONS, 0, "silent"),
+            FLAG_SUPPRESS_NOTIFICATIONS
         );
     }
 }

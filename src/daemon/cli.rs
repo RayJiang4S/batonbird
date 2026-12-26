@@ -435,6 +435,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut effort = None;
             let mut brief = None;
             let mut auto_archive_mins = None;
+            let mut transport = None;
             let mut read_stdin = false;
             let mut i = 2usize;
             while i < args.len() {
@@ -470,6 +471,13 @@ pub(crate) fn parse_cli_clone_command(
                             return Err("bad_auto_archive");
                         }
                         auto_archive_mins = Some(parsed);
+                    }
+                    "--transport" => {
+                        i += 1;
+                        let raw = args.get(i).ok_or("bad_arg")?;
+                        let mode = crate::daemon_config::TransportMode::parse(raw)
+                            .ok_or("bad_transport")?;
+                        transport = Some(mode.as_str().to_owned());
                     }
                     "--brief" => {
                         i += 1;
@@ -517,6 +525,7 @@ pub(crate) fn parse_cli_clone_command(
                     model,
                     effort,
                     auto_archive_mins,
+                    transport,
                     brief,
                 },
                 true,
@@ -634,6 +643,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut fork = false;
             let mut desktop_actor = None;
             let mut auto_archive_mins = None;
+            let mut transport = None;
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -702,6 +712,13 @@ pub(crate) fn parse_cli_clone_command(
                         }
                         auto_archive_mins = Some(parsed);
                     }
+                    "--transport" => {
+                        i += 1;
+                        let raw = args.get(i).ok_or("bad_arg")?;
+                        let mode = crate::daemon_config::TransportMode::parse(raw)
+                            .ok_or("bad_transport")?;
+                        transport = Some(mode.as_str().to_owned());
+                    }
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -766,6 +783,32 @@ pub(crate) fn parse_cli_clone_command(
                     fork,
                     desktop_actor,
                     auto_archive_mins,
+                    transport,
+                },
+                true,
+            ))
+        }
+        "transport" => {
+            let clone_id = args.get(2).ok_or("missing_clone_id")?.clone();
+            let raw_mode = args.get(3).ok_or("bad_transport")?;
+            let mode =
+                crate::daemon_config::TransportMode::parse(raw_mode).ok_or("bad_transport")?;
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::CloneTransport {
+                    clone_id,
+                    transport: mode.as_str().to_owned(),
                 },
                 true,
             ))
@@ -1763,6 +1806,40 @@ mod tests {
                 is_reply: true,
                 ..
             }
+        ));
+
+        let (_, tr_set, _) =
+            parse_cli_clone_command(&args(&["clone", "transport", "c-1", "persistent"])).unwrap();
+        assert!(matches!(
+            tr_set,
+            DesktopIpcRequest::CloneTransport { ref clone_id, ref transport }
+                if clone_id == "c-1" && transport == "persistent"
+        ));
+        assert_eq!(
+            parse_cli_clone_command(&args(&["clone", "transport", "c-1", "invalid"])).unwrap_err(),
+            "bad_transport"
+        );
+        let (_, sp_tr, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "spawn",
+            "--owner",
+            "lead-main",
+            "--name",
+            "Steer",
+            "--engine",
+            "codex",
+            "--transport",
+            "persistent",
+            "--brief",
+            "go",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            sp_tr,
+            DesktopIpcRequest::CloneSpawn {
+                transport: Some(ref t),
+                ..
+            } if t == "persistent"
         ));
     }
 }

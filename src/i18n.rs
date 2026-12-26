@@ -227,6 +227,10 @@ pub fn resume_button_label(locale: Locale) -> &'static str {
     locale.pick("▶️ Resume +10", "▶️ 继续 +10轮")
 }
 
+pub fn steer_injected_label(locale: Locale) -> &'static str {
+    locale.pick("↪️ Steered with owner follow-up", "↪️ 已融入主人新指令")
+}
+
 pub fn close_button_label(locale: Locale) -> &'static str {
     locale.pick("⏹ Close", "⏹ 结案")
 }
@@ -332,6 +336,7 @@ pub fn semantic_tool_label(raw_tool: &str, locale: Locale) -> String {
         "invoke_subagent" | "send_message" | "spawn_subagent" | "peer_send" => {
             locale.pick("🤝 Collaborating", "🤝 协同处理").to_owned()
         }
+        "steer" => steer_injected_label(locale).to_owned(),
         _ => format!("🔧 {trimmed}"),
     }
 }
@@ -577,6 +582,12 @@ mod tests {
         assert!(offline_queued_notice(Locale::ZhCn).contains("离线"));
         assert_eq!(stop_button_label(Locale::En), "⏹ Stop");
         assert_eq!(stop_button_label(Locale::ZhCn), "⏹ 停止");
+        assert!(steer_injected_label(Locale::En).contains("↪️"));
+        assert!(steer_injected_label(Locale::ZhCn).contains("↪️"));
+        assert_eq!(
+            semantic_tool_label("steer", Locale::ZhCn),
+            "↪️ 已融入主人新指令"
+        );
         assert!(watchdog_desktop_offline(Locale::En, "Bot", "b", 5).contains("~5m"));
         assert!(watchdog_desktop_offline(Locale::ZhCn, "Bot", "b", 5).contains("5 分钟"));
         assert!(watchdog_quota_redline(Locale::En, "Codex", 10).contains("10%"));

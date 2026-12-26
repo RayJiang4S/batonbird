@@ -7,6 +7,7 @@ pub mod ask;
 pub mod check;
 pub mod cli;
 pub mod clone;
+pub mod codex_app_server;
 pub mod desktop_ipc;
 pub mod engines;
 pub mod gateway_loop;

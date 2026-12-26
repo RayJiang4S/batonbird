@@ -187,6 +187,8 @@ pub struct CloneRecord {
     pub desktop_actor: Option<String>,
     #[serde(default)]
     pub pending_fork: bool,
+    #[serde(default)]
+    pub transport: Option<crate::daemon_config::TransportMode>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -418,6 +420,21 @@ impl CloneRegistry {
             rec.pending_fork = false;
             let _ = self.persist_locked(&state);
         }
+    }
+
+    pub fn set_transport(
+        &self,
+        clone_id: &str,
+        transport: crate::daemon_config::TransportMode,
+    ) -> Result<CloneRecord> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        rec.transport = Some(transport);
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok(out)
     }
 
     pub fn find_active_by_desktop_actor(&self, actor: &str) -> Vec<CloneRecord> {
@@ -942,6 +959,9 @@ pub fn synthesize_compiled_route(
             add_dirs: rec.add_dirs.clone(),
             system_prompt_file: rec.system_prompt_file.clone(),
             sandbox: rec.sandbox,
+            transport: rec
+                .transport
+                .unwrap_or(crate::daemon_config::TransportMode::OneShot),
         }
     };
     let spec = RouteSpec {
@@ -1061,6 +1081,7 @@ pub(crate) fn execute_clone_turn(
     conv_locks: &Arc<ConversationLocks>,
     overrides: &Arc<RuntimeOverridesStore>,
     model_catalog: &Arc<super::model_catalog::ModelCatalogStore>,
+    session_pool: &Arc<super::codex_app_server::EngineSessionPool>,
     live: &Arc<AtomicBool>,
     clone_id: &str,
     msg_id: u64,
@@ -1233,15 +1254,33 @@ pub(crate) fn execute_clone_turn(
                 session_id: existing_sid.as_deref(),
                 fork_session: rec.pending_fork && active_engine == rec.engine,
             };
-            engines::run_codex_turn(
-                &spec,
-                &effective_prompt,
-                progress.sender(),
-                &running,
-                || {
-                    let _ = super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
-                },
-            )
+            match rec
+                .transport
+                .unwrap_or(crate::daemon_config::TransportMode::OneShot)
+            {
+                crate::daemon_config::TransportMode::Persistent => session_pool.run_codex_turn(
+                    clone_id,
+                    &spec,
+                    &effective_prompt,
+                    None,
+                    progress.sender(),
+                    &running,
+                    || {
+                        let _ =
+                            super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
+                    },
+                ),
+                crate::daemon_config::TransportMode::OneShot => engines::run_codex_turn(
+                    &spec,
+                    &effective_prompt,
+                    progress.sender(),
+                    &running,
+                    || {
+                        let _ =
+                            super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
+                    },
+                ),
+            }
         }
         ActiveEngine::Grok => {
             let exe = engines::resolve_grok_executable(None);
@@ -1377,6 +1416,8 @@ pub(crate) fn spawn_owner_clone_turn(
     conv_locks: Arc<ConversationLocks>,
     overrides: Arc<RuntimeOverridesStore>,
     model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
+    session_pool: Arc<super::codex_app_server::EngineSessionPool>,
+    ask_store: Arc<super::ask::AskStore>,
     live: Arc<AtomicBool>,
     rec: CloneRecord,
     msg: InboundMessage,
@@ -1411,6 +1452,22 @@ pub(crate) fn spawn_owner_clone_turn(
                 ))
             });
             let prompt = build_prompt(&msg.content, quote.as_deref(), &saved);
+            if session_pool.has_active_turn(&cid)
+                && super::codex_app_server::can_attempt_owner_steer(
+                    true,
+                    &rec.trust_domain,
+                    true,
+                    rec.thread_id,
+                    &ask_store,
+                    Instant::now(),
+                )
+                && session_pool.try_steer(&cid, &prompt, daemon.default_locale)
+                    == super::codex_app_server::SteerOutcome::Steered
+            {
+                clones.update_watermark(&cid, msg.id.get());
+                let _ = super::emit(json!({"clone_steered": cid, "msg_id": msg.id}));
+                return;
+            }
             clones.update_watermark(&cid, msg.id.get());
             let _ = execute_clone_turn(
                 &daemon,
@@ -1419,6 +1476,7 @@ pub(crate) fn spawn_owner_clone_turn(
                 &conv_locks,
                 &overrides,
                 &model_catalog,
+                &session_pool,
                 &live,
                 &cid,
                 msg.id.get(),
@@ -1520,6 +1578,7 @@ pub(crate) fn handle_clone_spawn(
     model_opt: Option<&str>,
     effort_opt: Option<&str>,
     auto_archive_mins_opt: Option<u32>,
+    transport_opt: Option<&str>,
     brief: &str,
 ) -> Value {
     let res: Result<Value> = (|| {
@@ -1536,6 +1595,12 @@ pub(crate) fn handle_clone_spawn(
             Some(v) if !is_valid_auto_archive_mins(v) => return Err("bad_auto_archive"),
             Some(v) => v,
             None => DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
+        };
+        let transport = match transport_opt {
+            Some(raw) => {
+                Some(crate::daemon_config::TransportMode::parse(raw).ok_or("bad_transport")?)
+            }
+            None => None,
         };
         let engine = ActiveEngine::parse(engine_raw).ok_or("clone_engine_invalid")?;
         if let Some(e) = effort_opt
@@ -1619,6 +1684,7 @@ pub(crate) fn handle_clone_spawn(
             watermark: thread_id.get(),
             desktop_actor: None,
             pending_fork: false,
+            transport,
         };
         ctx.clones.insert(rec.clone())?;
         let _ = ctx.overrides.set_for_lanes(
@@ -1652,6 +1718,7 @@ pub(crate) fn handle_clone_spawn(
         let conv_bg = Arc::clone(&ctx.conv_locks);
         let ov_bg = Arc::clone(&ctx.overrides);
         let cat_bg = Arc::clone(&ctx.model_catalog);
+        let sp_bg = Arc::clone(&ctx.session_pool);
         let live_bg = Arc::clone(&ctx.live);
         let cid_bg = clone_id.clone();
         let brief_bg = brief.to_owned();
@@ -1666,6 +1733,7 @@ pub(crate) fn handle_clone_spawn(
                     &conv_bg,
                     &ov_bg,
                     &cat_bg,
+                    &sp_bg,
                     &live_bg,
                     &cid_bg,
                     trigger_id,
@@ -1871,6 +1939,7 @@ pub(crate) fn handle_thread_update_sync(
             let Ok(Some(archived_rec)) = ctx.clones.archive_if_active(&rec.clone_id) else {
                 return ThreadSyncDecision::IgnoredAlreadyInState;
             };
+            ctx.session_pool.evict_scope(&archived_rec.clone_id);
             ctx.clones.begin_thread_sync(ev.thread_id, now);
             #[cfg(test)]
             {
@@ -1923,6 +1992,7 @@ pub(crate) fn handle_clone_archive(
     let res: Result<Value> = (|| {
         let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.archive(clone_id.trim())?;
+        ctx.session_pool.evict_scope(&rec.clone_id);
         let mut thread_archived = false;
         let mut thread_locked = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
@@ -2057,6 +2127,7 @@ pub(crate) fn handle_clone_adopt(
     fork: bool,
     desktop_actor_opt: Option<&str>,
     auto_archive_mins_opt: Option<u32>,
+    transport_opt: Option<&str>,
 ) -> Value {
     let res: Result<Value> = (|| {
         let owner = owner.trim();
@@ -2068,6 +2139,12 @@ pub(crate) fn handle_clone_adopt(
             Some(v) if !is_valid_auto_archive_mins(v) => return Err("bad_auto_archive"),
             Some(v) => v,
             None => DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
+        };
+        let transport = match transport_opt {
+            Some(raw) => {
+                Some(crate::daemon_config::TransportMode::parse(raw).ok_or("bad_transport")?)
+            }
+            None => None,
         };
         let inherited = inherit_owner_context(&ctx.daemon, owner)?;
         let trust_domain = trust_domain_opt
@@ -2239,6 +2316,7 @@ pub(crate) fn handle_clone_adopt(
             watermark: thread_id.get(),
             desktop_actor: desktop_actor.clone(),
             pending_fork,
+            transport,
         };
         ctx.clones.insert(rec.clone())?;
         if desktop_actor.is_none() {
@@ -2337,6 +2415,7 @@ pub(crate) fn handle_clone_switch(
         let in_flight = ctx.clones.is_in_flight(cid);
         let mut notices = Vec::new();
         if prev_engine != new_engine {
+            ctx.session_pool.evict_scope(cid);
             notices.push(super::slash::apply_engine_switch(
                 &ctx.daemon,
                 &target,
@@ -2380,6 +2459,28 @@ pub(crate) fn handle_clone_switch(
             "effort": updated.effort,
             "engine_sessions": updated.engine_sessions,
             "notice": notices.join("\n"),
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+pub(crate) fn handle_clone_transport(
+    ctx: &DesktopIpcContext,
+    clone_id: &str,
+    transport_raw: &str,
+) -> Value {
+    let res: Result<Value> = (|| {
+        let cid = clone_id.trim();
+        let mode =
+            crate::daemon_config::TransportMode::parse(transport_raw).ok_or("bad_transport")?;
+        let updated = ctx.clones.set_transport(cid, mode)?;
+        if mode == crate::daemon_config::TransportMode::OneShot {
+            ctx.session_pool.evict_scope(cid);
+        }
+        Ok(json!({
+            "ok": true,
+            "clone_id": updated.clone_id,
+            "transport": mode.as_str(),
         }))
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
@@ -2516,6 +2617,7 @@ mod tests {
             watermark: tid,
             desktop_actor: None,
             pending_fork: false,
+            transport: None,
         };
         reg.insert(make_rec(&id_a, "lead-main", 1001, "personal"))
             .unwrap();
@@ -2600,6 +2702,7 @@ mod tests {
             watermark: 9005,
             desktop_actor: None,
             pending_fork: false,
+            transport: None,
         })
         .unwrap();
 
@@ -2843,6 +2946,7 @@ mod tests {
             model_catalog,
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         });
@@ -2861,6 +2965,7 @@ mod tests {
             None,
             None,
             true,
+            None,
             None,
             None,
         );
@@ -2896,6 +3001,7 @@ mod tests {
             None,
             false,
             Some("billing-sync"),
+            None,
             None,
         );
         assert_eq!(mode_b["ok"], true);
@@ -3023,6 +3129,7 @@ mod tests {
             true,
             None,
             None,
+            None,
         );
         assert_eq!(agy_fork["ok"], false);
         assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
@@ -3077,6 +3184,7 @@ mod tests {
             model_catalog: Arc::clone(&ctx.model_catalog),
             explicit_handbacks: Arc::clone(&ctx.explicit_handbacks),
             ask_store: Arc::clone(&ctx.ask_store),
+            session_pool: Arc::clone(&ctx.session_pool),
             live: Arc::clone(&ctx.live),
             stopping: Arc::clone(&ctx.stopping),
         });

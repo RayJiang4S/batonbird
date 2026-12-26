@@ -56,6 +56,9 @@ pub enum LiveEvent {
     StepsUpdate {
         steps: Vec<PlanStep>,
     },
+    SteerInjected {
+        excerpt: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -307,6 +310,7 @@ pub struct LiveTraceCard {
     started_at: Instant,
     focus: Option<String>,
     plan_steps: Vec<PlanStep>,
+    steer_events: Vec<String>,
     steps: Vec<TraceStep>,
     active_subprocess: Option<(String, bool)>,
     renew_count: u32,
@@ -362,6 +366,7 @@ impl LiveTraceCard {
             started_at,
             focus: None,
             plan_steps: Vec::new(),
+            steer_events: Vec::new(),
             steps: Vec::new(),
             active_subprocess: None,
             renew_count: 0,
@@ -380,7 +385,10 @@ impl LiveTraceCard {
 
     /// True once at least one real tool call, focus line, or plan step arrived.
     pub fn has_meaningful_activity(&self) -> bool {
-        !self.steps.is_empty() || self.focus.is_some() || !self.plan_steps.is_empty()
+        !self.steps.is_empty()
+            || self.focus.is_some()
+            || !self.plan_steps.is_empty()
+            || !self.steer_events.is_empty()
     }
 
     /// Attach an optional first-line provenance header (e.g. home-channel
@@ -511,6 +519,27 @@ impl LiveTraceCard {
                     self.dirty = true;
                 }
             }
+            LiveEvent::SteerInjected { excerpt } => {
+                let cleaned_detail = excerpt
+                    .as_deref()
+                    .map(|d| redact_and_clip(d, self.workspace_root.as_deref(), 56))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                self.steer_events.push(cleaned_detail.clone());
+                if self.steer_events.len() > 3 {
+                    let drain = self.steer_events.len() - 3;
+                    self.steer_events.drain(..drain);
+                }
+                self.steps.push(TraceStep {
+                    index: None,
+                    kind: "steer".to_owned(),
+                    detail: cleaned_detail,
+                    started_at: now,
+                    finished_at: Some(now),
+                    ok: Some(true),
+                });
+                self.dirty = true;
+            }
         }
     }
 
@@ -583,6 +612,14 @@ impl LiveTraceCard {
                     Locale::En => format!("…{rem} more"),
                     Locale::ZhCn => format!("…另有 {rem} 项"),
                 });
+            }
+            for steer in &self.steer_events {
+                let label = crate::i18n::steer_injected_label(self.locale);
+                if steer.is_empty() {
+                    desc_lines.push(label.to_owned());
+                } else {
+                    desc_lines.push(format!("{label} · {steer}"));
+                }
             }
         } else if !self.steps.is_empty() {
             let total = self.steps.len();
@@ -857,6 +894,30 @@ mod tests {
         let zh_done =
             zh_card.render_final_summary(1_798_176_160, t0 + Duration::from_secs(5), true);
         assert!(zh_done.starts_with("-# ✅ 已完成 1/2"));
+
+        // Steer events appear cleanly under checklist in both locales.
+        let mut steer_card = zh_card;
+        steer_card.apply(
+            LiveEvent::SteerInjected {
+                excerpt: Some("also check docs".to_owned()),
+            },
+            t0 + Duration::from_secs(6),
+        );
+        let (_, s_zh) = steer_card.render_running_embed(t0 + Duration::from_secs(7));
+        assert!(
+            s_zh["description"]
+                .as_str()
+                .unwrap()
+                .contains("↪️ 已融入主人新指令 · also check docs")
+        );
+        let steer_en = steer_card.with_locale(Locale::En);
+        let (_, s_en) = steer_en.render_running_embed(t0 + Duration::from_secs(7));
+        assert!(
+            s_en["description"]
+                .as_str()
+                .unwrap()
+                .contains("↪️ Steered with owner follow-up · also check docs")
+        );
     }
 
     #[test]

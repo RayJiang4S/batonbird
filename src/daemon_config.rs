@@ -133,6 +133,31 @@ pub enum RouteSurfaceSpec {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    #[default]
+    OneShot,
+    Persistent,
+}
+
+impl TransportMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OneShot => "one_shot",
+            Self::Persistent => "persistent",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "one_shot" | "oneshot" => Some(Self::OneShot),
+            "persistent" | "app_server" | "steer" => Some(Self::Persistent),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRuntimeSpec {
@@ -149,6 +174,8 @@ pub enum DaemonRuntimeSpec {
         system_prompt_file: Option<PathBuf>,
         #[serde(default)]
         sandbox: bool,
+        #[serde(default)]
+        transport: TransportMode,
     },
     /// Reserved P2.1 slot (e.g. `lead-ops` headless Codex App Server).
     Codex {
@@ -161,6 +188,8 @@ pub enum DaemonRuntimeSpec {
         effort: String,
         #[serde(default)]
         fast: bool,
+        #[serde(default)]
+        transport: TransportMode,
     },
     /// Phase 2.2 desktop-pinned pull listener (e.g. `lead-main`).
     DesktopPull {
@@ -328,6 +357,7 @@ impl LegacyCenterConfig {
             add_dirs: Vec::new(),
             system_prompt_file: None,
             sandbox: false,
+            transport: TransportMode::OneShot,
         };
         let mut routes = vec![RouteSpec {
             lane_key: format!("{}-solo", self.actor_key),

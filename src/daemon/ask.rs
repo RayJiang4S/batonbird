@@ -207,6 +207,15 @@ impl AskStore {
         Ok((prompt.clone(), resolution))
     }
 
+    pub fn has_pending_for_channel(&self, channel_id: u64, now: Instant) -> bool {
+        let Ok(mut map) = self.prompts.lock() else {
+            return false;
+        };
+        map.retain(|_, p| p.expires_at > now);
+        map.values()
+            .any(|p| p.channel_id == channel_id && p.resolved.is_none() && p.expires_at > now)
+    }
+
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.prompts.lock().map(|m| m.len()).unwrap_or(0)
@@ -548,6 +557,7 @@ fn wake_actor_with_ask_decision(
                         &ctx_bg.conv_locks,
                         &ctx_bg.overrides,
                         &ctx_bg.model_catalog,
+                        &ctx_bg.session_pool,
                         &ctx_bg.live,
                         &actor,
                         msg_id,

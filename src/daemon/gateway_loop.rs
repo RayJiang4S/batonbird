@@ -182,6 +182,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         (!desktop_queues.is_empty()).then(|| Arc::new(DesktopHub::new(desktop_queues)));
 
     let conv_locks = Arc::new(super::turn::ConversationLocks::default());
+    let session_pool = Arc::new(super::codex_app_server::EngineSessionPool::new());
     crate::i18n::set_process_locale(daemon.default_locale);
     let clones = Arc::new(super::clone::CloneRegistry::open(&daemon.config.state_dir)?);
     let overrides = Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir));
@@ -225,6 +226,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             conv_locks: Arc::clone(&conv_locks),
             overrides: Arc::clone(&overrides),
             model_catalog: Arc::clone(&model_catalog),
+            session_pool: Arc::clone(&session_pool),
             active_cancelled: Arc::clone(&lane_cancels[&route.spec.lane_key]),
             live: Arc::clone(&live),
         });
@@ -274,9 +276,14 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         model_catalog: Arc::clone(&model_catalog),
         explicit_handbacks: Arc::new(super::peer_bus::ExplicitHandbackTracker::default()),
         ask_store,
+        session_pool: Arc::clone(&session_pool),
         live: Arc::clone(&live),
         stopping: Arc::clone(&ipc_stopping),
     });
+    let reaper_handle = session_pool.start_reaper(
+        Arc::clone(&ipc_stopping),
+        super::codex_app_server::DEFAULT_IDLE_REAP_TTL,
+    );
     let ipc_ctx_for_srv = Arc::clone(&ipc_ctx);
     let ipc_handle = spawn_ipc_server(
         sock_path.clone(),
@@ -397,6 +404,8 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     if let Some(wh) = watchdog_handle {
         let _ = wh.join();
     }
+    let _ = reaper_handle.join();
+    session_pool.shutdown_all();
     for oh in observer_handles {
         let _ = oh.join();
     }
@@ -544,6 +553,7 @@ fn run_bot_gateway(
                                 &owner_owned,
                                 &name,
                                 &engine,
+                                None,
                                 None,
                                 None,
                                 None,
@@ -946,6 +956,78 @@ fn run_bot_gateway(
                             "bot": spec.bot.actor_key,
                         }));
                     } else {
+                        let steer_allowed = matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                            && super::codex_app_server::can_attempt_owner_steer(
+                                true,
+                                &r.spec.trust_domain,
+                                matches!(
+                                    event.origin,
+                                    crate::lane_runtime::InboundOrigin::SoloOwner
+                                ),
+                                r.spec.channel.get(),
+                                &spec.ipc_ctx.ask_store,
+                                Instant::now(),
+                            )
+                            && spec
+                                .ipc_ctx
+                                .session_pool
+                                .has_active_turn(&spec.bot.actor_key);
+                        if steer_allowed {
+                            let d_bg = Arc::clone(&daemon);
+                            let api_bg = Arc::clone(&spec.api);
+                            let pool_bg = Arc::clone(&pool);
+                            let sp_bg = Arc::clone(&spec.ipc_ctx.session_pool);
+                            let wm_bg = Arc::clone(&spec.watermarks[&r.spec.lane_key]);
+                            let tel_bg = Arc::clone(&telemetry);
+                            let actor_bg = spec.bot.actor_key.clone();
+                            let lane_key_bg = r.spec.lane_key.clone();
+                            let lane_dir_bg = spec
+                                .ipc_ctx
+                                .lane_contexts
+                                .get(&r.spec.lane_key)
+                                .map(|c| c.state_dir.clone());
+                            let guild_bg = daemon.config.guild;
+                            let owner_bg = daemon.config.owner;
+                            let _ = thread::Builder::new()
+                                .name(format!("steer-solo-{actor_bg}"))
+                                .spawn(move || {
+                                    let verified = api_bg
+                                        .fetch_verified_message(
+                                            guild_bg,
+                                            event.channel,
+                                            owner_bg,
+                                            event.id,
+                                        )
+                                        .is_some_and(|a| {
+                                            crate::lane_runtime::verify_authoritative_matches(
+                                                &a, &event,
+                                            )
+                                        });
+                                    if !verified {
+                                        return;
+                                    }
+                                    let text = event.content.trim();
+                                    if !text.is_empty()
+                                        && sp_bg.try_steer(&actor_bg, text, d_bg.default_locale)
+                                            == super::codex_app_server::SteerOutcome::Steered
+                                    {
+                                        if let Some(dir) = lane_dir_bg {
+                                            super::turn::bump_watermark(&wm_bg, &dir, event.id);
+                                        }
+                                        let _ = super::emit(json!({
+                                            "steered": event.id,
+                                            "lane": lane_key_bg,
+                                            "bot": actor_bg,
+                                        }));
+                                        return;
+                                    }
+                                    tel_bg.inc_lane_queued(&lane_key_bg);
+                                    if pool_bg.dispatch(&lane_key_bg, event).is_err() {
+                                        tel_bg.dec_lane_queued(&lane_key_bg);
+                                    }
+                                });
+                            return;
+                        }
                         telemetry.inc_lane_queued(&r.spec.lane_key);
                         if pool.dispatch(&r.spec.lane_key, event).is_err() {
                             telemetry.dec_lane_queued(&r.spec.lane_key);
@@ -989,6 +1071,8 @@ fn run_bot_gateway(
                         Arc::clone(&spec.conv_locks),
                         Arc::clone(&spec.overrides),
                         Arc::clone(&spec.model_catalog),
+                        Arc::clone(&spec.ipc_ctx.session_pool),
+                        Arc::clone(&spec.ipc_ctx.ask_store),
                         Arc::clone(&spec.live),
                         rec,
                         event,

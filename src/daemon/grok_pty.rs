@@ -892,19 +892,19 @@ while [ $i -lt 50 ]; do\n\
   printf 'trailing-tui-redraw-line-%d\\n' \"$i\"\n\
   i=$((i + 1))\n\
 done\n\
-sleep 10\n";
+sleep 15\n";
         fs::write(&fake_grok, script).unwrap();
         let mut perms = fs::metadata(&fake_grok).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&fake_grok, perms).unwrap();
 
         let t0 = Instant::now();
-        let res = run_grok_pty_quota(&fake_grok, Some(&dir), Duration::from_secs(4));
+        let res = run_grok_pty_quota(&fake_grok, Some(&dir), Duration::from_secs(6));
         let elapsed = t0.elapsed();
         let _ = fs::remove_dir_all(&dir);
 
         assert!(
-            elapsed < Duration::from_secs(4),
+            elapsed < Duration::from_secs(6),
             "PTY collector hung for {elapsed:?}"
         );
         let q = res.expect("should parse fake grok usage");

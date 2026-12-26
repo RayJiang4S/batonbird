@@ -330,8 +330,33 @@ old context-menu apps) in a single atomic request.
   - `notify_replied_user` — optional boolean (default `true`). Controls the 3-tier Discord red-badge spec (`v0.7.0`): L1 human replies set `allowed_mentions.replied_user: true` on segment 0 only (zero `@owner` text clutter; forced `false` for bot senders, `idx > 0`, and `flags: 4096`), `batonbird ask` (main channels & Clone Threads), failure/escalation notices, and `send --mention owner` append a bottom `-# <@owner_id>` subtext mention; L2 `send --badge-only` combines `flags: 4096` + bottom `-# <@owner_id>` for silent icon badges; L3 trace cards, continuations, `--silent`, and peer/internal notices strictly keep `flags: 4096`, `replied_user: false`, and zero owner mention.
   - `bots[].display_name` — real display name used in reply quote headers (`format_quote_block_named`) and `/status`.
   - `bots[].slash_commands` — subset of `["status", "model", "quota", "stop"]` (defaults to all 4; `[]` clears all commands for a bot).
-  - `quota` — optional `{ agy_executable, grok_cache_path, codex_cache_path, cache_ttl_secs }` (default TTL `60`, paths validated absolute with no `..`).
+  - `quota` — optional `{ agy_executable, grok_executable, grok_cache_path, codex_cache_path, jobs_dir, grok_pty_probe, cache_ttl_secs }` (default TTL `60`, `grok_pty_probe` default `true`; set `grok_pty_probe: false` to disable PTY screen-scraping and use JSON cache fallback only; paths validated absolute with no `..`).
+  - `jobs` external JSON contract — `/jobs` is read-only and accepts any directory configured via `quota.jobs_dir` or `BATONBIRD_JOBS_DIR` containing `jobs/*.json` (`{ owner, jobs: [{ id, owner, title, tier, cron, enabled }] }`) and optional `state/last-run.json` (`{ <job_id>: { timestamp, status, rc, log } }`).
   - `reaction_hooks` — optional array of generic 0-token owner-only emoji reaction hooks (`{ emoji, command: ["/abs/script", ...], ack_emoji, timeout_sec }`, `timeout_sec` in `1..=120`). On `MESSAGE_REACTION_ADD` from `owner`, BatonBird feeds message metadata (`event`, `emoji`, `content`, `jump_url`, `bot_actor`, `clone_id`, `trust_domain`, etc.) as JSON on `stdin` with `env_clear()`, posts `ack_emoji` on exit code `0`, and logs failures only to `stderr` (never touches AI engines). Example uses: Apple Reminders, Notion, Todoist, or custom webhooks.
+
+## Zero-Interruption Drain & Graceful Reload (`v0.8.0`)
+
+`batonbird drain [--timeout <secs>] [--cancel] [--json]` eliminates the race
+window between checking `status --json` (`idle == true`) and running
+`launchctl kickstart -k`:
+
+1. **Stage** the new `batonbird-daemon` binary atomically (never overwrite
+   `batonbird-shim`).
+2. **Drain**: run `batonbird drain --timeout 180`. Intake pauses immediately
+   (Gateway skips dispatching without advancing watermarks so Discord messages
+   stay eligible for REST catchup; durable `desktop_pull` / `local_peer` queues
+   persist new items to `pending` without waking waiters; headless `peer_bus`,
+   `notify`, and inbound federation dispatches return `draining` / HTTP `503`),
+   while already-running turns finish cleanly. Once `queued`, `in_flight_lanes`,
+   `in_flight_clones`, and `desktop_in_flight` all reach `0`, draining stays
+   latched and exits `0`. On timeout, draining auto-cancels and triggers REST
+   catchup + pending desktop delivery so work resumes automatically.
+3. **Restart**: immediately run `launchctl kickstart -k <label>`. Even if a raw
+   `SIGTERM` arrives without calling `drain` first, `serve()` latches draining
+   and waits up to a bounded `12s` grace window for active work before setting
+   `HARD_STOP`.
+4. **Rollback / abort**: run `batonbird drain --cancel` to resume intake and
+   deliver pending messages immediately.
 - **Persistent runtime overrides (`<state_dir>/runtime-overrides.json`, `0600`)**:
   - Headless switches never mutate `daemon.json`. Shared-conversation sibling lanes (e.g. `solo` + `collab`) update together atomically.
   - AGY allowlist covers Gemini (orchestrators + direct models, `--effort`) and Claude 5.5 (`claude-opus-5-5-*`, `claude-sonnet-5-5-*`), always enforcing `useG1Credits: false` (`fast` is honestly reported as `N/A` and ignored).

@@ -450,6 +450,19 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(250));
     }
+    telemetry.set_draining(true);
+    if let Some(ref hub) = desktop_hub {
+        hub.set_draining(true);
+    }
+    const SIGTERM_GRACE: Duration = Duration::from_secs(12);
+    let grace_start = Instant::now();
+    while grace_start.elapsed() < SIGTERM_GRACE {
+        if !telemetry.has_active_work(&daemon, &clones, desktop_hub.as_deref()) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    super::HARD_STOP.store(true, Ordering::Release);
     live.store(false, Ordering::Release);
     ipc_stopping.store(true, Ordering::Release);
     if let Some(ref hub) = desktop_hub {
@@ -584,6 +597,9 @@ fn dispatch_inbound_message(
     dedupe: &RecentMsgDedupe,
     frame: &Value,
 ) -> bool {
+    if telemetry.is_draining() {
+        return false;
+    }
     for r in &spec.live_routes {
         if r.spec.mode == LaneMode::Disabled {
             continue;
@@ -777,6 +793,72 @@ fn dispatch_inbound_message(
     false
 }
 
+fn spawn_gateway_catchup(
+    spec: &Arc<BotGatewaySpec>,
+    daemon: &Arc<ValidatedDaemon>,
+    pool: &Arc<LanePool<InboundMessage>>,
+    collab_ledger: &Option<Arc<Mutex<CollabLedger>>>,
+    telemetry: &Arc<DaemonTelemetry>,
+    dedupe: &Arc<RecentMsgDedupe>,
+) {
+    let spec_cu = Arc::clone(spec);
+    let d_cu = Arc::clone(daemon);
+    let pool_cu = Arc::clone(pool);
+    let ledger_cu = collab_ledger.clone();
+    let tel_cu = Arc::clone(telemetry);
+    let dedupe_cu = Arc::clone(dedupe);
+    let actor_cu = spec.bot.actor_key.clone();
+    let _ = thread::Builder::new()
+        .name(format!("catchup-{actor_cu}"))
+        .spawn(move || {
+            let mut targets: Vec<(Id, u64)> = Vec::new();
+            for r in &spec_cu.live_routes {
+                if r.spec.mode == LaneMode::Disabled {
+                    continue;
+                }
+                let floor = spec_cu.watermarks[&r.spec.lane_key]
+                    .load(Ordering::Acquire)
+                    .max(r.spec.channel.get());
+                targets.push((r.spec.channel, floor));
+            }
+            for rec in spec_cu.clones.list(Some(&spec_cu.bot.actor_key), false) {
+                if rec.status == super::clone::CloneStatus::Active
+                    && rec.owner_bot == spec_cu.bot.actor_key
+                    && let Some(tid) = Id::new(rec.thread_id)
+                {
+                    let floor = rec.watermark.max(rec.thread_id);
+                    targets.push((tid, floor));
+                }
+            }
+            let ch_count = targets.len();
+            let frames = collect_catchup_frames(
+                &spec_cu.api,
+                d_cu.config.guild,
+                &targets,
+                current_epoch_ms(),
+                CATCHUP_MAX_AGE_MS,
+            );
+            let mut recovered = 0usize;
+            for frame in &frames {
+                if super::STOPPING.load(Ordering::Acquire) || tel_cu.is_draining() {
+                    break;
+                }
+                if dispatch_inbound_message(
+                    &spec_cu, &d_cu, &pool_cu, &ledger_cu, &tel_cu, &dedupe_cu, frame,
+                ) {
+                    recovered += 1;
+                }
+            }
+            if recovered > 0 {
+                let _ = super::emit(json!({
+                    "gateway_catchup": actor_cu,
+                    "channels": ch_count,
+                    "recovered": recovered,
+                }));
+            }
+        });
+}
+
 fn run_bot_gateway(
     spec: BotGatewaySpec,
     daemon: Arc<ValidatedDaemon>,
@@ -841,64 +923,8 @@ fn run_bot_gateway(
             "bot_online": spec.bot.actor_key,
             "routes": spec.live_routes.len(),
         }));
-        {
-            let spec_cu = Arc::clone(&spec);
-            let d_cu = Arc::clone(&daemon);
-            let pool_cu = Arc::clone(&pool);
-            let ledger_cu = collab_ledger.clone();
-            let tel_cu = Arc::clone(&telemetry);
-            let dedupe_cu = Arc::clone(&dedupe);
-            let actor_cu = spec.bot.actor_key.clone();
-            let _ = thread::Builder::new()
-                .name(format!("catchup-{actor_cu}"))
-                .spawn(move || {
-                    let mut targets: Vec<(Id, u64)> = Vec::new();
-                    for r in &spec_cu.live_routes {
-                        if r.spec.mode == LaneMode::Disabled {
-                            continue;
-                        }
-                        let floor = spec_cu.watermarks[&r.spec.lane_key]
-                            .load(Ordering::Acquire)
-                            .max(r.spec.channel.get());
-                        targets.push((r.spec.channel, floor));
-                    }
-                    for rec in spec_cu.clones.list(Some(&spec_cu.bot.actor_key), false) {
-                        if rec.status == super::clone::CloneStatus::Active
-                            && rec.owner_bot == spec_cu.bot.actor_key
-                            && let Some(tid) = Id::new(rec.thread_id)
-                        {
-                            let floor = rec.watermark.max(rec.thread_id);
-                            targets.push((tid, floor));
-                        }
-                    }
-                    let ch_count = targets.len();
-                    let frames = collect_catchup_frames(
-                        &spec_cu.api,
-                        d_cu.config.guild,
-                        &targets,
-                        current_epoch_ms(),
-                        CATCHUP_MAX_AGE_MS,
-                    );
-                    let mut recovered = 0usize;
-                    for frame in &frames {
-                        if super::STOPPING.load(Ordering::Acquire) {
-                            break;
-                        }
-                        if dispatch_inbound_message(
-                            &spec_cu, &d_cu, &pool_cu, &ledger_cu, &tel_cu, &dedupe_cu, frame,
-                        ) {
-                            recovered += 1;
-                        }
-                    }
-                    if recovered > 0 {
-                        let _ = super::emit(json!({
-                            "gateway_catchup": actor_cu,
-                            "channels": ch_count,
-                            "recovered": recovered,
-                        }));
-                    }
-                });
-        }
+        spawn_gateway_catchup(&spec, &daemon, &pool, &collab_ledger, &telemetry, &dedupe);
+        let mut last_catchup_gen = telemetry.resume_catchup_gen();
         let dispatch = |frame: &Value| {
             if let Some(ev) = super::clone::parse_thread_update_event(frame, daemon.config.guild) {
                 let decision = super::clone::handle_thread_update_sync(
@@ -1358,6 +1384,11 @@ fn run_bot_gateway(
             }
             if connected_at.elapsed() >= Duration::from_secs(60) {
                 healthy = true;
+            }
+            let cur_catchup_gen = telemetry.resume_catchup_gen();
+            if cur_catchup_gen != last_catchup_gen && !telemetry.is_draining() {
+                last_catchup_gen = cur_catchup_gen;
+                spawn_gateway_catchup(&spec, &daemon, &pool, &collab_ledger, &telemetry, &dedupe);
             }
             match reader.poll(Instant::now() + Duration::from_secs(15), |_| {
                 Ok(!super::STOPPING.load(Ordering::Acquire)

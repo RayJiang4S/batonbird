@@ -952,6 +952,7 @@ impl FederationManager {
                 "desktop_waiters_total": val["desktop_waiters_total"].as_u64().unwrap_or(0),
                 "offline_waiters": val["offline_waiters"].as_array().cloned().unwrap_or_default(),
                 "degraded_lanes": val["degraded_lanes"].as_array().cloned().unwrap_or_default(),
+                "draining": val["draining"].as_bool().unwrap_or(false),
             }),
             Ok((status, val)) => json!({
                 "node_id": node.node_id,
@@ -1169,6 +1170,9 @@ fn deliver_inbound_message(
             Ok("desktop_pull")
         }
         DaemonRuntimeSpec::Agy { .. } | DaemonRuntimeSpec::Codex { .. } => {
+            if ctx.telemetry.is_draining() {
+                return Err("draining");
+            }
             let lane_ctx = ctx
                 .lane_contexts
                 .get(&route.spec.lane_key)
@@ -1501,6 +1505,7 @@ fn handle_connection(
                     "desktop_waiters_total": ops.desktop_waiters_total,
                     "offline_waiters": ops.offline_waiters,
                     "degraded_lanes": ops.degraded_lanes,
+                    "draining": ctx.telemetry.is_draining(),
                 }),
             );
         }
@@ -1616,15 +1621,17 @@ fn handle_connection(
                         &sender_node,
                         &payload.from_actor,
                     );
-                    let status = if err.contains("forbidden") || err.contains("restricted") {
+                    let status = if err == "draining" {
+                        503
+                    } else if err.contains("forbidden") || err.contains("restricted") {
                         403
                     } else {
                         404
                     };
-                    let reason = if status == 403 {
-                        "Forbidden"
-                    } else {
-                        "Not Found"
+                    let reason = match status {
+                        503 => "Service Unavailable",
+                        403 => "Forbidden",
+                        _ => "Not Found",
                     };
                     write_http_json(
                         &mut stream,

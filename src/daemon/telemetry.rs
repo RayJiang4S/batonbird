@@ -47,6 +47,8 @@ impl LaneTelemetry {
 pub(crate) struct DaemonTelemetry {
     started_at: Instant,
     started_epoch: i64,
+    draining: AtomicBool,
+    resume_catchup_gen: AtomicU64,
     bots: BTreeMap<String, BotTelemetry>,
     pub(crate) lanes: BTreeMap<String, LaneTelemetry>,
 }
@@ -80,9 +82,73 @@ impl DaemonTelemetry {
         Self {
             started_at: Instant::now(),
             started_epoch: now_epoch_secs(),
+            draining: AtomicBool::new(false),
+            resume_catchup_gen: AtomicU64::new(0),
             bots,
             lanes,
         }
+    }
+
+    pub(crate) fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
+    }
+
+    pub(crate) fn bump_resume_catchup(&self) {
+        self.resume_catchup_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn resume_catchup_gen(&self) -> u64 {
+        self.resume_catchup_gen.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn active_work_summary(
+        &self,
+        daemon: &ValidatedDaemon,
+        clones: &super::clone::CloneRegistry,
+        hub: Option<&DesktopHub>,
+    ) -> (usize, Vec<String>, Vec<String>, Vec<String>) {
+        let mut total_queued = 0usize;
+        let mut in_flight_lanes = Vec::new();
+        for route in &daemon.routes {
+            if let Some(lt) = self.lanes.get(&route.spec.lane_key) {
+                total_queued = total_queued.saturating_add(lt.queued.load(Ordering::Acquire));
+                if lt.is_in_flight() {
+                    in_flight_lanes.push(route.spec.lane_key.clone());
+                }
+            }
+        }
+        let in_flight_clones = clones.in_flight_ids();
+        let desktop_in_flight: Vec<String> = hub
+            .map(DesktopHub::bot_statuses)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|d| {
+                (!d["in_flight"].is_null())
+                    .then(|| d["bot"].as_str().map(str::to_owned))
+                    .flatten()
+            })
+            .collect();
+        (
+            total_queued,
+            in_flight_lanes,
+            in_flight_clones,
+            desktop_in_flight,
+        )
+    }
+
+    pub(crate) fn has_active_work(
+        &self,
+        daemon: &ValidatedDaemon,
+        clones: &super::clone::CloneRegistry,
+        hub: Option<&DesktopHub>,
+    ) -> bool {
+        let (queued, lanes, clones_busy, desktop_busy) =
+            self.active_work_summary(daemon, clones, hub);
+        queued > 0 || !lanes.is_empty() || !clones_busy.is_empty() || !desktop_busy.is_empty()
     }
 
     pub(crate) fn set_bot_online(&self, actor_key: &str, online: bool) {
@@ -274,6 +340,7 @@ impl DaemonTelemetry {
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "healthy": healthy,
             "idle": idle,
+            "draining": self.is_draining(),
             "any_in_flight": any_in_flight,
             "in_flight_lanes": in_flight_lanes,
             "in_flight_clones": in_flight_clones,

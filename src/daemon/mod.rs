@@ -34,7 +34,7 @@ pub mod turn;
 pub mod watchdog;
 
 use crate::{
-    desktop_pull::{DesktopIpcRequest, ipc_call, wait_with_reconnect},
+    desktop_pull::{DesktopIpcRequest, ipc_call, ipc_call_with_timeout, wait_with_reconnect},
     lane_runtime::Result,
 };
 use serde_json::Value;
@@ -58,6 +58,11 @@ pub(crate) fn is_version_flag(arg: &str) -> bool {
 }
 
 pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
+pub(crate) static HARD_STOP: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_hard_stopping() -> bool {
+    HARD_STOP.load(Ordering::Acquire)
+}
 
 pub(crate) extern "C" fn handle_stop_signal(_sig: libc::c_int) {
     STOPPING.store(true, Ordering::Release);
@@ -215,6 +220,31 @@ fn start() -> Result<()> {
                 Ok(())
             } else {
                 Err("ipc_failed")
+            }
+        }
+        "drain" => {
+            let (socket, timeout_secs, cancel, as_json) = cli::parse_cli_drain_args(&args)?;
+            let ipc_timeout = Duration::from_secs(timeout_secs.unwrap_or(180).saturating_add(15));
+            let resp = ipc_call_with_timeout(
+                &socket,
+                &DesktopIpcRequest::Drain {
+                    timeout_secs,
+                    cancel,
+                },
+                ipc_timeout,
+            )?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_drain_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("drain_failed")
             }
         }
         "federation" => {

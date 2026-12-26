@@ -66,6 +66,8 @@ pub struct QuotaConfig {
     pub codex_cache_path: Option<PathBuf>,
     #[serde(default)]
     pub jobs_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    pub grok_pty_probe: bool,
     #[serde(default = "default_quota_cache_ttl_secs")]
     pub cache_ttl_secs: u64,
 }
@@ -78,6 +80,7 @@ impl Default for QuotaConfig {
             grok_cache_path: None,
             codex_cache_path: None,
             jobs_dir: None,
+            grok_pty_probe: true,
             cache_ttl_secs: default_quota_cache_ttl_secs(),
         }
     }

@@ -9,6 +9,78 @@ use std::{
     path::PathBuf,
 };
 
+pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<(PathBuf, Option<u64>, bool, bool)> {
+    let mut socket = default_desktop_socket_path();
+    let mut timeout_secs = None;
+    let mut cancel = false;
+    let mut as_json = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--timeout" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("bad_arg")?
+                    .parse::<u64>()
+                    .map_err(|_| "bad_arg")?;
+                if v == 0 || v > 600 {
+                    return Err("bad_arg");
+                }
+                timeout_secs = Some(v);
+            }
+            "--cancel" => cancel = true,
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((socket, timeout_secs, cancel, as_json))
+}
+
+pub(crate) fn format_drain_human(resp: &Value) -> String {
+    if resp["cancelled"] == true {
+        return "drain: cancelled (resuming intake)".to_owned();
+    }
+    if resp["drained"] == true {
+        let ms = resp["waited_ms"].as_u64().unwrap_or(0);
+        return format!("drain: ready to restart (waited {ms}ms, intake paused)");
+    }
+    let err = resp["error"].as_str().unwrap_or("drain_failed");
+    let lanes = resp["in_flight_lanes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let clones = resp["in_flight_clones"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let desktop = resp["desktop_in_flight"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    format!("drain: {err} (lanes=[{lanes}] clones=[{clones}] desktop=[{desktop}])")
+}
+
 pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, DesktopIpcRequest)> {
     let sub = args.first().map(String::as_str).ok_or("usage")?;
     if sub == "peer" {
@@ -2224,5 +2296,53 @@ mod tests {
         assert!(msg.contains("bot-a-solo"));
         assert!(msg.contains("old-uuid"));
         assert!(msg.contains("next turn starts fresh"));
+    }
+
+    #[test]
+    fn drain_cli_parses_and_formats() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (sock, timeout, cancel, as_json) = parse_cli_drain_args(&args(&[
+            "drain",
+            "--timeout",
+            "120",
+            "--json",
+            "--socket",
+            "/tmp/d.sock",
+        ]))
+        .unwrap();
+        assert_eq!(sock, PathBuf::from("/tmp/d.sock"));
+        assert_eq!(timeout, Some(120));
+        assert!(!cancel);
+        assert!(as_json);
+
+        let (_, _, cancel2, _) = parse_cli_drain_args(&args(&["drain", "--cancel"])).unwrap();
+        assert!(cancel2);
+        assert_eq!(
+            parse_cli_drain_args(&args(&["drain", "--timeout", "0"])).unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_drain_args(&args(&["drain", "--timeout", "999"])).unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_drain_args(&args(&["drain", "--bad"])).unwrap_err(),
+            "unknown_flag"
+        );
+        assert!(
+            format_drain_human(&json!({"ok": true, "drained": true, "waited_ms": 42}))
+                .contains("ready to restart")
+        );
+        assert!(format_drain_human(&json!({"ok": true, "cancelled": true})).contains("cancelled"));
+        let timeout_msg = format_drain_human(&json!({
+            "ok": false,
+            "error": "drain_timeout",
+            "in_flight_lanes": ["a-solo"],
+            "in_flight_clones": [],
+            "desktop_in_flight": ["lead"]
+        }));
+        assert!(timeout_msg.contains("drain_timeout"));
+        assert!(timeout_msg.contains("a-solo"));
+        assert!(timeout_msg.contains("lead"));
     }
 }

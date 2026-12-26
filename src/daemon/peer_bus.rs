@@ -818,6 +818,9 @@ pub(crate) fn dispatch_peer_send_inner(
                 "msg_id": msg_id,
             }));
         }
+        if ctx.telemetry.is_draining() {
+            return Err("draining");
+        }
         let ctx_bg = Arc::clone(ctx);
         let from_owned = from.to_owned();
         let to_owned = to.to_owned();
@@ -1089,6 +1092,9 @@ pub(crate) fn dispatch_peer_send_inner(
             }))
         }
         DaemonRuntimeSpec::Agy { .. } | DaemonRuntimeSpec::Codex { .. } => {
+            if ctx.telemetry.is_draining() {
+                return Err("draining");
+            }
             let lane_ctx = ctx
                 .lane_contexts
                 .get(&route.spec.lane_key)

@@ -127,6 +127,24 @@ and single-host behavior is completely unchanged.
 
 > Note: In test/container environments without macOS Keychain, a node entry may specify `"secret_env": "MY_FED_SECRET"` instead of `"keychain_account"`. Secrets must be at least 16 bytes.
 
+## Zero-Interruption Dual-Host Upgrade SOP (`v0.8.0`)
+
+Upgrading multiple federated hosts without cutting off in-flight work:
+
+1. **Stage binaries atomically** on both hosts (never overwrite `batonbird-shim`).
+2. **Host A (primary)** → run `batonbird drain --timeout 180` (pauses intake,
+   returns HTTP `503` for new inbound federation dispatches, waits for active
+   turns to finish, and latches draining). On exit `0`, run `launchctl kickstart -k`
+   and verify `batonbird status --json` reports `healthy: true`.
+3. **Host B (peer)** → repeat `batonbird drain --timeout 180` →
+   `launchctl kickstart -k` → verify `healthy: true` and `draining: false`.
+4. **Verify federation**: run `batonbird federation status` on Host A and confirm
+   both nodes report `reachable: true`, `healthy: true`, and the target version.
+
+> Note: When upgrading *from* `v0.7.3` or earlier (before `batonbird drain`
+> existed), wait for `batonbird status --json` to show `idle: true` before the
+> first restart. Every subsequent upgrade uses `batonbird drain`.
+
 ## CLI Usage
 
 ```sh

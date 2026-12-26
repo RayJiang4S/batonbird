@@ -146,6 +146,7 @@ pub struct QuotaStore {
     state_dir: Option<PathBuf>,
     grok_cache_paths: Vec<PathBuf>,
     codex_cache_paths: Vec<PathBuf>,
+    grok_pty_probe: bool,
     cache: Mutex<Option<CachedQuota>>,
     refresh_lock: Mutex<()>,
 }
@@ -180,6 +181,7 @@ impl QuotaStore {
             state_dir: None,
             grok_cache_paths,
             codex_cache_paths,
+            grok_pty_probe: true,
             cache: Mutex::new(None),
             refresh_lock: Mutex::new(()),
         }
@@ -271,6 +273,7 @@ impl QuotaStore {
         store.codex_executable = codex_executable;
         store.codex_sessions_dir = codex_sessions_dir;
         store.state_dir = Some(daemon.config.state_dir.clone());
+        store.grok_pty_probe = daemon.config.quota.grok_pty_probe;
         store
     }
 
@@ -365,8 +368,9 @@ impl QuotaStore {
             });
 
             let h_grok = s.spawn(|| {
-                // Grok 2-tier 0-Token collection: native POSIX PTY `/usage` -> local JSON cache fallback.
-                if let Some(exe) = self.grok_executable.as_deref().filter(|p| p.is_file())
+                // Grok 2-tier 0-Token collection: optional native POSIX PTY `/usage` -> local JSON cache fallback.
+                if self.grok_pty_probe
+                    && let Some(exe) = self.grok_executable.as_deref().filter(|p| p.is_file())
                     && let Some(g) = super::grok_pty::run_grok_pty_quota(
                         exe,
                         self.state_dir.as_deref(),
@@ -2456,6 +2460,54 @@ mod tests {
         let empty_card = format_quota_card_at(&empty_snap, now);
         assert!(empty_card.contains("未检测到已安装的 AI CLI"));
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn grok_pty_probe_false_skips_binary_and_uses_cache() {
+        let base =
+            std::env::temp_dir().join(format!("batonbird-grok-probe-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let marker = base.join("should-not-exist");
+        let fake_grok = base.join("fake-grok.sh");
+        fs::write(
+            &fake_grok,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_grok).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_grok, perms).unwrap();
+        }
+        let grok_cache = base.join("grok.json");
+        let now_s = "2026-12-26T14:00:00Z";
+        let reset_s = "2027-01-01T00:00:00Z";
+        fs::write(
+            &grok_cache,
+            format!(
+                r#"{{"windows":[{{"remaining_percent":64,"reset_time":"{reset_s}"}}],"observed_at":"{now_s}","plan_type":"SuperGrok"}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut store = QuotaStore::new(
+            Duration::from_secs(60),
+            None,
+            grok_cache,
+            base.join("missing-codex.json"),
+        );
+        store.grok_executable = Some(fake_grok);
+        store.grok_pty_probe = false;
+        let snap = store.force_refresh();
+        assert!(
+            !marker.exists(),
+            "grok_pty_probe=false must never spawn grok binary"
+        );
+        assert_eq!(snap.grok_weekly.as_ref().map(|b| b.remaining_pct), Some(64));
         let _ = fs::remove_dir_all(&base);
     }
 }

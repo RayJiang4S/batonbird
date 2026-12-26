@@ -1311,7 +1311,7 @@ pub(crate) fn execute_clone_turn(
     );
     let running = || {
         live.load(Ordering::Acquire)
-            && !super::STOPPING.load(Ordering::Acquire)
+            && !super::is_hard_stopping()
             && !cancel_flag.load(Ordering::Acquire)
     };
     let cid_owned = clone_id.to_owned();
@@ -1518,7 +1518,7 @@ pub(crate) fn execute_clone_turn(
 
     let progress_card = progress.finish(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
-        && super::STOPPING.load(Ordering::Acquire)
+        && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !cancel_flag.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
         let collapse_summary = super::turn::select_collapse_summary(

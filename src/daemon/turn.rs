@@ -712,7 +712,7 @@ fn acquire_queued_headless_slot<'a>(
         .get(&ctx.route.spec.lane_key)
         .map(super::telemetry::LaneTelemetry::enter_in_flight);
     drop(queued_guard);
-    if !ctx.live.load(Ordering::Acquire) || super::STOPPING.load(Ordering::Acquire) {
+    if !ctx.live.load(Ordering::Acquire) || super::is_hard_stopping() {
         return Err("restarting");
     }
     ctx.active_cancelled.store(false, Ordering::Release);
@@ -775,7 +775,7 @@ pub(crate) fn execute_local_notify_agy(
         progress.sender(),
         &|| {
             ctx.live.load(Ordering::Acquire)
-                && !super::STOPPING.load(Ordering::Acquire)
+                && !super::is_hard_stopping()
                 && !ctx.active_cancelled.load(Ordering::Acquire)
         },
         || {
@@ -784,7 +784,7 @@ pub(crate) fn execute_local_notify_agy(
     );
     let progress_card = progress.finish(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
-        && super::STOPPING.load(Ordering::Acquire)
+        && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
         let collapse_summary =
@@ -883,7 +883,7 @@ pub(crate) fn execute_peer_bus_headless(
         progress.sender(),
         &|| {
             ctx.live.load(Ordering::Acquire)
-                && !super::STOPPING.load(Ordering::Acquire)
+                && !super::is_hard_stopping()
                 && !ctx.active_cancelled.load(Ordering::Acquire)
         },
         || {
@@ -892,7 +892,7 @@ pub(crate) fn execute_peer_bus_headless(
     );
     let progress_card = progress.finish(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
-        && super::STOPPING.load(Ordering::Acquire)
+        && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
         let collapse_summary =
@@ -957,7 +957,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     let bot_id = ctx.route.bot.bot;
     let active = || {
         ctx.live.load(Ordering::Acquire)
-            && !super::STOPPING.load(Ordering::Acquire)
+            && !super::is_hard_stopping()
             && ctx.daemon.check_daemon_legacy_guard().is_ok()
     };
     let collab_route = ctx.route.collab.as_ref();
@@ -1186,7 +1186,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         progress.sender(),
         &|| {
             ctx.live.load(Ordering::Acquire)
-                && !super::STOPPING.load(Ordering::Acquire)
+                && !super::is_hard_stopping()
                 && !ctx.active_cancelled.load(Ordering::Acquire)
         },
         || {
@@ -1278,7 +1278,8 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         }));
     }
 
-    if super::STOPPING.load(Ordering::Acquire) && run_result.is_err() {
+    if (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire)) && run_result.is_err()
+    {
         let _ = mark("restarting");
         if let Some((card, _)) = progress_card {
             let _ = ctx.api.trace_collapse_v2(

@@ -1170,7 +1170,7 @@ pub(crate) fn handle_compact_slash(
             );
             let running = || {
                 live.load(Ordering::Acquire)
-                    && !super::STOPPING.load(Ordering::Acquire)
+                    && !super::is_hard_stopping()
                     && !cancel_flag.load(Ordering::Acquire)
             };
 
@@ -1453,7 +1453,7 @@ pub(crate) fn handle_cmd_slash(
             );
             let running = || {
                 live.load(Ordering::Acquire)
-                    && !super::STOPPING.load(Ordering::Acquire)
+                    && !super::is_hard_stopping()
                     && !cancel_flag.load(Ordering::Acquire)
             };
             let ov = overrides.get(target.lane_key());

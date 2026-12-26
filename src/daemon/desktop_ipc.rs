@@ -108,6 +108,10 @@ pub(crate) fn resolve_desktop_target_route<'a>(
 
 pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRequest) -> Value {
     match req {
+        DesktopIpcRequest::Drain {
+            timeout_secs,
+            cancel,
+        } => handle_drain(ctx, timeout_secs, cancel),
         DesktopIpcRequest::FederationStatus => match ctx.federation.as_ref() {
             Some(fed) => fed.status_snapshot(),
             None => json!({
@@ -1121,6 +1125,9 @@ fn handle_local_notify(
             }))
         }
         DaemonRuntimeSpec::Agy { .. } | DaemonRuntimeSpec::Codex { .. } => {
+            if ctx.telemetry.is_draining() {
+                return Err("draining");
+            }
             let lane_ctx = ctx
                 .lane_contexts
                 .get(&route.spec.lane_key)
@@ -1163,6 +1170,75 @@ fn handle_local_notify(
                 "notify_id": synthetic_id,
             }))
         }
+    }
+}
+
+fn handle_drain(ctx: &Arc<DesktopIpcContext>, timeout_secs: Option<u64>, cancel: bool) -> Value {
+    if cancel {
+        ctx.telemetry.set_draining(false);
+        ctx.telemetry.bump_resume_catchup();
+        if let Some(hub) = ctx.hub.as_ref() {
+            hub.set_draining(false);
+            hub.deliver_pending_on_undrain();
+        }
+        let _ = super::emit(json!({"draining": false, "reason": "cancelled"}));
+        return json!({"ok": true, "draining": false, "cancelled": true});
+    }
+    let limit = Duration::from_secs(timeout_secs.unwrap_or(180).clamp(1, 600));
+    ctx.telemetry.set_draining(true);
+    if let Some(hub) = ctx.hub.as_ref() {
+        hub.set_draining(true);
+    }
+    let _ = super::emit(json!({"draining": true, "timeout_secs": limit.as_secs()}));
+    let start = std::time::Instant::now();
+    loop {
+        let (queued, lanes, clones_busy, desktop_busy) =
+            ctx.telemetry
+                .active_work_summary(&ctx.daemon, &ctx.clones, ctx.hub.as_deref());
+        if queued == 0 && lanes.is_empty() && clones_busy.is_empty() && desktop_busy.is_empty() {
+            let waited_ms = start.elapsed().as_millis() as u64;
+            let _ = super::emit(json!({"drained": true, "waited_ms": waited_ms}));
+            return json!({
+                "ok": true,
+                "drained": true,
+                "draining": true,
+                "waited_ms": waited_ms,
+                "queued": 0,
+                "in_flight_lanes": [],
+                "in_flight_clones": [],
+                "desktop_in_flight": [],
+            });
+        }
+        if start.elapsed() >= limit || ctx.stopping.load(std::sync::atomic::Ordering::Acquire) {
+            let waited_ms = start.elapsed().as_millis() as u64;
+            if !ctx.stopping.load(std::sync::atomic::Ordering::Acquire) {
+                ctx.telemetry.set_draining(false);
+                ctx.telemetry.bump_resume_catchup();
+                if let Some(hub) = ctx.hub.as_ref() {
+                    hub.set_draining(false);
+                    hub.deliver_pending_on_undrain();
+                }
+            }
+            let _ = super::emit(json!({
+                "drained": false,
+                "reason": "timeout",
+                "in_flight_lanes": lanes,
+                "in_flight_clones": clones_busy,
+                "desktop_in_flight": desktop_busy,
+            }));
+            return json!({
+                "ok": false,
+                "drained": false,
+                "draining": ctx.telemetry.is_draining(),
+                "error": "drain_timeout",
+                "waited_ms": waited_ms,
+                "queued": queued,
+                "in_flight_lanes": lanes,
+                "in_flight_clones": clones_busy,
+                "desktop_in_flight": desktop_busy,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -2109,6 +2185,96 @@ mod tests {
         assert_eq!(chains[0]["thread"], "t-7777");
         assert_eq!(chains[0]["from"], "bot-a");
         assert_eq!(chains[0]["to"], "bot-b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drain_waits_for_in_flight_cancel_restores_and_timeout_auto_undrains() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-drain-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = make_ctx(&dir);
+
+        // 1. Idle drain latches draining=true immediately; cancel clears it & bumps catchup gen.
+        let r_idle = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: Some(5),
+                cancel: false,
+            },
+        );
+        assert_eq!(r_idle["ok"], true);
+        assert_eq!(r_idle["drained"], true);
+        assert_eq!(r_idle["draining"], true);
+        assert!(ctx.telemetry.is_draining());
+        let g0 = ctx.telemetry.resume_catchup_gen();
+        let r_cancel = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: None,
+                cancel: true,
+            },
+        );
+        assert_eq!(r_cancel["ok"], true);
+        assert_eq!(r_cancel["cancelled"], true);
+        assert!(!ctx.telemetry.is_draining());
+        assert!(ctx.telemetry.resume_catchup_gen() > g0);
+
+        // 2. Active lane blocks drain until released, then returns drained=true.
+        let tel_bg = Arc::clone(&ctx.telemetry);
+        let release = std::thread::spawn(move || {
+            let _g = tel_bg
+                .lanes
+                .get("bot-a-solo")
+                .map(super::super::telemetry::LaneTelemetry::enter_in_flight);
+            std::thread::sleep(Duration::from_millis(250));
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let r_wait = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: Some(5),
+                cancel: false,
+            },
+        );
+        release.join().unwrap();
+        assert_eq!(r_wait["ok"], true);
+        assert_eq!(r_wait["drained"], true);
+        assert!(ctx.telemetry.is_draining());
+        let _ = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: None,
+                cancel: true,
+            },
+        );
+
+        // 3. Timeout while lane stays busy returns drain_timeout and auto-undrains.
+        let _held = ctx
+            .telemetry
+            .lanes
+            .get("bot-a-solo")
+            .map(super::super::telemetry::LaneTelemetry::enter_in_flight);
+        let g1 = ctx.telemetry.resume_catchup_gen();
+        let r_to = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: Some(1),
+                cancel: false,
+            },
+        );
+        assert_eq!(r_to["ok"], false);
+        assert_eq!(r_to["error"], "drain_timeout");
+        assert_eq!(r_to["draining"], false);
+        assert_eq!(r_to["in_flight_lanes"], json!(["bot-a-solo"]));
+        assert!(!ctx.telemetry.is_draining());
+        assert!(ctx.telemetry.resume_catchup_gen() > g1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

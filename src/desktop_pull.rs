@@ -1151,6 +1151,12 @@ pub enum DesktopIpcRequest {
         timeout_secs: Option<u64>,
     },
     FederationStatus,
+    Drain {
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        cancel: bool,
+    },
     Status,
     SessionRotate {
         target: String,
@@ -1342,6 +1348,7 @@ fn record_recent_item_locked(inner: &mut HubInner, item: &DesktopQueueItem) {
 /// and 0-token `DesktopTraceSession` cards across all `desktop_pull` bots.
 pub struct DesktopHub {
     inner: Mutex<HubInner>,
+    draining: AtomicBool,
 }
 
 impl DesktopHub {
@@ -1358,6 +1365,51 @@ impl DesktopHub {
                 passive_progress: BTreeMap::new(),
                 next_gen: 1,
             }),
+            draining: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_draining(&self, draining: bool) {
+        self.draining.store(draining, Ordering::Release);
+    }
+
+    pub fn is_draining(&self) -> bool {
+        self.draining.load(Ordering::Acquire)
+    }
+
+    /// Wake idle waiting desktop consumers for any items queued durably while draining.
+    pub fn deliver_pending_on_undrain(&self) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let bots: Vec<String> = inner.waiters.keys().cloned().collect();
+        for bot_key in bots {
+            let can_claim = inner
+                .queues
+                .get(&bot_key)
+                .is_some_and(|q| q.in_flight(&bot_key).is_none() && q.pending_count(&bot_key) > 0);
+            if !can_claim {
+                continue;
+            }
+            let Some(waiter) = inner.waiters.remove(&bot_key) else {
+                continue;
+            };
+            let claimed = inner
+                .queues
+                .get_mut(&bot_key)
+                .and_then(|q| q.claim_next(&bot_key).ok().flatten());
+            if let Some(item) = claimed {
+                let fallback = item.clone();
+                record_recent_item_locked(&mut inner, &item);
+                self.start_trace_locked(&mut inner, &item);
+                if !notify_waiter(&waiter.signal, WaitOutcome::Delivered(Box::new(item)))
+                    && let Some(q) = inner.queues.get_mut(&bot_key)
+                {
+                    let _ = q.requeue_front(&bot_key, fallback);
+                }
+            } else {
+                inner.waiters.insert(bot_key, waiter);
+            }
         }
     }
 
@@ -1588,7 +1640,9 @@ impl DesktopHub {
                 .trace_configs
                 .insert(format!("{bot_key}:{msg_id}"), cfg);
         }
-        if let Some(waiter) = inner.waiters.remove(&bot_key) {
+        if !self.is_draining()
+            && let Some(waiter) = inner.waiters.remove(&bot_key)
+        {
             let claimed = inner
                 .queues
                 .get_mut(&bot_key)
@@ -1635,11 +1689,15 @@ impl DesktopHub {
             } else {
                 None
             };
-            let claimed = inner
-                .queues
-                .get_mut(bot)
-                .ok_or("desktop_bot_unknown")?
-                .claim_next(bot)?;
+            let claimed = if self.is_draining() {
+                None
+            } else {
+                inner
+                    .queues
+                    .get_mut(bot)
+                    .ok_or("desktop_bot_unknown")?
+                    .claim_next(bot)?
+            };
             if let Some(item) = claimed {
                 record_recent_item_locked(&mut inner, &item);
                 self.start_trace_locked(&mut inner, &item);
@@ -2282,6 +2340,7 @@ mod tests {
                     json!({"ok": true, "desktop": hub_srv.bot_statuses()})
                 }
                 DesktopIpcRequest::SessionRotate { .. } => json!({"ok": true}),
+                DesktopIpcRequest::Drain { .. } => json!({"ok": true}),
             }),
         )
         .unwrap();

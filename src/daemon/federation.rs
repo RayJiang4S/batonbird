@@ -1917,7 +1917,9 @@ mod tests {
             collab_ledger: None,
             clones,
             conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
-            overrides: Arc::new(super::super::slash::RuntimeOverridesStore::open(&state_dir)),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &state_dir,
+            )),
             model_catalog,
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),

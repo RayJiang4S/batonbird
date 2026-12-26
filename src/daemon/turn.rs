@@ -4,7 +4,9 @@ use super::{
         self, ActiveEngine, CodexTurnSpec, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL,
         DEFAULT_GROK_EFFORT, DEFAULT_GROK_MODEL, EngineTurnOutput, GrokTurnSpec,
     },
-    slash::{clean_session_id, effective_engine_for_route, sibling_lane_keys},
+    overrides::{
+        RuntimeOverridesStore, clean_session_id, effective_engine_for_route, sibling_lane_keys,
+    },
 };
 use crate::{
     collab::{
@@ -133,7 +135,7 @@ pub(crate) struct LaneContext {
     pub(crate) collab_ledger: Option<Arc<Mutex<CollabLedger>>>,
     pub(crate) desktop_hub: Option<Arc<DesktopHub>>,
     pub(crate) conv_locks: Arc<ConversationLocks>,
-    pub(crate) overrides: Arc<super::slash::RuntimeOverridesStore>,
+    pub(crate) overrides: Arc<RuntimeOverridesStore>,
     pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
     pub(crate) session_pool: Arc<super::codex_app_server::EngineSessionPool>,
     pub(crate) active_cancelled: Arc<AtomicBool>,
@@ -2877,7 +2879,7 @@ mod tests {
             collab_ledger: None,
             desktop_hub: None,
             conv_locks: Arc::new(ConversationLocks::default()),
-            overrides: Arc::new(crate::daemon::slash::RuntimeOverridesStore::open(&dir)),
+            overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(&dir)),
             model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
                 Duration::from_secs(1200),
                 None,
@@ -3295,7 +3297,9 @@ for raw in sys.stdin:
             collab_ledger: None,
             desktop_hub: None,
             conv_locks: Arc::new(ConversationLocks::default()),
-            overrides: Arc::new(super::super::slash::RuntimeOverridesStore::open(&state_dir)),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &state_dir,
+            )),
             model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
                 Duration::from_secs(60),
                 None,

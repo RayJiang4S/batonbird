@@ -13,7 +13,7 @@ use super::{
         self, ActiveEngine, CodexTurnSpec, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL,
         DEFAULT_GROK_EFFORT, DEFAULT_GROK_MODEL, EngineTurnOutput, GrokTurnSpec,
     },
-    slash::{LaneRuntimeOverride, RuntimeOverridesStore},
+    overrides::{LaneRuntimeOverride, RuntimeOverridesStore},
     turn::{ConversationLocks, LaneContext},
 };
 use crate::{
@@ -2670,7 +2670,7 @@ pub(crate) fn handle_clone_switch(
         let mut notices = Vec::new();
         if prev_engine != new_engine {
             ctx.session_pool.evict_scope(cid);
-            notices.push(super::slash::apply_engine_switch(
+            notices.push(super::slash_model::apply_engine_switch(
                 &ctx.daemon,
                 &target,
                 &ctx.overrides,
@@ -2680,7 +2680,7 @@ pub(crate) fn handle_clone_switch(
         }
         if model_opt.is_some() || effort_opt.is_some() {
             let catalog = ctx.model_catalog.cached_agy();
-            notices.push(super::slash::apply_model_command(
+            notices.push(super::slash_model::apply_model_command(
                 &ctx.daemon,
                 &target,
                 &ctx.overrides,

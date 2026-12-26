@@ -45,7 +45,7 @@ pub(crate) struct DesktopIpcContext {
     pub(crate) collab_ledger: Option<Arc<Mutex<CollabLedger>>>,
     pub(crate) clones: Arc<super::clone::CloneRegistry>,
     pub(crate) conv_locks: Arc<super::turn::ConversationLocks>,
-    pub(crate) overrides: Arc<super::slash::RuntimeOverridesStore>,
+    pub(crate) overrides: Arc<super::overrides::RuntimeOverridesStore>,
     pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
     pub(crate) explicit_handbacks: Arc<super::peer_bus::ExplicitHandbackTracker>,
     pub(crate) ask_store: Arc<super::ask::AskStore>,
@@ -1183,7 +1183,7 @@ pub(crate) fn handle_session_rotate(
         }
         let ov = ctx.overrides.get(&route.spec.lane_key);
         let active_engine = parsed_engine
-            .unwrap_or_else(|| super::slash::effective_engine_for_route(route, ov.as_ref()));
+            .unwrap_or_else(|| super::overrides::effective_engine_for_route(route, ov.as_ref()));
         let Some(_lock_guard) = ctx.conv_locks.try_lock("bot", &route.bot.actor_key) else {
             return json!({"ok": false, "error": "session_busy"});
         };
@@ -1205,18 +1205,18 @@ pub(crate) fn handle_session_rotate(
                 (
                     super::engines::ActiveEngine::Agy,
                     DaemonRuntimeSpec::Agy { conversation, .. },
-                ) => super::slash::clean_session_id(conversation).map(str::to_owned),
+                ) => super::overrides::clean_session_id(conversation).map(str::to_owned),
                 (
                     super::engines::ActiveEngine::Codex,
                     DaemonRuntimeSpec::Codex {
                         session_id: Some(s),
                         ..
                     },
-                ) => super::slash::clean_session_id(s).map(str::to_owned),
+                ) => super::overrides::clean_session_id(s).map(str::to_owned),
                 _ => None,
             }
         };
-        let siblings = super::slash::sibling_lane_keys(&ctx.daemon, route);
+        let siblings = super::overrides::sibling_lane_keys(&ctx.daemon, route);
         ctx.session_pool.evict_scope(&route.bot.actor_key);
         let ov_prev = match ctx
             .overrides
@@ -1350,7 +1350,9 @@ mod tests {
         let state_dir = dir.join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
         let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
-        let overrides = Arc::new(super::super::slash::RuntimeOverridesStore::open(&state_dir));
+        let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        ));
         let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
         Arc::new(DesktopIpcContext {
             daemon,

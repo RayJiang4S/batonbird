@@ -3,7 +3,11 @@
 //! Reads the latest observed context occupancy directly from local engine
 //! transcripts (AGY headless, AGY desktop, Codex rollout logs) so `/status` and
 //! `/compact` work immediately on cold start without calling any model API.
-use super::{clone::CloneRecord, engines::ActiveEngine, slash::LaneRuntimeOverride};
+use super::{
+    clone::CloneRecord,
+    engines::ActiveEngine,
+    overrides::{LaneRuntimeOverride, clean_session_id, default_engine_for_route},
+};
 use crate::daemon_config::{CompiledRoute, DaemonRuntimeSpec};
 use serde_json::Value;
 use std::{
@@ -292,7 +296,7 @@ pub fn resolve_target_context_tokens(
     let active_engine = ov
         .and_then(|o| o.engine)
         .or_else(|| clone_rec.map(|c| c.engine))
-        .unwrap_or_else(|| super::slash::default_engine_for_route(route));
+        .unwrap_or_else(|| default_engine_for_route(route));
 
     match active_engine {
         ActiveEngine::Agy => {
@@ -301,16 +305,14 @@ pub fn resolve_target_context_tokens(
             }
             let sid = ov
                 .and_then(|o| o.engine_sessions.get("agy").map(String::as_str))
-                .and_then(super::slash::clean_session_id)
+                .and_then(clean_session_id)
                 .or_else(|| {
                     clone_rec
                         .and_then(|c| c.engine_sessions.get("agy").map(String::as_str))
-                        .and_then(super::slash::clean_session_id)
+                        .and_then(clean_session_id)
                 })
                 .or_else(|| match &route.spec.runtime {
-                    DaemonRuntimeSpec::Agy { conversation, .. } => {
-                        super::slash::clean_session_id(conversation)
-                    }
+                    DaemonRuntimeSpec::Agy { conversation, .. } => clean_session_id(conversation),
                     _ => None,
                 })?;
             let h = home.as_deref()?;
@@ -323,16 +325,16 @@ pub fn resolve_target_context_tokens(
             }
             let tid = ov
                 .and_then(|o| o.engine_sessions.get("codex").map(String::as_str))
-                .and_then(super::slash::clean_session_id)
+                .and_then(clean_session_id)
                 .or_else(|| {
                     clone_rec
                         .and_then(|c| c.engine_sessions.get("codex").map(String::as_str))
-                        .and_then(super::slash::clean_session_id)
+                        .and_then(clean_session_id)
                 })
                 .or_else(|| match &route.spec.runtime {
-                    DaemonRuntimeSpec::Codex { session_id, .. } => session_id
-                        .as_deref()
-                        .and_then(super::slash::clean_session_id),
+                    DaemonRuntimeSpec::Codex { session_id, .. } => {
+                        session_id.as_deref().and_then(clean_session_id)
+                    }
                     _ => None,
                 })?;
             if let DaemonRuntimeSpec::Codex { codex_home, .. } = &route.spec.runtime {

@@ -1283,7 +1283,7 @@ mod tests {
         let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
         let clones =
             Arc::new(super::super::clone::CloneRegistry::open(&dir.join("state")).unwrap());
-        let overrides = Arc::new(super::super::slash::RuntimeOverridesStore::open(
+        let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
             &dir.join("state"),
         ));
         let model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
@@ -1602,7 +1602,7 @@ mod tests {
             .unwrap();
 
         let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
-        let overrides = Arc::new(super::super::slash::RuntimeOverridesStore::open(
+        let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
             &dir.join("state"),
         ));
         let model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(

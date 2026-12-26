@@ -1,0 +1,1589 @@
+//! `/model` panel rendering, autocomplete choices, cross-engine switch and
+//! model/effort/fast mutation helpers with SWR quota refresh.
+use super::{
+    engines::{
+        ActiveEngine, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL, DEFAULT_GROK_EFFORT,
+        DEFAULT_GROK_MODEL,
+    },
+    model_catalog::{AgyModelCatalog, ModelCatalogStore, ModelGroup},
+    overrides::{
+        LaneRuntimeOverride, RuntimeOverridesStore, clean_session_id, effective_engine_for_route,
+        has_active_override, sibling_lane_keys,
+    },
+    quota::{
+        COLOR_AMBER, QuotaPool, QuotaSnapshot, alternate_healthy_pool_hint_in, format_pool_badge,
+        format_pool_detail_value_in, is_pool_low, pool_color, pool_for_model,
+    },
+    slash::{SlashContext, human_bot_title},
+};
+use crate::{
+    collab::is_restricted_shared_domain,
+    daemon_config::{CompiledRoute, DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
+    desktop_pull::read_latest_transcript_model_info,
+    i18n::Locale,
+    lane_runtime::Result,
+    live_trace::now_epoch_secs,
+    neon::{MODEL, default_planner_for_agy_model, is_allowed_grok_model, is_valid_effort},
+};
+use serde_json::{Value, json};
+use std::{sync::Arc, thread};
+
+const MAX_DISCORD_CHOICE_NAME: usize = 100;
+
+fn split_trailing_badge(s: &str, max_chars: usize) -> Option<(&str, &str)> {
+    // 1. Trailing `[...]` badge (with optional warning marker), preceded by space.
+    let without_warn = s.strip_suffix(" ⚠️").unwrap_or(s);
+    if without_warn.ends_with(']')
+        && let Some(open) = without_warn.rfind(" [")
+    {
+        let tail = &s[open..];
+        if open > 0 && tail.chars().count() * 2 <= max_chars {
+            return Some((s[..open].trim_end(), tail));
+        }
+    }
+    // 2. Trailing `（...）` or `(...)` badge (e.g. `（当前）`, ` (current)`).
+    for (open_ch, close_ch) in [('（', '）'), ('(', ')')] {
+        if s.ends_with(close_ch)
+            && let Some(open_idx) = s.rfind(open_ch)
+        {
+            let start_idx = if open_idx > 0 && s[..open_idx].ends_with(' ') {
+                open_idx - 1
+            } else {
+                open_idx
+            };
+            let tail = &s[start_idx..];
+            if start_idx > 0 && tail.chars().count() * 2 <= max_chars {
+                return Some((s[..start_idx].trim_end(), tail));
+            }
+        }
+    }
+    // 3. Trailing ` · <suffix>` (e.g. ` · low/medium/high/xhigh`).
+    if let Some(sep_idx) = s.rfind(" · ") {
+        let tail = &s[sep_idx..];
+        if sep_idx > 0 && tail.chars().count() * 2 <= max_chars {
+            return Some((s[..sep_idx].trim_end(), tail));
+        }
+    }
+    None
+}
+
+/// Truncate Discord option/choice labels while preserving trailing badges such
+/// as `（当前）`, `(current)`, `[Gemini 71%/79%] ⚠️`, or ` · low/medium/high`.
+pub(crate) fn truncate_choice_name_with_limit(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    if let Some((head, tail)) = split_trailing_badge(s, max_chars) {
+        let tail_len = tail.chars().count();
+        if tail_len + 2 <= max_chars {
+            let head_budget = max_chars - tail_len - 1;
+            let kept: String = head.chars().take(head_budget).collect();
+            return format!("{}…{tail}", kept.trim_end());
+        }
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn truncate_choice_name(s: &str) -> String {
+    truncate_choice_name_with_limit(s, MAX_DISCORD_CHOICE_NAME)
+}
+
+pub fn build_model_autocomplete_choices(
+    route: &CompiledRoute,
+    catalog: &AgyModelCatalog,
+    focused: &str,
+    cached_quota: Option<&QuotaSnapshot>,
+) -> Vec<Value> {
+    build_model_autocomplete_choices_in(route, catalog, focused, cached_quota, Locale::ZhCn)
+}
+
+pub fn build_model_autocomplete_choices_in(
+    route: &CompiledRoute,
+    catalog: &AgyModelCatalog,
+    focused: &str,
+    cached_quota: Option<&QuotaSnapshot>,
+    locale: Locale,
+) -> Vec<Value> {
+    let q = focused.trim().to_ascii_lowercase();
+    let mut choices = Vec::new();
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::Agy { .. } => {
+            for group in &catalog.groups {
+                if !q.is_empty()
+                    && !group.base_id.to_ascii_lowercase().contains(&q)
+                    && !group.display_name.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let badge = cached_quota
+                    .and_then(|s| {
+                        let b = format_pool_badge(s, group.pool)?;
+                        let warn = if is_pool_low(s, group.pool) {
+                            " ⚠️"
+                        } else {
+                            ""
+                        };
+                        Some(format!(" {b}{warn}"))
+                    })
+                    .unwrap_or_default();
+                let name = truncate_choice_name(&format!("{}{badge}", group.display_name));
+                choices.push(json!({"name": name, "value": group.base_id}));
+            }
+            if q.is_empty() || "reset".contains(&q) || "恢复".contains(&q) {
+                choices.push(json!({
+                    "name": locale.pick("reset (restore baseline)", "reset（恢复默认基线）"),
+                    "value": "reset"
+                }));
+            }
+        }
+        DaemonRuntimeSpec::Codex { model, .. } => {
+            let badge = cached_quota
+                .and_then(|s| {
+                    let b = format_pool_badge(s, QuotaPool::Codex)?;
+                    let warn = if is_pool_low(s, QuotaPool::Codex) {
+                        " ⚠️"
+                    } else {
+                        ""
+                    };
+                    Some(format!(" {b}{warn}"))
+                })
+                .unwrap_or_default();
+            if q.is_empty() || model.to_ascii_lowercase().contains(&q) {
+                choices.push(json!({
+                    "name": truncate_choice_name(&format!("{model}{badge}")),
+                    "value": model,
+                }));
+            }
+            if q.is_empty() || "reset".contains(&q) {
+                choices.push(json!({
+                    "name": locale.pick("reset (restore baseline)", "reset（恢复默认基线）"),
+                    "value": "reset"
+                }));
+            }
+        }
+        DaemonRuntimeSpec::DesktopPull { .. } => {
+            choices.push(json!({
+                "name": locale.pick(
+                    "Desktop session is read-only (switch in Antigravity client)",
+                    "桌面会话只读（请在 Antigravity 客户端切换）"
+                ),
+                "value": "readonly"
+            }));
+        }
+    }
+    choices.truncate(25);
+    choices
+}
+
+pub(crate) fn short_id(id: &str) -> &str {
+    if id.len() > 8 { &id[..8] } else { id }
+}
+
+pub(crate) fn effective_lane_model_and_pool(
+    route: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+    catalog: &AgyModelCatalog,
+    locale: Locale,
+) -> (String, String, Option<String>, QuotaPool, Option<bool>) {
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::DesktopPull {
+            conversation,
+            transcript_path,
+            ..
+        } => {
+            let raw_model = transcript_path
+                .as_deref()
+                .and_then(read_latest_transcript_model_info);
+            let (label, pool) = match raw_model {
+                Some(info) => {
+                    let pool = pool_for_model(&info.model, "desktop_pull");
+                    (
+                        catalog.format_effective_label(&info.model, None, info.effort.as_deref()),
+                        pool,
+                    )
+                }
+                None => (
+                    locale.pick("Syncing session…", "等待会话同步").to_owned(),
+                    QuotaPool::Gemini,
+                ),
+            };
+            (
+                locale.pick("Desktop sync", "桌面协同").to_owned(),
+                label,
+                Some(short_id(conversation).to_owned()),
+                pool,
+                None,
+            )
+        }
+        DaemonRuntimeSpec::Agy {
+            conversation,
+            sandbox,
+            ..
+        } => {
+            let eng = effective_engine_for_route(route, ov);
+            match eng {
+                ActiveEngine::Agy => {
+                    let model = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
+                    let planner = ov
+                        .and_then(|o| o.planner.as_deref())
+                        .or_else(|| default_planner_for_agy_model(model));
+                    let label = catalog.format_effective_label(
+                        model,
+                        planner,
+                        ov.and_then(|o| o.effort.as_deref()),
+                    );
+                    let rt_desc = if *sandbox {
+                        locale.pick("💎 AGY sandbox", "💎 AGY 沙箱")
+                    } else {
+                        locale.pick("💎 AGY direct", "💎 AGY 直连")
+                    };
+                    (
+                        rt_desc.to_owned(),
+                        label,
+                        Some(short_id(conversation).to_owned()),
+                        pool_for_model(model, "agy"),
+                        None,
+                    )
+                }
+                ActiveEngine::Codex => {
+                    let eff_model = ov
+                        .and_then(|o| o.model.as_deref())
+                        .unwrap_or(DEFAULT_CODEX_MODEL);
+                    let eff_effort = ov
+                        .and_then(|o| o.effort.as_deref())
+                        .unwrap_or(DEFAULT_CODEX_EFFORT);
+                    let eff_fast = ov.and_then(|o| o.fast).unwrap_or(false);
+                    let sid = ov
+                        .and_then(|o| o.engine_sessions.get("codex"))
+                        .map(|s| short_id(s).to_owned());
+                    let rt_desc = if *sandbox {
+                        locale.pick("⚡ Codex sandbox", "⚡ Codex 沙箱")
+                    } else {
+                        locale.pick("⚡ Codex direct", "⚡ Codex 直连")
+                    };
+                    (
+                        rt_desc.to_owned(),
+                        format!("{eff_model} · {eff_effort}"),
+                        sid,
+                        QuotaPool::Codex,
+                        Some(eff_fast),
+                    )
+                }
+                ActiveEngine::Grok => {
+                    let eff_model = ov
+                        .and_then(|o| o.model.as_deref())
+                        .unwrap_or(DEFAULT_GROK_MODEL);
+                    let eff_effort = ov
+                        .and_then(|o| o.effort.as_deref())
+                        .unwrap_or(DEFAULT_GROK_EFFORT);
+                    let sid = ov
+                        .and_then(|o| o.engine_sessions.get("grok"))
+                        .map(|s| short_id(s).to_owned());
+                    let rt_desc = if *sandbox {
+                        locale.pick("🚀 Grok sandbox", "🚀 Grok 沙箱")
+                    } else {
+                        locale.pick("🚀 Grok direct", "🚀 Grok 直连")
+                    };
+                    (
+                        rt_desc.to_owned(),
+                        format!("{eff_model} · {eff_effort}"),
+                        sid,
+                        QuotaPool::Grok,
+                        None,
+                    )
+                }
+            }
+        }
+        DaemonRuntimeSpec::Codex {
+            model,
+            effort,
+            fast,
+            session_id,
+            ..
+        } => {
+            let eng = effective_engine_for_route(route, ov);
+            match eng {
+                ActiveEngine::Codex => {
+                    let eff_model = ov.and_then(|o| o.model.as_deref()).unwrap_or(model);
+                    let eff_effort = ov.and_then(|o| o.effort.as_deref()).unwrap_or(effort);
+                    let eff_fast = ov.and_then(|o| o.fast).unwrap_or(*fast);
+                    let sid = ov
+                        .and_then(|o| o.engine_sessions.get("codex"))
+                        .map(String::as_str)
+                        .or(session_id.as_deref())
+                        .map(|s| short_id(s).to_owned());
+                    (
+                        locale.pick("⚡ Codex direct", "⚡ Codex 直连").to_owned(),
+                        format!("{eff_model} · {eff_effort}"),
+                        sid,
+                        QuotaPool::Codex,
+                        Some(eff_fast),
+                    )
+                }
+                ActiveEngine::Agy => {
+                    let eff_model = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
+                    let planner = ov
+                        .and_then(|o| o.planner.as_deref())
+                        .or_else(|| default_planner_for_agy_model(eff_model));
+                    let label = catalog.format_effective_label(
+                        eff_model,
+                        planner,
+                        ov.and_then(|o| o.effort.as_deref()),
+                    );
+                    let sid = ov
+                        .and_then(|o| o.engine_sessions.get("agy"))
+                        .map(|s| short_id(s).to_owned());
+                    (
+                        locale.pick("💎 AGY direct", "💎 AGY 直连").to_owned(),
+                        label,
+                        sid,
+                        pool_for_model(eff_model, "agy"),
+                        None,
+                    )
+                }
+                ActiveEngine::Grok => {
+                    let eff_model = ov
+                        .and_then(|o| o.model.as_deref())
+                        .unwrap_or(DEFAULT_GROK_MODEL);
+                    let eff_effort = ov
+                        .and_then(|o| o.effort.as_deref())
+                        .unwrap_or(DEFAULT_GROK_EFFORT);
+                    let sid = ov
+                        .and_then(|o| o.engine_sessions.get("grok"))
+                        .map(|s| short_id(s).to_owned());
+                    (
+                        locale.pick("🚀 Grok direct", "🚀 Grok 直连").to_owned(),
+                        format!("{eff_model} · {eff_effort}"),
+                        sid,
+                        QuotaPool::Grok,
+                        None,
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn default_model_and_effort_for_engine(
+    route: &CompiledRoute,
+    engine: ActiveEngine,
+) -> (String, String) {
+    match engine {
+        ActiveEngine::Agy => (MODEL.to_owned(), "high".to_owned()),
+        ActiveEngine::Codex => match &route.spec.runtime {
+            DaemonRuntimeSpec::Codex { model, effort, .. } => (model.clone(), effort.clone()),
+            _ => (
+                DEFAULT_CODEX_MODEL.to_owned(),
+                DEFAULT_CODEX_EFFORT.to_owned(),
+            ),
+        },
+        ActiveEngine::Grok => (
+            DEFAULT_GROK_MODEL.to_owned(),
+            DEFAULT_GROK_EFFORT.to_owned(),
+        ),
+    }
+}
+
+fn saved_sessions_summary(
+    route: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+) -> Option<String> {
+    let sessions = ov.map(|o| &o.engine_sessions);
+    let agy_fresh = ov.is_some_and(|o| o.fresh_engines.contains("agy"));
+    let codex_fresh = ov.is_some_and(|o| o.fresh_engines.contains("codex"));
+    let has_agy_saved = !agy_fresh
+        && (match &route.spec.runtime {
+            DaemonRuntimeSpec::Agy { conversation, .. } => clean_session_id(conversation).is_some(),
+            _ => false,
+        } || sessions.is_some_and(|m| m.contains_key("agy")));
+    let has_codex_saved = !codex_fresh
+        && (match &route.spec.runtime {
+            DaemonRuntimeSpec::Codex {
+                session_id: Some(s),
+                ..
+            } => clean_session_id(s).is_some(),
+            _ => false,
+        } || sessions.is_some_and(|m| m.contains_key("codex")));
+    let has_grok_saved = sessions.is_some_and(|m| m.contains_key("grok"));
+    let extra_count =
+        usize::from(has_agy_saved) + usize::from(has_codex_saved) + usize::from(has_grok_saved);
+    if extra_count < 2 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if has_agy_saved {
+        parts.push("AGY ✅");
+    }
+    if has_codex_saved {
+        parts.push("Codex ✅");
+    }
+    if has_grok_saved {
+        parts.push("Grok ✅");
+    }
+    Some(format!(
+        "-# 会话保留：{}（切回无缝续聊）",
+        parts.join(" · ")
+    ))
+}
+
+fn build_engine_row_in(
+    target: &CompiledRoute,
+    active_engine: ActiveEngine,
+    has_override: bool,
+    locale: Locale,
+) -> Value {
+    let eng_btn = |eng: ActiveEngine, label: &str| {
+        json!({
+            "type": 2,
+            "style": if active_engine == eng { 1 } else { 2 },
+            "label": label,
+            "custom_id": format!("bb:model_eng:{}:{}", target.spec.lane_key, eng.as_str())
+        })
+    };
+    json!({
+        "type": 1,
+        "components": [
+            eng_btn(ActiveEngine::Agy, "💎 AGY"),
+            eng_btn(ActiveEngine::Codex, "⚡ Codex"),
+            eng_btn(ActiveEngine::Grok, "🚀 Grok"),
+            {
+                "type": 2,
+                "style": 2,
+                "label": locale.pick("Reset", "恢复默认"),
+                "custom_id": format!("bb:model_reset:{}", target.spec.lane_key),
+                "disabled": !has_override
+            }
+        ]
+    })
+}
+
+fn build_catalog_select_options(
+    models: &[ModelGroup],
+    cur_id: &str,
+    quota: Option<&QuotaSnapshot>,
+) -> Vec<Value> {
+    let mut opts: Vec<Value> = models
+        .iter()
+        .take(25)
+        .map(|g| {
+            let desc = quota
+                .and_then(|q| {
+                    let b = format_pool_badge(q, g.pool)?;
+                    Some(truncate_choice_name(&format!(
+                        "{b} · {}",
+                        g.efforts.join("/")
+                    )))
+                })
+                .unwrap_or_else(|| truncate_choice_name(&format!("档位：{}", g.efforts.join("/"))));
+            json!({
+                "label": truncate_choice_name(&g.display_name),
+                "value": g.base_id,
+                "description": desc,
+                "default": g.base_id == cur_id
+            })
+        })
+        .collect();
+    if opts.is_empty() {
+        opts.push(json!({
+            "label": truncate_choice_name(cur_id),
+            "value": cur_id,
+            "description": "当前模型",
+            "default": true
+        }));
+    } else if !opts.iter().any(|o| o["default"] == true)
+        && let Some(first) = opts.first_mut()
+    {
+        first["default"] = json!(true);
+    }
+    opts
+}
+
+/// Build single-layer colored Embed card + flat 3-row controls for `/model`.
+/// Row 1: Engine buttons (`💎 AGY` / `⚡ Codex` / `🚀 Grok` + `恢复默认`).
+/// Row 2: `StringSelect` (active engine's dynamic model catalog + pool badge).
+/// Row 3: Effort buttons (plus `⚡ Fast` on Codex).
+/// DesktopPull lanes return zero controls (read-only).
+#[allow(clippy::too_many_arguments)]
+pub fn build_model_panel(
+    target: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+    model_catalog: &ModelCatalogStore,
+    quota: Option<&QuotaSnapshot>,
+    in_flight: bool,
+    notice: Option<&str>,
+    now_epoch: i64,
+) -> (Value, Value) {
+    build_model_panel_in(
+        target,
+        ov,
+        model_catalog,
+        quota,
+        in_flight,
+        notice,
+        now_epoch,
+        Locale::ZhCn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_model_panel_in(
+    target: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+    model_catalog: &ModelCatalogStore,
+    quota: Option<&QuotaSnapshot>,
+    in_flight: bool,
+    notice: Option<&str>,
+    now_epoch: i64,
+    locale: Locale,
+) -> (Value, Value) {
+    let catalog = model_catalog.cached_agy();
+    let (rt_desc, model_label, _, pool, fast_opt) =
+        effective_lane_model_and_pool(target, ov, &catalog, locale);
+    let override_active = has_active_override(target, ov);
+    let title = match locale {
+        Locale::En => format!("{} · Model Settings", human_bot_title(&target.bot)),
+        Locale::ZhCn => format!("{} · 模型配置", human_bot_title(&target.bot)),
+    };
+    let mut model_val = if override_active {
+        format!(
+            "{rt_desc}\n`{model_label}` · {}",
+            locale.pick("overridden", "已切换")
+        )
+    } else {
+        format!(
+            "{rt_desc}\n`{model_label}` · {}",
+            locale.pick("default", "默认")
+        )
+    };
+    if let Some(fast) = fast_opt {
+        model_val.push_str(&format!(
+            "\n⚡ Fast: {}",
+            if fast {
+                locale.pick("On", "开启")
+            } else {
+                locale.pick("Off", "关闭")
+            }
+        ));
+    }
+    let pool_val = match quota {
+        Some(q) => {
+            let mut txt = format_pool_detail_value_in(q, pool, now_epoch, locale);
+            if let Some(hint) = alternate_healthy_pool_hint_in(q, pool, locale) {
+                txt.push_str(&format!("\n⚠️ {hint}"));
+            }
+            txt
+        }
+        None => locale
+            .pick("⚪ Fetching live quota…", "⚪ 正在获取实时额度…")
+            .to_owned(),
+    };
+    let color = if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+        pool_color(quota, pool)
+    } else if in_flight {
+        COLOR_AMBER
+    } else {
+        pool_color(quota, pool)
+    };
+
+    let mut desc_parts = Vec::new();
+    if let Some(n) = notice.filter(|s| !s.trim().is_empty()) {
+        desc_parts.push(n.to_owned());
+    }
+    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+        desc_parts.push(
+            locale
+                .pick(
+                    "Desktop sessions are managed directly in the Antigravity client; switch models in the desktop UI.",
+                    "桌面协同会话由 Antigravity 客户端直接管理，请在桌面端切换模型。",
+                )
+                .to_owned(),
+        );
+    } else {
+        if let Some(sess_line) = saved_sessions_summary(target, ov) {
+            desc_parts.push(sess_line);
+        }
+        if in_flight {
+            desc_parts.push(
+                locale
+                    .pick(
+                        "⏳ A turn is currently running; use `/stop` to apply immediately.",
+                        "⏳ 当前正在执行中，如需立即生效可先敲 `/stop`。",
+                    )
+                    .to_owned(),
+            );
+        }
+    }
+    let mut embed = json!({
+        "title": title,
+        "color": color,
+        "fields": [
+            {"name": locale.pick("Engine / Model", "当前引擎 / 模型"), "value": model_val, "inline": true},
+            {"name": locale.pick("Quota Pool", "所属额度池"), "value": pool_val, "inline": false}
+        ],
+        "footer": {"text": locale.pick(
+            "Applies on next message · Saved sessions kept intact · Only visible to you",
+            "切换后下一条消息生效 · 原引擎会话保留不删 · 仅自己可见"
+        )}
+    });
+    if !desc_parts.is_empty() {
+        embed["description"] = json!(desc_parts.join("\n"));
+    }
+
+    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+        return (embed, json!([]));
+    }
+
+    let active_engine = effective_engine_for_route(target, ov);
+    let row1 = build_engine_row_in(target, active_engine, override_active, locale);
+    let (row2, row3) = match active_engine {
+        ActiveEngine::Agy => {
+            let cur_cli = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
+            let cur_planner = ov
+                .and_then(|o| o.planner.as_deref())
+                .or_else(|| default_planner_for_agy_model(cur_cli));
+            let (cur_base, cur_eff) = if crate::neon::is_agy_orchestrator(cur_cli) {
+                let eff = cur_planner
+                    .and_then(|p| super::model_catalog::split_model_effort_suffix(p).1)
+                    .unwrap_or("high");
+                (cur_cli, eff)
+            } else {
+                let (b, e) = super::model_catalog::split_model_effort_suffix(cur_cli);
+                (b, e.unwrap_or("high"))
+            };
+            let options = build_catalog_select_options(&catalog.groups, cur_base, quota);
+            let supported = catalog
+                .find_group(cur_base)
+                .map(|g| g.efforts.as_slice())
+                .unwrap_or(&[]);
+            let mut eff_btns = Vec::new();
+            for (eff, label) in [
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("xhigh", "XHigh"),
+            ] {
+                if !supported.is_empty() && !supported.iter().any(|e| e == eff) {
+                    continue;
+                }
+                eff_btns.push(json!({
+                    "type": 2,
+                    "style": if cur_eff == eff { 1 } else { 2 },
+                    "label": label,
+                    "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
+                }));
+            }
+            (
+                json!({
+                    "type": 1,
+                    "components": [{
+                        "type": 3,
+                        "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
+                        "placeholder": locale.pick("Select AGY model…", "选择 AGY 模型..."),
+                        "options": options
+                    }]
+                }),
+                json!({"type": 1, "components": eff_btns}),
+            )
+        }
+        ActiveEngine::Codex => {
+            let (def_m, def_e) = default_model_and_effort_for_engine(target, ActiveEngine::Codex);
+            let cur_m = ov.and_then(|o| o.model.as_deref()).unwrap_or(&def_m);
+            let cur_e = ov.and_then(|o| o.effort.as_deref()).unwrap_or(&def_e);
+            let cur_f = ov
+                .and_then(|o| o.fast)
+                .unwrap_or(match &target.spec.runtime {
+                    DaemonRuntimeSpec::Codex { fast, .. } => *fast,
+                    _ => false,
+                });
+            let restricted = is_restricted_shared_domain(&target.spec.trust_domain)
+                || matches!(target.spec.surface, RouteSurfaceSpec::SharedLocked { .. });
+            let codex_models = model_catalog.cached_codex();
+            let options = build_catalog_select_options(&codex_models, cur_m, quota);
+            let mut eff_btns = Vec::new();
+            for (eff, label) in [
+                ("low", "Low"),
+                ("medium", "Medium"),
+                ("high", "High"),
+                ("xhigh", "XHigh"),
+            ] {
+                eff_btns.push(json!({
+                    "type": 2,
+                    "style": if cur_e == eff { 1 } else { 2 },
+                    "label": label,
+                    "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
+                }));
+            }
+            eff_btns.push(json!({
+                "type": 2,
+                "style": if cur_f { 1 } else { 2 },
+                "label": "⚡ Fast",
+                "custom_id": format!("bb:model_fast:{}", target.spec.lane_key),
+                "disabled": restricted
+            }));
+            (
+                json!({
+                    "type": 1,
+                    "components": [{
+                        "type": 3,
+                        "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
+                        "placeholder": locale.pick("Select Codex model…", "选择 Codex 模型..."),
+                        "options": options
+                    }]
+                }),
+                json!({"type": 1, "components": eff_btns}),
+            )
+        }
+        ActiveEngine::Grok => {
+            let cur_m = ov
+                .and_then(|o| o.model.as_deref())
+                .unwrap_or(DEFAULT_GROK_MODEL);
+            let cur_e = ov
+                .and_then(|o| o.effort.as_deref())
+                .unwrap_or(DEFAULT_GROK_EFFORT);
+            let grok_models = model_catalog.cached_grok();
+            let options = build_catalog_select_options(&grok_models, cur_m, quota);
+            let mut eff_btns = Vec::new();
+            for (eff, label) in [("low", "Low"), ("medium", "Medium"), ("high", "High")] {
+                eff_btns.push(json!({
+                    "type": 2,
+                    "style": if cur_e == eff { 1 } else { 2 },
+                    "label": label,
+                    "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
+                }));
+            }
+            (
+                json!({
+                    "type": 1,
+                    "components": [{
+                        "type": 3,
+                        "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
+                        "placeholder": locale.pick("Select Grok model…", "选择 Grok 模型..."),
+                        "options": options
+                    }]
+                }),
+                json!({"type": 1, "components": eff_btns}),
+            )
+        }
+    };
+    (embed, json!([row1, row2, row3]))
+}
+
+pub fn apply_engine_switch(
+    daemon: &ValidatedDaemon,
+    target: &CompiledRoute,
+    overrides: &RuntimeOverridesStore,
+    in_flight: bool,
+    new_engine: ActiveEngine,
+) -> String {
+    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+        return format!(
+            "桌面车道 `{}` 不支持跨引擎热切，请在 Antigravity 客户端 UI 操作。",
+            target.spec.lane_key
+        );
+    }
+    let siblings = sibling_lane_keys(daemon, target);
+    let current = overrides.get(&target.spec.lane_key);
+    let prev_engine = effective_engine_for_route(target, current.as_ref());
+    if prev_engine == new_engine {
+        return format!(
+            "当前已处于 {} {} 引擎。",
+            new_engine.icon(),
+            new_engine.display_name()
+        );
+    }
+    let (def_model, def_effort) = default_model_and_effort_for_engine(target, new_engine);
+    let (model, planner, effort) = match new_engine {
+        ActiveEngine::Agy => (
+            Some(def_model.clone()),
+            default_planner_for_agy_model(&def_model).map(str::to_owned),
+            None,
+        ),
+        ActiveEngine::Codex | ActiveEngine::Grok => {
+            (Some(def_model.clone()), None, Some(def_effort.clone()))
+        }
+    };
+    let next = LaneRuntimeOverride {
+        engine: Some(new_engine),
+        model,
+        planner,
+        effort,
+        fast: None,
+        engine_sessions: current
+            .as_ref()
+            .map(|c| c.engine_sessions.clone())
+            .unwrap_or_default(),
+        fresh_engines: current
+            .as_ref()
+            .map(|c| c.fresh_engines.clone())
+            .unwrap_or_default(),
+        last_active_engine: current.and_then(|c| c.last_active_engine),
+        updated_epoch: now_epoch_secs(),
+    };
+    if overrides.set_for_lanes(&siblings, next).is_err() {
+        return "写入 `runtime-overrides.json` 失败。".to_owned();
+    }
+    let busy_note = if in_flight {
+        "\n- ⏳ 当前车道正在执行中，如需立即生效可先敲 `/stop`。"
+    } else {
+        ""
+    };
+    format!(
+        "✅ 已切换引擎：{} {} → {} {}（默认 `{def_model} · {def_effort}`；原引擎会话已完整保留，切回可无缝续聊）{busy_note}\n-# 同步 {} 条共享会话车道 · 已写入 `runtime-overrides.json`（0600）",
+        prev_engine.icon(),
+        prev_engine.display_name(),
+        new_engine.icon(),
+        new_engine.display_name(),
+        siblings.len()
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_model_command(
+    daemon: &ValidatedDaemon,
+    target: &CompiledRoute,
+    overrides: &RuntimeOverridesStore,
+    catalog: &AgyModelCatalog,
+    in_flight: bool,
+    model_arg: Option<&str>,
+    effort_arg: Option<&str>,
+    fast_arg: Option<bool>,
+) -> String {
+    let siblings = sibling_lane_keys(daemon, target);
+    let current = overrides.get(&target.spec.lane_key);
+    let no_args = model_arg.is_none() && effort_arg.is_none() && fast_arg.is_none();
+    let busy_note = if in_flight {
+        "\n- ⏳ 当前车道正在执行中，如需立即生效可先敲 `/stop` 中断当前回合。"
+    } else {
+        ""
+    };
+
+    if no_args {
+        return match &target.spec.runtime {
+            DaemonRuntimeSpec::Agy { .. } => {
+                let model = current
+                    .as_ref()
+                    .and_then(|o| o.model.as_deref())
+                    .unwrap_or(MODEL);
+                let planner = current
+                    .as_ref()
+                    .and_then(|o| o.planner.as_deref())
+                    .or_else(|| default_planner_for_agy_model(model));
+                let label = catalog.format_effective_label(
+                    model,
+                    planner,
+                    current.as_ref().and_then(|o| o.effort.as_deref()),
+                );
+                let names: Vec<&str> = catalog
+                    .groups
+                    .iter()
+                    .map(|g| g.display_name.as_str())
+                    .collect();
+                format!(
+                    "**当前 AGY 车道配置** (`{}`)\n- 模型：`{label}` | fast：`N/A`\n- 可选：{}\n-# 恢复默认敲 `/model reset`",
+                    target.spec.lane_key,
+                    names.join("、")
+                )
+            }
+            DaemonRuntimeSpec::Codex {
+                model,
+                effort,
+                fast,
+                ..
+            } => {
+                let m = current
+                    .as_ref()
+                    .and_then(|o| o.model.as_deref())
+                    .unwrap_or(model);
+                let e = current
+                    .as_ref()
+                    .and_then(|o| o.effort.as_deref())
+                    .unwrap_or(effort);
+                let f = current.as_ref().and_then(|o| o.fast).unwrap_or(*fast);
+                format!(
+                    "**当前 Codex 车道配置** (`{}`)\n- 模型：`{m} · {e}` | fast：`{f}`",
+                    target.spec.lane_key
+                )
+            }
+            DaemonRuntimeSpec::DesktopPull {
+                transcript_path, ..
+            } => {
+                let latest = transcript_path
+                    .as_deref()
+                    .and_then(read_latest_transcript_model_info)
+                    .map(|info| {
+                        catalog.format_effective_label(&info.model, None, info.effort.as_deref())
+                    })
+                    .unwrap_or_else(|| "未知".to_owned());
+                format!(
+                    "**当前桌面车道为只读** (`{}`)\n- 最新 transcript 模型：`{latest}`\n- 如需切换模型，请直接在 Antigravity 客户端 UI 操作。",
+                    target.spec.lane_key
+                )
+            }
+        };
+    }
+
+    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+        return format!(
+            "桌面车道 `{}` 不支持远程热切模型，请在 Antigravity 客户端 UI 中切换。",
+            target.spec.lane_key
+        );
+    }
+
+    let active_engine = effective_engine_for_route(target, current.as_ref());
+    if model_arg.is_some_and(|m| m.trim().eq_ignore_ascii_case("reset")) {
+        let (_, before_label, _, _, _) =
+            effective_lane_model_and_pool(target, current.as_ref(), catalog, daemon.default_locale);
+        let (_, baseline_label, _, _, _) =
+            effective_lane_model_and_pool(target, None, catalog, daemon.default_locale);
+        return match overrides.reset_for_lanes(&siblings) {
+            Ok(true) => format!(
+                "✅ 已切换：{before_label} → {baseline_label}（已恢复默认，下一条消息生效）{busy_note}"
+            ),
+            Ok(false) => format!(
+                "当前 `{}` 已处于默认基线 `{baseline_label}`。",
+                target.spec.lane_key
+            ),
+            Err(_) => "写入覆盖状态失败，请检查 state_dir 权限。".to_owned(),
+        };
+    }
+
+    if let Some(e) = effort_arg
+        && !is_valid_effort(e)
+    {
+        return format!("不支持的 effort `{e}`（可选：none/low/medium/high/xhigh/max）。");
+    }
+
+    match active_engine {
+        ActiveEngine::Agy => {
+            let cur_m = current
+                .as_ref()
+                .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
+                .and_then(|o| o.model.as_deref());
+            let cur_p = current
+                .as_ref()
+                .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
+                .and_then(|o| o.planner.as_deref());
+            let before_label = catalog.format_effective_label(
+                cur_m.unwrap_or(MODEL),
+                cur_p.or_else(|| default_planner_for_agy_model(cur_m.unwrap_or(MODEL))),
+                current.as_ref().and_then(|o| o.effort.as_deref()),
+            );
+            let fast_note = if fast_arg.is_some() {
+                "\n- ⚠️ AGY 无独立 `fast` 布尔开关，已忽略 `fast` 参数（可改用 `effort` 或低延迟模型）。"
+            } else {
+                ""
+            };
+            if model_arg.is_none() && effort_arg.is_none() {
+                return format!("未产生有效变更{fast_note}");
+            }
+            let resolved = match catalog.resolve_selection_in(
+                model_arg,
+                effort_arg,
+                cur_m,
+                cur_p,
+                daemon.default_locale,
+            ) {
+                Ok(r) => r,
+                Err(msg) => return msg,
+            };
+            let preserved_engine = current.as_ref().and_then(|o| o.engine);
+            let preserved_sessions = current
+                .as_ref()
+                .map(|o| o.engine_sessions.clone())
+                .unwrap_or_default();
+            let preserved_last = current.as_ref().and_then(|o| o.last_active_engine);
+            // Store `effort: None` so suffixed normal models and orchestrators never emit `--effort`.
+            let next = LaneRuntimeOverride {
+                engine: preserved_engine,
+                model: Some(resolved.cli_model),
+                planner: resolved.planner,
+                effort: None,
+                fast: None,
+                engine_sessions: preserved_sessions,
+                fresh_engines: current
+                    .as_ref()
+                    .map(|o| o.fresh_engines.clone())
+                    .unwrap_or_default(),
+                last_active_engine: preserved_last,
+                updated_epoch: now_epoch_secs(),
+            };
+            if overrides.set_for_lanes(&siblings, next).is_err() {
+                return "写入 `runtime-overrides.json` 失败。".to_owned();
+            }
+            format!(
+                "✅ 已切换：{before_label} → {}（下一条消息生效；恢复默认敲 /model reset）{busy_note}{fast_note}\n-# 同步 {} 条共享会话车道 · 已写入 `runtime-overrides.json`（0600），未改 `daemon.json`",
+                resolved.display_label,
+                siblings.len()
+            )
+        }
+        ActiveEngine::Codex => {
+            let (def_m, def_e) = default_model_and_effort_for_engine(target, ActiveEngine::Codex);
+            let def_f = match &target.spec.runtime {
+                DaemonRuntimeSpec::Codex { fast, .. } => *fast,
+                _ => false,
+            };
+            let restricted = is_restricted_shared_domain(&target.spec.trust_domain)
+                || matches!(target.spec.surface, RouteSurfaceSpec::SharedLocked { .. });
+            if restricted && fast_arg == Some(true) {
+                return "受限/共享车道永久禁止开启 `fast: true`。".to_owned();
+            }
+            let before_m = current
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .unwrap_or(&def_m);
+            let before_e = current
+                .as_ref()
+                .and_then(|o| o.effort.as_deref())
+                .unwrap_or(&def_e);
+            let before_label = format!("{before_m} · {before_e}");
+            let mut next = current.unwrap_or_default();
+            if let Some(raw) = model_arg {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.starts_with('-')
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return "非法模型名称。".to_owned();
+                }
+                next.model = Some(trimmed.to_owned());
+            }
+            if let Some(e) = effort_arg {
+                next.effort = Some(e.to_owned());
+            }
+            if let Some(f) = fast_arg {
+                next.fast = Some(f);
+            }
+            next.updated_epoch = now_epoch_secs();
+            if overrides.set_for_lanes(&siblings, next.clone()).is_err() {
+                return "写入 `runtime-overrides.json` 失败。".to_owned();
+            }
+            let m = next.model.as_deref().unwrap_or(&def_m);
+            let e = next.effort.as_deref().unwrap_or(&def_e);
+            let f = next.fast.unwrap_or(def_f);
+            format!(
+                "✅ 已切换：{before_label} → {m} · {e}（fast={f}，下一条消息生效；恢复默认敲 /model reset）{busy_note}"
+            )
+        }
+        ActiveEngine::Grok => {
+            let before_m = current
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .unwrap_or(DEFAULT_GROK_MODEL);
+            let before_e = current
+                .as_ref()
+                .and_then(|o| o.effort.as_deref())
+                .unwrap_or(DEFAULT_GROK_EFFORT);
+            let before_label = format!("{before_m} · {before_e}");
+            let mut next = current.unwrap_or_default();
+            next.engine = Some(ActiveEngine::Grok);
+            next.planner = None;
+            next.fast = None;
+            if let Some(raw) = model_arg {
+                let trimmed = raw.trim();
+                if validate_grok_model_switch(trimmed).is_err() {
+                    return format!("Grok 仅允许 `grok-*` 模型（已拦截 `{trimmed}` 防额外扣费）。");
+                }
+                next.model = Some(trimmed.to_owned());
+            }
+            if let Some(e) = effort_arg {
+                next.effort = Some(e.to_owned());
+            }
+            next.updated_epoch = now_epoch_secs();
+            if overrides.set_for_lanes(&siblings, next.clone()).is_err() {
+                return "写入 `runtime-overrides.json` 失败。".to_owned();
+            }
+            let m = next.model.as_deref().unwrap_or(DEFAULT_GROK_MODEL);
+            let e = next.effort.as_deref().unwrap_or(DEFAULT_GROK_EFFORT);
+            format!(
+                "✅ 已切换：{before_label} → {m} · {e}（下一条消息生效；恢复默认敲 /model reset）{busy_note}"
+            )
+        }
+    }
+}
+
+pub fn validate_grok_model_switch(model: &str) -> Result<()> {
+    if is_allowed_grok_model(model.trim()) {
+        Ok(())
+    } else {
+        Err("grok_model_not_allowed")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_model_panel_refresh(
+    ctx: &SlashContext<'_>,
+    thread_name: &str,
+    application_id: &str,
+    token: &str,
+    target: &CompiledRoute,
+    in_flight: bool,
+    notice: Option<&str>,
+    locale: Locale,
+) {
+    let api = Arc::clone(ctx.api);
+    let quota_store = Arc::clone(ctx.quota_store);
+    let overrides = Arc::clone(ctx.overrides);
+    let catalog = Arc::clone(ctx.model_catalog);
+    let target_owned = target.clone();
+    let notice_owned = notice.map(str::to_owned);
+    let app_id = application_id.to_owned();
+    let tok = token.to_owned();
+    let _ = thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            let fresh = quota_store.get_or_refresh();
+            let latest_ov = overrides.get(&target_owned.spec.lane_key);
+            let (fresh_embed, fresh_comps) = build_model_panel_in(
+                &target_owned,
+                latest_ov.as_ref(),
+                &catalog,
+                Some(&fresh),
+                in_flight,
+                notice_owned.as_deref(),
+                now_epoch_secs(),
+                locale,
+            );
+            let fresh_v2 = crate::components_v2::embed_to_v2_components(&fresh_embed, &fresh_comps);
+            let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn respond_model_panel_with_swr_in(
+    ctx: &SlashContext<'_>,
+    interaction_id: &str,
+    application_id: &str,
+    token: &str,
+    target: &CompiledRoute,
+    in_flight: bool,
+    notice: Option<&str>,
+    is_component_update: bool,
+    locale: Locale,
+) {
+    let cached = ctx.quota_store.cached_latest();
+    let updated_ov = ctx.overrides.get(&target.spec.lane_key);
+    match cached {
+        Some((snap, true)) => {
+            let (embed, comps) = build_model_panel_in(
+                target,
+                updated_ov.as_ref(),
+                ctx.model_catalog,
+                Some(&snap),
+                in_flight,
+                notice,
+                now_epoch_secs(),
+                locale,
+            );
+            let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+            if is_component_update {
+                let _ = ctx.api.respond_interaction_update_v2(
+                    interaction_id,
+                    token,
+                    crate::components_v2::FLAG_EPHEMERAL,
+                    &v2,
+                );
+            } else {
+                let _ = ctx
+                    .api
+                    .respond_interaction_ephemeral_v2(interaction_id, token, &v2);
+            }
+        }
+        Some((stale, false)) => {
+            let (embed, comps) = build_model_panel_in(
+                target,
+                updated_ov.as_ref(),
+                ctx.model_catalog,
+                Some(&stale),
+                in_flight,
+                notice,
+                now_epoch_secs(),
+                locale,
+            );
+            let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+            let sent = if is_component_update {
+                ctx.api.respond_interaction_update_v2(
+                    interaction_id,
+                    token,
+                    crate::components_v2::FLAG_EPHEMERAL,
+                    &v2,
+                )
+            } else {
+                ctx.api
+                    .respond_interaction_ephemeral_v2(interaction_id, token, &v2)
+            };
+            if !sent {
+                return;
+            }
+            spawn_model_panel_refresh(
+                ctx,
+                "model-quota-swr",
+                application_id,
+                token,
+                target,
+                in_flight,
+                notice,
+                locale,
+            );
+        }
+        None => {
+            let deferred = if is_component_update {
+                ctx.api
+                    .respond_interaction_deferred_update(interaction_id, token)
+            } else {
+                ctx.api
+                    .respond_interaction_deferred_ephemeral(interaction_id, token)
+            };
+            if !deferred {
+                return;
+            }
+            spawn_model_panel_refresh(
+                ctx,
+                "model-quota-cold",
+                application_id,
+                token,
+                target,
+                in_flight,
+                notice,
+                locale,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::{
+        overrides::OVERRIDES_FILE,
+        quota::{QuotaBucket, format_quota_card},
+        slash::{find_route_by_lane_key, tests::sample_daemon},
+    };
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    #[test]
+    fn runtime_overrides_persist_0600_and_model_switch_rules_enforce_guardrails() {
+        let dir = std::env::temp_dir().join(format!("batonbird-slash-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let daemon = sample_daemon(&dir);
+        let store = RuntimeOverridesStore::open(&daemon.config.state_dir);
+        let catalog = crate::daemon::model_catalog::fallback_agy_catalog();
+
+        let solo = daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "batonbird-solo")
+            .unwrap();
+        let msg = apply_model_command(
+            &daemon,
+            solo,
+            &store,
+            &catalog,
+            true,
+            Some("claude-opus-5-5"),
+            Some("medium"),
+            Some(true),
+        );
+        assert!(msg.contains("已切换：Orchestrator (Neon) · high → Claude Opus 5.5 · medium（下一条消息生效；恢复默认敲 /model reset）"));
+        assert!(msg.contains("`/stop`"));
+        assert!(msg.contains("已忽略 `fast`"));
+        assert!(msg.contains("同步 2 条共享会话车道"));
+
+        let ov_path = daemon.config.state_dir.join(OVERRIDES_FILE);
+        let mode = fs::metadata(&ov_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let reloaded = RuntimeOverridesStore::open(&daemon.config.state_dir);
+        let solo_ov = reloaded.get("batonbird-solo").unwrap();
+        assert_eq!(solo_ov.model.as_deref(), Some("claude-opus-5-5-medium"));
+        assert_eq!(solo_ov.planner, None);
+        assert_eq!(solo_ov.effort, None);
+        assert!(solo_ov.fast.is_none());
+        assert_eq!(
+            reloaded.get("batonbird-collab").unwrap().model.as_deref(),
+            Some("claude-opus-5-5-medium")
+        );
+
+        // Orchestrator effort switches planner strength without setting `effort`.
+        let orch_msg = apply_model_command(
+            &daemon,
+            solo,
+            &reloaded,
+            &catalog,
+            false,
+            Some("gemini-pro-orchestrator-neon"),
+            Some("xhigh"),
+            None,
+        );
+        assert!(
+            orch_msg.contains("已切换：Claude Opus 5.5 · medium → Orchestrator (Neon) · xhigh")
+        );
+        let orch_ov = reloaded.get("batonbird-solo").unwrap();
+        assert_eq!(
+            orch_ov.model.as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        assert_eq!(orch_ov.planner.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(orch_ov.effort, None);
+
+        // Reset restores both sibling lanes with before -> after diff.
+        let reset_msg = apply_model_command(
+            &daemon,
+            solo,
+            &reloaded,
+            &catalog,
+            false,
+            Some("reset"),
+            None,
+            None,
+        );
+        assert!(
+            reset_msg.contains("已切换：Orchestrator (Neon) · xhigh → Orchestrator (Neon) · high")
+        );
+        assert!(reloaded.get("batonbird-solo").is_none());
+        assert!(reloaded.get("batonbird-collab").is_none());
+
+        // DesktopPull is strictly read-only.
+        let desktop = daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "lead-main-solo")
+            .unwrap();
+        let desk_msg = apply_model_command(
+            &daemon,
+            desktop,
+            &reloaded,
+            &catalog,
+            false,
+            Some("neon"),
+            None,
+            None,
+        );
+        assert!(desk_msg.contains("不支持远程热切"));
+
+        // SharedLocked Codex rejects fast=true.
+        let codex = daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "family-codex")
+            .unwrap();
+        let fast_err = apply_model_command(
+            &daemon,
+            codex,
+            &reloaded,
+            &catalog,
+            false,
+            None,
+            None,
+            Some(true),
+        );
+        assert!(fast_err.contains("禁止开启 `fast: true`"));
+
+        // Grok allowlist strictly enforces grok-* prefix.
+        assert!(validate_grok_model_switch("grok-4.7-build-fast").is_ok());
+        assert!(validate_grok_model_switch("claude-opus-5-5").is_err());
+
+        // Grouped autocomplete returns 8 base models + reset with pool badges & low-quota warning.
+        let snap = QuotaSnapshot {
+            fetched_epoch: now_epoch_secs(),
+            agy_gemini_5h: Some(QuotaBucket {
+                remaining_pct: 12,
+                reset_time: None,
+                reset_epoch: None,
+                window_mins: Some(300),
+            }),
+            agy_gemini_weekly: Some(QuotaBucket {
+                remaining_pct: 79,
+                reset_time: None,
+                reset_epoch: None,
+                window_mins: Some(10080),
+            }),
+            agy_claude_5h: Some(QuotaBucket {
+                remaining_pct: 100,
+                reset_time: None,
+                reset_epoch: None,
+                window_mins: Some(300),
+            }),
+            agy_claude_weekly: Some(QuotaBucket {
+                remaining_pct: 100,
+                reset_time: None,
+                reset_epoch: None,
+                window_mins: Some(10080),
+            }),
+            ..QuotaSnapshot::default()
+        };
+        let choices = build_model_autocomplete_choices(solo, &catalog, "", Some(&snap));
+        assert_eq!(choices.len(), 9);
+        assert!(choices.iter().any(|c| {
+            c["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("Orchestrator (Neon) [Gemini 12%/79%] ⚠️"))
+        }));
+        assert!(choices.iter().any(|c| {
+            c["name"]
+                .as_str()
+                .is_some_and(|n| n.contains("Claude Opus 5.5 [Claude 100%/100%]"))
+        }));
+        assert!(
+            choices
+                .iter()
+                .all(|c| c["name"].as_str().unwrap().chars().count() <= MAX_DISCORD_CHOICE_NAME)
+        );
+        let card = format_quota_card(&snap);
+        assert!(card.contains("**12%** ⚠️"));
+        assert!(card.contains("Claude 池余量充足"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_engine_switching_persists_separate_sessions_and_survives_reset() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-cross-eng-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let daemon = sample_daemon(&dir);
+        let store = RuntimeOverridesStore::open(&daemon.config.state_dir);
+        let solo = find_route_by_lane_key(&daemon, "batonbird-solo").unwrap();
+        let siblings = sibling_lane_keys(&daemon, solo);
+        assert_eq!(siblings.len(), 2);
+
+        // Save AGY session, switch to Codex, save Codex session, switch to Grok, save Grok session.
+        store
+            .record_engine_session(&siblings, ActiveEngine::Agy, Some("agy-sess-1"))
+            .unwrap();
+        let msg_codex = apply_engine_switch(&daemon, solo, &store, false, ActiveEngine::Codex);
+        assert!(msg_codex.contains("AGY → ⚡ Codex"));
+        store
+            .record_engine_session(&siblings, ActiveEngine::Codex, Some("codex-sess-2"))
+            .unwrap();
+
+        let msg_grok = apply_engine_switch(&daemon, solo, &store, false, ActiveEngine::Grok);
+        assert!(msg_grok.contains("Codex → 🚀 Grok"));
+        store
+            .record_engine_session(&siblings, ActiveEngine::Grok, Some("grok-sess-3"))
+            .unwrap();
+
+        let model_catalog = ModelCatalogStore::new(Duration::from_secs(1200), None);
+        let grok_ov = store.get("batonbird-solo").unwrap();
+        let (g_embed, g_comps) = build_model_panel(
+            solo,
+            Some(&grok_ov),
+            &model_catalog,
+            None,
+            false,
+            None,
+            now_epoch_secs(),
+        );
+        assert!(
+            g_embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("AGY ✅ · Codex ✅ · Grok ✅")
+        );
+        assert_eq!(g_comps.as_array().unwrap().len(), 3);
+        assert!(
+            g_comps[0]["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b["label"] == "🚀 Grok" && b["style"] == 1)
+        );
+        let bad_grok = apply_model_command(
+            &daemon,
+            solo,
+            &store,
+            &model_catalog.cached_agy(),
+            false,
+            Some("claude-opus-5-5"),
+            None,
+            None,
+        );
+        assert!(bad_grok.contains("grok-*"));
+
+        // Reset restores default AGY engine while keeping all 3 engine_sessions intact!
+        let _ = apply_model_command(
+            &daemon,
+            solo,
+            &store,
+            &model_catalog.cached_agy(),
+            false,
+            Some("reset"),
+            None,
+            None,
+        );
+        let after_reset = store.get("batonbird-solo").unwrap();
+        assert_eq!(after_reset.engine, None);
+        assert_eq!(after_reset.model, None);
+        assert_eq!(
+            after_reset.engine_sessions.get("agy").map(String::as_str),
+            Some("agy-sess-1")
+        );
+        assert_eq!(
+            after_reset.engine_sessions.get("codex").map(String::as_str),
+            Some("codex-sess-2")
+        );
+        assert_eq!(
+            after_reset.engine_sessions.get("grok").map(String::as_str),
+            Some("grok-sess-3")
+        );
+        assert_eq!(after_reset.last_active_engine, Some(ActiveEngine::Grok));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncate_choice_name_preserves_trailing_badges() {
+        let zh_cur = truncate_choice_name_with_limit(
+            "Super Long Model Display Name For Mobile Dropdown（当前）",
+            28,
+        );
+        assert!(zh_cur.ends_with("（当前）"), "got: {zh_cur}");
+        assert!(zh_cur.contains('…'));
+        assert!(zh_cur.chars().count() <= 28);
+
+        let en_cur = truncate_choice_name_with_limit(
+            "Super Long Model Display Name For Mobile Dropdown (current)",
+            30,
+        );
+        assert!(en_cur.ends_with(" (current)"), "got: {en_cur}");
+        assert!(en_cur.contains('…'));
+        assert!(en_cur.chars().count() <= 30);
+
+        let quota_badge = truncate_choice_name_with_limit(
+            "Super Long Orchestrator Model Name [Gemini 12%/79%] ⚠️",
+            44,
+        );
+        assert!(
+            quota_badge.ends_with(" [Gemini 12%/79%] ⚠️"),
+            "got: {quota_badge}"
+        );
+        assert!(quota_badge.contains('…'));
+        assert!(quota_badge.chars().count() <= 44);
+
+        let effort_tail = truncate_choice_name_with_limit(
+            "[Gemini 71%/79%] Extra Verbose Pool Details · low/medium/high",
+            40,
+        );
+        assert!(
+            effort_tail.ends_with(" · low/medium/high"),
+            "got: {effort_tail}"
+        );
+        assert!(effort_tail.contains('…'));
+        assert!(effort_tail.chars().count() <= 40);
+
+        assert_eq!(
+            truncate_choice_name_with_limit("Short（当前）", 40),
+            "Short（当前）"
+        );
+    }
+}

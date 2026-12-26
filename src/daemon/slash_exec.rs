@@ -13,11 +13,12 @@ use super::{
         self, ActiveEngine, CodexTurnSpec, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL,
         EngineTurnOutput,
     },
-    quota::{COLOR_AMBER, COLOR_GREEN, COLOR_RED},
-    slash::{
-        ParsedSlashInteraction, SlashContext, default_engine_for_route, effective_engine_for_route,
-        sibling_lane_keys,
+    overrides::{
+        RuntimeOverridesStore, clean_session_id, default_engine_for_route,
+        effective_engine_for_route, sibling_lane_keys,
     },
+    quota::{COLOR_AMBER, COLOR_GREEN, COLOR_RED},
+    slash::{ParsedSlashInteraction, SlashContext},
     turn::{bump_watermark, send_standalone_with_overflow_fallback},
 };
 use crate::{
@@ -185,7 +186,7 @@ fn allowed_cmds_for_engine(engine: ActiveEngine) -> &'static [EngineCmdSpec] {
 
 fn target_engine_and_transport(
     target: &ExactSlashTarget,
-    overrides: &super::slash::RuntimeOverridesStore,
+    overrides: &RuntimeOverridesStore,
 ) -> Option<(ActiveEngine, TransportMode)> {
     let ov = overrides.get(target.lane_key());
     match target {
@@ -262,7 +263,7 @@ fn unsupported_choice(locale: Locale, reason_en: &str, reason_zh: &str) -> Vec<V
 pub(crate) fn build_cmd_autocomplete_choices(
     daemon: &ValidatedDaemon,
     clones: Option<&Arc<super::clone::CloneRegistry>>,
-    overrides: &super::slash::RuntimeOverridesStore,
+    overrides: &RuntimeOverridesStore,
     channel_id: u64,
     focused: &str,
     locale: Locale,
@@ -406,7 +407,7 @@ fn check_target_surface_and_busy(
 
 pub(crate) fn validate_compact_request(
     target: Option<&ExactSlashTarget>,
-    overrides: &super::slash::RuntimeOverridesStore,
+    overrides: &RuntimeOverridesStore,
     in_flight: bool,
     focus_raw: Option<&str>,
     locale: Locale,
@@ -517,7 +518,7 @@ pub(crate) fn validate_compact_request(
 
 pub(crate) fn validate_cmd_request(
     target: Option<&ExactSlashTarget>,
-    overrides: &super::slash::RuntimeOverridesStore,
+    overrides: &RuntimeOverridesStore,
     in_flight: bool,
     raw_command: &str,
     raw_prompt: Option<&str>,
@@ -654,7 +655,7 @@ fn build_target_route_for_tokens(
 fn resolve_target_context(
     daemon: &ValidatedDaemon,
     target: &ExactSlashTarget,
-    overrides: &super::slash::RuntimeOverridesStore,
+    overrides: &RuntimeOverridesStore,
 ) -> Option<context_tokens::ContextTokenUsage> {
     let route = build_target_route_for_tokens(daemon, target)?;
     let ov = overrides.get(target.lane_key());
@@ -714,7 +715,7 @@ fn resolve_target_exec_env(
 fn run_agy_for_slash(
     daemon: &ValidatedDaemon,
     target: &ExactSlashTarget,
-    overrides: &super::slash::RuntimeOverridesStore,
+    overrides: &RuntimeOverridesStore,
     model_catalog: &super::model_catalog::ModelCatalogStore,
     session_pool: &super::codex_app_server::EngineSessionPool,
     transport: TransportMode,
@@ -788,8 +789,8 @@ fn run_agy_for_slash(
         .and_then(|o| o.effort.as_deref())
         .or_else(|| clone_rec.and_then(|c| c.effort.as_deref()));
     let conv_str = existing_sid
-        .and_then(super::slash::clean_session_id)
-        .or_else(|| super::slash::clean_session_id(&def_conv))
+        .and_then(clean_session_id)
+        .or_else(|| clean_session_id(&def_conv))
         .unwrap_or(PLACEHOLDER_AGY_CONV_ID);
     let spec = AgyTurnSpec {
         guild: daemon.config.guild,
@@ -860,7 +861,7 @@ fn run_agy_for_slash(
 fn build_codex_spec_for_slash<'a>(
     daemon: &'a ValidatedDaemon,
     target: &'a ExactSlashTarget,
-    overrides: &super::slash::RuntimeOverridesStore,
+    overrides: &RuntimeOverridesStore,
     exe: &'a PathBuf,
     cwd: &'a PathBuf,
     add_dirs: &'a [PathBuf],
@@ -1713,7 +1714,7 @@ pub(crate) fn handle_cmd_slash(
 mod tests {
     use super::*;
     use crate::{
-        daemon::slash::{LaneRuntimeOverride, RuntimeOverridesStore},
+        daemon::overrides::{LaneRuntimeOverride, RuntimeOverridesStore},
         daemon_config::{DaemonConfig, ValidatedDaemon},
     };
     use std::fs;
@@ -1917,7 +1918,7 @@ mod tests {
         );
 
         // Rotated AGY route (fresh_engines contains "agy") refuses /compact fail-closed until first turn.
-        let ov_rot = super::super::slash::RuntimeOverridesStore::open(&dir.join("rot-ov"));
+        let ov_rot = super::super::overrides::RuntimeOverridesStore::open(&dir.join("rot-ov"));
         ov_rot
             .rotate_engine_session(&["agy-solo".to_owned()], ActiveEngine::Agy)
             .unwrap();

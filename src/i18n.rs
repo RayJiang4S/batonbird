@@ -231,6 +231,38 @@ pub fn steer_injected_label(locale: Locale) -> &'static str {
     locale.pick("↪️ Steered with owner follow-up", "↪️ 已融入主人新指令")
 }
 
+pub fn upstream_retry_banner(locale: Locale, attempt: u32, reason: &str) -> String {
+    match locale {
+        Locale::En => {
+            if reason.is_empty() {
+                format!("⚠️ Retrying upstream API (attempt {attempt})")
+            } else {
+                format!("⚠️ Retrying upstream API (attempt {attempt}) · {reason}")
+            }
+        }
+        Locale::ZhCn => {
+            if reason.is_empty() {
+                format!("⚠️ 云端 API 重试中（第 {attempt} 次）")
+            } else {
+                format!("⚠️ 云端 API 重试中（第 {attempt} 次）· {reason}")
+            }
+        }
+    }
+}
+
+pub fn final_summary_retries(locale: Locale, count: u32) -> String {
+    match locale {
+        Locale::En => {
+            if count == 1 {
+                "1 retry".to_owned()
+            } else {
+                format!("{count} retries")
+            }
+        }
+        Locale::ZhCn => format!("重试 {count} 次"),
+    }
+}
+
 pub fn close_button_label(locale: Locale) -> &'static str {
     locale.pick("⏹ Close", "⏹ 结案")
 }
@@ -634,6 +666,25 @@ mod tests {
         assert_eq!(stop_button_label(Locale::ZhCn), "⏹ 停止");
         assert!(steer_injected_label(Locale::En).contains("↪️"));
         assert!(steer_injected_label(Locale::ZhCn).contains("↪️"));
+        assert_eq!(
+            upstream_retry_banner(Locale::En, 2, "stream idle timeout (5m0s)"),
+            "⚠️ Retrying upstream API (attempt 2) · stream idle timeout (5m0s)"
+        );
+        assert_eq!(
+            upstream_retry_banner(Locale::En, 1, ""),
+            "⚠️ Retrying upstream API (attempt 1)"
+        );
+        assert_eq!(
+            upstream_retry_banner(Locale::ZhCn, 3, "stream idle timeout (5m0s)"),
+            "⚠️ 云端 API 重试中（第 3 次）· stream idle timeout (5m0s)"
+        );
+        assert_eq!(
+            upstream_retry_banner(Locale::ZhCn, 1, ""),
+            "⚠️ 云端 API 重试中（第 1 次）"
+        );
+        assert_eq!(final_summary_retries(Locale::En, 1), "1 retry");
+        assert_eq!(final_summary_retries(Locale::En, 4), "4 retries");
+        assert_eq!(final_summary_retries(Locale::ZhCn, 4), "重试 4 次");
         assert_eq!(
             semantic_tool_label("steer", Locale::ZhCn),
             "↪️ 已融入主人新指令"

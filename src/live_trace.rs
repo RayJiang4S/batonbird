@@ -8,6 +8,8 @@ use std::{
 };
 
 pub const TRACE_EMBED_COLOR: u32 = 0x3498DB;
+pub const TRACE_RETRY_EMBED_COLOR: u32 = 0xF39C12;
+const MAX_RETRY_REASON_COLS: usize = 44;
 const MAX_TRACE_STEPS_RENDER: usize = 7;
 const MAX_TRACE_STEPS_WITH_PLAN: usize = 4;
 const MAX_SHORT_TRACE_STEPS: usize = 3;
@@ -62,6 +64,93 @@ pub enum LiveEvent {
     SteerInjected {
         excerpt: Option<String>,
     },
+    UpstreamRetry {
+        attempt: Option<u32>,
+        reason: String,
+    },
+    UpstreamRecovered,
+}
+
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let digits_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    s[..digits_len].parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+fn extract_retry_attempt(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find("(attempt ")
+        && let Some(n) = parse_leading_u32(&lower[pos + "(attempt ".len()..])
+    {
+        return Some(n);
+    }
+    if let Some(pos) = lower.find("attempt ")
+        && let Some(n) = parse_leading_u32(&lower[pos + "attempt ".len()..])
+    {
+        return Some(n);
+    }
+    for marker in ["reconnecting... ", "reconnecting "] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = &lower[pos + marker.len()..];
+            let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len > 0
+                && rest[digits_len..].starts_with('/')
+                && let Some(n) = rest[..digits_len].parse::<u32>().ok().filter(|&v| v > 0)
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+fn strip_retry_wrapper_prefix(text: &str) -> &str {
+    let trimmed = text.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("api error (attempt ")
+        && let Some(after_paren) = trimmed.find("):")
+    {
+        return trimmed[after_paren + 2..].trim_start();
+    }
+    for prefix in [
+        "api error:",
+        "request failed:",
+        "stream disconnected before completion:",
+    ] {
+        if lower.starts_with(prefix) {
+            return trimmed[prefix.len()..].trim_start();
+        }
+    }
+    trimmed
+}
+
+/// Parse an upstream API retry/timeout message into `(attempt, clean_reason)`.
+/// Redacts secrets first, strips noisy wrapper prefixes/suffixes, and clips
+/// the resulting reason for compact mobile display.
+pub fn parse_upstream_retry_error(raw: &str) -> (Option<u32>, String) {
+    let redacted = redact_and_clip(raw, None, 160);
+    let attempt = extract_retry_attempt(&redacted);
+    let mut reason = redacted.as_str();
+    for _ in 0..3 {
+        let next = strip_retry_wrapper_prefix(reason);
+        if next == reason {
+            break;
+        }
+        reason = next;
+    }
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("timeout")
+        && lower.ends_with(": context deadline exceeded")
+        && let Some(cut) = lower.rfind(": context deadline exceeded")
+    {
+        reason = reason[..cut].trim_end();
+    }
+    (
+        attempt,
+        clip_by_display_width(reason.trim(), MAX_RETRY_REASON_COLS),
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -807,6 +896,8 @@ pub struct LiveTraceCard {
     focus: Option<String>,
     plan_steps: Vec<PlanStep>,
     steer_events: Vec<String>,
+    active_retry: Option<(u32, String)>,
+    retry_count: u32,
     steps: Vec<TraceStep>,
     active_subprocess: Option<(String, bool)>,
     renew_count: u32,
@@ -863,6 +954,8 @@ impl LiveTraceCard {
             focus: None,
             plan_steps: Vec::new(),
             steer_events: Vec::new(),
+            active_retry: None,
+            retry_count: 0,
             steps: Vec::new(),
             active_subprocess: None,
             renew_count: 0,
@@ -915,6 +1008,9 @@ impl LiveTraceCard {
                 detail,
             } => {
                 let is_response = kind == "agent_response";
+                if self.active_retry.take().is_some() {
+                    self.dirty = true;
+                }
                 if is_response && let Some(ref text) = detail {
                     self.append_preview(text);
                 }
@@ -963,6 +1059,9 @@ impl LiveTraceCard {
                 self.dirty = true;
             }
             LiveEvent::StepDone { step_index, ok } => {
+                if self.active_retry.take().is_some() {
+                    self.dirty = true;
+                }
                 let target = if let Some(idx) = step_index {
                     self.steps.iter_mut().rev().find(|s| s.index == Some(idx))
                 } else {
@@ -984,6 +1083,9 @@ impl LiveTraceCard {
                 self.dirty = true;
             }
             LiveEvent::StreamPreview { text } => {
+                if self.active_retry.take().is_some() {
+                    self.dirty = true;
+                }
                 self.append_preview(&text);
             }
             LiveEvent::ModelInfo { model } => {
@@ -994,6 +1096,9 @@ impl LiveTraceCard {
                 }
             }
             LiveEvent::FocusUpdate { focus } => {
+                if self.active_retry.take().is_some() {
+                    self.dirty = true;
+                }
                 let cleaned =
                     redact_and_clip(&focus, self.workspace_root.as_deref(), MAX_FOCUS_CHARS);
                 if !cleaned.is_empty() && self.focus.as_deref() != Some(&cleaned) {
@@ -1002,6 +1107,9 @@ impl LiveTraceCard {
                 }
             }
             LiveEvent::StepsUpdate { steps } => {
+                if self.active_retry.take().is_some() {
+                    self.dirty = true;
+                }
                 let cleaned: Vec<PlanStep> = steps
                     .into_iter()
                     .filter_map(|s| {
@@ -1038,6 +1146,21 @@ impl LiveTraceCard {
                     self.steer_events.drain(..drain);
                 }
                 self.dirty = true;
+            }
+            LiveEvent::UpstreamRetry { attempt, reason } => {
+                let (parsed_attempt, cleaned_reason) = parse_upstream_retry_error(&reason);
+                self.retry_count = self.retry_count.saturating_add(1);
+                let num = attempt
+                    .filter(|&n| n > 0)
+                    .or(parsed_attempt.filter(|&n| n > 0))
+                    .unwrap_or(self.retry_count);
+                self.active_retry = Some((num, cleaned_reason));
+                self.dirty = true;
+            }
+            LiveEvent::UpstreamRecovered => {
+                if self.active_retry.take().is_some() {
+                    self.dirty = true;
+                }
             }
         }
     }
@@ -1132,8 +1255,16 @@ impl LiveTraceCard {
                     desc_lines.push(format!("{sym} {label} ({dur})"));
                 }
             }
-        } else if self.steer_events.is_empty() {
+        } else if self.steer_events.is_empty() && self.active_retry.is_none() {
             desc_lines.push(self.locale.pick("▸ Preparing…", "▸ 准备中…").to_owned());
+        }
+
+        if let Some((attempt, ref reason)) = self.active_retry {
+            desc_lines.push(crate::i18n::upstream_retry_banner(
+                self.locale,
+                attempt,
+                reason,
+            ));
         }
 
         // Always keep steer banners pinned regardless of whether `plan_steps` exists.
@@ -1182,9 +1313,14 @@ impl LiveTraceCard {
             (Locale::ZhCn, None, false) => format!("耗时 {elapsed}"),
         };
 
+        let color = if self.active_retry.is_some() {
+            TRACE_RETRY_EMBED_COLOR
+        } else {
+            TRACE_EMBED_COLOR
+        };
         let embed = json!({
             "title": title,
-            "color": TRACE_EMBED_COLOR,
+            "color": color,
             "description": clip_utf16(desc_lines.join("\n"), MAX_RENDER_UTF16),
             "footer": {"text": clip_utf16(footer_text, 200)},
         });
@@ -1198,14 +1334,12 @@ impl LiveTraceCard {
         let title = embed["title"].as_str().unwrap_or("");
         let body = embed["description"].as_str().unwrap_or("");
         let footer = embed.pointer("/footer/text").and_then(Value::as_str);
-        crate::components_v2::card_container(
-            TRACE_EMBED_COLOR,
-            header_note,
-            title,
-            body,
-            footer,
-            action_rows,
-        )
+        let color = if self.active_retry.is_some() {
+            TRACE_RETRY_EMBED_COLOR
+        } else {
+            TRACE_EMBED_COLOR
+        };
+        crate::components_v2::card_container(color, header_note, title, body, footer, action_rows)
     }
 
     /// Render the collapsed 1-line gray subtext as a bare Components V2 Text Display.
@@ -1288,6 +1422,14 @@ impl LiveTraceCard {
             }
         }
 
+        if let Some((attempt, ref reason)) = self.active_retry {
+            lines.push(crate::i18n::upstream_retry_banner(
+                self.locale,
+                attempt,
+                reason,
+            ));
+        }
+
         if !self.steer_events.is_empty() {
             for steer in &self.steer_events {
                 let label = crate::i18n::steer_injected_label(self.locale);
@@ -1340,6 +1482,12 @@ impl LiveTraceCard {
                 Locale::En => line.push_str(&format!(" · renewed {}×", self.renew_count)),
                 Locale::ZhCn => line.push_str(&format!(" · 续期 {} 次", self.renew_count)),
             }
+        }
+        if self.retry_count > 0 {
+            line.push_str(&format!(
+                " · {}",
+                crate::i18n::final_summary_retries(self.locale, self.retry_count)
+            ));
         }
         clip_utf16(to_subtext(&line), MAX_RENDER_UTF16)
     }
@@ -1940,5 +2088,103 @@ mod tests {
             sub_footer.contains("当前：cargo test --offline · 续期"),
             "got: {sub_footer}"
         );
+    }
+
+    #[test]
+    fn parse_upstream_retry_error_normalizes_and_redacts() {
+        assert_eq!(
+            parse_upstream_retry_error(
+                "API error (attempt 2): request failed: stream idle timeout (5m0s): context deadline exceeded"
+            ),
+            (Some(2), "stream idle timeout (5m0s)".to_owned())
+        );
+        let (codex_attempt, codex_reason) = parse_upstream_retry_error(
+            "stream disconnected before completion: websocket closed by server before response.completed",
+        );
+        assert_eq!(codex_attempt, None);
+        assert!(codex_reason.starts_with("websocket closed"));
+        assert!(display_width(&codex_reason) <= MAX_RETRY_REASON_COLS);
+        assert_eq!(
+            parse_upstream_retry_error("Reconnecting... 3/5 (42s)").0,
+            Some(3)
+        );
+        let (sec_attempt, sec_reason) =
+            parse_upstream_retry_error("API error (attempt 1): Bearer supersecret99 failed");
+        assert_eq!(sec_attempt, Some(1));
+        assert!(!sec_reason.contains("supersecret99"));
+        assert!(sec_reason.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn live_trace_shows_amber_retry_banner_recovers_and_summarizes_retries() {
+        let t0 = Instant::now();
+        let mut card = LiveTraceCard::with_start(None, 1_798_176_155, t0).with_locale(Locale::ZhCn);
+        let clean_done =
+            card.render_final_summary(1_798_176_160, t0 + Duration::from_secs(5), true);
+        assert!(!clean_done.contains("重试"));
+
+        card.apply(
+            LiveEvent::UpstreamRetry {
+                attempt: Some(2),
+                reason: "API error (attempt 2): request failed: stream idle timeout (5m0s): context deadline exceeded".to_owned(),
+            },
+            t0 + Duration::from_secs(30),
+        );
+        let (_, zh_embed) = card.render_running_embed(t0 + Duration::from_secs(31));
+        assert_eq!(zh_embed["color"], TRACE_RETRY_EMBED_COLOR);
+        let zh_desc = zh_embed["description"].as_str().unwrap();
+        assert!(zh_desc.contains("云端 API 重试中（第 2 次）"));
+        assert!(zh_desc.contains("stream idle timeout (5m0s)"));
+        assert!(!zh_desc.contains("准备中"));
+        let zh_v2 = card.render_running_v2(t0 + Duration::from_secs(31), &[]);
+        assert_eq!(zh_v2[0]["accent_color"], TRACE_RETRY_EMBED_COLOR);
+
+        let en_card = card.with_locale(Locale::En);
+        let (_, en_embed) = en_card.render_running_embed(t0 + Duration::from_secs(31));
+        assert_eq!(en_embed["color"], TRACE_RETRY_EMBED_COLOR);
+        assert!(
+            en_embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("Retrying upstream API (attempt 2)")
+        );
+
+        let mut card = en_card.with_locale(Locale::ZhCn);
+        card.apply(LiveEvent::UpstreamRecovered, t0 + Duration::from_secs(40));
+        let (_, rec_embed) = card.render_running_embed(t0 + Duration::from_secs(41));
+        assert_eq!(rec_embed["color"], TRACE_EMBED_COLOR);
+        assert!(
+            !rec_embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("重试中")
+        );
+
+        // StepStart also clears active retry banner and preserves cumulative retry count.
+        card.apply(
+            LiveEvent::UpstreamRetry {
+                attempt: None,
+                reason: "Reconnecting... 3/5".to_owned(),
+            },
+            t0 + Duration::from_secs(50),
+        );
+        card.apply(
+            LiveEvent::StepStart {
+                step_index: Some(1),
+                kind: "read_file".to_owned(),
+                detail: Some("src/main.rs".to_owned()),
+            },
+            t0 + Duration::from_secs(55),
+        );
+        let (_, step_embed) = card.render_running_embed(t0 + Duration::from_secs(56));
+        assert_eq!(step_embed["color"], TRACE_EMBED_COLOR);
+        let zh_final = card.render_final_summary(1_798_176_220, t0 + Duration::from_secs(60), true);
+        assert!(zh_final.contains("重试 2 次"), "got: {zh_final}");
+        let en_final = card.with_locale(Locale::En).render_final_summary(
+            1_798_176_220,
+            t0 + Duration::from_secs(60),
+            true,
+        );
+        assert!(en_final.contains("2 retries"), "got: {en_final}");
     }
 }

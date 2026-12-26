@@ -274,6 +274,8 @@ pub struct ObservedTranscriptEvent {
     pub focus: Option<String>,
     pub steps: Option<Vec<PlanStep>>,
     pub tool_calls: Vec<(String, String)>,
+    pub api_retry: Option<(Option<u32>, String)>,
+    pub recovered: bool,
     pub turn_finished: bool,
 }
 
@@ -305,6 +307,12 @@ impl TranscriptParser for AgyTranscriptParser {
                 origin_change: Some(TurnOrigin::SystemMessage),
                 ..ObservedTranscriptEvent::default()
             },
+            Some("ERROR_MESSAGE") => ObservedTranscriptEvent {
+                api_retry: Some(crate::live_trace::parse_upstream_retry_error(
+                    val["error"].as_str().unwrap_or(""),
+                )),
+                ..ObservedTranscriptEvent::default()
+            },
             Some("PLANNER_RESPONSE") => {
                 let rec = parse_transcript_record(trimmed);
                 let raw_calls = val["tool_calls"].as_array();
@@ -325,6 +333,8 @@ impl TranscriptParser for AgyTranscriptParser {
                     focus: rec.focus,
                     steps: rec.steps,
                     tool_calls: rec.tool_calls,
+                    api_retry: None,
+                    recovered: true,
                     turn_finished,
                 }
             }
@@ -608,6 +618,12 @@ impl PassiveObserverState {
             });
             if let Some(m) = ev.model {
                 trace.apply(LiveEvent::ModelInfo { model: m }, now);
+            }
+            if ev.recovered {
+                trace.apply(LiveEvent::UpstreamRecovered, now);
+            }
+            if let Some((attempt, reason)) = ev.api_retry {
+                trace.apply(LiveEvent::UpstreamRetry { attempt, reason }, now);
             }
             if let Some(focus) = ev.focus {
                 trace.apply(LiveEvent::FocusUpdate { focus }, now);
@@ -1059,6 +1075,88 @@ mod tests {
         );
         assert!(obs.active_card.is_none());
         assert!(reg.list().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_observer_surfaces_retry_only_on_system_message_turns() {
+        let dir = temp_dir("retry-privacy");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+
+        // USER turn + ERROR_MESSAGE must remain completely silent.
+        append_line(&tp, r#"{"type":"USER_INPUT","content":"hi"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"ERROR_MESSAGE","error":"API error (attempt 1): stream idle timeout (5m0s)"}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(1));
+        assert!(obs.active_card.is_none());
+        assert!(calls.lock().unwrap().is_empty());
+
+        // SYSTEM_MESSAGE turn with isolated ERROR_MESSAGE alone does not open unsolicited card.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"timer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"ERROR_MESSAGE","error":"API error (attempt 1): stream idle timeout (5m0s)"}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(2));
+        assert!(obs.active_card.is_none());
+
+        // Once active card opens, ERROR_MESSAGE flips it amber and PLANNER_RESPONSE recovers it.
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"ls"}}]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(3));
+        assert_eq!(obs.active_card.map(Id::get), Some(5001));
+
+        append_line(
+            &tp,
+            r#"{"type":"ERROR_MESSAGE","error":"API error (attempt 2): request failed: stream idle timeout (5m0s): context deadline exceeded"}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(10));
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            assert_eq!(last.0, "PATCH");
+            assert_eq!(
+                last.2["components"][0]["accent_color"],
+                crate::live_trace::TRACE_RETRY_EMBED_COLOR
+            );
+        }
+
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(15));
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            assert_eq!(last.0, "PATCH");
+            assert_eq!(
+                last.2["components"][0]["accent_color"],
+                crate::live_trace::TRACE_EMBED_COLOR
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

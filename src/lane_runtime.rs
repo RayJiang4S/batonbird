@@ -1924,6 +1924,10 @@ pub fn failure_notice_in(reason: &str, locale: crate::i18n::Locale) -> &'static 
             "Reached the maximum active runtime limit; stopped waiting without auto-retry. External task state is unconfirmed.",
             "本轮运行已达最大总时长上限，我已停止等待且未自动重试。外部任务结果尚未确认。",
         ),
+        "api_retry_loop" => locale.pick(
+            "Upstream AI API timed out or failed repeatedly across consecutive retries; stopped this turn safely without auto-retry. Consider retrying later, running /compact if context is very large, or switching models with /model.",
+            "云端 AI 接口连续多次超时或报错重试仍未恢复，我已安全停止本轮且未自动重跑。可稍后重试；若上下文/原图较大，可先分批处理、执行 /compact 或用 /model 切换模型。",
+        ),
         "exit_timeout" => locale.pick(
             "Received output, but the worker did not exit cleanly; stopped this turn without auto-retry. Please confirm the final state.",
             "已返回部分结果，但进程没有正常结束。我已停止本轮且未自动重试，请核对实际状态。",
@@ -3966,5 +3970,14 @@ let ignored = 1;
         assert!(idle_zh.contains("未自动重试"));
         let idle_en = failure_notice_in("idle_timeout", crate::i18n::Locale::En);
         assert!(idle_en.contains("without auto-retry"));
+
+        let retry_zh = failure_notice_in("api_retry_loop", crate::i18n::Locale::ZhCn);
+        assert!(retry_zh.contains("连续多次超时"));
+        assert!(retry_zh.contains("/compact"));
+        assert!(retry_zh.contains("/model"));
+        let retry_en = failure_notice_in("api_retry_loop", crate::i18n::Locale::En);
+        assert!(retry_en.contains("consecutive retries"));
+        assert!(retry_en.contains("/compact"));
+        assert!(retry_en.contains("/model"));
     }
 }

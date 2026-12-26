@@ -926,9 +926,14 @@ pub(crate) fn run_agy_turn_on_pool(
                 }
                 Some(_) => {}
             }
-        } else if let Err(stage) =
-            watchdog.poll(now, handle.pgid, output_bytes, progress_tx.as_ref())
-        {
+        } else if let Err(stage) = watchdog.poll(
+            now,
+            handle.pgid,
+            output_bytes,
+            "agy",
+            scope_id,
+            progress_tx.as_ref(),
+        ) {
             let _ = super::emit(json!({
                 "engine_timeout": true,
                 "engine": "agy",
@@ -951,7 +956,7 @@ pub(crate) fn run_agy_turn_on_pool(
                 return Err("stream");
             }
             Ok(AgyTurnEvent::PromptSuperseded) => {
-                watchdog.note_rpc_event(Instant::now());
+                watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
                 handle.touch();
                 need_segment_sep = true;
             }
@@ -962,7 +967,7 @@ pub(crate) fn run_agy_turn_on_pool(
                 if !ev_sid.is_empty() && ev_sid != session_id {
                     continue;
                 }
-                watchdog.note_rpc_event(Instant::now());
+                watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
                 handle.touch();
                 let kind_tag = update["sessionUpdate"].as_str().unwrap_or("");
                 match kind_tag {

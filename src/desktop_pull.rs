@@ -329,6 +329,8 @@ pub struct TranscriptRecord {
     pub focus: Option<String>,
     pub steps: Option<Vec<PlanStep>>,
     pub tool_calls: Vec<(String, String)>,
+    pub api_retry: Option<(Option<u32>, String)>,
+    pub has_progress: bool,
 }
 
 fn parse_steps_arg(val: &Value) -> Option<Vec<PlanStep>> {
@@ -401,6 +403,13 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
     let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
         return TranscriptRecord::default();
     };
+    if val["type"].as_str() == Some("ERROR_MESSAGE") {
+        let raw_err = val["error"].as_str().unwrap_or("");
+        return TranscriptRecord {
+            api_retry: Some(crate::live_trace::parse_upstream_retry_error(raw_err)),
+            ..TranscriptRecord::default()
+        };
+    }
     if val["type"].as_str() != Some("PLANNER_RESPONSE") {
         return TranscriptRecord::default();
     }
@@ -463,6 +472,8 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         focus,
         steps,
         tool_calls,
+        api_retry: None,
+        has_progress: true,
     }
 }
 
@@ -760,6 +771,16 @@ impl DesktopTraceSession {
                             while let Some(nl) = partial.find('\n') {
                                 let line: String = partial.drain(..=nl).collect();
                                 let rec = parse_transcript_record(&line);
+                                if let Some((attempt, reason)) = rec.api_retry {
+                                    trace.apply(
+                                        LiveEvent::UpstreamRetry { attempt, reason },
+                                        Instant::now(),
+                                    );
+                                    continue;
+                                }
+                                if rec.has_progress {
+                                    trace.apply(LiveEvent::UpstreamRecovered, Instant::now());
+                                }
                                 if let Some(model) = rec.model {
                                     trace.apply(LiveEvent::ModelInfo { model }, Instant::now());
                                 }
@@ -2674,5 +2695,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "desktop_ipc_encode");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn parse_transcript_record_surfaces_error_retry_and_recovery() {
+        let retry_rec = parse_transcript_record(
+            r#"{"type":"ERROR_MESSAGE","error":"API error (attempt 3): request failed: stream idle timeout (5m0s): context deadline exceeded"}"#,
+        );
+        assert_eq!(
+            retry_rec.api_retry,
+            Some((Some(3), "stream idle timeout (5m0s)".to_owned()))
+        );
+        assert!(!retry_rec.has_progress);
+
+        let prog_rec = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        assert!(prog_rec.api_retry.is_none());
+        assert!(prog_rec.has_progress);
     }
 }

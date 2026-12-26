@@ -12,7 +12,8 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
-    io::{self, BufRead, BufReader, Read, Write},
+    fs,
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, ChildStdin, Stdio},
@@ -33,19 +34,18 @@ pub(crate) const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const DEFAULT_MAX_CONSECUTIVE_API_RETRIES: u32 = 6;
+const MAX_TRANSCRIPT_POLL_BYTES: u64 = 512 * 1024;
+const MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES: u64 = 64 * 1024;
+const MAX_TRANSCRIPT_PARTIAL_BYTES: usize = 64 * 1024;
 
-fn transcript_signature(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    Some((meta.len(), modified))
-}
-
-/// Shared periodic liveness + transcript-activity + silence watchdog for
-/// persistent engine loops (Codex `app-server` and AGY `acp`).
+/// Shared periodic liveness + transcript-activity + retry-transparency +
+/// silence watchdog for persistent engine loops (Codex `app-server` and AGY `acp`).
 ///
 /// Samples the child process group on `LivenessPolicy::sample_interval` so the
-/// baseline is captured early (instead of only after timeout expiry), and
-/// optionally treats `transcript.jsonl` growth as an active heartbeat.
+/// baseline is captured early (instead of only after timeout expiry), tails
+/// `transcript.jsonl` from turn-start EOF for upstream API retries/recovery,
+/// and trips `Err("api_retry_loop")` if consecutive retries exceed the cap.
 pub(crate) struct PersistentTurnWatchdog {
     liveness: LivenessTracker,
     turn_started_at: Instant,
@@ -55,7 +55,11 @@ pub(crate) struct PersistentTurnWatchdog {
     idle_timeout: Duration,
     first_fired: bool,
     transcript_path: Option<PathBuf>,
-    last_transcript_sig: Option<(u64, std::time::SystemTime)>,
+    transcript_offset: u64,
+    transcript_partial: String,
+    consecutive_api_retries: u32,
+    max_consecutive_retries: u32,
+    in_retry_state: bool,
 }
 
 impl PersistentTurnWatchdog {
@@ -76,7 +80,12 @@ impl PersistentTurnWatchdog {
         idle_timeout: Duration,
         transcript_path: Option<PathBuf>,
     ) -> Self {
-        let last_transcript_sig = transcript_path.as_deref().and_then(transcript_signature);
+        // Seek to EOF at turn start so prior turns' `ERROR_MESSAGE` lines never replay.
+        let transcript_offset = transcript_path
+            .as_deref()
+            .and_then(|p| fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
         Self {
             liveness: LivenessTracker::new(policy, now),
             turn_started_at: now,
@@ -86,13 +95,159 @@ impl PersistentTurnWatchdog {
             idle_timeout,
             first_fired: false,
             transcript_path,
-            last_transcript_sig,
+            transcript_offset,
+            transcript_partial: String::new(),
+            consecutive_api_retries: 0,
+            max_consecutive_retries: DEFAULT_MAX_CONSECUTIVE_API_RETRIES,
+            in_retry_state: false,
         }
     }
 
-    pub(crate) fn note_rpc_event(&mut self, now: Instant) {
+    #[cfg(test)]
+    pub(crate) fn with_max_consecutive_retries(mut self, max: u32) -> Self {
+        self.max_consecutive_retries = max;
+        self
+    }
+
+    pub(crate) fn note_rpc_event(
+        &mut self,
+        now: Instant,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) {
         self.last_rpc_event_at = now;
         self.last_activity_at = now;
+        self.consecutive_api_retries = 0;
+        if self.in_retry_state {
+            self.in_retry_state = false;
+            if let Some(tx) = progress_tx {
+                let _ = tx.try_send(LiveEvent::UpstreamRecovered);
+            }
+        }
+    }
+
+    pub(crate) fn note_upstream_retry(
+        &mut self,
+        now: Instant,
+        engine: &str,
+        scope: &str,
+        attempt: Option<u32>,
+        raw_reason: &str,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) -> Result<()> {
+        self.consecutive_api_retries = self.consecutive_api_retries.saturating_add(1);
+        self.in_retry_state = true;
+        let (parsed_attempt, clean_reason) =
+            crate::live_trace::parse_upstream_retry_error(raw_reason);
+        let display_attempt = attempt
+            .or(parsed_attempt)
+            .or(Some(self.consecutive_api_retries));
+        if let Some(tx) = progress_tx {
+            let _ = tx.try_send(LiveEvent::UpstreamRetry {
+                attempt: display_attempt,
+                reason: clean_reason.clone(),
+            });
+        }
+        let _ = super::emit(json!({
+            "upstream_retry": true,
+            "engine": engine,
+            "scope": scope,
+            "attempt": display_attempt,
+            "consecutive": self.consecutive_api_retries,
+            "max_consecutive": self.max_consecutive_retries,
+            "reason": clean_reason,
+        }));
+        if self.consecutive_api_retries > self.max_consecutive_retries {
+            return Err("api_retry_loop");
+        }
+        self.last_activity_at = now;
+        Ok(())
+    }
+
+    fn poll_transcript(
+        &mut self,
+        now: Instant,
+        engine: &str,
+        scope: &str,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) -> Result<()> {
+        let Some(path) = self.transcript_path.clone() else {
+            return Ok(());
+        };
+        let Ok(meta) = fs::metadata(&path) else {
+            return Ok(());
+        };
+        let len = meta.len();
+        if len < self.transcript_offset {
+            self.transcript_offset = 0;
+            self.transcript_partial.clear();
+        }
+        if len == self.transcript_offset {
+            return Ok(());
+        }
+        let Ok(mut file) = fs::File::open(&path) else {
+            return Ok(());
+        };
+        let jumped = len.saturating_sub(self.transcript_offset) > MAX_TRANSCRIPT_POLL_BYTES;
+        if jumped {
+            let start = len.saturating_sub(MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES);
+            if file.seek(SeekFrom::Start(start)).is_err() {
+                return Ok(());
+            }
+            self.transcript_partial.clear();
+        } else if file.seek(SeekFrom::Start(self.transcript_offset)).is_err() {
+            return Ok(());
+        }
+        let mut buf = Vec::new();
+        let cap = if jumped {
+            MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES
+        } else {
+            MAX_TRANSCRIPT_POLL_BYTES
+        };
+        let Ok(read_n) = file.take(cap).read_to_end(&mut buf) else {
+            return Ok(());
+        };
+        if read_n == 0 {
+            return Ok(());
+        }
+        self.transcript_offset = if jumped {
+            len
+        } else {
+            self.transcript_offset.saturating_add(read_n as u64)
+        };
+        let chunk = String::from_utf8_lossy(&buf);
+        if jumped {
+            if let Some(nl) = chunk.find('\n') {
+                self.transcript_partial.push_str(&chunk[nl + 1..]);
+            }
+        } else {
+            self.transcript_partial.push_str(&chunk);
+        }
+        while let Some(nl) = self.transcript_partial.find('\n') {
+            let line: String = self.transcript_partial.drain(..=nl).collect();
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && val["type"].as_str() == Some("ERROR_MESSAGE")
+            {
+                let raw_err = val["error"].as_str().unwrap_or("");
+                self.note_upstream_retry(now, engine, scope, None, raw_err, progress_tx)?;
+            } else {
+                self.consecutive_api_retries = 0;
+                self.last_activity_at = now;
+                if self.in_retry_state {
+                    self.in_retry_state = false;
+                    if let Some(tx) = progress_tx {
+                        let _ = tx.try_send(LiveEvent::UpstreamRecovered);
+                    }
+                }
+            }
+        }
+        if self.transcript_partial.len() > MAX_TRANSCRIPT_PARTIAL_BYTES {
+            self.transcript_partial.clear();
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_first_fired(&mut self) {
@@ -118,16 +273,12 @@ impl PersistentTurnWatchdog {
         now: Instant,
         pgid: i32,
         output_bytes: u64,
+        engine: &str,
+        scope: &str,
         progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
     ) -> Result<()> {
         if self.liveness.is_sample_due(now) {
-            if let Some(ref tp) = self.transcript_path {
-                let sig = transcript_signature(tp);
-                if sig.is_some() && sig != self.last_transcript_sig {
-                    self.last_transcript_sig = sig;
-                    self.last_activity_at = now;
-                }
-            }
+            self.poll_transcript(now, engine, scope, progress_tx)?;
             let snap = sample_process_group(pgid, pgid as u32);
             match self.liveness.evaluate(now, &snap, output_bytes) {
                 LivenessVerdict::ActiveRenew { active_cmd, .. } => {
@@ -1262,9 +1413,14 @@ impl EngineSessionPool {
                     }
                     Some(_) => {}
                 }
-            } else if let Err(stage) =
-                watchdog.poll(now, handle.pgid, output_bytes, progress_tx.as_ref())
-            {
+            } else if let Err(stage) = watchdog.poll(
+                now,
+                handle.pgid,
+                output_bytes,
+                "codex",
+                scope_id,
+                progress_tx.as_ref(),
+            ) {
                 let _ = super::emit(json!({
                     "engine_timeout": true,
                     "engine": "codex",
@@ -1294,7 +1450,44 @@ impl EngineSessionPool {
                     {
                         continue;
                     }
-                    watchdog.note_rpc_event(Instant::now());
+                    if method == "error" {
+                        handle.touch();
+                        if params["willRetry"].as_bool().unwrap_or(false) {
+                            let raw_msg = params
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    params
+                                        .pointer("/error/codexErrorInfo")
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or("upstream error");
+                            let err_now = Instant::now();
+                            if let Err(stage) = watchdog.note_upstream_retry(
+                                err_now,
+                                "codex",
+                                scope_id,
+                                None,
+                                raw_msg,
+                                progress_tx.as_ref(),
+                            ) {
+                                let _ = super::emit(json!({
+                                    "engine_timeout": true,
+                                    "engine": "codex",
+                                    "stage": stage,
+                                    "elapsed_secs": watchdog.elapsed_secs(err_now),
+                                    "silent_secs": watchdog.silent_secs(err_now),
+                                    "first_fired": watchdog.first_fired(),
+                                    "scope": scope_id,
+                                }));
+                                drop(_inflight);
+                                self.evict_scope(scope_id);
+                                return Err(stage);
+                            }
+                        }
+                        continue;
+                    }
+                    watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
                     handle.touch();
                     match method.as_str() {
                         "item/started" => {
@@ -1533,7 +1726,9 @@ impl EngineSessionPool {
                     }
                     Some(_) => {}
                 }
-            } else if let Err(stage) = watchdog.poll(now, handle.pgid, 0, progress_tx.as_ref()) {
+            } else if let Err(stage) =
+                watchdog.poll(now, handle.pgid, 0, "codex", scope_id, progress_tx.as_ref())
+            {
                 let _ = super::emit(json!({
                     "engine_timeout": true,
                     "engine": "codex",
@@ -1560,7 +1755,44 @@ impl EngineSessionPool {
                     {
                         continue;
                     }
-                    watchdog.note_rpc_event(Instant::now());
+                    if method == "error" {
+                        handle.touch();
+                        if params["willRetry"].as_bool().unwrap_or(false) {
+                            let raw_msg = params
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    params
+                                        .pointer("/error/codexErrorInfo")
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or("upstream error");
+                            let err_now = Instant::now();
+                            if let Err(stage) = watchdog.note_upstream_retry(
+                                err_now,
+                                "codex",
+                                scope_id,
+                                None,
+                                raw_msg,
+                                progress_tx.as_ref(),
+                            ) {
+                                let _ = super::emit(json!({
+                                    "engine_timeout": true,
+                                    "engine": "codex",
+                                    "stage": stage,
+                                    "elapsed_secs": watchdog.elapsed_secs(err_now),
+                                    "silent_secs": watchdog.silent_secs(err_now),
+                                    "first_fired": watchdog.first_fired(),
+                                    "scope": scope_id,
+                                }));
+                                drop(_inflight);
+                                self.evict_scope(scope_id);
+                                return Err(stage);
+                            }
+                        }
+                        continue;
+                    }
+                    watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
                     handle.touch();
                     match method.as_str() {
                         "turn/started" => {
@@ -1781,9 +2013,14 @@ impl EngineSessionPool {
                     }
                     Some(_) => {}
                 }
-            } else if let Err(stage) =
-                watchdog.poll(now, handle.pgid, output_bytes, progress_tx.as_ref())
-            {
+            } else if let Err(stage) = watchdog.poll(
+                now,
+                handle.pgid,
+                output_bytes,
+                "codex",
+                scope_id,
+                progress_tx.as_ref(),
+            ) {
                 let _ = super::emit(json!({
                     "engine_timeout": true,
                     "engine": "codex",
@@ -1816,7 +2053,44 @@ impl EngineSessionPool {
                     {
                         continue;
                     }
-                    watchdog.note_rpc_event(Instant::now());
+                    if method == "error" {
+                        handle.touch();
+                        if params["willRetry"].as_bool().unwrap_or(false) {
+                            let raw_msg = params
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .or_else(|| {
+                                    params
+                                        .pointer("/error/codexErrorInfo")
+                                        .and_then(Value::as_str)
+                                })
+                                .unwrap_or("upstream error");
+                            let err_now = Instant::now();
+                            if let Err(stage) = watchdog.note_upstream_retry(
+                                err_now,
+                                "codex",
+                                scope_id,
+                                None,
+                                raw_msg,
+                                progress_tx.as_ref(),
+                            ) {
+                                let _ = super::emit(json!({
+                                    "engine_timeout": true,
+                                    "engine": "codex",
+                                    "stage": stage,
+                                    "elapsed_secs": watchdog.elapsed_secs(err_now),
+                                    "silent_secs": watchdog.silent_secs(err_now),
+                                    "first_fired": watchdog.first_fired(),
+                                    "scope": scope_id,
+                                }));
+                                drop(_inflight);
+                                self.evict_scope(scope_id);
+                                return Err(stage);
+                            }
+                        }
+                        continue;
+                    }
+                    watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
                     handle.touch();
                     match method.as_str() {
                         "item/started" => {
@@ -2004,6 +2278,14 @@ def run_turn(tid, turn_id, prompt):
         send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":1,"item":{{"id":"cmd1","type":"commandExecution","command":"sleep 10"}}}}}})
         time.sleep(30)
         return
+    if MODE == "error_retry_loop":
+        for i in range(1, 9):
+            send({{"method":"error","params":{{"threadId":tid,"turnId":turn_id,"willRetry":True,"error":{{"message":f"Reconnecting... {{i}}/8 stream idle timeout"}}}}}})
+        time.sleep(2.0)
+        return
+    if MODE == "error_retry_then_recover":
+        send({{"method":"error","params":{{"threadId":tid,"turnId":turn_id,"willRetry":True,"error":{{"message":"API error (attempt 2): request failed: stream idle timeout (5m0s): context deadline exceeded"}}}}}})
+        time.sleep(0.05)
     if MODE == "trace_filter":
         send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":1,"item":{{"id":"u1","type":"userMessage"}}}}}})
         send({{"method":"item/completed","params":{{"threadId":tid,"turnId":turn_id,"completedAtMs":2,"item":{{"id":"u1","type":"userMessage","status":"completed"}}}}}})
@@ -2755,7 +3037,7 @@ for raw in sys.stdin:
         wd_tr.mark_first_fired();
         fs::write(&tp, "{\"step\":1}\n{\"step\":2,\"tool\":\"read_file\"}\n").unwrap();
         let t_r1 = t0 + Duration::from_millis(140);
-        let r1 = wd_tr.poll(t_r1, 999_999_999, 0, None);
+        let r1 = wd_tr.poll(t_r1, 999_999_999, 0, "agy", "test-scope", None);
         assert!(
             r1.is_ok(),
             "unexpected error after transcript growth: {r1:?}"
@@ -2763,14 +3045,17 @@ for raw in sys.stdin:
         // Past original t0 + 320ms, yet still within 320ms of transcript growth.
         let t_r2 = t_r1 + Duration::from_millis(210);
         assert!(t_r2.saturating_duration_since(t0) >= Duration::from_millis(320));
-        let r2 = wd_tr.poll(t_r2, 999_999_999, 0, None);
+        let r2 = wd_tr.poll(t_r2, 999_999_999, 0, "agy", "test-scope", None);
         assert!(
             r2.is_ok(),
             "transcript growth should have extended idle deadline past original start + 320ms: {r2:?}"
         );
         // After another 150ms with no new transcript write (360ms since t_r1), idle_timeout fires.
         let t_r3 = t_r2 + Duration::from_millis(150);
-        assert_eq!(wd_tr.poll(t_r3, 999_999_999, 0, None), Err("idle_timeout"));
+        assert_eq!(
+            wd_tr.poll(t_r3, 999_999_999, 0, "agy", "test-scope", None),
+            Err("idle_timeout")
+        );
 
         // 2. Completely silent bogus pgid hits first_timeout and idle_timeout cleanly.
         let t1 = Instant::now();
@@ -2783,11 +3068,25 @@ for raw in sys.stdin:
         );
         assert!(
             wd_first
-                .poll(t1 + Duration::from_millis(90), 0, 0, None)
+                .poll(
+                    t1 + Duration::from_millis(90),
+                    0,
+                    0,
+                    "codex",
+                    "test-scope",
+                    None
+                )
                 .is_ok()
         );
         assert_eq!(
-            wd_first.poll(t1 + Duration::from_millis(240), 0, 0, None),
+            wd_first.poll(
+                t1 + Duration::from_millis(240),
+                0,
+                0,
+                "codex",
+                "test-scope",
+                None
+            ),
             Err("first_timeout")
         );
 
@@ -2801,7 +3100,14 @@ for raw in sys.stdin:
         );
         wd_idle.mark_first_fired();
         assert_eq!(
-            wd_idle.poll(t2 + Duration::from_millis(240), 0, 0, None),
+            wd_idle.poll(
+                t2 + Duration::from_millis(240),
+                0,
+                0,
+                "codex",
+                "test-scope",
+                None
+            ),
             Err("idle_timeout")
         );
 
@@ -2838,7 +3144,9 @@ for raw in sys.stdin:
             let deadline = Instant::now() + Duration::from_millis(550);
             while Instant::now() < deadline {
                 assert!(
-                    wd_cpu.poll(Instant::now(), pgid, 0, Some(&tx)).is_ok(),
+                    wd_cpu
+                        .poll(Instant::now(), pgid, 0, "codex", "test-scope", Some(&tx))
+                        .is_ok(),
                     "CPU-active child should renew instead of hitting idle_timeout"
                 );
                 if let Ok(LiveEvent::SubprocessAlive { renewed: true, .. }) = rx.try_recv() {
@@ -2854,6 +3162,176 @@ for raw in sys.stdin:
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_watchdog_tracks_agy_retries_recovers_and_trips_circuit_breaker() {
+        let dir = base_dir("watchdog-retry");
+        let tp = dir.join("transcript.jsonl");
+        // Pre-existing ERROR_MESSAGE before turn start must NEVER replay.
+        fs::write(
+            &tp,
+            "{\"type\":\"ERROR_MESSAGE\",\"error\":\"API error (attempt 9): stale\"}\n",
+        )
+        .unwrap();
+
+        let fast_policy = LivenessPolicy {
+            sample_interval: Duration::from_millis(50),
+            renew_window: Duration::from_millis(300),
+            max_wall: Duration::from_secs(10),
+            min_cpu_delta_ns: 1_000_000,
+            silent_before_renew: Duration::from_millis(100),
+        };
+        let t0 = Instant::now();
+        let (tx, rx) = mpsc::sync_channel(16);
+        let mut wd = PersistentTurnWatchdog::with_config(
+            t0,
+            fast_policy,
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+            Some(tp.clone()),
+        )
+        .with_max_consecutive_retries(2);
+
+        // No new line yet -> zero retry events.
+        assert!(
+            wd.poll(
+                t0 + Duration::from_millis(80),
+                999_999_999,
+                0,
+                "agy",
+                "scope-1",
+                Some(&tx)
+            )
+            .is_ok()
+        );
+        assert!(rx.try_recv().is_err());
+
+        // First new ERROR_MESSAGE emits UpstreamRetry and extends silence deadline.
+        let mut content = fs::read_to_string(&tp).unwrap();
+        content.push_str(
+            "{\"type\":\"ERROR_MESSAGE\",\"error\":\"API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded\"}\n",
+        );
+        fs::write(&tp, &content).unwrap();
+        let t1 = t0 + Duration::from_millis(160);
+        assert!(
+            wd.poll(t1, 999_999_999, 0, "agy", "scope-1", Some(&tx))
+                .is_ok()
+        );
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LiveEvent::UpstreamRetry {
+                attempt: Some(1),
+                reason: "stream idle timeout (5m0s)".to_owned(),
+            }
+        );
+
+        // Past original t0 + 250ms, still alive because retry extended activity window.
+        let t2 = t1 + Duration::from_millis(120);
+        assert!(
+            wd.poll(t2, 999_999_999, 0, "agy", "scope-1", Some(&tx))
+                .is_ok()
+        );
+
+        // PLANNER_RESPONSE resets consecutive counter and emits UpstreamRecovered.
+        content.push_str("{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4\"}\n");
+        fs::write(&tp, &content).unwrap();
+        let t3 = t2 + Duration::from_millis(80);
+        assert!(
+            wd.poll(t3, 999_999_999, 0, "agy", "scope-1", Some(&tx))
+                .is_ok()
+        );
+        assert_eq!(rx.try_recv().unwrap(), LiveEvent::UpstreamRecovered);
+
+        // Exceeding max_consecutive_retries (2 -> 3rd consecutive error) trips api_retry_loop.
+        content.push_str(
+            "{\"type\":\"ERROR_MESSAGE\",\"error\":\"API error (attempt 1): timeout\"}\n\
+             {\"type\":\"ERROR_MESSAGE\",\"error\":\"API error (attempt 2): timeout\"}\n\
+             {\"type\":\"ERROR_MESSAGE\",\"error\":\"API error (attempt 3): timeout\"}\n",
+        );
+        fs::write(&tp, &content).unwrap();
+        let t4 = t3 + Duration::from_millis(80);
+        assert_eq!(
+            wd.poll(t4, 999_999_999, 0, "agy", "scope-1", Some(&tx)),
+            Err("api_retry_loop")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_error_notification_emits_retry_recovers_and_trips_loop_breaker() {
+        let dir = base_dir("codex-retry");
+        let exe_rec = write_mock_codex(&dir, "error_retry_then_recover");
+        let pool = EngineSessionPool::new();
+        let (tx, rx) = mpsc::sync_channel(32);
+        let spec_rec = CodexTurnSpec {
+            executable: &exe_rec,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            codex_home: None,
+            model: "gpt-6.3-astra",
+            effort: "high",
+            fast: false,
+            sandbox: false,
+            restricted: false,
+            session_id: None,
+            fork_session: false,
+        };
+        let out = pool
+            .run_codex_turn(
+                "codex-rec",
+                &spec_rec,
+                "ping",
+                None,
+                Some(tx),
+                &|| true,
+                || {},
+            )
+            .unwrap();
+        assert_eq!(out.text, "done:ping|steered=");
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events.contains(&LiveEvent::UpstreamRetry {
+            attempt: Some(2),
+            reason: "stream idle timeout (5m0s)".to_owned(),
+        }));
+        assert!(events.contains(&LiveEvent::UpstreamRecovered));
+
+        let exe_loop = write_mock_codex(&dir, "error_retry_loop");
+        let (tx2, rx2) = mpsc::sync_channel(32);
+        let spec_loop = CodexTurnSpec {
+            executable: &exe_loop,
+            ..spec_rec
+        };
+        let err = pool
+            .run_codex_turn(
+                "codex-loop",
+                &spec_loop,
+                "ping",
+                None,
+                Some(tx2),
+                &|| true,
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(err, "api_retry_loop");
+        let mut loop_events = Vec::new();
+        while let Ok(ev) = rx2.try_recv() {
+            loop_events.push(ev);
+        }
+        let retry_count = loop_events
+            .iter()
+            .filter(|e| matches!(e, LiveEvent::UpstreamRetry { .. }))
+            .count();
+        assert_eq!(
+            retry_count,
+            (DEFAULT_MAX_CONSECUTIVE_API_RETRIES + 1) as usize
+        );
+        pool.shutdown_all();
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -21,7 +21,7 @@ use crate::{
     daemon_config::{
         CompiledRoute, DaemonRuntimeSpec, LaneMode, RouteSpec, RouteSurfaceSpec, ValidatedDaemon,
     },
-    discord_projection::{FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, split_reply_owned},
+    discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
     lane_runtime::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, build_prompt,
         download_attachments, ensure_private_dir, failure_notice, format_quote_block_named,
@@ -29,9 +29,7 @@ use crate::{
     },
     live_trace::now_epoch_secs,
     neon::{MODEL, PLANNER, default_planner_for_agy_model, is_valid_effort},
-    presentation::{
-        CodeAttachment, RenderContext, render_for_discord_rich, suppress_embeds_for_text,
-    },
+    presentation::{RenderContext, render_for_discord_delivery},
     preview::DiscordPreview,
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -483,6 +481,27 @@ impl CloneRegistry {
         let out = rec.clone();
         self.persist_locked(&state)?;
         Ok(out)
+    }
+
+    pub fn rename(&self, clone_id: &str, new_name: &str) -> Result<(String, CloneRecord)> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 100
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err("clone_name_invalid");
+        }
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if rec.status != CloneStatus::Active {
+            return Err("clone_archived");
+        }
+        let old_name = std::mem::replace(&mut rec.name, trimmed.to_owned());
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok((old_name, out))
     }
 
     pub fn canceller_for(&self, clone_id: &str) -> Arc<AtomicBool> {
@@ -1074,8 +1093,7 @@ pub(crate) fn execute_clone_turn(
 
     let progress_card = progress.finish(run_result.is_ok());
     if let Some((card, ref summary)) = progress_card {
-        let _ =
-            api.trace_patch_with_components(thread_ch, synth_id, card, summary, Some(&json!([])));
+        let _ = api.trace_collapse_v2(thread_ch, synth_id, card, summary);
     }
     let out = match run_result {
         Ok(o) => o,
@@ -1124,36 +1142,26 @@ pub(crate) fn execute_clone_turn(
         Some(ref hdr) if !hdr.trim().is_empty() => format!("{hdr}\n\n{trimmed}"),
         _ => trimmed.to_owned(),
     };
-    let rendered = render_for_discord_rich(
+    let plan = render_for_discord_delivery(
         &full_text,
         &RenderContext {
             engine: active_engine.render_engine(),
             workspace_root: Some(&rec.cwd),
             home_dir: home_dir.as_deref(),
         },
+        daemon.default_locale,
     );
-    let parts = split_reply_owned(&rendered.text).map_err(|_| "split_reply_failed")?;
     let base_flags = if silent {
         FLAG_SUPPRESS_NOTIFICATIONS
     } else {
         0
     };
-    let mut first_sent_id: Option<Id> = None;
-    for (idx, part) in parts.iter().enumerate() {
-        let seg_flags = base_flags
-            | if suppress_embeds_for_text(part) {
-                FLAG_SUPPRESS_EMBEDS
-            } else {
-                0
-            };
-        let seg_att: &[CodeAttachment] = if idx == 0 { &rendered.attachments } else { &[] };
-        let sent = api
-            .send_standalone_segment(thread_ch, part, seg_flags, None, seg_att)
-            .ok_or("discord_send_failed")?;
-        if first_sent_id.is_none() {
-            first_sent_id = Some(sent);
-        }
-        clones.update_watermark(clone_id, sent.get());
+    let sent_ids = super::turn::send_standalone_with_overflow_fallback(
+        api, thread_ch, &plan, base_flags, None,
+    )?;
+    let first_sent_id = sent_ids.first().copied();
+    if let Some(last) = sent_ids.last() {
+        clones.update_watermark(clone_id, last.get());
     }
     Ok((trimmed.to_owned(), first_sent_id))
 }
@@ -1574,6 +1582,45 @@ pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Va
             "status": "active",
             "thread_revived": thread_revived,
             "engine_sessions": rec.engine_sessions,
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+pub(crate) fn handle_clone_rename(
+    ctx: &DesktopIpcContext,
+    clone_id: &str,
+    new_name: &str,
+) -> Value {
+    let res: Result<Value> = (|| {
+        let cid = clone_id.trim();
+        let trimmed = new_name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 100
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err("clone_name_invalid");
+        }
+        let rec = ctx.clones.get(cid).ok_or("clone_not_found")?;
+        if rec.status != CloneStatus::Active {
+            return Err("clone_archived");
+        }
+        let api = ctx
+            .clients
+            .get(&rec.owner_bot)
+            .ok_or("clone_owner_offline")?;
+        let tid = Id::new(rec.thread_id).ok_or("clone_thread_invalid")?;
+        if !api.rename_thread(tid, trimmed) {
+            return Err("discord_thread_rename_failed");
+        }
+        let (old_name, updated) = ctx.clones.rename(cid, trimmed)?;
+        Ok(json!({
+            "ok": true,
+            "clone_id": updated.clone_id,
+            "thread_id": updated.thread_id,
+            "old_name": old_name,
+            "new_name": updated.name,
+            "thread_renamed": true,
         }))
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
@@ -2626,6 +2673,20 @@ mod tests {
         let sw_arch = handle_clone_switch(&ctx_arch, "demo-project", "grok", None, None);
         assert_eq!(sw_arch["ok"], false);
         assert_eq!(sw_arch["error"], "clone_archived");
+
+        // Rename active clone succeeds and updates registry + Discord thread; archived fails.
+        let rn_arch = handle_clone_rename(&ctx_arch, "demo-project", "新标题");
+        assert_eq!(rn_arch["ok"], false);
+        assert_eq!(rn_arch["error"], "clone_archived");
+        let _ = handle_clone_revive(&ctx_arch, "demo-project");
+        let rn_ok = handle_clone_rename(&ctx_arch, "demo-project", "缺陷复盘");
+        assert_eq!(rn_ok["ok"], true);
+        assert_eq!(rn_ok["new_name"], "缺陷复盘");
+        assert_eq!(rn_ok["thread_renamed"], true);
+        assert_eq!(clones.get("demo-project").unwrap().name, "缺陷复盘");
+        let rn_bad = handle_clone_rename(&ctx_arch, "demo-project", "   ");
+        assert_eq!(rn_bad["ok"], false);
+        assert_eq!(rn_bad["error"], "clone_name_invalid");
 
         let _ = fs::remove_dir_all(&dir);
     }

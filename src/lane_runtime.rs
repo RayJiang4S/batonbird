@@ -679,6 +679,18 @@ pub enum ButtonAction {
         owner: String,
         job_id: String,
     },
+    PageTurn {
+        namespace: String,
+        token: String,
+        page: usize,
+    },
+}
+
+fn valid_page_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn valid_lane_key(s: &str) -> bool {
@@ -719,6 +731,7 @@ pub struct ParsedButtonInteraction {
     pub is_owner: bool,
     pub locale: Option<String>,
     pub guild_locale: Option<String>,
+    pub message_flags: u64,
     pub original_content: String,
     pub action: ButtonAction,
 }
@@ -795,6 +808,23 @@ pub fn parse_button_interaction(
         ButtonAction::JobsView {
             view: view.to_owned(),
             owner: owner.to_owned(),
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:page:") {
+        let mut parts = rest.splitn(3, ':');
+        let ns = parts.next()?;
+        let tok = parts.next()?;
+        let page_str = parts.next()?;
+        if !valid_page_token(ns) || !valid_page_token(tok) {
+            return None;
+        }
+        let page = page_str.parse::<usize>().ok()?;
+        if page == 0 {
+            return None;
+        }
+        ButtonAction::PageTurn {
+            namespace: ns.to_owned(),
+            token: tok.to_owned(),
+            page,
         }
     } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_refresh:") {
         let (view, owner) = rest.split_once(':')?;
@@ -885,6 +915,7 @@ pub fn parse_button_interaction(
         is_owner: user_id == expected_owner.get(),
         locale: d["locale"].as_str().map(str::to_owned),
         guild_locale: d["guild_locale"].as_str().map(str::to_owned),
+        message_flags: d["message"]["flags"].as_u64().unwrap_or(0),
         original_content: d["message"]["content"].as_str().unwrap_or("").to_owned(),
         action,
     })
@@ -2506,8 +2537,13 @@ impl ProgressHandle {
         let succeeded = Arc::new(AtomicBool::new(false));
         let succeeded_bg = Arc::clone(&succeeded);
         let trace_actor_key = stop_lane_key.clone().unwrap_or_else(|| channel.to_string());
-        let stop_components =
-            stop_lane_key.map(|lk| build_stop_button_components(&lk, original.get()));
+        let stop_rows: Vec<Value> = stop_lane_key
+            .and_then(|lk| {
+                build_stop_button_components(&lk, original.get())
+                    .as_array()
+                    .cloned()
+            })
+            .unwrap_or_default();
         let (tx, rx) = mpsc::sync_channel::<LiveEvent>(32);
         let handle = thread::spawn(move || {
             let started = Instant::now();
@@ -2517,7 +2553,7 @@ impl ProgressHandle {
                 .with_locale(crate::i18n::process_locale())
                 .with_header_note(header_note);
             let mut card: Option<Id> = None;
-            let mut last_rendered: Option<(String, Value)> = None;
+            let mut last_rendered: Option<Value> = None;
             let mut last_patch = Instant::now();
             while !done_bg.load(Ordering::Acquire) {
                 match rx.recv_timeout(Duration::from_millis(250)) {
@@ -2540,23 +2576,11 @@ impl ProgressHandle {
                     last_typing = now;
                 }
                 if card.is_none() && now.duration_since(started) >= PROGRESS_CARD_DELAY {
-                    let (content, embed) = trace.render_running_embed(now);
+                    let v2 = trace.render_running_v2(now, &stop_rows);
                     let posted = if standalone {
-                        api.trace_post_standalone_embed_with_components(
-                            channel,
-                            original,
-                            &content,
-                            &embed,
-                            stop_components.as_ref(),
-                        )
+                        api.trace_post_standalone_v2_with_components(channel, original, &v2)
                     } else {
-                        api.trace_post_embed_with_components(
-                            channel,
-                            original,
-                            &content,
-                            &embed,
-                            stop_components.as_ref(),
-                        )
+                        api.trace_post_v2_with_components(channel, original, &v2)
                     };
                     if let Some(id) = posted {
                         let runtime_kind = if trace_actor_key.starts_with("clone-") {
@@ -2571,24 +2595,23 @@ impl ProgressHandle {
                                 actor_key: trace_actor_key.clone(),
                                 runtime_kind,
                                 started_epoch: now_epoch_secs(),
+                                is_v2: true,
                             },
                         );
                         card = Some(id);
-                        last_rendered = Some((content, embed));
+                        last_rendered = Some(v2);
                         trace.mark_clean();
                         last_patch = now;
                     }
                 } else if let Some(id) = card
                     && now.duration_since(last_patch) >= PROGRESS_PATCH_INTERVAL
                 {
-                    let (content, embed) = trace.render_running_embed(now);
-                    let changed = last_rendered
-                        .as_ref()
-                        .is_none_or(|(pc, pe)| pc != &content || pe != &embed);
+                    let v2 = trace.render_running_v2(now, &stop_rows);
+                    let changed = last_rendered.as_ref().is_none_or(|prev| prev != &v2);
                     if (trace.is_dirty() || changed)
-                        && api.trace_patch_embed(channel, original, id, &content, &embed)
+                        && api.trace_patch_v2(channel, original, id, &v2)
                     {
-                        last_rendered = Some((content, embed));
+                        last_rendered = Some(v2);
                         trace.mark_clean();
                         last_patch = now;
                     }

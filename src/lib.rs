@@ -1,5 +1,6 @@
 //! BatonBird multi-bot local router for AI assistants.
 pub mod collab;
+pub mod components_v2;
 #[cfg(unix)]
 pub mod daemon;
 #[cfg(unix)]

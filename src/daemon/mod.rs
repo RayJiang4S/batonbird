@@ -13,6 +13,7 @@ pub mod grok_pty;
 pub mod init;
 pub mod jobs;
 pub mod model_catalog;
+pub mod pagination;
 pub mod peer_bus;
 pub mod slash;
 pub mod telemetry;

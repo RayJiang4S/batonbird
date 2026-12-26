@@ -280,9 +280,146 @@ pub fn watchdog_quota_recovered(locale: Locale, pool_name: &str, pct: u8) -> Str
     }
 }
 
+/// Fail-safe cross-engine semantic tool label (AGY, Codex, Grok Build).
+/// Never panics or rejects unknown future tool names; falls back to `🔧 <raw>`.
+pub fn semantic_tool_label(raw_tool: &str, locale: Locale) -> String {
+    let trimmed = raw_tool.trim();
+    if trimmed.is_empty() {
+        return locale.pick("🔧 Working", "🔧 处理中").to_owned();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "read_file" | "view_file" | "read" | "glob" | "grep" | "find_by_name" | "grep_search"
+        | "list_dir" => locale.pick("📖 Reading files", "📖 阅读文件").to_owned(),
+        "edit_file"
+        | "write_file"
+        | "write"
+        | "edit"
+        | "file_change"
+        | "replace_file_content"
+        | "multi_replace_file_content" => locale.pick("✏️ Editing code", "✏️ 编辑代码").to_owned(),
+        "run_command" | "command_execution" | "bash" | "shell" => {
+            locale.pick("⚙️ Running command", "⚙️ 执行命令").to_owned()
+        }
+        "search_web" | "websearch" | "webfetch" | "web_search" | "web_fetch"
+        | "x_keyword_search" | "x_semantic_search" => {
+            locale.pick("🌐 Searching web", "🌐 检索信息").to_owned()
+        }
+        "thinking" | "reasoning" | "update_focus" | "update_steps" | "todo_list" | "todowrite" => {
+            locale.pick("🧠 Planning", "🧠 思考规划").to_owned()
+        }
+        "invoke_subagent" | "send_message" | "spawn_subagent" | "peer_send" => {
+            locale.pick("🤝 Collaborating", "🤝 协同处理").to_owned()
+        }
+        _ => format!("🔧 {trimmed}"),
+    }
+}
+
+pub fn adopted_finished_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "-# ✅ Completed (finished during restart)",
+        "-# ✅ 已完成（重启期间已收尾）",
+    )
+}
+
+pub fn overflow_attached_notice(locale: Locale, char_count: usize) -> String {
+    match locale {
+        Locale::En => format!("-# 📎 Full output attached ({char_count} chars)"),
+        Locale::ZhCn => format!("-# 📎 完整内容已打包为附件（共 {char_count} 字）"),
+    }
+}
+
+pub fn sources_bar_prefix(locale: Locale, count: usize) -> String {
+    match locale {
+        Locale::En => format!("-# 🔗 Sources ({count}): "),
+        Locale::ZhCn => format!("-# 🔗 参考来源 ({count}): "),
+    }
+}
+
+pub fn pagination_labels(
+    locale: Locale,
+    page: usize,
+    total: usize,
+) -> (&'static str, String, &'static str) {
+    match locale {
+        Locale::En => ("◀ Prev", format!("Page {page}/{total}"), "Next ▶"),
+        Locale::ZhCn => ("◀ 上一页", format!("第 {page}/{total} 页"), "下一页 ▶"),
+    }
+}
+
+pub fn pagination_expired_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "⏳ This pagination session expired. Please run the command again.",
+        "⏳ 翻页会话已过期，请重新执行命令。",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semantic_tool_label_maps_all_three_engines_and_falls_back_safely() {
+        for (raw, en, zh) in [
+            ("read_file", "📖 Reading files", "📖 阅读文件"),
+            ("view_file", "📖 Reading files", "📖 阅读文件"),
+            ("Read", "📖 Reading files", "📖 阅读文件"),
+            ("Glob", "📖 Reading files", "📖 阅读文件"),
+            ("grep_search", "📖 Reading files", "📖 阅读文件"),
+            ("list_dir", "📖 Reading files", "📖 阅读文件"),
+            ("edit_file", "✏️ Editing code", "✏️ 编辑代码"),
+            ("Write", "✏️ Editing code", "✏️ 编辑代码"),
+            ("file_change", "✏️ Editing code", "✏️ 编辑代码"),
+            (
+                "multi_replace_file_content",
+                "✏️ Editing code",
+                "✏️ 编辑代码",
+            ),
+            ("run_command", "⚙️ Running command", "⚙️ 执行命令"),
+            ("command_execution", "⚙️ Running command", "⚙️ 执行命令"),
+            ("Bash", "⚙️ Running command", "⚙️ 执行命令"),
+            ("shell", "⚙️ Running command", "⚙️ 执行命令"),
+            ("search_web", "🌐 Searching web", "🌐 检索信息"),
+            ("WebFetch", "🌐 Searching web", "🌐 检索信息"),
+            ("x_semantic_search", "🌐 Searching web", "🌐 检索信息"),
+            ("thinking", "🧠 Planning", "🧠 思考规划"),
+            ("reasoning", "🧠 Planning", "🧠 思考规划"),
+            ("TodoWrite", "🧠 Planning", "🧠 思考规划"),
+            ("update_steps", "🧠 Planning", "🧠 思考规划"),
+            ("invoke_subagent", "🤝 Collaborating", "🤝 协同处理"),
+            ("peer_send", "🤝 Collaborating", "🤝 协同处理"),
+            (
+                "quantum_future_tool",
+                "🔧 quantum_future_tool",
+                "🔧 quantum_future_tool",
+            ),
+            ("  ", "🔧 Working", "🔧 处理中"),
+        ] {
+            assert_eq!(semantic_tool_label(raw, Locale::En), en, "en for {raw}");
+            assert_eq!(semantic_tool_label(raw, Locale::ZhCn), zh, "zh for {raw}");
+        }
+        assert!(adopted_finished_notice(Locale::En).contains("restart"));
+        assert!(adopted_finished_notice(Locale::ZhCn).contains("重启"));
+        assert_eq!(
+            overflow_attached_notice(Locale::En, 5120),
+            "-# 📎 Full output attached (5120 chars)"
+        );
+        assert_eq!(
+            overflow_attached_notice(Locale::ZhCn, 5120),
+            "-# 📎 完整内容已打包为附件（共 5120 字）"
+        );
+        assert_eq!(sources_bar_prefix(Locale::En, 4), "-# 🔗 Sources (4): ");
+        assert_eq!(sources_bar_prefix(Locale::ZhCn, 4), "-# 🔗 参考来源 (4): ");
+        assert_eq!(
+            pagination_labels(Locale::En, 2, 5),
+            ("◀ Prev", "Page 2/5".to_owned(), "Next ▶")
+        );
+        assert_eq!(
+            pagination_labels(Locale::ZhCn, 2, 5),
+            ("◀ 上一页", "第 2/5 页".to_owned(), "下一页 ▶")
+        );
+        assert!(pagination_expired_notice(Locale::En).contains("expired"));
+        assert!(pagination_expired_notice(Locale::ZhCn).contains("过期"));
+    }
 
     #[test]
     fn parse_tag_maps_chinese_and_defaults_english() {

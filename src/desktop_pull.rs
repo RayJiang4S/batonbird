@@ -579,7 +579,7 @@ impl DesktopTraceSession {
                 .with_locale(crate::i18n::process_locale())
                 .with_header_note(header_note);
             let mut card = existing_card;
-            let mut last_rendered: Option<(String, Value)> = None;
+            let mut last_rendered: Option<Value> = None;
             let mut last_patch = Instant::now();
             let mut step_seq = 0u64;
 
@@ -664,15 +664,11 @@ impl DesktopTraceSession {
                     now.duration_since(started) >= PROGRESS_CARD_DELAY
                 };
                 if card.is_none() && ready_to_post {
-                    let (content, embed) = trace.render_running_embed(now);
+                    let v2 = trace.render_running_v2(now, &[]);
                     let posted = if standalone {
-                        api.trace_post_standalone_embed_with_components(
-                            channel, original, &content, &embed, None,
-                        )
+                        api.trace_post_standalone_v2_with_components(channel, original, &v2)
                     } else {
-                        api.trace_post_embed_with_components(
-                            channel, original, &content, &embed, None,
-                        )
+                        api.trace_post_v2_with_components(channel, original, &v2)
                     };
                     if let Some(id) = posted {
                         crate::daemon::trace_observer::register_global_trace(
@@ -687,24 +683,23 @@ impl DesktopTraceSession {
                                 runtime_kind:
                                     crate::daemon::trace_observer::TraceRuntimeKind::Desktop,
                                 started_epoch: crate::live_trace::now_epoch_secs(),
+                                is_v2: true,
                             },
                         );
                         card = Some(id);
-                        last_rendered = Some((content, embed));
+                        last_rendered = Some(v2);
                         trace.mark_clean();
                         last_patch = now;
                     }
                 } else if let Some(id) = card
                     && now.duration_since(last_patch) >= PROGRESS_PATCH_INTERVAL
                 {
-                    let (content, embed) = trace.render_running_embed(now);
-                    let changed = last_rendered
-                        .as_ref()
-                        .is_none_or(|(pc, pe)| pc != &content || pe != &embed);
+                    let v2 = trace.render_running_v2(now, &[]);
+                    let changed = last_rendered.as_ref().is_none_or(|prev| prev != &v2);
                     if (trace.is_dirty() || changed)
-                        && api.trace_patch_embed(channel, original, id, &content, &embed)
+                        && api.trace_patch_v2(channel, original, id, &v2)
                     {
-                        last_rendered = Some((content, embed));
+                        last_rendered = Some(v2);
                         trace.mark_clean();
                         last_patch = now;
                     }
@@ -857,6 +852,10 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         effort: Option<String>,
     },
+    CloneRename {
+        clone_id: String,
+        name: String,
+    },
     Status,
 }
 
@@ -994,8 +993,7 @@ fn finish_trace_session(
     let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
         return None;
     };
-    let _ =
-        api.trace_patch_with_components(ch, orig, card_id, &summary, Some(&serde_json::json!([])));
+    let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
     Some((ch, card_id, summary))
 }
 
@@ -1189,10 +1187,11 @@ impl DesktopHub {
                 } else {
                     crate::i18n::offline_queued_notice(loc)
                 };
+                let notice_v2 = crate::components_v2::collapsed_subtext(notice);
                 let posted = if standalone {
-                    api.trace_post_standalone(trace_ch, orig, notice)
+                    api.trace_post_standalone_v2_with_components(trace_ch, orig, &notice_v2)
                 } else {
-                    api.trace_post(trace_ch, orig, notice)
+                    api.trace_post_v2_with_components(trace_ch, orig, &notice_v2)
                 };
                 if let Some(card) = posted
                     && let Ok(mut inner) = hub.inner.lock()
@@ -1332,13 +1331,7 @@ impl DesktopHub {
         } else if let Some((sess, (ch, orig, api))) = orphan_trace
             && let Some((card_id, summary)) = sess.finish(true)
         {
-            let _ = api.trace_patch_with_components(
-                ch,
-                orig,
-                card_id,
-                &summary,
-                Some(&serde_json::json!([])),
-            );
+            let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
         }
 
         let (generation, signal) = match next_step {
@@ -1443,13 +1436,7 @@ impl DesktopHub {
             (sess, meta)
         };
         let (card_id, summary) = sess.finish(succeeded)?;
-        let _ = api.trace_patch_with_components(
-            ch,
-            orig,
-            card_id,
-            &summary,
-            Some(&serde_json::json!([])),
-        );
+        let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
         Some((ch, card_id, summary))
     }
 
@@ -1902,6 +1889,7 @@ mod tests {
                 DesktopIpcRequest::CloneRevive { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneAdopt { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneSwitch { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CloneRename { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Status => {
                     json!({"ok": true, "desktop": hub_srv.bot_statuses()})
                 }
@@ -2316,7 +2304,7 @@ mod tests {
         thread::sleep(Duration::from_millis(450));
         assert!(posts.lock().unwrap().is_empty());
 
-        // Real tool activity opens a standalone trace card.
+        // Real tool activity opens a standalone Components V2 trace card.
         let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
         writeln!(
             f,
@@ -2330,19 +2318,23 @@ mod tests {
             assert!(recorded.iter().any(|(m, p, b)| {
                 m == "POST"
                     && p.ends_with("/messages")
-                    && b.contains("\"embeds\"")
+                    && b.contains("\"flags\":36864")
+                    && !b.contains("\"embeds\"")
                     && b.contains("a.rs")
             }));
         }
 
-        // Finishing active trace collapses the Embed card cleanly.
+        // Finishing active trace collapses the V2 card cleanly to bare Text Display.
         let folded = hub.finish_active_trace("lead-main", true);
         assert!(folded.is_some());
         assert!(!hub.has_active_trace("lead-main"));
         {
             let recorded = posts.lock().unwrap();
             assert!(recorded.iter().any(|(m, _, b)| {
-                m == "PATCH" && b.contains("\"embeds\":[]") && b.contains("\"components\":[]")
+                m == "PATCH"
+                    && b.contains("\"flags\":36864")
+                    && !b.contains("\"embeds\"")
+                    && b.contains("\"type\":10")
             }));
         }
         let _ = fs::remove_dir_all(&dir);

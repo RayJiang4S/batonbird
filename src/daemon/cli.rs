@@ -692,6 +692,33 @@ pub(crate) fn parse_cli_clone_command(
                 true,
             ))
         }
+        "rename" => {
+            let clone_id = args.get(2).ok_or("missing_clone_id")?.clone();
+            let mut name = None;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        i += 1;
+                        name = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            let name = name
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("missing_name")?;
+            Ok((
+                socket,
+                DesktopIpcRequest::CloneRename { clone_id, name },
+                true,
+            ))
+        }
         _ => Err("usage"),
     }
 }
@@ -1359,6 +1386,44 @@ mod tests {
             ]))
             .unwrap_err(),
             "bad_effort"
+        );
+    }
+
+    #[test]
+    fn clone_rename_cli_parses_and_validates() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, req, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "rename",
+            "clone-lead-main-abc123",
+            "--name",
+            "新标题",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req,
+            DesktopIpcRequest::CloneRename {
+                ref clone_id,
+                ref name,
+            } if clone_id == "clone-lead-main-abc123" && name == "新标题"
+        ));
+        assert_eq!(
+            parse_cli_clone_command(&args(&["clone", "rename", "c1"])).unwrap_err(),
+            "missing_name"
+        );
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone",
+                "spawn",
+                "--owner",
+                "lead-main",
+                "--engine",
+                "agy",
+                "--brief",
+                "hi"
+            ]))
+            .unwrap_err(),
+            "missing_name"
         );
     }
 }

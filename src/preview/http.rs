@@ -676,6 +676,23 @@ impl DiscordPreview {
         }
     }
 
+    /// Rename a Discord Thread (`PATCH /channels/{thread}` with `{"name": ...}`).
+    pub fn rename_thread(&self, thread: NonZeroU64, name: &str) -> bool {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.chars().count() > 100
+            || trimmed.chars().any(char::is_control)
+        {
+            return false;
+        }
+        let path = format!("/channels/{thread}");
+        let Ok(body) = serde_json::to_vec(&json!({ "name": trimmed })) else {
+            return false;
+        };
+        let resp = self.guarded(|| self.http.send_with_post_agent("PATCH", &path, body));
+        resp["status"].as_u64() == Some(200)
+    }
+
     /// Create a single silent temporary progress card replying to `original`.
     pub fn progress_post(
         &self,
@@ -933,6 +950,193 @@ impl DiscordPreview {
             return false;
         };
         let ok = self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200;
+        if ok {
+            crate::daemon::trace_observer::unregister_global_trace(card.get());
+        }
+        ok
+    }
+
+    /// Post a silent Components V2 trace card replying to `original`.
+    /// Never includes `content` or `embeds` keys (forbidden by Discord V2).
+    pub fn trace_post_v2_with_components(
+        &self,
+        channel: NonZeroU64,
+        original: NonZeroU64,
+        components: &Value,
+    ) -> Option<NonZeroU64> {
+        if components.as_array().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let path = format!("/channels/{channel}/messages");
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false},
+            "message_reference": {
+                "channel_id": channel.to_string(),
+                "message_id": original.to_string(),
+                "fail_if_not_exists": true
+            },
+            "nonce": format!("bb:p:{original}"),
+            "enforce_nonce": true
+        });
+        let bytes = serde_json::to_vec(&body).ok()?;
+        let resp = self.guarded(|| self.http.send("POST", &path, bytes));
+        let parsed = success(&resp)?;
+        parsed["id"]
+            .as_str()?
+            .parse::<NonZeroU64>()
+            .ok()
+            .filter(|id| *id > original && *id != channel)
+    }
+
+    /// Post a standalone silent Components V2 trace card (no `message_reference`).
+    pub fn trace_post_standalone_v2_with_components(
+        &self,
+        channel: NonZeroU64,
+        original: NonZeroU64,
+        components: &Value,
+    ) -> Option<NonZeroU64> {
+        if components.as_array().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let path = format!("/channels/{channel}/messages");
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false},
+            "nonce": crate::discord_projection::home_trace_nonce(original.get()),
+            "enforce_nonce": true
+        });
+        let bytes = serde_json::to_vec(&body).ok()?;
+        let resp = self.guarded(|| self.http.send("POST", &path, bytes));
+        let parsed = success(&resp)?;
+        parsed["id"]
+            .as_str()?
+            .parse::<NonZeroU64>()
+            .ok()
+            .filter(|id| *id > original && *id != channel)
+    }
+
+    /// Post an unanchored standalone silent Components V2 trace card (passive observer).
+    pub fn trace_post_standalone_v2_unanchored(
+        &self,
+        channel: NonZeroU64,
+        components: &Value,
+    ) -> Option<NonZeroU64> {
+        if components.as_array().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let path = format!("/channels/{channel}/messages");
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        });
+        let bytes = serde_json::to_vec(&body).ok()?;
+        let resp = self.guarded(|| self.http.send_post(&path, bytes));
+        let status = resp["status"].as_u64()?;
+        if !matches!(status, 200 | 201) {
+            return None;
+        }
+        let raw = resp["body"].as_str()?;
+        let parsed = crate::turn_stream::decode_json(raw.as_bytes()).ok()?;
+        parsed["id"]
+            .as_str()?
+            .parse::<NonZeroU64>()
+            .ok()
+            .filter(|id| *id > channel)
+    }
+
+    /// Update an existing silent Components V2 trace card (no `content` or `embeds`).
+    pub fn trace_patch_v2(
+        &self,
+        channel: NonZeroU64,
+        original: NonZeroU64,
+        card: NonZeroU64,
+        components: &Value,
+    ) -> bool {
+        if card <= original || card == channel || components.as_array().is_none_or(Vec::is_empty) {
+            return false;
+        }
+        let path = format!("/channels/{channel}/messages/{card}");
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return false;
+        };
+        self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200
+    }
+
+    /// Update an existing silent Components V2 trace card by `(channel, card)`.
+    pub fn trace_patch_v2_by_id(
+        &self,
+        channel: NonZeroU64,
+        card: NonZeroU64,
+        components: &Value,
+    ) -> bool {
+        if card <= channel || components.as_array().is_none_or(Vec::is_empty) {
+            return false;
+        }
+        let path = format!("/channels/{channel}/messages/{card}");
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return false;
+        };
+        self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200
+    }
+
+    /// Collapse an existing Components V2 trace card to a bare single-line Text Display.
+    pub fn trace_collapse_v2(
+        &self,
+        channel: NonZeroU64,
+        original: NonZeroU64,
+        card: NonZeroU64,
+        summary: &str,
+    ) -> bool {
+        if summary.trim().is_empty()
+            || summary.contains('\0')
+            || summary.encode_utf16().count() > 1950
+        {
+            return false;
+        }
+        let ok = self.trace_patch_v2(
+            channel,
+            original,
+            card,
+            &crate::components_v2::collapsed_subtext(summary),
+        );
+        if ok {
+            crate::daemon::trace_observer::unregister_global_trace(card.get());
+        }
+        ok
+    }
+
+    /// Collapse an existing Components V2 trace card by `(channel, card)`.
+    pub fn trace_collapse_v2_by_id(
+        &self,
+        channel: NonZeroU64,
+        card: NonZeroU64,
+        summary: &str,
+    ) -> bool {
+        if summary.trim().is_empty()
+            || summary.contains('\0')
+            || summary.encode_utf16().count() > 1950
+        {
+            return false;
+        }
+        let ok = self.trace_patch_v2_by_id(
+            channel,
+            card,
+            &crate::components_v2::collapsed_subtext(summary),
+        );
         if ok {
             crate::daemon::trace_observer::unregister_global_trace(card.get());
         }
@@ -1338,6 +1542,90 @@ impl DiscordPreview {
         let body = json!({
             "content": "",
             "embeds": embeds,
+            "components": components,
+            "allowed_mentions": { "parse": [] }
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return false;
+        };
+        let path = format!("/webhooks/{application_id}/{token}/messages/@original");
+        self.guarded(|| self.http.send_with_post_agent("PATCH", &path, bytes))["status"] == 200
+    }
+
+    /// Respond to a Discord interaction with an ephemeral Components V2 card (`type: 4`).
+    /// Strictly omits `content` and `embeds`.
+    pub fn respond_interaction_ephemeral_v2(
+        &self,
+        interaction_id: &str,
+        token: &str,
+        components: &Value,
+    ) -> bool {
+        if !valid_interaction_params(interaction_id, token)
+            || components.as_array().is_none_or(Vec::is_empty)
+        {
+            return false;
+        }
+        let body = json!({
+            "type": 4,
+            "data": {
+                "flags": crate::components_v2::FLAGS_V2_EPHEMERAL,
+                "components": components,
+                "allowed_mentions": { "parse": [] }
+            }
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return false;
+        };
+        let path = format!("/interactions/{interaction_id}/{token}/callback");
+        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
+        status == 204 || status == 200
+    }
+
+    /// Update an existing Components V2 message in place (`type: 7`).
+    /// Strictly omits `content` and `embeds`.
+    pub fn respond_interaction_update_v2(
+        &self,
+        interaction_id: &str,
+        token: &str,
+        flags: u64,
+        components: &Value,
+    ) -> bool {
+        if !valid_interaction_params(interaction_id, token)
+            || components.as_array().is_none_or(Vec::is_empty)
+        {
+            return false;
+        }
+        let body = json!({
+            "type": 7,
+            "data": {
+                "flags": flags | crate::components_v2::FLAG_IS_COMPONENTS_V2,
+                "components": components,
+                "allowed_mentions": { "parse": [] }
+            }
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return false;
+        };
+        let path = format!("/interactions/{interaction_id}/{token}/callback");
+        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
+        status == 204 || status == 200
+    }
+
+    /// Edit the original deferred interaction response with Components V2 (`PATCH @original`).
+    /// Strictly omits `content` and `embeds`.
+    pub fn patch_interaction_original_v2(
+        &self,
+        application_id: &str,
+        token: &str,
+        components: &Value,
+    ) -> bool {
+        if !valid_interaction_params(application_id, token)
+            || components.as_array().is_none_or(Vec::is_empty)
+        {
+            return false;
+        }
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_EPHEMERAL,
             "components": components,
             "allowed_mentions": { "parse": [] }
         });
@@ -3074,5 +3362,116 @@ mod scope_tests {
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[0].2, json!({"archived": true, "locked": true}));
         assert_eq!(recorded[1].2, json!({"archived": true}));
+    }
+
+    #[test]
+    fn components_v2_rest_payloads_omit_content_and_embeds_and_rename_thread() {
+        use std::io::Read;
+        struct CaptureMw(Arc<Mutex<Vec<(String, String, Value)>>>);
+        impl Middleware for CaptureMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"11","bot":true}"#.to_vec()))?);
+                }
+                let payload: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                self.0.lock().unwrap().push((method, path, payload));
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(br#"{"id":"5001","channel_id":"22"}"#.to_vec()))?)
+            }
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(CaptureMw(Arc::clone(&calls))),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let ch = NonZeroU64::new(22).unwrap();
+        let orig = NonZeroU64::new(100).unwrap();
+        let card = crate::components_v2::card_container(
+            0x3498DB,
+            None,
+            "Title",
+            "Body",
+            Some("Foot"),
+            &[],
+        );
+
+        let posted = api.trace_post_v2_with_components(ch, orig, &card).unwrap();
+        assert_eq!(posted.get(), 5001);
+        assert!(api.trace_patch_v2(ch, orig, posted, &card));
+        assert!(api.trace_collapse_v2(ch, orig, posted, "-# ✅ Done · 2s"));
+        assert!(api.respond_interaction_ephemeral_v2("1234", "tok", &card));
+        assert!(api.respond_interaction_update_v2(
+            "1234",
+            "tok",
+            crate::components_v2::FLAG_EPHEMERAL,
+            &card
+        ));
+        assert!(api.patch_interaction_original_v2("11", "tok", &card));
+        assert!(api.rename_thread(NonZeroU64::new(7777).unwrap(), "New Title"));
+        assert!(!api.rename_thread(NonZeroU64::new(7777).unwrap(), "   "));
+        assert!(!api.rename_thread(NonZeroU64::new(7777).unwrap(), "bad\ntitle"));
+
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.len(), 7);
+        // Trace POST
+        assert_eq!(
+            recorded[0].2["flags"],
+            crate::components_v2::FLAGS_V2_SILENT
+        );
+        assert!(recorded[0].2.get("content").is_none());
+        assert!(recorded[0].2.get("embeds").is_none());
+        // Trace PATCH
+        assert_eq!(
+            recorded[1].2["flags"],
+            crate::components_v2::FLAGS_V2_SILENT
+        );
+        assert!(recorded[1].2.get("content").is_none());
+        assert!(recorded[1].2.get("embeds").is_none());
+        // Trace collapse
+        assert_eq!(
+            recorded[2].2["flags"],
+            crate::components_v2::FLAGS_V2_SILENT
+        );
+        assert_eq!(recorded[2].2["components"][0]["type"], 10);
+        assert!(recorded[2].2.get("content").is_none());
+        assert!(recorded[2].2.get("embeds").is_none());
+        // Ephemeral V2 callback
+        assert_eq!(
+            recorded[3].2["data"]["flags"],
+            crate::components_v2::FLAGS_V2_EPHEMERAL
+        );
+        assert!(recorded[3].2["data"].get("content").is_none());
+        assert!(recorded[3].2["data"].get("embeds").is_none());
+        // Update V2 callback
+        assert_eq!(
+            recorded[4].2["data"]["flags"],
+            crate::components_v2::FLAGS_V2_EPHEMERAL
+        );
+        assert!(recorded[4].2["data"].get("content").is_none());
+        assert!(recorded[4].2["data"].get("embeds").is_none());
+        // Patch @original V2
+        assert_eq!(
+            recorded[5].2["flags"],
+            crate::components_v2::FLAGS_V2_EPHEMERAL
+        );
+        assert!(recorded[5].2.get("content").is_none());
+        assert!(recorded[5].2.get("embeds").is_none());
+        // Thread rename
+        assert_eq!(recorded[6].0, "PATCH");
+        assert_eq!(recorded[6].1, "/api/v10/channels/7777");
+        assert_eq!(recorded[6].2, json!({"name": "New Title"}));
     }
 }

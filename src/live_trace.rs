@@ -238,6 +238,39 @@ fn step_label(kind: &str, detail: &str) -> String {
     kind.to_owned()
 }
 
+/// Format a tool step using the fail-safe cross-engine semantic label,
+/// appending concise detail without repeating the leading raw tool name.
+pub fn format_step_display(kind: &str, detail: &str, locale: Locale) -> String {
+    let semantic = crate::i18n::semantic_tool_label(kind, locale);
+    let trimmed = detail.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(kind.trim()) {
+        return semantic;
+    }
+    let stripped = kind
+        .trim()
+        .is_empty()
+        .then_some(trimmed)
+        .or_else(|| {
+            let k = kind.trim();
+            let k_len = k.len();
+            if trimmed.len() > k_len
+                && trimmed.is_char_boundary(k_len)
+                && trimmed[..k_len].eq_ignore_ascii_case(k)
+                && trimmed[k_len..].starts_with(|c: char| c.is_whitespace() || c == ':')
+            {
+                Some(trimmed[k_len..].trim_start_matches(|c: char| c.is_whitespace() || c == ':'))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        semantic
+    } else {
+        format!("{semantic} · {stripped}")
+    }
+}
+
 fn clip_utf16(mut text: String, max_units: usize) -> String {
     if text.encode_utf16().count() <= max_units {
         return text;
@@ -563,7 +596,7 @@ impl LiveTraceCard {
                 let dur_end = step.finished_at.unwrap_or(now);
                 let dur =
                     format_duration_compact(dur_end.saturating_duration_since(step.started_at));
-                let raw = step_label(&step.kind, &step.detail);
+                let raw = format_step_display(&step.kind, &step.detail, self.locale);
                 let label = redact_and_clip(&raw, None, MAX_PLAN_TITLE_CHARS);
                 if step.ok.is_none() {
                     desc_lines.push(format!("{sym} **{label}** ({dur})"));
@@ -588,7 +621,7 @@ impl LiveTraceCard {
                 let dur_end = step.finished_at.unwrap_or(now);
                 let dur =
                     format_duration_compact(dur_end.saturating_duration_since(step.started_at));
-                let raw = step_label(&step.kind, &step.detail);
+                let raw = format_step_display(&step.kind, &step.detail, self.locale);
                 let short = redact_and_clip(&raw, None, MAX_FOOTER_ITEM_CHARS);
                 format!("{short} ({dur})")
             })
@@ -615,6 +648,29 @@ impl LiveTraceCard {
             "footer": {"text": clip_utf16(footer_text, 200)},
         });
         (content, embed)
+    }
+
+    /// Render the running trace card using Discord Components V2 (`Type 17` Container).
+    pub fn render_running_v2(&self, now: Instant, action_rows: &[Value]) -> Value {
+        let (content, embed) = self.render_running_embed(now);
+        let header_note = (!content.is_empty()).then_some(content.as_str());
+        let title = embed["title"].as_str().unwrap_or("");
+        let body = embed["description"].as_str().unwrap_or("");
+        let footer = embed.pointer("/footer/text").and_then(Value::as_str);
+        crate::components_v2::card_container(
+            TRACE_EMBED_COLOR,
+            header_note,
+            title,
+            body,
+            footer,
+            action_rows,
+        )
+    }
+
+    /// Render the collapsed 1-line gray subtext as a bare Components V2 Text Display.
+    pub fn render_final_v2(&self, ended_epoch: i64, now: Instant, succeeded: bool) -> Value {
+        let summary = self.render_final_summary(ended_epoch, now, succeeded);
+        crate::components_v2::collapsed_subtext(&summary)
     }
 
     /// Render the two-layer running trace panel (`<= 1800` UTF-16 units).
@@ -890,34 +946,104 @@ mod tests {
     }
 
     #[test]
-    fn preserves_raw_event_names_without_hard_translation() {
+    fn semantic_status_covers_all_three_engines_and_unknown_tool_fallback() {
         let t0 = Instant::now();
-        let mut card = LiveTraceCard::with_start(None, 1_798_176_155, t0);
+        let mut en_card =
+            LiveTraceCard::with_start(None, 1_798_176_155, t0).with_locale(Locale::En);
+        for (idx, (kind, detail)) in [
+            ("read_file", "read_file src/main.rs"),
+            ("command_execution", "cargo test"),
+            ("Bash", "Bash ls -la"),
+            ("quantum_future_tool", "quantum_future_tool --probe"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            en_card.apply(
+                LiveEvent::StepStart {
+                    step_index: Some(idx as u64 + 1),
+                    kind: kind.to_owned(),
+                    detail: Some(detail.to_owned()),
+                },
+                t0 + Duration::from_secs(idx as u64),
+            );
+        }
+        let (_, en_embed) = en_card.render_running_embed(t0 + Duration::from_secs(5));
+        let desc = en_embed["description"].as_str().unwrap();
+        assert!(desc.contains("⚙️ Running command · cargo test"));
+        assert!(desc.contains("⚙️ Running command · ls -la"));
+        assert!(desc.contains("🔧 quantum_future_tool · --probe"));
+        assert_eq!(
+            format_step_display("edit_file", "edit_file src/lib.rs", Locale::ZhCn),
+            "✏️ 编辑代码 · src/lib.rs"
+        );
+        assert_eq!(
+            format_step_display("thinking", "", Locale::ZhCn),
+            "🧠 思考规划"
+        );
+        assert_eq!(
+            format_step_display("WebSearch", "rust discord", Locale::En),
+            "🌐 Searching web · rust discord"
+        );
+        assert_eq!(
+            format_step_display("invoke_subagent", "", Locale::En),
+            "🤝 Collaborating"
+        );
+        assert_eq!(
+            format_step_display("mystery_op", "mystery_op", Locale::ZhCn),
+            "🔧 mystery_op"
+        );
+
+        let summary =
+            en_card.render_final_summary(1_798_176_160, t0 + Duration::from_secs(5), true);
+        assert_eq!(summary, "-# ✅ Completed · 4 steps · 5s");
+    }
+
+    #[test]
+    fn live_trace_v2_card_and_collapse_payloads() {
+        let t0 = Instant::now();
+        let mut card = LiveTraceCard::with_start(None, 1_798_176_155, t0)
+            .with_locale(Locale::ZhCn)
+            .with_header_note(Some("来自 👑 主控助理 派单".to_owned()));
         card.apply(
             LiveEvent::StepStart {
                 step_index: Some(1),
-                kind: "thinking".to_owned(),
-                detail: None,
+                kind: "read_file".to_owned(),
+                detail: Some("read_file src/lib.rs".to_owned()),
             },
             t0 + Duration::from_secs(1),
         );
-        card.apply(
-            LiveEvent::StepStart {
-                step_index: Some(2),
-                kind: "agent_response".to_owned(),
-                detail: None,
-            },
-            t0 + Duration::from_secs(2),
+        let stop_row = json!({
+            "type": 1,
+            "components": [{"type": 2, "style": 4, "label": "⏹ 停止", "custom_id": "bb:stop:lane:1"}]
+        });
+        let v2 = card.render_running_v2(t0 + Duration::from_secs(4), &[stop_row]);
+        let top = v2.as_array().unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0]["type"], 10);
+        assert_eq!(top[1]["type"], 17);
+        assert_eq!(top[1]["accent_color"], TRACE_EMBED_COLOR);
+        let inner = top[1]["components"].as_array().unwrap();
+        assert!(
+            inner[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("📖 阅读文件 · src/lib.rs")
         );
-        let (_, embed) = card.render_running_embed(t0 + Duration::from_secs(3));
-        let desc = embed["description"].as_str().unwrap();
-        assert!(desc.contains("thinking"));
-        assert!(desc.contains("agent_response"));
-        assert!(!desc.contains("思考规划"));
-        assert!(!desc.contains("整理答复"));
+        assert_eq!(inner[1]["type"], 14);
+        assert_eq!(inner[2]["type"], 10);
+        assert_eq!(inner[3]["type"], 1);
 
-        let summary = card.render_final_summary(1_798_176_160, t0 + Duration::from_secs(5), true);
-        assert_eq!(summary, "-# ✅ 已完成 · 2 步 · 耗时 5s");
+        let collapsed = card.render_final_v2(1_798_176_165, t0 + Duration::from_secs(10), true);
+        let c_arr = collapsed.as_array().unwrap();
+        assert_eq!(c_arr.len(), 1);
+        assert_eq!(c_arr[0]["type"], 10);
+        assert!(
+            c_arr[0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("-# ✅ 已完成")
+        );
     }
 
     #[test]
@@ -980,7 +1106,7 @@ mod tests {
             assert!(!desc.contains(banned), "unexpected token in desc: {banned}");
         }
         let footer = embed["footer"]["text"].as_str().unwrap();
-        assert!(footer.contains("当前：read_file file-5.rs"));
+        assert!(footer.contains("当前：📖 阅读文件 · file-5.rs"));
         assert!(footer.contains("累计 6 步"));
         assert!(footer.contains("耗时 12s"));
 

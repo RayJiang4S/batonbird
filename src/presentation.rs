@@ -326,6 +326,372 @@ pub fn suppress_embeds_for_text(text: &str) -> bool {
     count_web_links_outside_code(text) >= 2
 }
 
+pub const OVERFLOW_TOTAL_CHARS: usize = 4500;
+pub const OVERFLOW_SINGLE_FENCE_CHARS: usize = 1500;
+pub const OVERFLOW_SUMMARY_CHARS: usize = 800;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverflowPackage {
+    pub summary_text: String,
+    pub attachment: CodeAttachment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryPlan {
+    pub overflow: Option<OverflowPackage>,
+    pub inline: RenderedMessage,
+}
+
+fn trim_url_trailing(raw: &str) -> &str {
+    let mut s = raw;
+    while let Some(last) = s.chars().next_back() {
+        let is_punct = matches!(
+            last,
+            '.' | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | '\''
+                | '"'
+                | ']'
+                | '}'
+                | '>'
+                | '，'
+                | '。'
+                | '；'
+                | '：'
+                | '！'
+                | '？'
+                | '）'
+                | '】'
+                | '》'
+                | '」'
+                | '』'
+                | '、'
+        );
+        if is_punct {
+            s = &s[..s.len() - last.len_utf8()];
+            continue;
+        }
+        if last == ')' {
+            let opens = s.bytes().filter(|&b| b == b'(').count();
+            let closes = s.bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                s = &s[..s.len() - 1];
+                continue;
+            }
+        }
+        break;
+    }
+    s
+}
+
+fn extract_domain(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let host_port = rest.split(['/', '?', '#']).next()?;
+    let host = if host_port.starts_with('[') {
+        host_port
+    } else {
+        host_port.split(':').next()?
+    };
+    let lower = host.trim().to_ascii_lowercase();
+    let clean = lower.strip_prefix("www.").unwrap_or(&lower);
+    if clean.is_empty() || !clean.contains('.') {
+        return None;
+    }
+    Some(clean.to_owned())
+}
+
+fn extract_links_inline(
+    line: &str,
+    out: &mut Vec<(String, String)>,
+    seen: &mut std::collections::BTreeSet<String>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let close_pat = &line[i..i + ticks];
+            if let Some(rel_end) = line[i + ticks..].find(close_pat) {
+                i = i + ticks + rel_end + ticks;
+                continue;
+            }
+            i += ticks;
+            continue;
+        }
+        let rest = &line[i..];
+        let scheme_len = if rest.starts_with("https://") {
+            Some(8)
+        } else if rest.starts_with("http://") {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
+            let prev_ok = i == 0 || {
+                let prev = line[..i].chars().next_back().unwrap();
+                !prev.is_ascii_alphanumeric() && !matches!(prev, '_' | '-' | '.')
+            };
+            if prev_ok {
+                let after = &rest[slen..];
+                let end_rel = after
+                    .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
+                    .unwrap_or(after.len());
+                let raw_url = trim_url_trailing(&rest[..slen + end_rel]);
+                if let Some(domain) = extract_domain(raw_url)
+                    && seen.insert(raw_url.to_owned())
+                {
+                    out.push((domain, raw_url.to_owned()));
+                }
+                i += slen + end_rel;
+                continue;
+            }
+            i += slen;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+}
+
+/// Extract unique `(domain, url)` pairs from outside fenced and inline code blocks.
+pub fn extract_unique_web_links_outside_code(text: &str) -> Vec<(String, String)> {
+    let mut fence: Option<(char, usize)> = None;
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in text.split('\n') {
+        if let Some((ch, min_len)) = fence {
+            if is_closing_fence(line, ch, min_len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_marker(line) {
+            fence = Some(open);
+            continue;
+        }
+        extract_links_inline(line, &mut out, &mut seen);
+    }
+    out
+}
+
+/// Append a compact deduplicated reference-sources subtext bar when `text`
+/// contains at least 3 unique web URLs outside code blocks. Never alters a
+/// single character of the original body text.
+pub fn append_compact_sources_bar(text: &str, locale: crate::i18n::Locale) -> String {
+    if text
+        .trim_end()
+        .lines()
+        .last()
+        .is_some_and(|l| l.trim_start().starts_with("-# 🔗 "))
+    {
+        return text.to_owned();
+    }
+    let links = extract_unique_web_links_outside_code(text);
+    if links.len() < 3 {
+        return text.to_owned();
+    }
+    let mut seen_domains = std::collections::BTreeSet::new();
+    let mut unique_domains: Vec<(String, String)> = Vec::new();
+    for (domain, url) in &links {
+        if seen_domains.insert(domain.clone()) {
+            unique_domains.push((domain.clone(), url.clone()));
+        }
+    }
+    let shown: Vec<String> = unique_domains
+        .iter()
+        .take(5)
+        .map(|(d, u)| format!("[{d}](<{u}>)"))
+        .collect();
+    let mut bar = format!(
+        "{}{}",
+        crate::i18n::sources_bar_prefix(locale, links.len()),
+        shown.join(" · ")
+    );
+    if unique_domains.len() > 5 {
+        bar.push_str(&format!(" · +{}", unique_domains.len() - 5));
+    }
+    format!("{text}\n\n{bar}")
+}
+
+fn slugify_filename(text: &str) -> String {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("-# ") && !l.starts_with("```"))
+        .unwrap_or("reply");
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in first_line.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "reply".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn longest_fence_info(text: &str) -> (usize, String) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut max_chars = 0usize;
+    let mut best_lang = String::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        if let Some((ch, count)) = fence_marker(lines[i]) {
+            let mut end = None;
+            for (j, cand) in lines.iter().enumerate().skip(i + 1) {
+                if is_closing_fence(cand, ch, count) {
+                    end = Some(j);
+                    break;
+                }
+            }
+            let close_idx = end.unwrap_or(lines.len());
+            let body = lines[i + 1..close_idx].join("\n");
+            let len = body.chars().count();
+            if len > max_chars {
+                max_chars = len;
+                let info = lines[i].trim_start_matches(' ')[count..].trim();
+                best_lang = info
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+            }
+            i = if end.is_some() {
+                close_idx + 1
+            } else {
+                lines.len()
+            };
+            continue;
+        }
+        i += 1;
+    }
+    (max_chars, best_lang)
+}
+
+fn build_safe_summary_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut byte_end = 0usize;
+    let mut last_para = None;
+    let mut last_line = None;
+    let mut prev = None;
+    for (count, (idx, ch)) in trimmed.char_indices().enumerate() {
+        if count >= max_chars {
+            break;
+        }
+        if ch == '\n' {
+            last_line = Some(idx);
+            if prev == Some('\n') {
+                last_para = Some(idx);
+            }
+        }
+        byte_end = idx + ch.len_utf8();
+        prev = Some(ch);
+    }
+    let cut = last_para
+        .filter(|&p| p >= byte_end / 3)
+        .or_else(|| last_line.filter(|&l| l >= byte_end / 2))
+        .unwrap_or(byte_end);
+    let mut excerpt = trimmed[..cut].trim_end().to_owned();
+    // Ensure any unclosed fenced code block is properly closed in the excerpt.
+    let mut open_fence: Option<(char, usize)> = None;
+    for line in excerpt.split('\n') {
+        if let Some((ch, min_len)) = open_fence {
+            if is_closing_fence(line, ch, min_len) {
+                open_fence = None;
+            }
+        } else if let Some(open) = fence_marker(line) {
+            open_fence = Some(open);
+        }
+    }
+    if let Some((ch, len)) = open_fence {
+        excerpt.push('\n');
+        for _ in 0..len {
+            excerpt.push(ch);
+        }
+    }
+    excerpt
+}
+
+/// Pack oversized replies (`> 4500` chars or a single fenced block `> 1500`
+/// chars) into a native `.md` / `.diff` / `.txt` attachment plus a compact
+/// summary excerpt and bilingual subtext hint.
+pub fn build_overflow_package(
+    full_text: &str,
+    locale: crate::i18n::Locale,
+) -> Option<OverflowPackage> {
+    let total_chars = full_text.chars().count();
+    let (max_fence_chars, dominant_lang) = longest_fence_info(full_text);
+    if total_chars <= OVERFLOW_TOTAL_CHARS && max_fence_chars <= OVERFLOW_SINGLE_FENCE_CHARS {
+        return None;
+    }
+    let (ext, content_type) = if max_fence_chars > OVERFLOW_SINGLE_FENCE_CHARS
+        && max_fence_chars.saturating_mul(2) >= total_chars
+    {
+        match dominant_lang.as_str() {
+            "diff" | "patch" => ("diff", "text/plain; charset=utf-8"),
+            "log" | "txt" | "text" => ("txt", "text/plain; charset=utf-8"),
+            _ => ("md", "text/markdown; charset=utf-8"),
+        }
+    } else {
+        ("md", "text/markdown; charset=utf-8")
+    };
+    let filename = format!("{}.{ext}", slugify_filename(full_text));
+    let mut bytes = full_text.as_bytes().to_vec();
+    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    let excerpt = build_safe_summary_excerpt(full_text, OVERFLOW_SUMMARY_CHARS);
+    let notice = crate::i18n::overflow_attached_notice(locale, total_chars);
+    let summary_text = format!("{excerpt}\n\n{notice}");
+    Some(OverflowPackage {
+        summary_text,
+        attachment: CodeAttachment {
+            filename,
+            content_type,
+            bytes,
+        },
+    })
+}
+
+/// Full deterministic V2.2 delivery pipeline:
+/// 1. Standard Discord presentation adaptation
+/// 2. Compact bottom reference-sources bar (`>= 3` unique non-code URLs)
+/// 3. Optional overflow `.md` / `.diff` / `.txt` attachment package
+/// 4. Pre-built inline fallback (`extract_long_code_blocks`) for fail-safe delivery
+pub fn render_for_discord_delivery(
+    text: &str,
+    ctx: &RenderContext<'_>,
+    locale: crate::i18n::Locale,
+) -> DeliveryPlan {
+    let base = render_for_discord(text, ctx);
+    let with_sources = append_compact_sources_bar(&base, locale);
+    let overflow = build_overflow_package(&with_sources, locale);
+    let inline = extract_long_code_blocks(&with_sources);
+    DeliveryPlan { overflow, inline }
+}
+
 fn fence_marker(line: &str) -> Option<(char, usize)> {
     let trimmed = line.trim_start_matches(' ');
     let leading_spaces = line.len() - trimmed.len();
@@ -863,5 +1229,58 @@ ___
             "https://example.com/a `https://ignored.example/b`\n```\nhttp://ignored.example/c\n```";
         assert_eq!(count_web_links_outside_code(in_code), 1);
         assert!(!suppress_embeds_for_text(in_code));
+    }
+
+    #[test]
+    fn compact_sources_bar_dedupes_caps_at_five_and_ignores_code() {
+        use crate::i18n::Locale;
+        let two_links = "See https://a.example.com/1 and https://b.example.com/2.";
+        assert_eq!(append_compact_sources_bar(two_links, Locale::En), two_links);
+
+        let with_code = "https://a.example.com/1 https://b.example.com/2 `https://skip.example.com`\n```\nhttps://skip2.example.com\n```";
+        assert_eq!(append_compact_sources_bar(with_code, Locale::En), with_code);
+
+        let seven = "\
+Read https://www.alpha.example/p1, https://alpha.example/p2, https://beta.example/x, \
+https://gamma.example/y, https://delta.example/z, https://epsilon.example/w, \
+and https://zeta.example/q.";
+        let en = append_compact_sources_bar(seven, Locale::En);
+        assert!(en.starts_with(seven));
+        assert!(en.contains("-# 🔗 Sources (7): [alpha.example](<https://www.alpha.example/p1>)"));
+        assert!(en.contains("[epsilon.example](<https://epsilon.example/w>)"));
+        assert!(!en.contains("[zeta.example]"));
+        assert!(en.ends_with(" · +1"));
+        // Idempotent when called a second time.
+        assert_eq!(append_compact_sources_bar(&en, Locale::En), en);
+
+        let zh = append_compact_sources_bar(seven, Locale::ZhCn);
+        assert!(zh.contains("-# 🔗 参考来源 (7): "));
+    }
+
+    #[test]
+    fn overflow_attachment_respects_thresholds_and_chooses_extension() {
+        use crate::i18n::Locale;
+        let below = "a".repeat(OVERFLOW_TOTAL_CHARS);
+        assert!(build_overflow_package(&below, Locale::En).is_none());
+
+        let above = format!("# V2 Release Summary\n\n{}", "detail line\n".repeat(420));
+        let pkg = build_overflow_package(&above, Locale::En).unwrap();
+        assert_eq!(pkg.attachment.filename, "v2-release-summary.md");
+        assert!(pkg.summary_text.contains("-# 📎 Full output attached ("));
+        assert!(pkg.summary_text.chars().count() <= OVERFLOW_SUMMARY_CHARS + 120);
+
+        let pkg_zh = build_overflow_package(&above, Locale::ZhCn).unwrap();
+        assert!(
+            pkg_zh
+                .summary_text
+                .contains("-# 📎 完整内容已打包为附件（共 ")
+        );
+
+        let big_diff = format!("```diff\n{}\n```", "+line\n".repeat(280));
+        let diff_pkg = build_overflow_package(&big_diff, Locale::En).unwrap();
+        assert!(diff_pkg.attachment.filename.ends_with(".diff"));
+        // Unclosed fence in excerpt must be cleanly closed.
+        assert!(diff_pkg.summary_text.contains("```diff\n"));
+        assert!(diff_pkg.summary_text.contains("\n```\n\n-# 📎"));
     }
 }

@@ -36,6 +36,8 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
   - `handback`, `notify`, and `escalate` close the chain and wake the initiator once.
 - **Clone (`分身`) Thread lifecycle**:
   - Spawn fresh: `batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] --brief -`
+  - Rename active clone (syncs Discord Thread title & `clones.json`): `batonbird clone rename <clone_id> --name "<new_title>"`
+  - Naming convention: pass a concise `--name` of 4–12 Chinese chars or 3–6 English words (`<subject> + <action/topic>`), strip filler/prefixes like `[task]` or `clone-`, and never auto-truncate `--brief`.
   - Adopt existing (zero-token):
     - Headless: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] --engine <agy|codex|grok> --session-id <sid> [--fork]` (note: AGY rejects `--fork` fail-closed).
     - Desktop proxy: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] --desktop-actor <actor>`

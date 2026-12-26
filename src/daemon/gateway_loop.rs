@@ -52,6 +52,7 @@ struct BotGatewaySpec {
     overrides: Arc<RuntimeOverridesStore>,
     quota_store: Arc<QuotaStore>,
     model_catalog: Arc<ModelCatalogStore>,
+    pagination: Arc<super::pagination::PaginationStore>,
     clones: Arc<super::clone::CloneRegistry>,
     conv_locks: Arc<super::turn::ConversationLocks>,
     live: Arc<AtomicBool>,
@@ -183,6 +184,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     let overrides = Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir));
     let quota_store = Arc::new(QuotaStore::from_daemon(&daemon));
     let model_catalog = Arc::new(ModelCatalogStore::from_daemon(&daemon));
+    let pagination = Arc::new(super::pagination::PaginationStore::new());
     let warmup_catalog = Arc::clone(&model_catalog);
     let warmup_quota = Arc::clone(&quota_store);
     let _ = thread::Builder::new()
@@ -343,6 +345,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             overrides: Arc::clone(&overrides),
             quota_store: Arc::clone(&quota_store),
             model_catalog: Arc::clone(&model_catalog),
+            pagination: Arc::clone(&pagination),
             clones: Arc::clone(&clones),
             conv_locks: Arc::clone(&conv_locks),
             live: Arc::clone(&live),
@@ -474,6 +477,7 @@ fn run_bot_gateway(
                     overrides: &spec.overrides,
                     quota_store: &spec.quota_store,
                     model_catalog: &spec.model_catalog,
+                    pagination: &spec.pagination,
                     clones: Some(&spec.clones),
                     socket_path: &spec.socket_path,
                 };
@@ -501,14 +505,25 @@ fn run_bot_gateway(
                         } else {
                             spec.clones.cancel(&lane_key);
                         }
-                        let _ = spec.api.respond_interaction_update_clear(
-                            &parsed.interaction_id,
-                            &parsed.token,
-                            locale.pick(
-                                "-# ⏹ Stop requested; interrupting safely…",
-                                "-# ⏹ 主人已点击停止，正在安全中断…",
-                            ),
+                        let msg = locale.pick(
+                            "-# ⏹ Stop requested; interrupting safely…",
+                            "-# ⏹ 主人已点击停止，正在安全中断…",
                         );
+                        if (parsed.message_flags & crate::components_v2::FLAG_IS_COMPONENTS_V2) != 0
+                        {
+                            let _ = spec.api.respond_interaction_update_v2(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                                &crate::components_v2::collapsed_subtext(msg),
+                            );
+                        } else {
+                            let _ = spec.api.respond_interaction_update_clear(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                msg,
+                            );
+                        }
                         let _ = super::emit(json!({
                             "owner_button_stop": msg_id,
                             "lane": lane_key,
@@ -616,7 +631,8 @@ fn run_bot_gateway(
                     | ButtonAction::JobsOwner { .. }
                     | ButtonAction::JobsView { .. }
                     | ButtonAction::JobsRefresh { .. }
-                    | ButtonAction::JobsDispatch { .. } => {
+                    | ButtonAction::JobsDispatch { .. }
+                    | ButtonAction::PageTurn { .. } => {
                         let slash_ctx = SlashContext {
                             daemon: &daemon,
                             api: &spec.api,
@@ -628,6 +644,7 @@ fn run_bot_gateway(
                             overrides: &spec.overrides,
                             quota_store: &spec.quota_store,
                             model_catalog: &spec.model_catalog,
+                            pagination: &spec.pagination,
                             clones: Some(&spec.clones),
                             socket_path: &spec.socket_path,
                         };

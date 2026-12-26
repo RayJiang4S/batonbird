@@ -15,7 +15,7 @@ use crate::{
         parse_collab_handoff, strip_peer_bot_mentions, wire_text,
     },
     presentation::{
-        CodeAttachment, RenderContext, RenderEngine, render_for_discord_rich,
+        CodeAttachment, RenderContext, RenderEngine, render_for_discord_delivery,
         suppress_embeds_for_text,
     },
     preview::DiscordPreview,
@@ -225,6 +225,9 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             model.as_deref(),
             effort.as_deref(),
         ),
+        DesktopIpcRequest::CloneRename { clone_id, name } => {
+            super::clone::handle_clone_rename(ctx, &clone_id, &name)
+        }
         DesktopIpcRequest::Send {
             bot,
             channel,
@@ -382,18 +385,19 @@ pub(crate) fn handle_desktop_send(
         DaemonRuntimeSpec::Agy { cwd, .. } => Some(cwd.as_path()),
         DaemonRuntimeSpec::Codex { cwd, .. } => Some(cwd.as_path()),
     };
-    let (formatted, attachments) = if plain {
-        (raw_text.trim().to_owned(), Vec::new())
+    let (formatted, attachments, overflow_pkg) = if plain {
+        (raw_text.trim().to_owned(), Vec::new(), None)
     } else {
-        let rendered = render_for_discord_rich(
+        let plan = render_for_discord_delivery(
             raw_text,
             &RenderContext {
                 engine: RenderEngine::Agy,
                 workspace_root: ws_root,
                 home_dir: home_dir.as_deref(),
             },
+            ctx.daemon.default_locale,
         );
-        (rendered.text, rendered.attachments)
+        (plan.inline.text, plan.inline.attachments, plan.overflow)
     };
 
     // Enforce whitelist on explicit mention_bot for collab routes.
@@ -567,7 +571,24 @@ pub(crate) fn handle_desktop_send(
 
     // Standard reply (with strict receipt) or proactive standalone send.
     let prepared_text = ensure_mention_prefix(&formatted, allowed_mention);
-    let parts = split_reply_owned(wire_text(&prepared_text)).map_err(|_| "oversize")?;
+    let mut overflow_fallback_text: Option<String> = None;
+    let (parts, reply_attachments) = if let Some(ref pkg) = overflow_pkg {
+        let sum_with_mention = ensure_mention_prefix(&pkg.summary_text, allowed_mention);
+        if sum_with_mention.encode_utf16().count() <= 2000 {
+            overflow_fallback_text = Some(prepared_text.clone());
+            (vec![sum_with_mention], vec![pkg.attachment.clone()])
+        } else {
+            (
+                split_reply_owned(wire_text(&prepared_text)).map_err(|_| "oversize")?,
+                attachments.clone(),
+            )
+        }
+    } else {
+        (
+            split_reply_owned(wire_text(&prepared_text)).map_err(|_| "oversize")?,
+            attachments.clone(),
+        )
+    };
     if let Some(item) = matching_item
         && let Some(orig) = Id::new(item.msg_id)
         && let Some(sender_id) = Id::new(item.sender_id)
@@ -589,7 +610,7 @@ pub(crate) fn handle_desktop_send(
                 } else {
                     0
                 };
-            let receipt = if idx == 0 {
+            let receipt_res = if idx == 0 {
                 if is_collab {
                     let req =
                         post_collab_with_flags(ch.get(), orig.get(), part, seg_flags, out_mention);
@@ -608,9 +629,9 @@ pub(crate) fn handle_desktop_send(
                         item.sender_is_bot,
                         seg_flags,
                         out_mention,
-                        &attachments,
+                        &reply_attachments,
                         || super::check::check_route_scope(&ctx.daemon, api, scope_route),
-                    )?
+                    )
                 } else {
                     let req = post_with_flags(ch.get(), orig.get(), part, seg_flags);
                     ReservedReply {
@@ -626,9 +647,9 @@ pub(crate) fn handle_desktop_send(
                         api,
                         &json!({"bot": route.bot.bot.get(), "request": req}),
                         seg_flags,
-                        &attachments,
+                        &reply_attachments,
                         || super::check::check_route_scope(&ctx.daemon, api, scope_route),
-                    )?
+                    )
                 }
             } else {
                 let p = prev.ok_or("inactive")?;
@@ -650,7 +671,33 @@ pub(crate) fn handle_desktop_send(
                     item.sender_is_bot,
                     seg_flags,
                     || super::check::check_route_scope(&ctx.daemon, api, scope_route),
-                )?
+                )
+            };
+            let receipt = match receipt_res {
+                Ok(v) => v,
+                Err(reason)
+                    if idx == 0
+                        && matches!(reason, "receipt_no_pair" | "preflight")
+                        && overflow_fallback_text.is_some() =>
+                {
+                    let fb_text = overflow_fallback_text.take().unwrap();
+                    let fb_parts =
+                        split_reply_owned(wire_text(&fb_text)).map_err(|_| "oversize")?;
+                    for fb_part in &fb_parts {
+                        let fb_flags = base_flags
+                            | if suppress_embeds_for_text(fb_part) {
+                                FLAG_SUPPRESS_EMBEDS
+                            } else {
+                                0
+                            };
+                        let mid = api
+                            .send_standalone_segment(ch, fb_part, fb_flags, out_mention, &[])
+                            .ok_or("discord_send_failed")?;
+                        sent_ids.push(mid);
+                    }
+                    break;
+                }
+                Err(reason) => return Err(reason),
             };
             let rid: Id = receipt["receipt"]["id"]
                 .as_str()
@@ -702,20 +749,23 @@ pub(crate) fn handle_desktop_send(
     }
 
     // Proactive send (no active in-flight turn for this message).
-    for (idx, part) in parts.iter().enumerate() {
-        let seg_flags = base_flags
-            | if suppress_embeds_for_text(part) {
-                FLAG_SUPPRESS_EMBEDS
-            } else {
-                0
-            };
-        let seg_att: &[CodeAttachment] = if idx == 0 { &attachments } else { &[] };
-        let seg_mention = if idx == 0 { allowed_mention } else { None };
-        let msg_id = api
-            .send_standalone_segment(ch, part, seg_flags, seg_mention, seg_att)
-            .ok_or("discord_send_failed")?;
-        sent_ids.push(msg_id);
-    }
+    let proactive_plan = crate::presentation::DeliveryPlan {
+        overflow: overflow_pkg.map(|mut pkg| {
+            pkg.summary_text = ensure_mention_prefix(&pkg.summary_text, allowed_mention);
+            pkg
+        }),
+        inline: crate::presentation::RenderedMessage {
+            text: prepared_text,
+            attachments,
+        },
+    };
+    sent_ids.extend(super::turn::send_standalone_with_overflow_fallback(
+        api,
+        ch,
+        &proactive_plan,
+        base_flags,
+        allowed_mention,
+    )?);
     if is_collab
         && let Some(ledger_m) = &ctx.collab_ledger
         && let Ok(mut ledger) = ledger_m.lock()

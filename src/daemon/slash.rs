@@ -2145,6 +2145,7 @@ pub(crate) struct SlashContext<'a> {
     pub(crate) overrides: &'a Arc<RuntimeOverridesStore>,
     pub(crate) quota_store: &'a Arc<QuotaStore>,
     pub(crate) model_catalog: &'a Arc<ModelCatalogStore>,
+    pub(crate) pagination: &'a Arc<super::pagination::PaginationStore>,
     pub(crate) clones: Option<&'a Arc<super::clone::CloneRegistry>>,
     pub(crate) socket_path: &'a Path,
 }
@@ -3679,20 +3680,18 @@ fn respond_model_panel_with_swr_in(
                 now_epoch_secs(),
                 locale,
             );
+            let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
             if is_component_update {
-                let _ = ctx.api.respond_interaction_update_embed(
+                let _ = ctx.api.respond_interaction_update_v2(
                     interaction_id,
                     token,
-                    &[embed],
-                    &comps,
+                    crate::components_v2::FLAG_EPHEMERAL,
+                    &v2,
                 );
             } else {
-                let _ = ctx.api.respond_interaction_ephemeral_embed(
-                    interaction_id,
-                    token,
-                    &[embed],
-                    &comps,
-                );
+                let _ = ctx
+                    .api
+                    .respond_interaction_ephemeral_v2(interaction_id, token, &v2);
             }
         }
         Some((stale, false)) => {
@@ -3706,12 +3705,17 @@ fn respond_model_panel_with_swr_in(
                 now_epoch_secs(),
                 locale,
             );
+            let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
             let sent = if is_component_update {
-                ctx.api
-                    .respond_interaction_update_embed(interaction_id, token, &[embed], &comps)
+                ctx.api.respond_interaction_update_v2(
+                    interaction_id,
+                    token,
+                    crate::components_v2::FLAG_EPHEMERAL,
+                    &v2,
+                )
             } else {
                 ctx.api
-                    .respond_interaction_ephemeral_embed(interaction_id, token, &[embed], &comps)
+                    .respond_interaction_ephemeral_v2(interaction_id, token, &v2)
             };
             if !sent {
                 return;
@@ -3739,12 +3743,9 @@ fn respond_model_panel_with_swr_in(
                         now_epoch_secs(),
                         locale,
                     );
-                    let _ = api.patch_interaction_original_embed(
-                        &app_id,
-                        &tok,
-                        &[fresh_embed],
-                        &fresh_comps,
-                    );
+                    let fresh_v2 =
+                        crate::components_v2::embed_to_v2_components(&fresh_embed, &fresh_comps);
+                    let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
                 });
         }
         None => {
@@ -3781,12 +3782,9 @@ fn respond_model_panel_with_swr_in(
                         now_epoch_secs(),
                         locale,
                     );
-                    let _ = api.patch_interaction_original_embed(
-                        &app_id,
-                        &tok,
-                        &[fresh_embed],
-                        &fresh_comps,
-                    );
+                    let fresh_v2 =
+                        crate::components_v2::embed_to_v2_components(&fresh_embed, &fresh_comps);
+                    let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
                 });
         }
     }
@@ -3869,11 +3867,11 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         now_epoch_secs(),
                         locale,
                     );
-                    let _ = ctx.api.respond_interaction_ephemeral_embed(
+                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &json!([]));
+                    let _ = ctx.api.respond_interaction_ephemeral_v2(
                         &parsed.interaction_id,
                         &parsed.token,
-                        &[embed],
-                        &json!([]),
+                        &v2,
                     );
                 }
                 Some((stale, false)) => {
@@ -3892,11 +3890,11 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         now_epoch_secs(),
                         locale,
                     );
-                    if !ctx.api.respond_interaction_ephemeral_embed(
+                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &json!([]));
+                    if !ctx.api.respond_interaction_ephemeral_v2(
                         &parsed.interaction_id,
                         &parsed.token,
-                        &[embed],
-                        &json!([]),
+                        &v2,
                     ) {
                         return;
                     }
@@ -3933,12 +3931,11 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                                 now_epoch_secs(),
                                 locale,
                             );
-                            let _ = api.patch_interaction_original_embed(
-                                &app_id,
-                                &tok,
-                                &[fresh_embed],
+                            let fresh_v2 = crate::components_v2::embed_to_v2_components(
+                                &fresh_embed,
                                 &json!([]),
                             );
+                            let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
                         });
                 }
                 None => {
@@ -3981,12 +3978,11 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                                 now_epoch_secs(),
                                 locale,
                             );
-                            let _ = api.patch_interaction_original_embed(
-                                &app_id,
-                                &tok,
-                                &[fresh_embed],
+                            let fresh_v2 = crate::components_v2::embed_to_v2_components(
+                                &fresh_embed,
                                 &json!([]),
                             );
+                            let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
                         });
                 }
             }
@@ -4044,11 +4040,11 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
             let comps = build_quota_view_components_in(QuotaView::Overview, false, locale);
             if let Some(cached) = ctx.quota_store.cached_if_fresh() {
                 let embed = build_quota_embed_in(&cached, QuotaView::Overview, locale);
-                let _ = ctx.api.respond_interaction_ephemeral_embed(
+                let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+                let _ = ctx.api.respond_interaction_ephemeral_v2(
                     &parsed.interaction_id,
                     &parsed.token,
-                    &[embed],
-                    &comps,
+                    &v2,
                 );
                 return;
             }
@@ -4067,12 +4063,9 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .spawn(move || {
                     let snap = store.get_or_refresh();
                     let embed = build_quota_embed_in(&snap, QuotaView::Overview, locale);
-                    let _ = api.patch_interaction_original_embed(
-                        &app_id,
-                        &token,
-                        &[embed],
-                        &build_quota_view_components_in(QuotaView::Overview, false, locale),
-                    );
+                    let comps = build_quota_view_components_in(QuotaView::Overview, false, locale);
+                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+                    let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
                 });
         }
         "stop" => {
@@ -4154,10 +4147,16 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                     }
                 }
             };
-            let _ = ctx.api.respond_interaction_ephemeral(
+            let stop_v2 = crate::components_v2::status_notice_card(
+                COLOR_AMBER,
+                locale.pick("⏹ Control", "⏹ 任务控制"),
+                &reply,
+                locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+            );
+            let _ = ctx.api.respond_interaction_ephemeral_v2(
                 &parsed.interaction_id,
                 &parsed.token,
-                &reply,
+                &stop_v2,
             );
         }
         "jobs" => {
@@ -4169,18 +4168,18 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .clone()
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
-            let (embed, comps) = super::jobs::build_jobs_panel_in(
+            let v2 = super::jobs::build_jobs_v2_panel_in(
                 &snap,
                 super::jobs::JobsView::Overview,
                 "all",
                 Some(ctx.daemon),
                 locale,
+                Some(ctx.pagination),
             );
-            let _ = ctx.api.respond_interaction_ephemeral_embed(
+            let _ = ctx.api.respond_interaction_ephemeral_v2(
                 &parsed.interaction_id,
                 &parsed.token,
-                &[embed],
-                &comps,
+                &v2,
             );
         }
         _ => {
@@ -4206,11 +4205,13 @@ pub(crate) fn handle_component_interaction(
             let qv = QuotaView::parse(&view);
             if let Some(cached) = ctx.quota_store.cached_if_fresh() {
                 let embed = build_quota_embed_in(&cached, qv, locale);
-                let _ = ctx.api.respond_interaction_update_embed(
+                let comps = build_quota_view_components_in(qv, false, locale);
+                let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+                let _ = ctx.api.respond_interaction_update_v2(
                     &parsed.interaction_id,
                     &parsed.token,
-                    &[embed],
-                    &build_quota_view_components_in(qv, false, locale),
+                    crate::components_v2::FLAG_EPHEMERAL,
+                    &v2,
                 );
                 return;
             }
@@ -4229,12 +4230,9 @@ pub(crate) fn handle_component_interaction(
                 .spawn(move || {
                     let snap = store.get_or_refresh();
                     let embed = build_quota_embed_in(&snap, qv, locale);
-                    let _ = api.patch_interaction_original_embed(
-                        &app_id,
-                        &token,
-                        &[embed],
-                        &build_quota_view_components_in(qv, false, locale),
-                    );
+                    let comps = build_quota_view_components_in(qv, false, locale);
+                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+                    let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
                 });
         }
         ButtonAction::QuotaRefresh { view } => {
@@ -4254,12 +4252,9 @@ pub(crate) fn handle_component_interaction(
                 .spawn(move || {
                     let snap = store.force_refresh();
                     let embed = build_quota_embed_in(&snap, qv, locale);
-                    let _ = api.patch_interaction_original_embed(
-                        &app_id,
-                        &token,
-                        &[embed],
-                        &build_quota_view_components_in(qv, false, locale),
-                    );
+                    let comps = build_quota_view_components_in(qv, false, locale);
+                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+                    let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
                 });
         }
         ButtonAction::ModelEngine { lane_key, engine } => {
@@ -4456,14 +4451,46 @@ pub(crate) fn handle_component_interaction(
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
             let jv = super::jobs::JobsView::parse(&view);
-            let (embed, comps) =
-                super::jobs::build_jobs_panel_in(&snap, jv, &owner, Some(ctx.daemon), locale);
-            let _ = ctx.api.respond_interaction_update_embed(
+            let v2 = super::jobs::build_jobs_v2_panel_in(
+                &snap,
+                jv,
+                &owner,
+                Some(ctx.daemon),
+                locale,
+                Some(ctx.pagination),
+            );
+            let _ = ctx.api.respond_interaction_update_v2(
                 &parsed.interaction_id,
                 &parsed.token,
-                &[embed],
-                &comps,
+                crate::components_v2::FLAG_EPHEMERAL,
+                &v2,
             );
+        }
+        ButtonAction::PageTurn {
+            namespace,
+            token,
+            page,
+        } => {
+            if let Some(v2) = ctx.pagination.render_page(&namespace, &token, page) {
+                let _ = ctx.api.respond_interaction_update_v2(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    crate::components_v2::FLAG_EPHEMERAL,
+                    &v2,
+                );
+            } else {
+                let expired = crate::components_v2::status_notice_card(
+                    COLOR_AMBER,
+                    locale.pick("⏳ Expired", "⏳ 已过期"),
+                    crate::i18n::pagination_expired_notice(locale),
+                    locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+                );
+                let _ = ctx.api.respond_interaction_ephemeral_v2(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    &expired,
+                );
+            }
         }
         ButtonAction::JobsDispatch {
             view: _,
@@ -5189,6 +5216,7 @@ mod tests {
             .unwrap(),
         );
         let cancellers = BTreeMap::new();
+        let pagination = Arc::new(super::super::pagination::PaginationStore::new());
         let sock = dir.join("d.sock");
         let ctx = SlashContext {
             daemon: &daemon,
@@ -5201,6 +5229,7 @@ mod tests {
             overrides: &store,
             quota_store: &quota_store,
             model_catalog: &model_catalog,
+            pagination: &pagination,
             clones: None,
             socket_path: &sock,
         };
@@ -5549,6 +5578,7 @@ mod tests {
         });
 
         let cancellers = BTreeMap::new();
+        let pagination = Arc::new(super::super::pagination::PaginationStore::new());
         let ctx = SlashContext {
             daemon: &daemon,
             api: &api,
@@ -5560,6 +5590,7 @@ mod tests {
             overrides: &store,
             quota_store: &quota_store,
             model_catalog: &model_catalog,
+            pagination: &pagination,
             clones: None,
             socket_path: &sock,
         };
@@ -5574,6 +5605,7 @@ mod tests {
             is_owner: true,
             locale: None,
             guild_locale: None,
+            message_flags: 0,
             original_content: String::new(),
             action: ButtonAction::JobsDispatch {
                 view: "overview".to_owned(),

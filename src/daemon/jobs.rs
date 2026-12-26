@@ -1024,6 +1024,161 @@ pub fn build_jobs_panel_in(
     (embed, components)
 }
 
+pub const JOBS_PAGE_SIZE: usize = 10;
+
+/// Build a Components V2 `/jobs` dashboard card backed by `PaginationStore`
+/// whenever the active list exceeds `JOBS_PAGE_SIZE` items.
+pub fn build_jobs_v2_panel_in(
+    snap: &JobsSnapshot,
+    view: JobsView,
+    owner_filter: &str,
+    daemon: Option<&ValidatedDaemon>,
+    locale: Locale,
+    pagination: Option<&super::pagination::PaginationStore>,
+) -> Value {
+    let (embed, components) = build_jobs_panel_in(snap, view, owner_filter, daemon, locale);
+    let owner = if owner_filter.is_empty() {
+        "all"
+    } else {
+        owner_filter
+    };
+    let active: Vec<&JobEntry> = snap
+        .entries
+        .iter()
+        .filter(|j| j.enabled && (owner == "all" || j.owner == owner))
+        .collect();
+    let disabled_count = snap
+        .entries
+        .iter()
+        .filter(|j| !j.enabled && (owner == "all" || j.owner == owner))
+        .count();
+
+    if snap.source_missing || active.is_empty() {
+        return crate::components_v2::embed_to_v2_components(&embed, &components);
+    }
+
+    let (header_block, paged_lines): (Option<String>, Vec<String>) = match view {
+        JobsView::Overview if owner != "all" => {
+            let mut t0 = 0usize;
+            let mut t1 = 0usize;
+            let mut t2 = 0usize;
+            for j in &active {
+                match j.tier {
+                    JobTier::T0 => t0 += 1,
+                    JobTier::T1 => t1 += 1,
+                    JobTier::T2 => t2 += 1,
+                    JobTier::Other => {}
+                }
+            }
+            let hdr = match locale {
+                Locale::En => format!(
+                    "**Active `{}`** · Disabled `{disabled_count}`\n**By tier**: 🟢 T0 `{t0}` · 🔵 T1 `{t1}` · 🟣 T2 `{t2}`",
+                    active.len()
+                ),
+                Locale::ZhCn => format!(
+                    "**运行中 `{}` 项** · 已停用 `{disabled_count}` 项\n**按档位**：🟢 T0 零 Token `{t0}` · 🔵 T1 轻量 `{t1}` · 🟣 T2 强模型 `{t2}`",
+                    active.len()
+                ),
+            };
+            let lines = active
+                .iter()
+                .map(|j| format_job_line(j, false, daemon, locale))
+                .collect();
+            (Some(hdr), lines)
+        }
+        JobsView::Cadence => {
+            let mut lines = Vec::new();
+            for cad in [
+                JobCadence::Realtime,
+                JobCadence::Daily,
+                JobCadence::Weekly,
+                JobCadence::Monthly,
+                JobCadence::LongTerm,
+            ] {
+                let group: Vec<&JobEntry> = active
+                    .iter()
+                    .copied()
+                    .filter(|j| j.cadence == cad)
+                    .collect();
+                if group.is_empty() {
+                    continue;
+                }
+                lines.push(match locale {
+                    Locale::En => format!("**{} ({})**", cad.heading_in(locale), group.len()),
+                    Locale::ZhCn => format!("**{}（{}）**", cad.heading_in(locale), group.len()),
+                });
+                for j in group {
+                    lines.push(format_job_line(j, owner == "all", daemon, locale));
+                }
+            }
+            (None, lines)
+        }
+        JobsView::Tier => {
+            let mut lines = Vec::new();
+            for tier in [JobTier::T0, JobTier::T1, JobTier::T2, JobTier::Other] {
+                let group: Vec<&JobEntry> =
+                    active.iter().copied().filter(|j| j.tier == tier).collect();
+                if group.is_empty() {
+                    continue;
+                }
+                lines.push(match locale {
+                    Locale::En => format!("**{} ({})**", tier.heading_in(locale), group.len()),
+                    Locale::ZhCn => format!("**{}（{}）**", tier.heading_in(locale), group.len()),
+                });
+                for j in group {
+                    lines.push(format_job_line(j, owner == "all", daemon, locale));
+                }
+            }
+            (None, lines)
+        }
+        JobsView::Issues => {
+            let issues: Vec<&JobEntry> = active
+                .iter()
+                .copied()
+                .filter(|j| j.health.is_issue())
+                .collect();
+            let lines = issues
+                .iter()
+                .map(|j| format_job_line(j, owner == "all", daemon, locale))
+                .collect();
+            (None, lines)
+        }
+        JobsView::Overview => {
+            return crate::components_v2::embed_to_v2_components(&embed, &components);
+        }
+    };
+
+    let Some(store) = pagination else {
+        return crate::components_v2::embed_to_v2_components(&embed, &components);
+    };
+    if paged_lines.len() <= JOBS_PAGE_SIZE {
+        return crate::components_v2::embed_to_v2_components(&embed, &components);
+    }
+
+    let title = embed["title"].as_str().unwrap_or("").to_owned();
+    let color = embed["color"].as_u64().unwrap_or(u64::from(COLOR_GREEN)) as u32;
+    let footer = embed
+        .pointer("/footer/text")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let extra_rows = components.as_array().cloned().unwrap_or_default();
+    let session = super::pagination::PagedCardSession::new(
+        "jobs",
+        title,
+        color,
+        header_block,
+        paged_lines,
+        JOBS_PAGE_SIZE,
+        footer,
+        extra_rows,
+        locale,
+    );
+    let token = store.register(session);
+    store
+        .render_page("jobs", &token, 1)
+        .unwrap_or_else(|| crate::components_v2::embed_to_v2_components(&embed, &components))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,5 +1270,58 @@ mod tests {
         assert!(cad_desc.contains("项目里程碑提醒"));
         // No issues under `lead-main`, so row 3 (dispatch select) must be omitted.
         assert_eq!(cad_comps.as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn jobs_v2_panel_paginates_long_lists_without_truncation() {
+        let entries: Vec<JobEntry> = (1..=25)
+            .map(|i| JobEntry {
+                id: format!("job-{i:02}"),
+                owner: "lead-main".to_owned(),
+                title: format!("Task {i:02}"),
+                tier: JobTier::T0,
+                cadence: JobCadence::Daily,
+                nature: JobNature::Watch,
+                enabled: true,
+                cron: "0 9 * * *".to_owned(),
+                last_status: Some("OK".to_owned()),
+                last_timestamp: None,
+                last_time_short: Some("12-25 09:00".to_owned()),
+                last_rc: Some(0),
+                last_log: None,
+                health: JobHealth::Ok,
+            })
+            .collect();
+        let snap = JobsSnapshot {
+            entries,
+            source_missing: false,
+        };
+        let store = super::super::pagination::PaginationStore::new();
+        let v2 = build_jobs_v2_panel_in(
+            &snap,
+            JobsView::Overview,
+            "lead-main",
+            None,
+            Locale::En,
+            Some(&store),
+        );
+        let container_children = v2[0]["components"].as_array().unwrap();
+        let body = container_children[0]["content"].as_str().unwrap();
+        assert!(body.contains("Task 01"));
+        assert!(body.contains("Task 10"));
+        assert!(!body.contains("Task 11"));
+
+        let nav_row = container_children.last().unwrap()["components"]
+            .as_array()
+            .unwrap();
+        assert_eq!(nav_row[1]["label"], "Page 1/3");
+        let next_cid = nav_row[2]["custom_id"].as_str().unwrap();
+        let token = next_cid.split(':').nth(3).unwrap();
+
+        let page3 = store.render_page("jobs", token, 3).unwrap();
+        let body3 = page3[0]["components"][0]["content"].as_str().unwrap();
+        assert!(body3.contains("Task 21"));
+        assert!(body3.contains("Task 25"));
+        assert!(!body3.contains("Task 20"));
     }
 }

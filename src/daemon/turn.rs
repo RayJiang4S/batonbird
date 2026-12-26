@@ -31,7 +31,7 @@ use crate::{
     },
     live_trace::now_epoch_secs,
     presentation::{
-        CodeAttachment, RenderContext, RenderEngine, render_for_discord_rich,
+        CodeAttachment, DeliveryPlan, RenderContext, RenderEngine, render_for_discord_delivery,
         suppress_embeds_for_text,
     },
     preview::DiscordPreview,
@@ -121,6 +121,63 @@ impl Drop for ActiveResetGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
+}
+
+/// Send a final standalone message using `DeliveryPlan`.
+/// Tries the compact overflow `.md`/`.diff`/`.txt` attachment first when present;
+/// if multipart upload fails for any reason, transparently falls back to normal
+/// segmented text (without attachments) so messages are never lost.
+pub(crate) fn send_standalone_with_overflow_fallback(
+    api: &DiscordPreview,
+    channel: Id,
+    plan: &DeliveryPlan,
+    base_flags: u64,
+    mention_bot: Option<u64>,
+) -> Result<Vec<Id>> {
+    if let Some(ref pkg) = plan.overflow {
+        let seg_flags = base_flags
+            | if suppress_embeds_for_text(&pkg.summary_text) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        if let Some(sent) = api.send_standalone_segment(
+            channel,
+            &pkg.summary_text,
+            seg_flags,
+            mention_bot,
+            std::slice::from_ref(&pkg.attachment),
+        ) {
+            return Ok(vec![sent]);
+        }
+    }
+    let parts =
+        split_reply_owned(wire_text(&plan.inline.text)).map_err(|_| "split_reply_failed")?;
+    let mut sent_ids = Vec::with_capacity(parts.len());
+    for (idx, part) in parts.iter().enumerate() {
+        let seg_flags = base_flags
+            | if suppress_embeds_for_text(part) {
+                FLAG_SUPPRESS_EMBEDS
+            } else {
+                0
+            };
+        let seg_mention = if idx == 0 { mention_bot } else { None };
+        let seg_att: &[CodeAttachment] = if idx == 0 && plan.overflow.is_none() {
+            &plan.inline.attachments
+        } else {
+            &[]
+        };
+        let sent = api
+            .send_standalone_segment(channel, part, seg_flags, seg_mention, seg_att)
+            .or_else(|| {
+                (!seg_att.is_empty()).then(|| {
+                    api.send_standalone_segment(channel, part, seg_flags, seg_mention, &[])
+                })?
+            })
+            .ok_or("discord_send_failed")?;
+        sent_ids.push(sent);
+    }
+    Ok(sent_ids)
 }
 
 pub(crate) fn bump_watermark(wm: &AtomicU64, state_dir: &Path, id: Id) {
@@ -455,9 +512,7 @@ pub(crate) fn execute_local_notify_agy(
     );
     let progress_card = progress.finish(run_result.is_ok());
     if let Some((card, ref summary)) = progress_card {
-        let _ =
-            ctx.api
-                .trace_patch_with_components(channel, synth_id, card, summary, Some(&json!([])));
+        let _ = ctx.api.trace_collapse_v2(channel, synth_id, card, summary);
     }
     let (out, render_engine) = run_result?;
     let trimmed = out.text.trim();
@@ -468,33 +523,24 @@ pub(crate) fn execute_local_notify_agy(
         return Ok(());
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    let rendered = render_for_discord_rich(
+    let plan = render_for_discord_delivery(
         trimmed,
         &RenderContext {
             engine: render_engine,
             workspace_root: Some(cwd),
             home_dir: home_dir.as_deref(),
         },
+        ctx.daemon.default_locale,
     );
-    let parts = split_reply_owned(&rendered.text).map_err(|_| "split_reply_failed")?;
     let base_flags = if silent {
         FLAG_SUPPRESS_NOTIFICATIONS
     } else {
         0
     };
-    for (idx, part) in parts.iter().enumerate() {
-        let seg_flags = base_flags
-            | if suppress_embeds_for_text(part) {
-                FLAG_SUPPRESS_EMBEDS
-            } else {
-                0
-            };
-        let seg_att: &[CodeAttachment] = if idx == 0 { &rendered.attachments } else { &[] };
-        let sent = ctx
-            .api
-            .send_standalone_segment(channel, part, seg_flags, None, seg_att)
-            .ok_or("discord_send_failed")?;
-        bump_watermark(&ctx.watermark, &ctx.state_dir, sent);
+    let sent_ids =
+        send_standalone_with_overflow_fallback(&ctx.api, channel, &plan, base_flags, None)?;
+    if let Some(last) = sent_ids.last() {
+        bump_watermark(&ctx.watermark, &ctx.state_dir, *last);
     }
     Ok(())
 }
@@ -549,9 +595,7 @@ pub(crate) fn execute_peer_bus_headless(
     );
     let progress_card = progress.finish(run_result.is_ok());
     if let Some((card, ref summary)) = progress_card {
-        let _ =
-            ctx.api
-                .trace_patch_with_components(channel, synth_id, card, summary, Some(&json!([])));
+        let _ = ctx.api.trace_collapse_v2(channel, synth_id, card, summary);
     }
     let (out, render_engine) = run_result?;
     let trimmed = out.text.trim();
@@ -563,37 +607,25 @@ pub(crate) fn execute_peer_bus_headless(
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     let full_text = format!("{header_note}\n\n{trimmed}");
-    let rendered = render_for_discord_rich(
+    let plan = render_for_discord_delivery(
         &full_text,
         &RenderContext {
             engine: render_engine,
             workspace_root: Some(cwd),
             home_dir: home_dir.as_deref(),
         },
+        ctx.daemon.default_locale,
     );
-    let parts = split_reply_owned(&rendered.text).map_err(|_| "split_reply_failed")?;
     let base_flags = if silent {
         FLAG_SUPPRESS_NOTIFICATIONS
     } else {
         0
     };
-    let mut first_sent_id: Option<Id> = None;
-    for (idx, part) in parts.iter().enumerate() {
-        let seg_flags = base_flags
-            | if suppress_embeds_for_text(part) {
-                FLAG_SUPPRESS_EMBEDS
-            } else {
-                0
-            };
-        let seg_att: &[CodeAttachment] = if idx == 0 { &rendered.attachments } else { &[] };
-        let sent = ctx
-            .api
-            .send_standalone_segment(channel, part, seg_flags, None, seg_att)
-            .ok_or("discord_send_failed")?;
-        if first_sent_id.is_none() {
-            first_sent_id = Some(sent);
-        }
-        bump_watermark(&ctx.watermark, &ctx.state_dir, sent);
+    let sent_ids =
+        send_standalone_with_overflow_fallback(&ctx.api, channel, &plan, base_flags, None)?;
+    let first_sent_id = sent_ids.first().copied();
+    if let Some(last) = sent_ids.last() {
+        bump_watermark(&ctx.watermark, &ctx.state_dir, *last);
     }
     Ok((trimmed.to_owned(), first_sent_id))
 }
@@ -863,13 +895,9 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     if ctx.active_cancelled.load(Ordering::Acquire) {
         let _ = mark("braked");
         if let Some((card, ref summary)) = progress_card {
-            let _ = ctx.api.trace_patch_with_components(
-                trace_channel,
-                msg.id,
-                card,
-                summary,
-                Some(&json!([])),
-            );
+            let _ = ctx
+                .api
+                .trace_collapse_v2(trace_channel, msg.id, card, summary);
         }
         if let Some(ledger_mutex) = &ctx.collab_ledger
             && let Ok(mut ledger) = ledger_mutex.lock()
@@ -1423,15 +1451,16 @@ fn deliver_collab_to_home(
         escalation,
     ) = match run_result {
         Ok(body) => {
-            let rendered = render_for_discord_rich(
+            let plan = render_for_discord_delivery(
                 &body,
                 &RenderContext {
                     engine: render_engine,
                     workspace_root: Some(cwd),
                     home_dir,
                 },
+                ctx.daemon.default_locale,
             );
-            let formatted = rendered.text;
+            let formatted = plan.inline.text.clone();
             let (target_peer, is_terminal_label) = parse_collab_handoff(&formatted, route);
             let terminal_prefix = leading_terminal_prefix(&formatted);
             let out_hash = normalize_for_loop_detect(&formatted);
@@ -1514,17 +1543,46 @@ fn deliver_collab_to_home(
                 full_home.push_str(notice);
             }
             let summary_text = extract_deterministic_summary(&formatted, 140);
-            let (parts, attachments) = match split_reply_owned(wire_text(&full_home)) {
-                Ok(parts) => (parts, rendered.attachments),
-                Err(_) => {
-                    mark("oversize")?;
-                    (
-                        vec![format!(
-                            "{home_header}\n\n本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
-                        )],
-                        Vec::new(),
-                    )
+            let (parts, attachments) = match plan.overflow {
+                Some(pkg) => {
+                    let safe_sum = strip_peer_bot_mentions(&pkg.summary_text, route);
+                    let mut sum_home = format!("{home_header}\n\n{}", safe_sum.trim());
+                    if directive.cap_reached
+                        && let Some(notice) = directive.append_notice
+                        && !sum_home.contains("[已达协作跳数上限")
+                    {
+                        sum_home.push_str("\n\n");
+                        sum_home.push_str(notice);
+                    }
+                    if sum_home.encode_utf16().count() <= 2000 {
+                        (vec![sum_home], vec![pkg.attachment])
+                    } else {
+                        match split_reply_owned(wire_text(&full_home)) {
+                            Ok(p) => (p, plan.inline.attachments),
+                            Err(_) => {
+                                mark("oversize")?;
+                                (
+                                    vec![format!(
+                                        "{home_header}\n\n本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                                    )],
+                                    Vec::new(),
+                                )
+                            }
+                        }
+                    }
                 }
+                None => match split_reply_owned(wire_text(&full_home)) {
+                    Ok(parts) => (parts, plan.inline.attachments),
+                    Err(_) => {
+                        mark("oversize")?;
+                        (
+                            vec![format!(
+                                "{home_header}\n\n本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                            )],
+                            Vec::new(),
+                        )
+                    }
+                },
             };
             let closed = is_terminal_label || directive.cap_reached;
             let silent = directive.silent;
@@ -1614,13 +1672,9 @@ fn deliver_collab_to_home(
     for (idx, part_text) in home_parts.iter().enumerate() {
         if !active() || !mark(&format!("home-part-{idx}-posting"))? {
             if let Some((card, ref summary)) = progress_card {
-                let _ = ctx.api.trace_patch_with_components(
-                    trace_channel,
-                    msg.id,
-                    card,
-                    summary,
-                    Some(&json!([])),
-                );
+                let _ = ctx
+                    .api
+                    .trace_collapse_v2(trace_channel, msg.id, card, summary);
             }
             return Err("inactive");
         }
@@ -1670,13 +1724,9 @@ fn deliver_collab_to_home(
             Err(reason) => {
                 let _ = mark("home-unconfirmed");
                 if let Some((card, ref summary)) = progress_card {
-                    let _ = ctx.api.trace_patch_with_components(
-                        trace_channel,
-                        msg.id,
-                        card,
-                        summary,
-                        Some(&json!([])),
-                    );
+                    let _ = ctx
+                        .api
+                        .trace_collapse_v2(trace_channel, msg.id, card, summary);
                 }
                 let partial_url =
                     first_home_id.map(|hid| discord_jump_url(guild, home.channel, hid));
@@ -1709,13 +1759,9 @@ fn deliver_collab_to_home(
         }
     }
     if let Some((card, ref summary)) = progress_card {
-        let _ = ctx.api.trace_patch_with_components(
-            trace_channel,
-            msg.id,
-            card,
-            summary,
-            Some(&json!([])),
-        );
+        let _ = ctx
+            .api
+            .trace_collapse_v2(trace_channel, msg.id, card, summary);
     }
     bump_watermark(&home.watermark, &home.state_dir, prev_home_id);
     let jump_url = first_home_id.map(|hid| discord_jump_url(guild, home.channel, hid));
@@ -1890,17 +1936,19 @@ fn deliver_inline_turn(
     let bot_id = ctx.route.bot.bot;
     // Inline delivery (solo routes or collab routes with deliver_to_home == false).
     let mut collab_directive: Option<(OutboundDirective, bool)> = None;
+    let mut overflow_fallback_text: Option<String> = None;
     let (deliver_parts, deliver_attachments) = match run_result {
         Ok(body) => {
-            let rendered = render_for_discord_rich(
+            let plan = render_for_discord_delivery(
                 &body,
                 &RenderContext {
                     engine: render_engine,
                     workspace_root: Some(cwd),
                     home_dir,
                 },
+                ctx.daemon.default_locale,
             );
-            let formatted = rendered.text;
+            let formatted = plan.inline.text.clone();
             let final_text = if let Some(route) = collab_route {
                 let (target_peer, is_terminal_label) = parse_collab_handoff(&formatted, route);
                 let directive = ctx
@@ -1927,17 +1975,25 @@ fn deliver_inline_turn(
             } else {
                 wire_text(&formatted).to_owned()
             };
-            match split_reply_owned(wire_text(&final_text)) {
-                Ok(parts) => (parts, rendered.attachments),
-                Err(_) => {
-                    mark("oversize")?;
-                    (
-                        vec![
-                            "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
-                                .to_owned(),
-                        ],
-                        Vec::new(),
-                    )
+            if collab_route.is_none()
+                && let Some(pkg) = plan.overflow
+                && pkg.summary_text.encode_utf16().count() <= 2000
+            {
+                overflow_fallback_text = Some(final_text);
+                (vec![pkg.summary_text], vec![pkg.attachment])
+            } else {
+                match split_reply_owned(wire_text(&final_text)) {
+                    Ok(parts) => (parts, plan.inline.attachments),
+                    Err(_) => {
+                        mark("oversize")?;
+                        (
+                            vec![
+                                "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
+                                    .to_owned(),
+                            ],
+                            Vec::new(),
+                        )
+                    }
                 }
             }
         }
@@ -2026,13 +2082,9 @@ fn deliver_inline_turn(
     for (idx, part_text) in deliver_parts.iter().enumerate() {
         if !active() {
             if let Some((card, ref summary)) = progress_card {
-                let _ = ctx.api.trace_patch_with_components(
-                    trace_channel,
-                    msg.id,
-                    card,
-                    summary,
-                    Some(&json!([])),
-                );
+                let _ = ctx
+                    .api
+                    .trace_collapse_v2(trace_channel, msg.id, card, summary);
             }
             return Err("inactive");
         }
@@ -2156,16 +2208,63 @@ fn deliver_inline_turn(
         };
         let receipt = match part_res {
             Ok(v) => v,
+            Err(reason)
+                if idx == 0
+                    && matches!(reason, "receipt_no_pair" | "preflight")
+                    && overflow_fallback_text.is_some() =>
+            {
+                // Overflow attachment upload never landed on Discord; degrade cleanly
+                // to standard segmented plain-text delivery without dropping the reply.
+                let fb_text = overflow_fallback_text.take().unwrap();
+                if let Ok(fb_parts) = split_reply_owned(wire_text(&fb_text)) {
+                    let mut fb_prev: Option<Id> = None;
+                    for fb_part in &fb_parts {
+                        let fb_flags = base_flags
+                            | if suppress_embeds_for_text(fb_part) {
+                                FLAG_SUPPRESS_EMBEDS
+                            } else {
+                                0
+                            };
+                        let Some(fid) = ctx.api.send_standalone_segment(
+                            msg.channel,
+                            fb_part,
+                            fb_flags,
+                            None,
+                            &[],
+                        ) else {
+                            return Err("discord_send_failed");
+                        };
+                        if first_reply_id.is_none() {
+                            first_reply_id = Some(fid);
+                        }
+                        fb_prev = Some(fid);
+                    }
+                    if let Some((card, ref summary)) = progress_card {
+                        let _ = ctx
+                            .api
+                            .trace_collapse_v2(trace_channel, msg.id, card, summary);
+                    }
+                    let _ = mark("overflow-fallback-sent");
+                    if let Some(last) = fb_prev {
+                        bump_watermark(&ctx.watermark, &ctx.state_dir, last);
+                    }
+                    return super::emit(json!({
+                        "sent": msg.id,
+                        "lane": ctx.route.spec.lane_key,
+                        "bot": ctx.route.bot.actor_key,
+                        "reply": first_reply_id,
+                        "parts": fb_parts.len(),
+                        "overflow_fallback": true,
+                    }));
+                }
+                return Err(reason);
+            }
             Err(reason) => {
                 let _ = mark("unconfirmed");
                 if let Some((card, ref summary)) = progress_card {
-                    let _ = ctx.api.trace_patch_with_components(
-                        trace_channel,
-                        msg.id,
-                        card,
-                        summary,
-                        Some(&json!([])),
-                    );
+                    let _ = ctx
+                        .api
+                        .trace_collapse_v2(trace_channel, msg.id, card, summary);
                 }
                 return Err(reason);
             }
@@ -2184,13 +2283,9 @@ fn deliver_inline_turn(
         }
     }
     if let Some((card, ref summary)) = progress_card {
-        let _ = ctx.api.trace_patch_with_components(
-            trace_channel,
-            msg.id,
-            card,
-            summary,
-            Some(&json!([])),
-        );
+        let _ = ctx
+            .api
+            .trace_collapse_v2(trace_channel, msg.id, card, summary);
     }
     if is_collab
         && let Some(ledger_mutex) = &ctx.collab_ledger
@@ -2530,5 +2625,82 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(max_seen.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn overflow_attachment_failure_falls_back_to_segmented_plain_text() {
+        use std::io::Read;
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+        struct RejectMultipartMw {
+            calls: Arc<Mutex<Vec<bool>>>,
+            next_id: AtomicU64,
+        }
+        impl Middleware for RejectMultipartMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"2","bot":true}"#.to_vec()))?);
+                }
+                let is_multipart = req
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.starts_with("multipart/form-data"));
+                self.calls.lock().unwrap().push(is_multipart);
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                if is_multipart {
+                    return Ok(Response::builder()
+                        .status(413)
+                        .body(Body::builder().data(b"{}".to_vec()))?);
+                }
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                let body = json!({"id": id.to_string(), "channel_id": "500"}).to_string();
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(body.into_bytes()))?)
+            }
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(RejectMultipartMw {
+                calls: Arc::clone(&calls),
+                next_id: AtomicU64::new(900),
+            }),
+            Id::new(2).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let big = format!("# Big Output\n\n{}", "line of content here\n".repeat(250));
+        let plan = render_for_discord_delivery(
+            &big,
+            &RenderContext {
+                engine: RenderEngine::Agy,
+                workspace_root: None,
+                home_dir: None,
+            },
+            crate::i18n::Locale::En,
+        );
+        assert!(plan.overflow.is_some());
+        let sent =
+            send_standalone_with_overflow_fallback(&api, Id::new(500).unwrap(), &plan, 0, None)
+                .unwrap();
+        assert!(sent.len() >= 2);
+        let recorded = calls.lock().unwrap();
+        assert!(recorded[0], "first attempt should be multipart attachment");
+        assert!(
+            recorded[1..].iter().all(|m| !m),
+            "fallback segments must be plain JSON without failing attachments"
+        );
     }
 }

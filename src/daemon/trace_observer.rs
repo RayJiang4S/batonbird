@@ -54,6 +54,8 @@ pub struct ActiveTraceEntry {
     pub actor_key: String,
     pub runtime_kind: TraceRuntimeKind,
     pub started_epoch: i64,
+    #[serde(default)]
+    pub is_v2: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -196,11 +198,12 @@ pub(crate) fn reconcile_startup_traces(
                         .and_then(|r| clients.get(&r.bot.actor_key))
                 });
                 if let Some(api) = api {
-                    let _ = api.trace_collapse_by_id(
-                        ch,
-                        card,
-                        crate::i18n::restart_orphan_notice(crate::i18n::process_locale()),
-                    );
+                    let notice = crate::i18n::restart_orphan_notice(crate::i18n::process_locale());
+                    if entry.is_v2 {
+                        let _ = api.trace_collapse_v2_by_id(ch, card, notice);
+                    } else {
+                        let _ = api.trace_collapse_by_id(ch, card, notice);
+                    }
                 }
                 registry.unregister(entry.card_msg_id);
             }
@@ -209,20 +212,27 @@ pub(crate) fn reconcile_startup_traces(
                     .get(&entry.actor_key)
                     .and_then(|c| clients.get(&c.owner_bot));
                 if let Some(api) = api {
-                    let _ = api.trace_collapse_by_id(
-                        ch,
-                        card,
-                        crate::i18n::restart_orphan_notice(crate::i18n::process_locale()),
-                    );
+                    let notice = crate::i18n::restart_orphan_notice(crate::i18n::process_locale());
+                    if entry.is_v2 {
+                        let _ = api.trace_collapse_v2_by_id(ch, card, notice);
+                    } else {
+                        let _ = api.trace_collapse_by_id(ch, card, notice);
+                    }
                 }
                 registry.unregister(entry.card_msg_id);
             }
             TraceRuntimeKind::Desktop => {
+                let done_notice =
+                    crate::i18n::adopted_finished_notice(crate::i18n::process_locale());
                 // Keep only the newest card per desktop bot; collapse any older duplicate.
                 if let Some(prev) = adopted_desktop.insert(entry.actor_key.clone(), entry.clone()) {
                     if prev.started_epoch > entry.started_epoch {
                         if let Some(api) = clients.get(&entry.actor_key) {
-                            let _ = api.trace_collapse_by_id(ch, card, ADOPTED_FINISHED_NOTICE);
+                            if entry.is_v2 {
+                                let _ = api.trace_collapse_v2_by_id(ch, card, done_notice);
+                            } else {
+                                let _ = api.trace_collapse_by_id(ch, card, done_notice);
+                            }
                         }
                         registry.unregister(entry.card_msg_id);
                         adopted_desktop.insert(prev.actor_key.clone(), prev);
@@ -231,7 +241,11 @@ pub(crate) fn reconcile_startup_traces(
                             (Id::new(prev.channel_id), Id::new(prev.card_msg_id))
                             && let Some(api) = clients.get(&prev.actor_key)
                         {
-                            let _ = api.trace_collapse_by_id(pch, pcard, ADOPTED_FINISHED_NOTICE);
+                            if prev.is_v2 {
+                                let _ = api.trace_collapse_v2_by_id(pch, pcard, done_notice);
+                            } else {
+                                let _ = api.trace_collapse_by_id(pch, pcard, done_notice);
+                            }
                         }
                         registry.unregister(prev.card_msg_id);
                     }
@@ -376,7 +390,8 @@ pub(crate) struct PassiveObserverState {
     last_model: Option<String>,
     trace: Option<LiveTraceCard>,
     active_card: Option<Id>,
-    last_rendered: Option<(String, Value)>,
+    active_card_is_v2: bool,
+    last_rendered: Option<Value>,
     last_patch: Instant,
     step_seq: u64,
     last_fold_gen: u64,
@@ -405,6 +420,7 @@ impl PassiveObserverState {
             .map_or(u64::MAX, |d| d.as_secs());
 
         let mut active_card = None;
+        let mut active_card_is_v2 = false;
         let mut trace = None;
         let mut last_origin = origin;
         if let Some(entry) = adopted
@@ -412,7 +428,13 @@ impl PassiveObserverState {
         {
             if finished || origin == TurnOrigin::User || file_age_secs > ADOPTED_FRESH_MAX_AGE_SECS
             {
-                let _ = api.trace_collapse_by_id(ch, card, ADOPTED_FINISHED_NOTICE);
+                let done_notice =
+                    crate::i18n::adopted_finished_notice(crate::i18n::process_locale());
+                if entry.is_v2 {
+                    let _ = api.trace_collapse_v2_by_id(ch, card, done_notice);
+                } else {
+                    let _ = api.trace_collapse_by_id(ch, card, done_notice);
+                }
                 registry.unregister(entry.card_msg_id);
             } else {
                 let mut t =
@@ -422,6 +444,7 @@ impl PassiveObserverState {
                     t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
                 }
                 active_card = Some(card);
+                active_card_is_v2 = entry.is_v2;
                 trace = Some(t);
                 last_origin = TurnOrigin::SystemMessage;
             }
@@ -438,6 +461,7 @@ impl PassiveObserverState {
             last_model,
             trace,
             active_card,
+            active_card_is_v2,
             last_rendered: None,
             last_patch: now,
             step_seq: 0,
@@ -458,15 +482,21 @@ impl PassiveObserverState {
                 .as_ref()
                 .map(|t| t.render_final_summary(now_epoch_secs(), now, succeeded))
                 .unwrap_or_else(|| {
+                    let loc = crate::i18n::process_locale();
                     if succeeded {
-                        "-# ✅ 已完成".to_owned()
+                        loc.pick("-# ✅ Completed", "-# ✅ 已完成").to_owned()
                     } else {
-                        "-# ⚠️ 执行异常".to_owned()
+                        loc.pick("-# ⚠️ Failed", "-# ⚠️ 执行异常").to_owned()
                     }
                 });
-            let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
+            if self.active_card_is_v2 {
+                let _ = api.trace_collapse_v2_by_id(self.channel, card_id, &summary);
+            } else {
+                let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
+            }
             registry.unregister(card_id.get());
         }
+        self.active_card_is_v2 = false;
         self.trace = None;
         self.last_rendered = None;
     }
@@ -506,14 +536,19 @@ impl PassiveObserverState {
                 && let (Some(card_id), Some(trace)) = (self.active_card, self.trace.as_ref())
                 && now.duration_since(self.last_patch) >= PROGRESS_PATCH_INTERVAL
             {
-                let (content, embed) = trace.render_running_embed(now);
-                let changed = self
-                    .last_rendered
-                    .as_ref()
-                    .is_none_or(|(pc, pe)| pc != &content || pe != &embed);
-                if changed && api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
-                    self.last_rendered = Some((content, embed));
-                    self.last_patch = now;
+                if self.active_card_is_v2 {
+                    let v2 = trace.render_running_v2(now, &[]);
+                    let changed = self.last_rendered.as_ref().is_none_or(|prev| prev != &v2);
+                    if changed && api.trace_patch_v2_by_id(self.channel, card_id, &v2) {
+                        self.last_rendered = Some(v2);
+                        self.last_patch = now;
+                    }
+                } else {
+                    let (content, embed) = trace.render_running_embed(now);
+                    if api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
+                        self.last_rendered = Some(embed);
+                        self.last_patch = now;
+                    }
                 }
             }
             return;
@@ -592,19 +627,19 @@ impl PassiveObserverState {
                 );
             }
             if self.active_card.is_none() && trace.has_meaningful_activity() {
-                let (content, embed) = trace.render_running_embed(now);
-                if let Some(card_id) =
-                    api.trace_post_standalone_embed_unanchored(self.channel, &content, &embed)
-                {
+                let v2 = trace.render_running_v2(now, &[]);
+                if let Some(card_id) = api.trace_post_standalone_v2_unanchored(self.channel, &v2) {
                     registry.register(ActiveTraceEntry {
                         channel_id: self.channel.get(),
                         card_msg_id: card_id.get(),
                         actor_key: self.bot_key.clone(),
                         runtime_kind: TraceRuntimeKind::Desktop,
                         started_epoch: now_epoch_secs(),
+                        is_v2: true,
                     });
                     self.active_card = Some(card_id);
-                    self.last_rendered = Some((content, embed));
+                    self.active_card_is_v2 = true;
+                    self.last_rendered = Some(v2);
                     self.last_patch = now;
                 }
             }
@@ -621,14 +656,19 @@ impl PassiveObserverState {
             && let (Some(card_id), Some(trace)) = (self.active_card, self.trace.as_ref())
             && now.duration_since(self.last_patch) >= PROGRESS_PATCH_INTERVAL
         {
-            let (content, embed) = trace.render_running_embed(now);
-            let changed = self
-                .last_rendered
-                .as_ref()
-                .is_none_or(|(pc, pe)| pc != &content || pe != &embed);
-            if changed && api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
-                self.last_rendered = Some((content, embed));
-                self.last_patch = now;
+            if self.active_card_is_v2 {
+                let v2 = trace.render_running_v2(now, &[]);
+                let changed = self.last_rendered.as_ref().is_none_or(|prev| prev != &v2);
+                if changed && api.trace_patch_v2_by_id(self.channel, card_id, &v2) {
+                    self.last_rendered = Some(v2);
+                    self.last_patch = now;
+                }
+            } else {
+                let (content, embed) = trace.render_running_embed(now);
+                if api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
+                    self.last_rendered = Some(embed);
+                    self.last_patch = now;
+                }
             }
         }
     }
@@ -830,19 +870,32 @@ mod tests {
             let recorded = calls.lock().unwrap();
             assert_eq!(recorded.len(), 1);
             assert_eq!(recorded[0].0, "POST");
-            assert_eq!(recorded[0].2["embeds"][0]["color"], 0x3498DB);
+            assert_eq!(
+                recorded[0].2["flags"],
+                crate::components_v2::FLAGS_V2_SILENT
+            );
+            assert!(recorded[0].2.get("content").is_none());
+            assert!(recorded[0].2.get("embeds").is_none());
+            assert_eq!(recorded[0].2["components"][0]["type"], 17);
+            assert_eq!(recorded[0].2["components"][0]["accent_color"], 0x3498DB);
         }
         assert_eq!(reg.list().len(), 1);
         assert_eq!(reg.list()[0].card_msg_id, 5001);
+        assert!(reg.list()[0].is_v2);
 
-        // Yielding to explicit session collapses passive card cleanly.
+        // Yielding to explicit session collapses passive V2 card to bare Text Display.
         obs.tick(&api, &reg, true, 0, t0 + Duration::from_secs(3));
         assert!(reg.list().is_empty());
         let recorded = calls.lock().unwrap();
         assert_eq!(recorded.len(), 2);
         assert_eq!(recorded[1].0, "PATCH");
-        assert_eq!(recorded[1].2["embeds"], json!([]));
-        assert_eq!(recorded[1].2["components"], json!([]));
+        assert_eq!(
+            recorded[1].2["flags"],
+            crate::components_v2::FLAGS_V2_SILENT
+        );
+        assert!(recorded[1].2.get("embeds").is_none());
+        assert!(recorded[1].2.get("content").is_none());
+        assert_eq!(recorded[1].2["components"][0]["type"], 10);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -887,7 +940,11 @@ mod tests {
         assert!(reg.list().is_empty());
         let recorded = calls.lock().unwrap();
         assert_eq!(recorded.last().unwrap().0, "PATCH");
-        assert_eq!(recorded.last().unwrap().2["embeds"], json!([]));
+        assert_eq!(
+            recorded.last().unwrap().2["flags"],
+            crate::components_v2::FLAGS_V2_SILENT
+        );
+        assert_eq!(recorded.last().unwrap().2["components"][0]["type"], 10);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -901,6 +958,7 @@ mod tests {
             actor_key: "batonbird-solo".to_owned(),
             runtime_kind: TraceRuntimeKind::Headless,
             started_epoch: now_epoch_secs(),
+            is_v2: false,
         });
         reg.register(ActiveTraceEntry {
             channel_id: 100,
@@ -908,6 +966,7 @@ mod tests {
             actor_key: "lead-main".to_owned(),
             runtime_kind: TraceRuntimeKind::Desktop,
             started_epoch: now_epoch_secs(),
+            is_v2: true,
         });
 
         let doc = json!({

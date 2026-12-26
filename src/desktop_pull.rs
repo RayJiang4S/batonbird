@@ -1858,19 +1858,47 @@ pub fn default_desktop_socket_path() -> PathBuf {
 }
 
 /// Send one JSON IPC request over `socket_path` and decode the JSON response.
-pub fn ipc_call(socket_path: &Path, req: &DesktopIpcRequest) -> Result<Value> {
-    let mut stream = UnixStream::connect(socket_path).map_err(|_| "desktop_socket_connect")?;
+fn ipc_exchange(mut stream: UnixStream, req: &DesktopIpcRequest) -> Result<Value> {
     let mut bytes = serde_json::to_vec(req).map_err(|_| "desktop_ipc_encode")?;
     bytes.push(b'\n');
-    stream.write_all(&bytes).map_err(|_| "desktop_ipc_write")?;
-    stream.flush().map_err(|_| "desktop_ipc_write")?;
+    let write_res = stream.write_all(&bytes).and_then(|_| stream.flush());
+    let early_close = match write_res {
+        Ok(()) => false,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            true
+        }
+        Err(_) => return Err("desktop_ipc_write"),
+    };
     let reader = BufReader::new(stream);
     let mut line = String::new();
-    reader
+    if reader
         .take(MAX_IPC_LINE_BYTES)
         .read_line(&mut line)
-        .map_err(|_| "desktop_ipc_read")?;
-    serde_json::from_str::<Value>(line.trim()).map_err(|_| "desktop_ipc_decode")
+        .is_err()
+    {
+        return Err(if early_close {
+            "desktop_ipc_write"
+        } else {
+            "desktop_ipc_read"
+        });
+    }
+    serde_json::from_str::<Value>(line.trim()).map_err(|_| {
+        if early_close {
+            "desktop_ipc_write"
+        } else {
+            "desktop_ipc_decode"
+        }
+    })
+}
+
+pub fn ipc_call(socket_path: &Path, req: &DesktopIpcRequest) -> Result<Value> {
+    let stream = UnixStream::connect(socket_path).map_err(|_| "desktop_socket_connect")?;
+    ipc_exchange(stream, req)
 }
 
 /// Send one JSON IPC request with explicit read/write timeouts so UI handlers never block.
@@ -1879,20 +1907,10 @@ pub fn ipc_call_with_timeout(
     req: &DesktopIpcRequest,
     timeout: Duration,
 ) -> Result<Value> {
-    let mut stream = UnixStream::connect(socket_path).map_err(|_| "desktop_socket_connect")?;
+    let stream = UnixStream::connect(socket_path).map_err(|_| "desktop_socket_connect")?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let mut bytes = serde_json::to_vec(req).map_err(|_| "desktop_ipc_encode")?;
-    bytes.push(b'\n');
-    stream.write_all(&bytes).map_err(|_| "desktop_ipc_write")?;
-    stream.flush().map_err(|_| "desktop_ipc_write")?;
-    let reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader
-        .take(MAX_IPC_LINE_BYTES)
-        .read_line(&mut line)
-        .map_err(|_| "desktop_ipc_read")?;
-    serde_json::from_str::<Value>(line.trim()).map_err(|_| "desktop_ipc_decode")
+    ipc_exchange(stream, req)
 }
 
 #[cfg(test)]

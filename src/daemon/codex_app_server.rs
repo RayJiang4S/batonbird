@@ -25,16 +25,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const DEFAULT_IDLE_REAP_TTL: Duration = Duration::from_secs(480);
+pub(crate) const DEFAULT_IDLE_REAP_TTL: Duration = Duration::from_secs(480);
 const REAPER_TICK: Duration = Duration::from_secs(30);
-const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(4);
-const SIGTERM_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
-const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const SIGTERM_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(75);
-const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(240);
+pub(crate) const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(75);
+pub(crate) const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_LINE_BYTES: usize = 256 * 1024;
-const MAX_OUTPUT_CHARS: usize = 128 * 1024;
+pub(crate) const MAX_OUTPUT_CHARS: usize = 128 * 1024;
 
 /// Enforce all 4 Steer security fences:
 /// 1. Allowed surface (`PrivateSolo` or non-restricted Clone Thread)
@@ -118,7 +118,7 @@ struct CodexAppServerHandle {
     reader_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
+pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
     out.clear();
     let mut buf = Vec::new();
     let mut total = 0usize;
@@ -155,7 +155,7 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> io::Result
     Ok(total)
 }
 
-fn send_raw_json(stdin: &Mutex<Option<ChildStdin>>, payload: &Value) -> bool {
+pub(crate) fn send_raw_json(stdin: &Mutex<Option<ChildStdin>>, payload: &Value) -> bool {
     let Ok(mut line) = serde_json::to_string(payload) else {
         return false;
     };
@@ -169,7 +169,7 @@ fn send_raw_json(stdin: &Mutex<Option<ChildStdin>>, payload: &Value) -> bool {
     w.write_all(line.as_bytes()).is_ok() && w.flush().is_ok()
 }
 
-fn kill_process_group(pgid: i32, sig: libc::c_int) {
+pub(crate) fn kill_process_group(pgid: i32, sig: libc::c_int) {
     if pgid > 0 {
         // SAFETY: `kill(-pgid, sig)` targets only the isolated process group created via `setpgid(0, 0)`.
         unsafe {
@@ -548,9 +548,37 @@ fn extract_agent_text(item: &Value) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+enum SessionBackend {
+    Codex(Arc<CodexAppServerHandle>),
+    Agy(Arc<super::agy_acp::AgyAcpHandle>),
+}
+
+impl SessionBackend {
+    fn shutdown(self, grace: Duration) {
+        match self {
+            Self::Codex(h) => shutdown_handle(h, grace),
+            Self::Agy(h) => super::agy_acp::shutdown_agy_handle(h, grace),
+        }
+    }
+
+    fn is_idle_expired(&self, ttl: Duration, now: Instant) -> bool {
+        match self {
+            Self::Codex(h) => h.is_idle_expired(ttl, now),
+            Self::Agy(h) => h.is_idle_expired(ttl, now),
+        }
+    }
+
+    fn in_flight(&self) -> bool {
+        match self {
+            Self::Codex(h) => h.in_flight.load(Ordering::Acquire),
+            Self::Agy(h) => h.in_flight.load(Ordering::Acquire),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct EngineSessionPool {
-    sessions: Mutex<BTreeMap<String, Arc<CodexAppServerHandle>>>,
+    sessions: Mutex<BTreeMap<String, SessionBackend>>,
 }
 
 impl EngineSessionPool {
@@ -559,72 +587,90 @@ impl EngineSessionPool {
     }
 
     pub fn has_active_turn(&self, scope_id: &str) -> bool {
-        let handle = self
+        let backend = self
             .sessions
             .lock()
             .ok()
-            .and_then(|m| m.get(scope_id).cloned());
-        let Some(h) = handle else {
+            .and_then(|m| match m.get(scope_id) {
+                Some(SessionBackend::Codex(h)) => Some(SessionBackend::Codex(Arc::clone(h))),
+                Some(SessionBackend::Agy(h)) => Some(SessionBackend::Agy(Arc::clone(h))),
+                None => None,
+            });
+        let Some(b) = backend else {
             return false;
         };
-        if !h.alive.load(Ordering::Acquire) || !h.in_flight.load(Ordering::Acquire) {
-            return false;
+        match b {
+            SessionBackend::Codex(h) => {
+                if !h.alive.load(Ordering::Acquire) || !h.in_flight.load(Ordering::Acquire) {
+                    return false;
+                }
+                h.active_turn
+                    .lock()
+                    .ok()
+                    .and_then(|a| a.as_ref().and_then(|t| t.turn_id.as_ref()).map(|_| ()))
+                    .is_some()
+            }
+            SessionBackend::Agy(h) => h.has_active_turn(),
         }
-        h.active_turn
-            .lock()
-            .ok()
-            .and_then(|a| a.as_ref().and_then(|t| t.turn_id.as_ref()).map(|_| ()))
-            .is_some()
     }
 
-    pub fn try_steer(&self, scope_id: &str, text: &str, _locale: Locale) -> SteerOutcome {
+    pub fn try_steer(&self, scope_id: &str, text: &str, locale: Locale) -> SteerOutcome {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return SteerOutcome::NotSteerable;
         }
-        let handle = self
+        let backend = self
             .sessions
             .lock()
             .ok()
-            .and_then(|m| m.get(scope_id).cloned());
-        let Some(h) = handle else {
+            .and_then(|m| match m.get(scope_id) {
+                Some(SessionBackend::Codex(h)) => Some(SessionBackend::Codex(Arc::clone(h))),
+                Some(SessionBackend::Agy(h)) => Some(SessionBackend::Agy(Arc::clone(h))),
+                None => None,
+            });
+        let Some(b) = backend else {
             return SteerOutcome::NotSteerable;
         };
-        if !h.alive.load(Ordering::Acquire) || !h.in_flight.load(Ordering::Acquire) {
-            return SteerOutcome::NotSteerable;
-        }
-        let (thread_id, turn_id, progress_tx) = {
-            let Ok(guard) = h.active_turn.lock() else {
-                return SteerOutcome::NotSteerable;
-            };
-            let Some(turn) = guard.as_ref() else {
-                return SteerOutcome::NotSteerable;
-            };
-            let Some(ref tid) = turn.turn_id else {
-                return SteerOutcome::NotSteerable;
-            };
-            (
-                turn.thread_id.clone(),
-                tid.clone(),
-                turn.progress_tx.clone(),
-            )
-        };
-        let params = json!({
-            "threadId": thread_id,
-            "expectedTurnId": turn_id,
-            "input": [{"type": "text", "text": trimmed}],
-        });
-        if h.rpc_call("turn/steer", params, STEER_RPC_TIMEOUT).is_ok() {
-            h.touch();
-            if let Some(tx) = progress_tx {
-                let excerpt = redact_and_clip(trimmed, None, 56);
-                let _ = tx.try_send(LiveEvent::SteerInjected {
-                    excerpt: (!excerpt.is_empty()).then_some(excerpt),
+        match b {
+            SessionBackend::Agy(h) => h.try_steer(trimmed, locale),
+            SessionBackend::Codex(h) => {
+                if !h.alive.load(Ordering::Acquire) || !h.in_flight.load(Ordering::Acquire) {
+                    return SteerOutcome::NotSteerable;
+                }
+                let (thread_id, turn_id, progress_tx) = {
+                    let Ok(guard) = h.active_turn.lock() else {
+                        return SteerOutcome::NotSteerable;
+                    };
+                    let Some(turn) = guard.as_ref() else {
+                        return SteerOutcome::NotSteerable;
+                    };
+                    let Some(ref tid) = turn.turn_id else {
+                        return SteerOutcome::NotSteerable;
+                    };
+                    (
+                        turn.thread_id.clone(),
+                        tid.clone(),
+                        turn.progress_tx.clone(),
+                    )
+                };
+                let params = json!({
+                    "threadId": thread_id,
+                    "expectedTurnId": turn_id,
+                    "input": [{"type": "text", "text": trimmed}],
                 });
+                if h.rpc_call("turn/steer", params, STEER_RPC_TIMEOUT).is_ok() {
+                    h.touch();
+                    if let Some(tx) = progress_tx {
+                        let excerpt = redact_and_clip(trimmed, None, 56);
+                        let _ = tx.try_send(LiveEvent::SteerInjected {
+                            excerpt: (!excerpt.is_empty()).then_some(excerpt),
+                        });
+                    }
+                    SteerOutcome::Steered
+                } else {
+                    SteerOutcome::NotSteerable
+                }
             }
-            SteerOutcome::Steered
-        } else {
-            SteerOutcome::NotSteerable
         }
     }
 
@@ -634,39 +680,39 @@ impl EngineSessionPool {
             .lock()
             .ok()
             .and_then(|mut m| m.remove(scope_id));
-        if let Some(h) = removed {
-            shutdown_handle(h, SIGTERM_GRACE_TIMEOUT);
+        if let Some(b) = removed {
+            b.shutdown(SIGTERM_GRACE_TIMEOUT);
         }
     }
 
     pub fn reap_idle(&self, idle_ttl: Duration, now: Instant) -> usize {
-        let stale: Vec<Arc<CodexAppServerHandle>> = {
+        let stale: Vec<SessionBackend> = {
             let Ok(mut map) = self.sessions.lock() else {
                 return 0;
             };
             let keys: Vec<String> = map
                 .iter()
-                .filter(|(_, h)| h.is_idle_expired(idle_ttl, now))
+                .filter(|(_, b)| b.is_idle_expired(idle_ttl, now))
                 .map(|(k, _)| k.clone())
                 .collect();
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
         let count = stale.len();
-        for h in stale {
-            shutdown_handle(h, SIGTERM_GRACE_TIMEOUT);
+        for b in stale {
+            b.shutdown(SIGTERM_GRACE_TIMEOUT);
         }
         count
     }
 
     pub fn shutdown_all(&self) {
-        let all: Vec<Arc<CodexAppServerHandle>> = {
+        let all: Vec<SessionBackend> = {
             let Ok(mut map) = self.sessions.lock() else {
                 return;
             };
             std::mem::take(&mut *map).into_values().collect()
         };
-        for h in all {
-            shutdown_handle(h, SIGTERM_GRACE_TIMEOUT);
+        for b in all {
+            b.shutdown(SIGTERM_GRACE_TIMEOUT);
         }
     }
 
@@ -677,7 +723,7 @@ impl EngineSessionPool {
     ) -> JoinHandle<()> {
         let pool = Arc::clone(self);
         thread::Builder::new()
-            .name("codex-session-reaper".to_owned())
+            .name("engine-session-reaper".to_owned())
             .spawn(move || {
                 while !stopping.load(Ordering::Acquire) {
                     let deadline = Instant::now() + REAPER_TICK;
@@ -690,7 +736,75 @@ impl EngineSessionPool {
                     let _ = pool.reap_idle(idle_ttl, Instant::now());
                 }
             })
-            .expect("spawn codex session reaper")
+            .expect("spawn engine session reaper")
+    }
+
+    pub(crate) fn acquire_or_spawn_agy(
+        &self,
+        scope_id: &str,
+        spec: &crate::lane_runtime::AgyTurnSpec<'_>,
+        restricted: bool,
+    ) -> Result<Arc<super::agy_acp::AgyAcpHandle>> {
+        let want_fp = super::agy_acp::AgySessionFingerprint::from_spec(spec, restricted);
+        let stale = {
+            let mut map = self.sessions.lock().map_err(|_| "lock")?;
+            match map.get(scope_id) {
+                Some(SessionBackend::Agy(h))
+                    if h.alive.load(Ordering::Acquire)
+                        && h.fingerprint == want_fp
+                        && !h.in_flight.swap(true, Ordering::AcqRel) =>
+                {
+                    h.touch();
+                    return Ok(Arc::clone(h));
+                }
+                Some(b) if !b.in_flight() => map.remove(scope_id),
+                Some(_) => return Err("agy_session_busy"),
+                None => None,
+            }
+        };
+        if let Some(old) = stale {
+            old.shutdown(SIGTERM_GRACE_TIMEOUT);
+        }
+        let spawned = super::agy_acp::AgyAcpHandle::spawn(spec, restricted)?;
+        spawned.in_flight.store(true, Ordering::Release);
+        let mut map = self.sessions.lock().map_err(|_| {
+            super::agy_acp::shutdown_agy_handle(Arc::clone(&spawned), SIGTERM_GRACE_TIMEOUT);
+            "lock"
+        })?;
+        map.insert(
+            scope_id.to_owned(),
+            SessionBackend::Agy(Arc::clone(&spawned)),
+        );
+        Ok(spawned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_agy_turn(
+        &self,
+        scope_id: &str,
+        spec: &crate::lane_runtime::AgyTurnSpec<'_>,
+        restricted: bool,
+        prompt: &str,
+        existing_sid: Option<&str>,
+        fork_session: bool,
+        system_prompt_append: Option<&str>,
+        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+        running: &dyn Fn() -> bool,
+        on_first_step: impl FnMut(),
+    ) -> Result<EngineTurnOutput> {
+        super::agy_acp::run_agy_turn_on_pool(
+            self,
+            scope_id,
+            spec,
+            restricted,
+            prompt,
+            existing_sid,
+            fork_session,
+            system_prompt_append,
+            progress_tx,
+            running,
+            on_first_step,
+        )
     }
 
     fn acquire_or_spawn(
@@ -701,22 +815,22 @@ impl EngineSessionPool {
         let want_fp = CodexSessionFingerprint::from_spec(spec);
         let stale = {
             let mut map = self.sessions.lock().map_err(|_| "lock")?;
-            match map.get(scope_id).cloned() {
-                Some(h)
+            match map.get(scope_id) {
+                Some(SessionBackend::Codex(h))
                     if h.alive.load(Ordering::Acquire)
                         && h.fingerprint == want_fp
                         && !h.in_flight.swap(true, Ordering::AcqRel) =>
                 {
                     h.touch();
-                    return Ok(h);
+                    return Ok(Arc::clone(h));
                 }
-                Some(h) if !h.in_flight.load(Ordering::Acquire) => map.remove(scope_id),
+                Some(b) if !b.in_flight() => map.remove(scope_id),
                 Some(_) => return Err("codex_session_busy"),
                 None => None,
             }
         };
         if let Some(old) = stale {
-            shutdown_handle(old, SIGTERM_GRACE_TIMEOUT);
+            old.shutdown(SIGTERM_GRACE_TIMEOUT);
         }
         let spawned = CodexAppServerHandle::spawn(spec)?;
         spawned.in_flight.store(true, Ordering::Release);
@@ -724,7 +838,10 @@ impl EngineSessionPool {
             shutdown_handle(Arc::clone(&spawned), SIGTERM_GRACE_TIMEOUT);
             "lock"
         })?;
-        map.insert(scope_id.to_owned(), Arc::clone(&spawned));
+        map.insert(
+            scope_id.to_owned(),
+            SessionBackend::Codex(Arc::clone(&spawned)),
+        );
         Ok(spawned)
     }
 

@@ -757,7 +757,10 @@ pub(crate) fn parse_cli_clone_command(
                 if !matches!(eng.to_ascii_lowercase().as_str(), "agy" | "codex" | "grok") {
                     return Err("bad_engine");
                 }
-                if fork && eng.eq_ignore_ascii_case("agy") {
+                if fork
+                    && eng.eq_ignore_ascii_case("agy")
+                    && transport.as_deref() != Some("persistent")
+                {
                     return Err("fork_unsupported_for_agy");
                 }
                 if session_id
@@ -1520,6 +1523,30 @@ mod tests {
             .unwrap_err(),
             "fork_unsupported_for_agy"
         );
+        let (_, req_acp_fork, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "adopt",
+            "--owner",
+            "lead-main",
+            "--name",
+            "agy-fork-acp",
+            "--engine",
+            "agy",
+            "--session-id",
+            "11111111-2222-3333-4444-555555555555",
+            "--fork",
+            "--transport",
+            "persistent",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_acp_fork,
+            DesktopIpcRequest::CloneAdopt {
+                fork: true,
+                transport: Some(ref t),
+                ..
+            } if t == "persistent"
+        ));
     }
 
     #[test]

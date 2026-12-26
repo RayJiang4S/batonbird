@@ -3,6 +3,7 @@
 //! Splits validation, telemetry, per-conversation locking & turn execution,
 //! desktop-pull IPC, multi-bot Gateway supervision, and CLI parsing into
 //! focused submodules while keeping `src/bin/batonbird-daemon.rs` minimal.
+pub mod agy_acp;
 pub mod ask;
 pub mod check;
 pub mod cli;

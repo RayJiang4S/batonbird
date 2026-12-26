@@ -1396,6 +1396,44 @@ mod tests {
     }
 
     #[test]
+    fn offline_check_accepts_active_agy_persistent_runtime_route() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-daemon-agy-acp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("agy-acp.json");
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [{"actor_key": "lead", "bot": 20, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "lead-solo",
+                "channel": 200,
+                "bot_actor": "lead",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "agy",
+                    "cwd": dir,
+                    "executable": "/usr/bin/true",
+                    "conversation": "11111111-2222-3333-4444-555555555555",
+                    "profile": 1,
+                    "worker": 2,
+                    "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+                    "sandbox": true,
+                    "transport": "persistent"
+                }
+            }]
+        });
+        fs::write(&p, serde_json::to_vec(&doc).unwrap()).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        let res = super::super::check::offline_check(&p).unwrap();
+        assert_eq!(res["daemon_offline_check"], true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn solo_steer_prompt_preserves_attachments_and_quotes() {
         let owner = Id::new(1).unwrap();
         let bot = Id::new(2).unwrap();

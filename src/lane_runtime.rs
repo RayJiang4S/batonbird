@@ -2440,6 +2440,42 @@ fn prepare_agy_plan<'a>(spec: &AgyTurnSpec<'a>) -> Result<(NeonRoot<'a>, RootRou
     Ok((plan, route, root))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedAgySelection {
+    pub model: String,
+    pub planner: Option<String>,
+    pub effort: Option<String>,
+}
+
+/// Validate `NeonRoot` route/models/credits policy and return the resolved
+/// model, optional orchestrator planner, and optional CLI effort for ACP.
+pub fn resolve_agy_acp_selection(spec: &AgyTurnSpec<'_>) -> Result<ResolvedAgySelection> {
+    let (plan, route, root) = prepare_agy_plan(spec)?;
+    // Reuse `start_argv` to enforce `useG1Credits: false` and orchestrator planner invariants.
+    plan.start_argv(root, route).ok_or("policy")?;
+    let model = plan.expected_model().to_owned();
+    let is_orch = is_agy_orchestrator(&model);
+    let planner = if is_orch {
+        spec.planner_override
+            .or_else(|| default_planner_for_agy_model(&model))
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let effort = if is_orch || has_effort_suffix(&model) {
+        None
+    } else {
+        spec.effort_override
+            .filter(|e| is_valid_effort(e))
+            .map(str::to_owned)
+    };
+    Ok(ResolvedAgySelection {
+        model,
+        planner,
+        effort,
+    })
+}
+
 /// Validate `NeonRoot` route/models and assemble the full headless AGY CLI argv.
 pub fn build_agy_resume_args<'a>(
     spec: &AgyTurnSpec<'a>,

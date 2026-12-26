@@ -314,13 +314,26 @@ fn run_headless_engine_turn(
             ActiveEngine::Grok => None,
         });
 
+    let agy_persistent_fresh = active_engine == ActiveEngine::Agy
+        && existing_sid.is_none()
+        && matches!(
+            ctx.route.spec.runtime,
+            DaemonRuntimeSpec::Agy {
+                transport: crate::daemon_config::TransportMode::Persistent,
+                ..
+            }
+        );
     let effective_prompt = engines::build_handoff_prompt(
         &ctx.daemon.config.state_dir,
         &ctx.route.bot.actor_key,
         active_engine,
         existing_sid.is_none(),
         last_active,
-        system_prompt_file,
+        if agy_persistent_fresh {
+            None
+        } else {
+            system_prompt_file
+        },
         prompt,
     )?;
 
@@ -332,6 +345,7 @@ fn run_headless_engine_turn(
                 profile,
                 worker,
                 models,
+                transport,
                 ..
             } = &ctx.route.spec.runtime
             else {
@@ -361,17 +375,44 @@ fn run_headless_engine_turn(
                 effort_override: agy_ov.and_then(|o| o.effort.as_deref()),
                 dynamic_models: &dynamic_models,
             };
-            let text = run_agy_turn(
-                &spec,
-                msg_id,
-                &effective_prompt,
-                progress_tx,
-                running,
-                on_first_step,
-            )?;
-            EngineTurnOutput {
-                text,
-                session_id: Some(spec.conversation.to_owned()),
+            match transport {
+                crate::daemon_config::TransportMode::Persistent => {
+                    let resume_sid = existing_sid.as_deref().or_else(|| {
+                        crate::neon::NeonRoot::valid_id(conversation)
+                            .then_some(conversation.as_str())
+                    });
+                    let sys_append = if resume_sid.is_none() {
+                        crate::lane_runtime::load_system_prompt_prefix(system_prompt_file)?
+                    } else {
+                        None
+                    };
+                    ctx.session_pool.run_agy_turn(
+                        &ctx.route.bot.actor_key,
+                        &spec,
+                        restricted,
+                        &effective_prompt,
+                        resume_sid,
+                        false,
+                        sys_append.as_deref(),
+                        progress_tx,
+                        running,
+                        on_first_step,
+                    )?
+                }
+                crate::daemon_config::TransportMode::OneShot => {
+                    let text = run_agy_turn(
+                        &spec,
+                        msg_id,
+                        &effective_prompt,
+                        progress_tx,
+                        running,
+                        on_first_step,
+                    )?;
+                    EngineTurnOutput {
+                        text,
+                        session_id: Some(spec.conversation.to_owned()),
+                    }
+                }
             }
         }
         ActiveEngine::Codex => {

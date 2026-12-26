@@ -1130,13 +1130,23 @@ pub(crate) fn execute_clone_turn(
     } else {
         prompt.to_owned()
     };
+    let agy_transport = rec
+        .transport
+        .unwrap_or(crate::daemon_config::TransportMode::OneShot);
+    let agy_persistent_fresh = active_engine == ActiveEngine::Agy
+        && is_fresh
+        && agy_transport == crate::daemon_config::TransportMode::Persistent;
     let effective_prompt = engines::build_handoff_prompt(
         &daemon.config.state_dir,
         clone_id,
         active_engine,
         is_fresh,
         last_active,
-        rec.system_prompt_file.as_deref(),
+        if agy_persistent_fresh {
+            None
+        } else {
+            rec.system_prompt_file.as_deref()
+        },
         &base_prompt,
     )?;
 
@@ -1200,28 +1210,65 @@ pub(crate) fn execute_clone_turn(
                 cwd: &rec.cwd,
                 state_dir: &state_dir,
                 add_dirs: &rec.add_dirs,
-                system_prompt_file: None, // already included in `effective_prompt` for fresh turns
+                system_prompt_file: if agy_transport
+                    == crate::daemon_config::TransportMode::Persistent
+                {
+                    rec.system_prompt_file.as_deref()
+                } else {
+                    None // already included in `effective_prompt` for fresh OneShot turns
+                },
                 sandbox: rec.sandbox,
                 model_override: model_ov,
                 planner_override: planner_ov,
                 effort_override: effort_ov,
                 dynamic_models: &dynamic_models,
             };
-            let (text, conv_id) = run_agy_turn_with_session(
-                &spec,
-                synth_id,
-                &effective_prompt,
-                is_fresh,
-                progress.sender(),
-                &running,
-                || {
-                    let _ = super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
-                },
-            )?;
-            Ok(EngineTurnOutput {
-                text,
-                session_id: Some(conv_id),
-            })
+            match agy_transport {
+                crate::daemon_config::TransportMode::Persistent => {
+                    let sys_append = if is_fresh {
+                        crate::lane_runtime::load_system_prompt_prefix(
+                            rec.system_prompt_file.as_deref(),
+                        )?
+                    } else {
+                        None
+                    };
+                    session_pool.run_agy_turn(
+                        clone_id,
+                        &spec,
+                        false,
+                        &effective_prompt,
+                        existing_sid.as_deref(),
+                        rec.pending_fork && active_engine == rec.engine,
+                        sys_append.as_deref(),
+                        progress.sender(),
+                        &running,
+                        || {
+                            let _ = super::emit(
+                                json!({"clone_first_step": cid_owned, "msg_id": msg_id}),
+                            );
+                        },
+                    )
+                }
+                crate::daemon_config::TransportMode::OneShot => {
+                    let (text, conv_id) = run_agy_turn_with_session(
+                        &spec,
+                        synth_id,
+                        &effective_prompt,
+                        is_fresh,
+                        progress.sender(),
+                        &running,
+                        || {
+                            let _ = super::emit(
+                                json!({"clone_first_step": cid_owned, "msg_id": msg_id}),
+                            );
+                        },
+                    )?;
+                    Ok(EngineTurnOutput {
+                        text,
+                        session_id: Some(conv_id),
+                    })
+                }
+            }
         }
         ActiveEngine::Codex => {
             let exe = engines::resolve_codex_executable(None);
@@ -2197,7 +2244,10 @@ pub(crate) fn handle_clone_adopt(
             } else {
                 let eng = ActiveEngine::parse(engine_opt.ok_or("clone_engine_invalid")?)
                     .ok_or("clone_engine_invalid")?;
-                if fork && eng == ActiveEngine::Agy {
+                if fork
+                    && eng == ActiveEngine::Agy
+                    && transport != Some(crate::daemon_config::TransportMode::Persistent)
+                {
                     return Err("fork_unsupported_for_agy");
                 }
                 let sid = session_id_opt
@@ -2255,7 +2305,10 @@ pub(crate) fn handle_clone_adopt(
                 };
                 let mut sessions = BTreeMap::new();
                 sessions.insert(eng.as_str().to_owned(), sid.to_owned());
-                let p_fork = fork && matches!(eng, ActiveEngine::Codex | ActiveEngine::Grok);
+                let p_fork = fork
+                    && (matches!(eng, ActiveEngine::Codex | ActiveEngine::Grok)
+                        || (eng == ActiveEngine::Agy
+                            && transport == Some(crate::daemon_config::TransportMode::Persistent)));
                 ("headless", eng, m, p, e, sessions, p_fork)
             };
 
@@ -3134,6 +3187,32 @@ mod tests {
         assert_eq!(agy_fork["ok"], false);
         assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
         assert!(clones.get("agy-fork-bad").is_none());
+
+        // AGY --fork with persistent ACP transport is accepted and sets pending_fork.
+        let agy_fork_acp = handle_clone_adopt(
+            &ctx,
+            "lead-work",
+            "AgyForkAcp",
+            Some(9998),
+            None,
+            None,
+            Some("agy-fork-acp"),
+            Some("agy"),
+            Some("11111111-2222-3333-4444-555555555555"),
+            None,
+            None,
+            true,
+            None,
+            None,
+            Some("persistent"),
+        );
+        assert_eq!(agy_fork_acp["ok"], true);
+        let rec_acp = clones.get("agy-fork-acp").unwrap();
+        assert!(rec_acp.pending_fork);
+        assert_eq!(
+            rec_acp.transport,
+            Some(crate::daemon_config::TransportMode::Persistent)
+        );
 
         // clone switch cycles codex -> grok -> agy -> codex preserving engine_sessions.
         let sw_grok = handle_clone_switch(&ctx, "demo-project", "grok", None, Some("high"));

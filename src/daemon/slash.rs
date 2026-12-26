@@ -15,7 +15,7 @@ use crate::{
         BotSpec, CompiledRoute, DaemonRuntimeSpec, RouteSurfaceSpec, SlashCommandKind,
         ValidatedDaemon,
     },
-    desktop_pull::{DesktopHub, read_latest_transcript_model},
+    desktop_pull::{DesktopHub, read_latest_transcript_model_info},
     i18n::Locale,
     lane_runtime::{
         ButtonAction, ParsedButtonInteraction, Result, build_sandboxed_command, ensure_private_dir,
@@ -2444,11 +2444,14 @@ fn effective_lane_model_and_pool(
         } => {
             let raw_model = transcript_path
                 .as_deref()
-                .and_then(read_latest_transcript_model);
+                .and_then(read_latest_transcript_model_info);
             let (label, pool) = match raw_model {
-                Some(m) => {
-                    let pool = pool_for_model(&m, "desktop_pull");
-                    (catalog.format_effective_label(&m, None, None), pool)
+                Some(info) => {
+                    let pool = pool_for_model(&info.model, "desktop_pull");
+                    (
+                        catalog.format_effective_label(&info.model, None, info.effort.as_deref()),
+                        pool,
+                    )
                 }
                 None => ("等待会话同步".to_owned(), QuotaPool::Gemini),
             };
@@ -3500,8 +3503,10 @@ pub fn apply_model_command(
             } => {
                 let latest = transcript_path
                     .as_deref()
-                    .and_then(read_latest_transcript_model)
-                    .map(|m| catalog.format_effective_label(&m, None, None))
+                    .and_then(read_latest_transcript_model_info)
+                    .map(|info| {
+                        catalog.format_effective_label(&info.model, None, info.effort.as_deref())
+                    })
                     .unwrap_or_else(|| "未知".to_owned());
                 format!(
                     "**当前桌面车道为只读** (`{}`)\n- 最新 transcript 模型：`{latest}`\n- 如需切换模型，请直接在 Antigravity 客户端 UI 操作。",

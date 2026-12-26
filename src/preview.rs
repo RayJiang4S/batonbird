@@ -1,6 +1,6 @@
 //! Discord progress activity labels and supervisor HTTP preview client.
 mod http;
-pub use http::{DiscordPreview, PreviewHttp};
+pub use http::{DiscordPreview, PreviewHttp, ThreadRenameOutcome};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {

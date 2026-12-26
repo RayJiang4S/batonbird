@@ -640,7 +640,7 @@ impl CloneRegistry {
                     in_progress: false,
                     expected_locked: Some(expected_locked),
                     suppress_all_until: brief_unarchive_used
-                        .then_some(now + Duration::from_secs(3)),
+                        .then_some(now + Duration::from_millis(350)),
                     until: now + Duration::from_secs(8),
                 },
             );
@@ -1723,20 +1723,33 @@ pub(crate) fn handle_clone_unlink(ctx: &DesktopIpcContext, clone_a: &str, clone_
 }
 
 /// Rename a thread with `✅ ` prefix BEFORE archiving+locking so Discord
-/// never rejects `PATCH name` with 50083. If the thread is already archived,
-/// briefly unarchives it, renames it, then archives+locks it.
+/// never rejects `PATCH name` with 50083. Deduplicates when the title already
+/// carries `✅ `, gracefully skips title decoration on 429, and only uses a
+/// brief unarchive when rename returns a non-429 failure (e.g. already closed).
 /// Returns `(thread_archived, thread_locked, did_brief_unarchive)`.
 fn archive_and_rename_thread(
     api: &DiscordPreview,
     tid: Id,
     clean_name: &str,
+    current_title: Option<&str>,
 ) -> (bool, bool, bool) {
     let archived_title = format_archived_thread_title(clean_name);
+    let already_prefixed = current_title
+        .is_some_and(|t| t.trim() == archived_title || t.trim_start().starts_with('✅'));
     let mut did_brief_unarchive = false;
-    let renamed = api.rename_thread(tid, &archived_title);
-    if !renamed && api.modify_thread_state(tid, false, false).is_some() {
-        did_brief_unarchive = true;
-        let _ = api.rename_thread(tid, &archived_title);
+    if !already_prefixed {
+        match api.rename_thread_ex(tid, &archived_title) {
+            crate::preview::ThreadRenameOutcome::Renamed => {}
+            crate::preview::ThreadRenameOutcome::RateLimited => {
+                // Gracefully skip title decoration without wasting a brief unarchive.
+            }
+            crate::preview::ThreadRenameOutcome::Failed => {
+                if api.modify_thread_state(tid, false, false).is_some() {
+                    did_brief_unarchive = true;
+                    let _ = api.rename_thread_ex(tid, &archived_title);
+                }
+            }
+        }
     }
     match api.modify_thread_state(tid, true, true) {
         Some(applied_locked) => (true, applied_locked, did_brief_unarchive),
@@ -1745,12 +1758,18 @@ fn archive_and_rename_thread(
 }
 
 /// Unlock and unarchive a thread FIRST, then restore its clean title without
-/// any `✅ ` prefix.
-fn revive_and_restore_thread_title(api: &DiscordPreview, tid: Id, clean_name: &str) -> bool {
+/// any `✅ ` prefix (skipping the rename call when already clean).
+fn revive_and_restore_thread_title(
+    api: &DiscordPreview,
+    tid: Id,
+    clean_name: &str,
+    current_title: Option<&str>,
+) -> bool {
     let ok = api.modify_thread_state(tid, false, false).is_some();
+    let already_clean = current_title.is_some_and(|t| !t.trim_start().starts_with('✅'));
     let clean = strip_archived_title_prefix(clean_name);
-    if !clean.is_empty() {
-        let _ = api.rename_thread(tid, &clean);
+    if !already_clean && !clean.is_empty() {
+        let _ = api.rename_thread_ex(tid, &clean);
     }
     ok
 }
@@ -1771,7 +1790,7 @@ fn apply_native_lock_sync(
         && let Some(tid) = Id::new(archived_rec.thread_id)
     {
         let (_, locked_after, brief_unarch) =
-            archive_and_rename_thread(api, tid, &archived_rec.name);
+            archive_and_rename_thread(api, tid, &archived_rec.name, ev.name.as_deref());
         applied_locked = locked_after;
         did_brief_unarchive = brief_unarch;
     }
@@ -1798,11 +1817,15 @@ fn apply_native_lock_sync(
     );
 }
 
-fn apply_native_unlock_sync(ctx: &Arc<DesktopIpcContext>, revived_rec: &CloneRecord) {
+fn apply_native_unlock_sync(
+    ctx: &Arc<DesktopIpcContext>,
+    revived_rec: &CloneRecord,
+    current_title: Option<&str>,
+) {
     if let Some(api) = ctx.clients.get(&revived_rec.owner_bot)
         && let Some(tid) = Id::new(revived_rec.thread_id)
     {
-        let _ = revive_and_restore_thread_title(api, tid, &revived_rec.name);
+        let _ = revive_and_restore_thread_title(api, tid, &revived_rec.name, current_title);
         ctx.clones
             .finish_thread_sync(revived_rec.thread_id, false, false, Instant::now());
         let notice = crate::i18n::clone_native_unlock_notice(
@@ -1873,15 +1896,18 @@ pub(crate) fn handle_thread_update_sync(
             ctx.clones.begin_thread_sync(ev.thread_id, now);
             #[cfg(test)]
             {
-                apply_native_unlock_sync(ctx, &revived_rec);
+                apply_native_unlock_sync(ctx, &revived_rec, ev.name.as_deref());
             }
             #[cfg(not(test))]
             {
                 let ctx_bg = Arc::clone(ctx);
                 let cid = revived_rec.clone_id.clone();
+                let cur_title = ev.name.clone();
                 let _ = thread::Builder::new()
                     .name(format!("thread-unlock-sync-{cid}"))
-                    .spawn(move || apply_native_unlock_sync(&ctx_bg, &revived_rec));
+                    .spawn(move || {
+                        apply_native_unlock_sync(&ctx_bg, &revived_rec, cur_title.as_deref())
+                    });
             }
             ThreadSyncDecision::SyncedRevive
         }
@@ -1895,14 +1921,18 @@ pub(crate) fn handle_clone_archive(
     summary_opt: Option<&str>,
 ) -> Value {
     let res: Result<Value> = (|| {
+        let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.archive(clone_id.trim())?;
         let mut thread_archived = false;
         let mut thread_locked = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
             && let Some(tid) = Id::new(rec.thread_id)
         {
+            let assumed_title = (prev_status == Some(CloneStatus::Archived))
+                .then(|| format_archived_thread_title(&rec.name));
             ctx.clones.begin_thread_sync(rec.thread_id, Instant::now());
-            let (arch, locked, brief_unarch) = archive_and_rename_thread(api, tid, &rec.name);
+            let (arch, locked, brief_unarch) =
+                archive_and_rename_thread(api, tid, &rec.name, assumed_title.as_deref());
             thread_archived = arch;
             thread_locked = locked;
             ctx.clones.finish_thread_sync(
@@ -1946,13 +1976,16 @@ pub(crate) fn handle_clone_archive(
 
 pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Value {
     let res: Result<Value> = (|| {
+        let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.revive(clone_id.trim())?;
         let mut thread_revived = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
             && let Some(tid) = Id::new(rec.thread_id)
         {
+            let assumed_title =
+                (prev_status == Some(CloneStatus::Active)).then_some(rec.name.as_str());
             ctx.clones.begin_thread_sync(rec.thread_id, Instant::now());
-            thread_revived = revive_and_restore_thread_title(api, tid, &rec.name);
+            thread_revived = revive_and_restore_thread_title(api, tid, &rec.name, assumed_title);
             ctx.clones
                 .finish_thread_sync(rec.thread_id, false, false, Instant::now());
         }
@@ -3232,11 +3265,168 @@ mod tests {
         assert!(!clones.should_suppress_thread_update(7777, true, t0 + Duration::from_secs(3)));
         // After TTL expires, nothing is suppressed.
         assert!(!clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(10)));
-        // Brief unarchive guard suppresses both locked states for 3s.
+        // Brief unarchive guard suppresses transient frames briefly (<= 500ms)
+        // while allowing a real Unlock 1s later to revive immediately.
         clones.finish_thread_sync(7777, true, true, t0 + Duration::from_secs(10));
-        assert!(clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(11)));
-        assert!(clones.should_suppress_thread_update(7777, true, t0 + Duration::from_secs(12)));
-        assert!(!clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(14)));
+        assert!(clones.should_suppress_thread_update(
+            7777,
+            false,
+            t0 + Duration::from_secs(10) + Duration::from_millis(100)
+        ));
+        assert!(clones.should_suppress_thread_update(
+            7777,
+            true,
+            t0 + Duration::from_secs(10) + Duration::from_millis(100)
+        ));
+        assert!(!clones.should_suppress_thread_update(
+            7777,
+            false,
+            t0 + Duration::from_secs(10) + Duration::from_millis(500)
+        ));
+        assert!(!clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(11)));
+        assert!(clones.should_suppress_thread_update(7777, true, t0 + Duration::from_secs(11)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_rename_and_429_skip_and_fast_unlock_after_lock() {
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+        struct ArchiveMw {
+            calls: Arc<Mutex<Vec<(String, String, Value)>>>,
+            fail_first_rename: bool,
+            rate_limit_rename: bool,
+        }
+        impl Middleware for ArchiveMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                let mut bytes = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut req.into_body().into_reader(), &mut bytes);
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                let mut calls = self.calls.lock().unwrap();
+                calls.push((method.clone(), path.clone(), body.clone()));
+                let rename_count = calls
+                    .iter()
+                    .filter(|(m, _, b)| m == "PATCH" && b.get("name").is_some())
+                    .count();
+                drop(calls);
+                if method == "GET" && path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"11","bot":true}"#.to_vec()))?);
+                }
+                if method == "PATCH" && body.get("name").is_some() {
+                    if self.rate_limit_rename {
+                        return Ok(Response::builder().status(429).body(
+                            Body::builder().data(
+                                br#"{"message":"rate limited","retry_after":590.0,"global":false}"#
+                                    .to_vec(),
+                            ),
+                        )?);
+                    }
+                    if self.fail_first_rename && rename_count == 1 {
+                        return Ok(Response::builder()
+                            .status(400)
+                            .body(Body::builder().data(br#"{"code":50083}"#.to_vec()))?);
+                    }
+                }
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(br#"{"id":"7777"}"#.to_vec()))?)
+            }
+        }
+
+        let tid = Id::new(7777).unwrap();
+        // 1. Deduplicated archive & revive skip redundant PATCH name calls.
+        let calls1 = Arc::new(Mutex::new(Vec::new()));
+        let api1 = DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(ArchiveMw {
+                calls: Arc::clone(&calls1),
+                fail_first_rename: false,
+                rate_limit_rename: false,
+            }),
+            Id::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            archive_and_rename_thread(&api1, tid, "Audit", Some("✅ Audit")),
+            (true, true, false)
+        );
+        assert!(revive_and_restore_thread_title(
+            &api1,
+            tid,
+            "Audit",
+            Some("Audit")
+        ));
+        assert!(
+            calls1
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, _, b)| b.get("name").is_none())
+        );
+
+        // 2. Rename 429 skips decoration gracefully and leaves global cooldown clear.
+        let calls2 = Arc::new(Mutex::new(Vec::new()));
+        let api2 = DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(ArchiveMw {
+                calls: Arc::clone(&calls2),
+                fail_first_rename: false,
+                rate_limit_rename: true,
+            }),
+            Id::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            archive_and_rename_thread(&api2, tid, "Audit", Some("Audit")),
+            (true, true, false)
+        );
+        assert!(api2.blocked_until().is_none());
+
+        // 3. Brief unarchive during archive does not block genuine Unlock 1s later.
+        let calls3 = Arc::new(Mutex::new(Vec::new()));
+        let api3 = DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(ArchiveMw {
+                calls: Arc::clone(&calls3),
+                fail_first_rename: true,
+                rate_limit_rename: false,
+            }),
+            Id::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-fast-unlock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let clones = CloneRegistry::open(&dir).unwrap();
+        let t0 = Instant::now();
+        let (_, locked, brief_unarch) =
+            archive_and_rename_thread(&api3, tid, "Audit", Some("Audit"));
+        assert!(locked && brief_unarch);
+        clones.finish_thread_sync(tid.get(), locked, brief_unarch, t0);
+        // Echo at 100ms is suppressed; genuine Unlock at 1s passes through.
+        assert!(clones.should_suppress_thread_update(
+            tid.get(),
+            false,
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(!clones.should_suppress_thread_update(
+            tid.get(),
+            false,
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(clones.should_suppress_thread_update(tid.get(), true, t0 + Duration::from_secs(1)));
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -293,10 +293,22 @@ impl AgyModelCatalog {
         }
         let (base, suffixed_eff) = split_model_effort_suffix(cli_model);
         let eff = suffixed_eff.or(fallback_effort);
-        if let Some(group) = self.find_group(base) {
+        let clean_base = base.strip_suffix("-tiered").unwrap_or(base);
+        if let Some(group) = self.find_group(base).or_else(|| {
+            (clean_base != base)
+                .then(|| self.find_group(clean_base))
+                .flatten()
+        }) {
             return match eff {
                 Some(e) => format!("{} · {e}", group.display_name),
                 None => group.display_name.clone(),
+            };
+        }
+        if clean_base != base {
+            let pretty = fallback_display_name(clean_base);
+            return match eff {
+                Some(e) => format!("{pretty} · {e}"),
+                None => pretty,
             };
         }
         match eff {
@@ -949,6 +961,14 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
         assert_eq!(
             cat.format_effective_label("claude-opus-5-5-medium", None, None),
             "Claude Opus 5.5 · medium"
+        );
+        assert_eq!(
+            cat.format_effective_label(MODEL, None, Some("xhigh")),
+            "Orchestrator (Neon) · xhigh"
+        );
+        assert_eq!(
+            cat.format_effective_label("gemini-4-hydrogen-tiered-xhigh", None, None),
+            "Gemini Hydrogen · xhigh"
         );
     }
 

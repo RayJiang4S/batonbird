@@ -471,23 +471,155 @@ pub fn parse_transcript_line(line: &str) -> Vec<(String, String)> {
     parse_transcript_record(line).tool_calls
 }
 
-/// Read the latest `model` recorded in an Antigravity `transcript.jsonl` using
-/// a bounded 256 KiB tail scan. Never reads or exposes `thinking` content.
-pub fn read_latest_transcript_model(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(256 * 1024);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut buf = Vec::new();
-    file.take(256 * 1024).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
-    for line in text.lines().rev() {
-        let rec = parse_transcript_record(line);
-        if rec.model.is_some() {
-            return rec.model;
+/// Detected model and optional effort from an Antigravity `transcript.jsonl`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptModelInfo {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+fn extract_model_effort_suffix(model: &str) -> Option<String> {
+    for eff in crate::neon::VALID_EFFORTS {
+        if let Some(base) = model
+            .strip_suffix(eff)
+            .and_then(|rest| rest.strip_suffix('-'))
+            && !base.is_empty()
+        {
+            return Some((*eff).to_owned());
         }
     }
     None
+}
+
+fn is_neon_planner_model(lower: &str) -> bool {
+    lower.starts_with("gemini-4-neon") || lower.starts_with("gemini-neon")
+}
+
+fn is_carbon_planner_model(lower: &str) -> bool {
+    lower.starts_with("gemini-4-carbon") || lower.starts_with("gemini-carbon")
+}
+
+fn is_exec_worker_model(lower: &str) -> bool {
+    lower.starts_with("gemini-4-hydrogen")
+        || lower.starts_with("gemini-helium")
+        || lower.starts_with("gemini-4-helium")
+}
+
+fn is_gemini_orch_family(lower: &str) -> bool {
+    is_neon_planner_model(lower) || is_carbon_planner_model(lower) || is_exec_worker_model(lower)
+}
+
+/// Read the latest effective model and effort from an Antigravity
+/// `transcript.jsonl` using a bounded 768 KiB tail scan. Detects desktop
+/// `Orchestrator (Neon / Carbon)` sessions from `enter_plan_mode` /
+/// `exit_plan_mode` tool calls or alternating planner/executor sub-models
+/// inside the current Gemini orchestrator window.
+pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelInfo> {
+    const WINDOW_BYTES: u64 = 768 * 1024;
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(WINDOW_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    file.take(WINDOW_BYTES).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+
+    let mut latest_model: Option<String> = None;
+    let mut saw_plan_tool = false;
+    let mut latest_planner: Option<(bool /*is_carbon*/, Option<String> /*effort*/)> = None;
+    let mut saw_exec = false;
+    let mut scanned_planner_responses = 0usize;
+
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if val["type"].as_str() != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let model = val["model"]
+            .as_str()
+            .map(unquote_json_string)
+            .filter(|s| !s.is_empty());
+
+        if latest_model.is_none() {
+            let Some(ref m) = model else {
+                continue;
+            };
+            let lower = m.to_ascii_lowercase();
+            if crate::neon::is_agy_orchestrator(m) || !is_gemini_orch_family(&lower) {
+                return Some(TranscriptModelInfo {
+                    effort: extract_model_effort_suffix(&lower),
+                    model: m.clone(),
+                });
+            }
+            latest_model = Some(m.clone());
+        } else if let Some(ref m) = model {
+            let lower = m.to_ascii_lowercase();
+            if !crate::neon::is_agy_orchestrator(m) && !is_gemini_orch_family(&lower) {
+                break;
+            }
+        }
+
+        scanned_planner_responses += 1;
+        if let Some(ref m) = model {
+            let lower = m.to_ascii_lowercase();
+            if is_neon_planner_model(&lower) {
+                if latest_planner.is_none() {
+                    latest_planner = Some((false, extract_model_effort_suffix(&lower)));
+                }
+            } else if is_carbon_planner_model(&lower) {
+                if latest_planner.is_none() {
+                    latest_planner = Some((true, extract_model_effort_suffix(&lower)));
+                }
+            } else if is_exec_worker_model(&lower) {
+                saw_exec = true;
+            }
+        }
+        if let Some(calls) = val["tool_calls"].as_array() {
+            for call in calls {
+                if matches!(
+                    call["name"].as_str(),
+                    Some("enter_plan_mode" | "exit_plan_mode")
+                ) {
+                    saw_plan_tool = true;
+                }
+            }
+        }
+        if scanned_planner_responses >= 60 {
+            break;
+        }
+    }
+
+    let latest = latest_model?;
+    if saw_plan_tool || (latest_planner.is_some() && saw_exec) {
+        let (is_carbon, planner_effort) = latest_planner.unwrap_or((false, None));
+        let orch_model = if is_carbon {
+            crate::neon::CARBON_ORCHESTRATOR
+        } else {
+            crate::neon::MODEL
+        };
+        let effort =
+            planner_effort.or_else(|| extract_model_effort_suffix(&latest.to_ascii_lowercase()));
+        return Some(TranscriptModelInfo {
+            model: orch_model.to_owned(),
+            effort,
+        });
+    }
+    Some(TranscriptModelInfo {
+        effort: extract_model_effort_suffix(&latest.to_ascii_lowercase()),
+        model: latest,
+    })
+}
+
+/// Read the latest `model` recorded in an Antigravity `transcript.jsonl` using
+/// a bounded tail scan. Never reads or exposes `thinking` content.
+pub fn read_latest_transcript_model(path: &Path) -> Option<String> {
+    read_latest_transcript_model_info(path).map(|info| info.model)
 }
 
 /// Background 0-token live trace driver fed by manual `progress` events and
@@ -2195,6 +2327,62 @@ mod tests {
             read_latest_transcript_model(&path).as_deref(),
             Some("claude-opus-5-5-high")
         );
+
+        // Orchestrator (Neon) detected via enter_plan_mode / exit_plan_mode + helium tail.
+        let orch_neon = concat!(
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"exit_plan_mode","args":{}}]}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-helium-high","tool_calls":[]}"#,
+            "\n",
+        );
+        fs::write(&path, orch_neon).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: crate::neon::MODEL.to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+
+        // Orchestrator (Carbon) detected via alternating carbon planner + hydrogen worker.
+        let orch_carbon = concat!(
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-medium","tool_calls":[]}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-medium","tool_calls":[]}"#,
+            "\n",
+        );
+        fs::write(&path, orch_carbon).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: crate::neon::CARBON_ORCHESTRATOR.to_owned(),
+                effort: Some("medium".to_owned()),
+            })
+        );
+
+        // Pure fixed Neon stays fixed.
+        let fixed_neon =
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#;
+        fs::write(&path, fixed_neon).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: "gemini-4-neon-high".to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+
+        // Pure fixed tiered Hydrogen stays fixed (display cleaned in model_catalog).
+        let fixed_h = r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-tiered-xhigh","tool_calls":[]}"#;
+        fs::write(&path, fixed_h).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: "gemini-4-hydrogen-tiered-xhigh".to_owned(),
+                effort: Some("xhigh".to_owned()),
+            })
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 

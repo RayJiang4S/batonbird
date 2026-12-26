@@ -396,12 +396,34 @@ impl PreviewHttp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ThreadPatchBucket {
+    Rename,
+    State,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadRenameOutcome {
+    Renamed,
+    RateLimited,
+    Failed,
+}
+
+fn is_global_rate_limit(result: &Value) -> bool {
+    result["body"]
+        .as_str()
+        .and_then(|raw| crate::turn_stream::decode_json(raw.as_bytes()).ok())
+        .and_then(|v| v["global"].as_bool())
+        == Some(true)
+}
+
 /// One trusted supervisor per bot. Reuse it across leases to share backoff.
 /// The worker never receives credentials or a choice of host or destination.
 pub struct DiscordPreview {
     http: PreviewHttp,
     bot: NonZeroU64,
     cooldown: Mutex<Option<Instant>>,
+    thread_patch_cooldowns: Mutex<BTreeMap<(ThreadPatchBucket, NonZeroU64), Instant>>,
     scope_cache: Mutex<BTreeMap<ScopeCacheKey, Instant>>,
     scope_cache_ttl: Duration,
     scope_retry_backoff: Duration,
@@ -421,6 +443,7 @@ impl DiscordPreview {
             http,
             bot,
             cooldown: Mutex::new(None),
+            thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -661,12 +684,14 @@ impl DiscordPreview {
             "locked": locked,
         }))
         .ok()?;
-        let resp = self.guarded(|| self.http.send_with_post_agent("PATCH", &path, body));
+        let resp = self.guarded_thread_patch(ThreadPatchBucket::State, thread, || {
+            self.http.send_with_post_agent("PATCH", &path, body)
+        });
         match resp["status"].as_u64() {
             Some(200) => Some(locked),
             Some(403) => {
                 let fallback_body = serde_json::to_vec(&json!({ "archived": archived })).ok()?;
-                let fallback = self.guarded(|| {
+                let fallback = self.guarded_thread_patch(ThreadPatchBucket::State, thread, || {
                     self.http
                         .send_with_post_agent("PATCH", &path, fallback_body)
                 });
@@ -687,25 +712,40 @@ impl DiscordPreview {
         else {
             return false;
         };
-        let resp = self.guarded(|| self.http.send_with_post_agent("PATCH", &path, body));
+        let resp = self.guarded_thread_patch(ThreadPatchBucket::State, thread, || {
+            self.http.send_with_post_agent("PATCH", &path, body)
+        });
         resp["status"].as_u64() == Some(200)
     }
 
-    /// Rename a Discord Thread (`PATCH /channels/{thread}` with `{"name": ...}`).
-    pub fn rename_thread(&self, thread: NonZeroU64, name: &str) -> bool {
+    /// Rename a Discord Thread (`PATCH /channels/{thread}` with `{"name": ...}`),
+    /// isolating Discord's strict 2/10m per-thread rename 429 bucket from the
+    /// bot-wide cooldown.
+    pub fn rename_thread_ex(&self, thread: NonZeroU64, name: &str) -> ThreadRenameOutcome {
         let trimmed = name.trim();
         if trimmed.is_empty()
             || trimmed.chars().count() > 100
             || trimmed.chars().any(char::is_control)
         {
-            return false;
+            return ThreadRenameOutcome::Failed;
         }
         let path = format!("/channels/{thread}");
         let Ok(body) = serde_json::to_vec(&json!({ "name": trimmed })) else {
-            return false;
+            return ThreadRenameOutcome::Failed;
         };
-        let resp = self.guarded(|| self.http.send_with_post_agent("PATCH", &path, body));
-        resp["status"].as_u64() == Some(200)
+        let resp = self.guarded_thread_patch(ThreadPatchBucket::Rename, thread, || {
+            self.http.send_with_post_agent("PATCH", &path, body)
+        });
+        match resp["status"].as_u64() {
+            Some(200) => ThreadRenameOutcome::Renamed,
+            Some(429) => ThreadRenameOutcome::RateLimited,
+            _ => ThreadRenameOutcome::Failed,
+        }
+    }
+
+    /// Rename a Discord Thread (`PATCH /channels/{thread}` with `{"name": ...}`).
+    pub fn rename_thread(&self, thread: NonZeroU64, name: &str) -> bool {
+        self.rename_thread_ex(thread, name) == ThreadRenameOutcome::Renamed
     }
 
     /// Create a single silent temporary progress card replying to `original`.
@@ -2303,18 +2343,55 @@ impl DiscordPreview {
         Some(reply["body"].as_str()?.as_bytes().to_vec())
     }
 
+    fn guarded_thread_patch(
+        &self,
+        bucket: ThreadPatchBucket,
+        thread: NonZeroU64,
+        request: impl FnOnce() -> Option<Value>,
+    ) -> Value {
+        if self.blocked_until().is_some() {
+            return Value::Null;
+        }
+        let now = Instant::now();
+        if let Ok(mut map) = self.thread_patch_cooldowns.lock() {
+            map.retain(|_, until| *until > now);
+            if map.get(&(bucket, thread)).is_some_and(|u| *u > now) {
+                return json!({"status": 429, "local_cooldown": true});
+            }
+        }
+        let result = request().unwrap_or(Value::Null);
+        if result["status"] == 429 {
+            let delay = crate::discord_projection::retry_ms_from_response(&result);
+            let at = Instant::now();
+            let until = delay
+                .and_then(|ms| at.checked_add(Duration::from_millis(ms)))
+                .unwrap_or(at + Duration::from_secs(120));
+            if is_global_rate_limit(&result) {
+                self.hold_until(until);
+            } else if let Ok(mut map) = self.thread_patch_cooldowns.lock() {
+                map.retain(|_, exp| *exp > at);
+                map.insert((bucket, thread), until);
+            }
+        } else if result["status"].as_u64() == Some(401) {
+            self.invalidate_all_scopes();
+        }
+        result
+    }
+
     fn guarded(&self, request: impl FnOnce() -> Option<Value>) -> Value {
         if self.blocked_until().is_some() {
             return Value::Null;
         }
         let result = request().unwrap_or(Value::Null);
         if result["status"] == 429 {
-            let delay = crate::discord_projection::retry_ms_from_response(&result);
-            let now = Instant::now();
-            let until = delay
-                .and_then(|ms| now.checked_add(Duration::from_millis(ms)))
-                .unwrap_or(now + Duration::from_secs(120));
-            self.hold_until(until);
+            if is_global_rate_limit(&result) {
+                let delay = crate::discord_projection::retry_ms_from_response(&result);
+                let now = Instant::now();
+                let until = delay
+                    .and_then(|ms| now.checked_add(Duration::from_millis(ms)))
+                    .unwrap_or(now + Duration::from_secs(120));
+                self.hold_until(until);
+            }
         } else if matches!(result["status"].as_u64(), Some(401 | 403)) {
             self.invalidate_all_scopes();
         }
@@ -2602,6 +2679,7 @@ mod tests {
             }),
             bot: NonZeroU64::new(11).unwrap(),
             cooldown: Mutex::new(None),
+            thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -2717,6 +2795,7 @@ mod tests {
             http: PreviewHttp::fixture(RichRoute(Arc::clone(&log))),
             bot: NonZeroU64::new(11).unwrap(),
             cooldown: Mutex::new(None),
+            thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -2755,6 +2834,7 @@ mod tests {
             http: PreviewHttp::fixture(RichRoute(Arc::clone(&log))),
             bot: NonZeroU64::new(11).unwrap(),
             cooldown: Mutex::new(None),
+            thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -2806,6 +2886,7 @@ mod tests {
             http: PreviewHttp::fixture(CapturePatch(Arc::clone(&captured))),
             bot: NonZeroU64::new(11).unwrap(),
             cooldown: Mutex::new(None),
+            thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -2875,6 +2956,7 @@ mod tests {
             http: PreviewHttp::fixture(ReactionRoute(Arc::clone(&log))),
             bot: NonZeroU64::new(11).unwrap(),
             cooldown: Mutex::new(None),
+            thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -2944,6 +3026,7 @@ mod tests {
             http: PreviewHttp::fixture(CompRoute(Arc::clone(&log))),
             bot: NonZeroU64::new(11).unwrap(),
             cooldown: Mutex::new(None),
+            thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -3620,5 +3703,101 @@ mod scope_tests {
         assert_eq!(recorded[11].0, "PATCH");
         assert_eq!(recorded[11].1, "/api/v10/channels/7777");
         assert_eq!(recorded[11].2, json!({"auto_archive_duration": 10080}));
+    }
+
+    #[test]
+    fn thread_rename_non_global_429_does_not_poison_global_cooldown_or_state() {
+        struct RateLimitMw(Arc<Mutex<Vec<(String, String, Value)>>>, bool);
+        impl Middleware for RateLimitMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                let mut bytes = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut req.into_body().into_reader(), &mut bytes);
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
+                if method == "GET" && path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"11","bot":true}"#.to_vec()))?);
+                }
+                if method == "PATCH"
+                    && path == "/api/v10/channels/7777"
+                    && body.get("name").is_some()
+                {
+                    let payload = if self.1 {
+                        br#"{"message":"You are being rate limited.","retry_after":1.0,"global":true}"#
+                            .to_vec()
+                    } else {
+                        br#"{"message":"You are being rate limited.","retry_after":590.0,"global":false}"#
+                            .to_vec()
+                    };
+                    return Ok(Response::builder()
+                        .status(429)
+                        .body(Body::builder().data(payload))?);
+                }
+                if method == "PATCH" && path == "/api/v10/channels/7777" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"7777"}"#.to_vec()))?);
+                }
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(br#"{"id":"5002","channel_id":"22"}"#.to_vec()))?)
+            }
+        }
+
+        // 1. Non-global 429 on rename stays isolated in per-thread Rename bucket.
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(RateLimitMw(Arc::clone(&calls), false)),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let tid = NonZeroU64::new(7777).unwrap();
+        let ch = NonZeroU64::new(22).unwrap();
+        assert_eq!(
+            api.rename_thread_ex(tid, "✅ Audit"),
+            ThreadRenameOutcome::RateLimited
+        );
+        // Bot-wide cooldown MUST remain clear.
+        assert!(api.blocked_until().is_none());
+        // Second rename on the same thread hits local cooldown without sending HTTP.
+        let before = calls.lock().unwrap().len();
+        assert_eq!(
+            api.rename_thread_ex(tid, "✅ Audit 2"),
+            ThreadRenameOutcome::RateLimited
+        );
+        assert_eq!(calls.lock().unwrap().len(), before);
+        // Thread state PATCH and posting to another channel MUST continue to work.
+        assert_eq!(api.modify_thread_state(tid, true, true), Some(true));
+        assert_eq!(
+            api.send_standalone_segment(ch, "still healthy", 0, None, &[])
+                .map(NonZeroU64::get),
+            Some(5002)
+        );
+        assert!(api.blocked_until().is_none());
+
+        // 2. Global 429 DOES set bot-wide cooldown.
+        let g_calls = Arc::new(Mutex::new(Vec::new()));
+        let g_api = DiscordPreview::connect(
+            PreviewHttp::fixture(RateLimitMw(Arc::clone(&g_calls), true)),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            g_api.rename_thread_ex(tid, "✅ Audit"),
+            ThreadRenameOutcome::RateLimited
+        );
+        assert!(g_api.blocked_until().is_some());
     }
 }

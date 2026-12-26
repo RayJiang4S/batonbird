@@ -1,8 +1,9 @@
 //! Multi-bot Gateway pool, `serve()` lifecycle, and interactive Discord button dispatch.
 use super::{
     model_catalog::ModelCatalogStore,
+    quota::QuotaStore,
     slash::{
-        QuotaStore, RuntimeOverridesStore, SlashContext, build_guild_command_defs,
+        RuntimeOverridesStore, SlashContext, build_guild_command_defs,
         handle_component_interaction, handle_slash_interaction, parse_slash_interaction,
     },
     telemetry::DaemonTelemetry,

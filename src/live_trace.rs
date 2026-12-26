@@ -377,7 +377,9 @@ pub fn abbreviate_home_paths(text: &str) -> String {
                 }
             }
         }
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

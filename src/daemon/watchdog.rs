@@ -3,7 +3,7 @@
 //!   consecutive failures >=2) -> `#🐦·接力鸟` (`batonbird` solo channel).
 //! - Strategy / quota alerts (pool redline <=15%, reset recovery >=95%) -> primary desktop solo channel.
 use super::{
-    slash::{QuotaPool, QuotaSnapshot, QuotaStore},
+    quota::{QuotaPool, QuotaSnapshot, QuotaStore},
     telemetry::DaemonTelemetry,
 };
 use crate::{

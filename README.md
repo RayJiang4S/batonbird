@@ -5,19 +5,19 @@
 A compact, fail-closed single-process Rust router that turns Discord into a transparent control plane for local AI CLIs (**AGY**, **Codex**, **Grok Build**) and desktop AI sessions.
 
 ```text
-                       ┌──────────────────────────────────────────┐
-                       │                 Discord                  │
-                       │  1:1 Channels · Clone Threads · /Slash   │
-                       └────────────────────┬─────────────────────┘
-                                            │ Gateway WSS + REST (TLS)
-                       ┌────────────────────▼─────────────────────┐
-                       │             batonbird-daemon             │
-                       │  Multi-Bot Pool · Trust-Domain Isolation │
-                       │  0-Token /Slash · Blue Embed Trace Cards │
-                       │  Local Peer Bus · Guardrail 2.0 · Watch  │
-                       └──────┬─────────────┬─────────────┬───────┘
-                              │             │             │
-              ┌───────────────▼──┐  ┌───────▼─────────┐  ┌▼──────────────────┐
+                       ┌─────────────────────────────────────────────┐
+                       │                   Discord                   │
+                       │  1:1 Channels · Clone Threads · /Slash      │
+                       └──────────────────────┬──────────────────────┘
+                                              │ Gateway WSS + REST (TLS)
+                       ┌──────────────────────▼──────────────────────┐
+                       │              batonbird-daemon               │
+                       │  Multi-Bot Pool · Trust-Domain Isolation    │
+                       │  0-Token /Slash · Components V2 Live Trace  │
+                       │  Local Peer Bus · Guardrail 2.0 · Watch     │
+                       └──────┬───────────────┬──────────────┬───────┘
+                              │               │              │
+              ┌───────────────▼──┐  ┌─────────▼───────┐  ┌───▼───────────────┐
               │ Headless Engines │  │  Desktop Pull   │  │   Local Peers     │
               │ AGY · Codex ·    │  │  0600 FIFO +    │  │ Channel-less      │
               │ Grok Build CLIs  │  │  Unix Socket    │  │ worker queues     │
@@ -46,7 +46,7 @@ A compact, fail-closed single-process Rust router that turns Discord into a tran
 | **Codex OneShot** (`codex exec`) | ✅ `last_token_usage / window` | ❌ Requires `persistent` | ❌ Requires `persistent` |
 | **Grok Headless** (`grok -p`) | ➖ Omitted | ❌ Fail-closed (CLI treats as chat) | ❌ Fail-closed |
 | **Desktop Pull** (`desktop_pull`) | ✅ `input + cache_read` | ❌ Run in desktop UI | ❌ Fail-closed |
-- **Transparent Live Progress Cards**: Tech-blue Embed card (`0x3498DB`) showing task checklists, current tool heartbeat, and elapsed time — collapsing cleanly to a single subtext summary line when finished. Restart-safe via `active-traces.json` (`0600`).
+- **Transparent Live Progress Cards**: Components V2 Live Trace Cards (`0x3498DB`, `IS_COMPONENTS_V2`) showing task checklists, current tool heartbeat, and elapsed time — collapsing cleanly to a single subtext summary line when finished. Restart-safe via `active-traces.json` (`0600`).
 - **Clone (`分身`) Thread Lifecycle**: `spawn`, `adopt` (existing Threads, headless sessions with `--fork` on Codex/Grok, or desktop proxies), `switch`, `link` / `unlink`, `archive` (adds `✅ ` prefix, locks Thread, sends auto-handback summary), and lossless `revive` (restores clean title). Defaults to 7-day auto-archive (`10080` mins; configurable via `--auto-archive <60|1440|4320|10080>`). Bidirectional Discord `THREAD_UPDATE` sync treats `Close Thread` as cold standby (`Active`), `Lock Thread` as archive + owner handback, and `Unlock` as auto-revive. `batonbird ask`, `--mention owner`, errors, and escalations mention `<@owner>` inside Clone Threads so left threads pop back into Joined.
 - **Structured Local Peer Bus & Guardrail 2.0**: Fast Unix-socket inter-agent messaging (`dispatch` / `followup` / `handback` / `escalate` / `notify`) with `trust_domain` isolation, per-chain hop/turn limits (independent tasks never exhaust a global cap), 60s ping-pong breaker, repeated-output detection, explicit `handback` deduplication, and owner `🟥` brake.
 - **Mobile Zero-Typing Interactions (V2.3)**: Restrained one-tap `📦 Archive Clone` button on clone completion (`[完结]` / active `handback`), unified `batonbird ask` choice/approval cards (owner-only, one-shot anti-replay, TTL), `/status` native Spawn Clone Modal, and generic 0-token `reaction_hooks` (owner-only emoji → local script stdin JSON → `ack_emoji`, e.g., Apple Reminders / Notion / Todoist / Webhook).
@@ -97,6 +97,7 @@ BatonBird follows a least-privilege two-tier model on macOS:
 
 ```sh
 # Health & initialization
+batonbird --version
 batonbird init [--output <path>] [--check-env] [--force] [--json]
 batonbird status [--json] [--stats]
 batonbird permissions check [--config <path>] [--shim <path>] [--json]

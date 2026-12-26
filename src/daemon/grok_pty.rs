@@ -1,11 +1,11 @@
-//! Native POSIX PTY 0-Token Grok `/usage` collector (no `agent-relay`, no Python).
+//! Native POSIX PTY 0-Token Grok `/usage` collector (pure Rust, zero Python).
 //!
 //! Spawns `grok --no-memory --no-alt-screen --cwd <tmp> --leader-socket <tmp>/leader.sock`
 //! inside a 120x40 PTY via `libc::openpty`, sends `/usage\r`, captures the TUI
 //! `Weekly limit` / `Monthly limit` + `Resets:` frame, tears down the entire
 //! process group (`SIGTERM` -> `SIGKILL`), and removes both the temporary work
 //! directory and `~/.grok/sessions/<percent_encoded_realpath_tmp>`.
-use super::slash::parse_iso8601_utc_epoch;
+use super::quota::parse_iso8601_utc_epoch;
 use crate::{lane_runtime::resolve_tmpdir, live_trace::now_epoch_secs};
 use std::{
     fs,
@@ -118,7 +118,9 @@ pub fn strip_ansi_for_tui(raw: &str) -> String {
                 }
             }
         }
-        let ch = raw[i..].chars().next().unwrap();
+        let Some(ch) = raw[i..].chars().next() else {
+            break;
+        };
         if ch == '\r' {
             out.push('\n');
         } else {
@@ -367,7 +369,7 @@ fn find_window_entry(clean: &str, keyword: &str, now_epoch: i64) -> Option<GrokP
         let before_pct = &segment[..pct_pos];
         let num_start = before_pct
             .rfind(|c: char| !c.is_ascii_digit() && c != '.')
-            .map(|p| p + before_pct[p..].chars().next().unwrap().len_utf8())
+            .map(|p| p + before_pct[p..].chars().next().map_or(0, char::len_utf8))
             .unwrap_or(0);
         let Ok(pct_val) = before_pct[num_start..].parse::<f64>() else {
             continue;

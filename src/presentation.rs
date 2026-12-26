@@ -280,10 +280,9 @@ fn count_web_links_inline(line: &str) -> usize {
             None
         };
         if let Some(slen) = scheme_len {
-            let prev_ok = i == 0 || {
-                let prev = line[..i].chars().next_back().unwrap();
+            let prev_ok = line[..i].chars().next_back().is_none_or(|prev| {
                 !prev.is_ascii_alphanumeric() && !matches!(prev, '_' | '-' | '.')
-            };
+            });
             let next_ok = line[i + slen..]
                 .chars()
                 .next()
@@ -294,7 +293,9 @@ fn count_web_links_inline(line: &str) -> usize {
             i += slen;
             continue;
         }
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         i += ch.len_utf8();
     }
     count
@@ -435,10 +436,9 @@ fn extract_links_inline(
             None
         };
         if let Some(slen) = scheme_len {
-            let prev_ok = i == 0 || {
-                let prev = line[..i].chars().next_back().unwrap();
+            let prev_ok = line[..i].chars().next_back().is_none_or(|prev| {
                 !prev.is_ascii_alphanumeric() && !matches!(prev, '_' | '-' | '.')
-            };
+            });
             if prev_ok {
                 let after = &rest[slen..];
                 let end_rel = after
@@ -456,7 +456,9 @@ fn extract_links_inline(
             i += slen;
             continue;
         }
-        let ch = rest.chars().next().unwrap();
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
         i += ch.len_utf8();
     }
 }
@@ -859,7 +861,9 @@ fn rewrite_agy_inline(
                 }
             }
         }
-        let ch = line[i..].chars().next().unwrap();
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -1025,7 +1029,7 @@ mod tests {
             home_dir: Some(Path::new("/Users/demo")),
         };
         let input = "\
-查看 [collab.rs](file:///ws/batonbird/src/collab.rs#L10-L20) 与 [中心实现](file:///ws/batonbird/src/bin/batonbird-center.rs#L42)。
+查看 [collab.rs](file:///ws/batonbird/src/collab.rs#L10-L20) 与 [中心实现](file:///ws/batonbird/src/bin/batonbird-daemon.rs#L42)。
 外部路径 [notes.md](file:///Users/demo/my%20notes/%E6%B5%8B%E8%AF%95.md)。
 家目录 [audience.rs](file:///Users/demo/Repositories/batonbird/src/gateway/audience.rs#L112-L310)。
 网页 [Docs](https://example.com/a) 和 `file:///ws/batonbird/src/lib.rs` 以及 `[x](file:///ws/batonbird/src/lib.rs)` 不变。
@@ -1034,7 +1038,7 @@ mod tests {
 ```";
         let got = render_for_discord(input, &ctx);
         assert!(got.contains(
-            "查看 `src/collab.rs:10-20` 与 中心实现（`src/bin/batonbird-center.rs:42`）。"
+            "查看 `src/collab.rs:10-20` 与 中心实现（`src/bin/batonbird-daemon.rs:42`）。"
         ));
         assert!(got.contains("外部路径 notes.md（`~/my notes/测试.md`）。"));
         assert!(

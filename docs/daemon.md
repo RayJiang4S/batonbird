@@ -1,15 +1,15 @@
 # Multi-Bot `batonbird-daemon` (Phase 2.0)
 
-Phase 2.0 extracts shared operational/UX infrastructure out of
-`batonbird-center` and introduces the declarative multi-bot `batonbird-daemon`
+Phase 2.0 extracts shared operational/UX infrastructure into library modules
+and introduces the declarative multi-bot `batonbird-daemon`
 configuration, validation, interlock, and per-lane serial actor framework
 without altering live single-bot operation.
 
-## Shared Modules Extracted from `batonbird-center`
+## Shared Modules
 
 - **`src/process_watch.rs` (+ `src/process_watch/diagnostic.rs`)**:
   Process-group watchdog, bounded stderr classification, and macOS
-  `ProcessTreeLiveness` renewal (promoted from `src/bin/center/`).
+  `ProcessTreeLiveness` renewal.
 - **`src/lane_runtime.rs`**:
   Private file/dir guards, Keychain loading, atomic watermarks, turn phase
   reservations, internal-disk `resolve_tmpdir`, bounded 2s `/Volumes/*` TCC
@@ -18,8 +18,8 @@ without altering live single-bot operation.
   prep, `CollabRoute` builder, inbound/handoff helpers, and `legacy_config`
   conflict guards.
 
-`batonbird-center` delegates directly to these shared modules with 100%
-backwards compatibility for existing `center.json` and CLI flags.
+`batonbird-daemon` delegates directly to these shared modules with full
+backwards compatibility for single-bot config JSON auto-upgrade.
 
 ## `batonbird-daemon` Config Contract (`src/daemon_config.rs`)
 
@@ -40,7 +40,7 @@ backwards compatibility for existing `center.json` and CLI flags.
   `private_solo`, and forbid `runtime.kind = "codex"` with `fast: true`.
 - **Per-route legacy interlock (`check_daemon_legacy_guard`)**:
   - `disabled` routes are ignored (supports 10-second single-lane rollback back
-    to `agent-relay`).
+    to a legacy external relay).
   - Non-disabled `private_solo` / `shared_locked` routes reject ANY enabled
     legacy binding on that channel.
   - Non-disabled `private_collab` routes allow an enabled legacy binding only
@@ -71,7 +71,7 @@ backwards compatibility for existing `center.json` and CLI flags.
   attachments/quotes, and `deliver_to_home` + lightweight bridge receipt).
 - Runtime legacy guard continuously enforces exact per-route interlocks so
   flipping one route to `mode: "disabled"` permits a 10-second single-lane
-  rollback back to `agent-relay` without touching sibling bots.
+  rollback back to a legacy external relay without touching sibling bots.
 
 ## Commands
 
@@ -80,7 +80,7 @@ batonbird-daemon --offline-check /path/to/daemon.json
 batonbird-daemon --check /path/to/daemon.json
 batonbird-daemon --serve /path/to/daemon.json
 
-# Phase 2.2 zero-agent-relay desktop CLI (via 0600 Unix socket):
+# Phase 2.2 native zero-dependency desktop CLI (via 0600 Unix socket):
 batonbird-daemon wait <bot> [--replace] [--timeout <secs>] [--socket <path>]
 batonbird-daemon send <bot> [--channel <id|alias>] [--reply-to <id>] [--react <emoji>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--body -|--text <str>] [--socket <path>]
 batonbird-daemon reply <bot> [--channel <id|alias>] [--reply-to <id>] [--react <emoji>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--body -|--text <str>] [--socket <path>]
@@ -103,7 +103,7 @@ batonbird-daemon status [--json] [--socket <path>]
   Optional `transcript_path` on `runtime.kind = "desktop_pull"` seeks to EOF
   when handed to `wait` (never replaying older turns) and tails newly appended
   `PLANNER_RESPONSE` `tool_calls` (`toolSummary` / `Path` / `query`) into
-  `LiveTraceCard`. Self-calls (`batonbird-daemon` / `agent-relay`
+  `LiveTraceCard`. Self-calls (`batonbird-daemon` / `batonbird`
   `wait`/`reply`/`send`/`progress`) are skipped; `thinking`/`thought`/`reasoning`
   fields are never read or leaked. On `reply`, the card collapses in place to
   the deterministic `-# ` local-timestamp summary. Missing or unreadable
@@ -113,7 +113,7 @@ batonbird-daemon status [--json] [--socket <path>]
   listener uses blocking `accept()` woken cleanly on shutdown via
   `wake_ipc_server`. `transcript.jsonl` tailing runs strictly while an
   `in_flight` task is active, unquotes double-JSON-quoted args, skips
-  `batonbird-daemon` / `batonbird` / `agent-relay` self-calls, and appends the
+  `batonbird-daemon` / `batonbird` self-calls, and appends the
   captured `model` name to the collapsed `-# ` summary line. Each turn prunes
   `turn-<id>-<phase>` markers via `prune_turn_phase_markers` (keeping up to
   200 newest turns within 7 days).
@@ -295,8 +295,8 @@ batonbird-daemon status [--json] [--socket <path>]
   unbounded:
   ```text
   # logfilename                                          [owner:group] mode count size when flags
-  /Users/<user>/Library/Logs/batonbird-center.stdout.log <user>:staff  600  5     10240 *   JN
-  /Users/<user>/Library/Logs/batonbird-center.stderr.log <user>:staff  600  5     10240 *   JN
+  /Users/<user>/Library/Logs/batonbird-daemon.stdout.log <user>:staff  600  5     10240 *   JN
+  /Users/<user>/Library/Logs/batonbird-daemon.stderr.log <user>:staff  600  5     10240 *   JN
   ```
 
 ### 10-Second Single-Lane Rollback (`lead-main`)

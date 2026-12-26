@@ -1,6 +1,5 @@
 //! Shared operational, rich-chat, live-trace, presentation, multipart, and
-//! collaboration helpers reused across `batonbird-center` and multi-bot
-//! `batonbird-daemon` runtimes.
+//! collaboration helpers used by `batonbird-daemon`.
 use crate::{
     collab::{
         ActorKind, ActorRef, ActorRules, CAP_REACHED_NOTICE, CollabLimits, CollabPolicy,
@@ -2290,7 +2289,7 @@ pub const AGY_MODELS: &[&str] = &[MODEL, PLANNER];
 const BLOCKED_SKILL_ENV: &str = "BATONBIRD_AGY_BLOCKED_SKILL_DIR";
 
 /// Build a launch command honoring optional macOS `BATONBIRD_AGY_BLOCKED_SKILL_DIR`
-/// single-directory denial (identical semantics to `batonbird-center`).
+/// single-directory denial.
 pub fn build_sandboxed_command(executable: &Path, standalone: bool) -> Result<Command> {
     let blocked: Option<OsString> = standalone
         .then(|| std::env::var_os(BLOCKED_SKILL_ENV))

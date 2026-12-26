@@ -974,7 +974,7 @@ impl DiscordPreview {
         });
         if let Some(comp) = components {
             body["components"] = comp.clone();
-            // Clear any running blue Embed card on completion collapse.
+            // Clear any running Components V2 trace card on completion collapse.
             body["embeds"] = json!([]);
         }
         let Ok(bytes) = serde_json::to_vec(&body) else {

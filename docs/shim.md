@@ -23,8 +23,8 @@ requiring Node, Python, or a self-signed keychain certificate.
    - Build `batonbird-shim` **once** (`cargo build --release --bin batonbird-shim`)
      and install it to a fixed path such as
      `~/.local/share/batonbird/bin/batonbird-shim`.
-   - Never overwrite `batonbird-shim` during hot deploys of `batonbird-center`
-     or `batonbird-daemon` — only replace the target executable.
+   - Never overwrite `batonbird-shim` during hot deploys of `batonbird-daemon`
+     — only replace the target executable.
    - Launch via `batonbird-shim` and **omit `ProcessType = Background`** from
      the LaunchAgent plist (standard daemon process type).
    - Grant **Removable Volumes** once in *System Settings → Privacy & Security →
@@ -40,8 +40,8 @@ requiring Node, Python, or a self-signed keychain certificate.
 ## Usage & Security Contract
 
 ```sh
-batonbird-shim --check /abs/path/to/batonbird-center
-batonbird-shim /abs/path/to/batonbird-center --standalone /path/to/center.json
+batonbird-shim --check /abs/path/to/batonbird-daemon
+batonbird-shim /abs/path/to/batonbird-daemon --serve /path/to/daemon.json
 ```
 
 - Rejects empty, relative, `..`-containing, control-character, non-file, or
@@ -52,13 +52,13 @@ batonbird-shim /abs/path/to/batonbird-center --standalone /path/to/center.json
 ## Host Verification Checklist (Phase 2.0)
 
 1. Build `batonbird-shim` and copy to `~/.local/share/batonbird/bin/batonbird-shim`.
-2. Run `batonbird-shim --check ~/.local/share/batonbird/bin/batonbird-center`.
+2. Run `batonbird-shim --check ~/.local/share/batonbird/bin/batonbird-daemon`.
 3. Update `com.batonbird.daemon.plist`: prepend `batonbird-shim` to
    `ProgramArguments` and remove `<key>ProcessType</key><string>Background</string>`.
 4. Approve `batonbird-shim` once when macOS prompts for Removable Volumes access
    (or under *System Settings → Privacy & Security → Files and Folders*).
-5. Run a bounded `/Volumes/*` probe via `batonbird-center --standalone-check`,
-   hot-replace `batonbird-center` twice (leaving `batonbird-shim` untouched),
+5. Run a bounded `/Volumes/*` probe via `batonbird-daemon --offline-check`,
+   hot-replace `batonbird-daemon` twice (leaving `batonbird-shim` untouched),
    and confirm probes keep passing immediately without hanging or re-prompting.
 6. Only after verification passes, remove `BATONBIRD_AGY_BLOCKED_SKILL_DIR`
    from the plist if no longer needed.

@@ -60,7 +60,7 @@ BatonBird (`接力鸟`) is a single-process, fail-closed Rust daemon that turns 
 
 5. **Zero-Token UX & Observability (`src/daemon/slash.rs`, `src/daemon/jobs.rs`, `src/live_trace.rs`, `src/daemon/trace_observer.rs`)**
    - Five ephemeral (`flags: 64`) owner-only slash commands: `/quota`, `/status`, `/model`, `/stop`, `/jobs`.
-   - Tech-blue Embed `LiveTraceCard` showing live progress steps and footer heartbeat, collapsing to a single gray subtext summary line on completion.
+   - Components V2 `LiveTraceCard` showing live progress steps and footer heartbeat, collapsing to a single gray subtext summary line on completion.
    - Persistent `active-traces.json` (`0600`) reconciles orphan cards after daemon restart.
    - Passive `transcript.jsonl` observer (`1s stat()`) tracks background wakes while staying silent on direct desktop user prompts.
    - Activity-aware watchdog checks `waiter_online`, `in_flight`, `active_trace`, and transcript `mtime` before alerting, refreshes quota cache every 5 minutes (SWR), and cleans stale empty `.tmp*` / `batonbird-desktop-ipc-timeout-*` directories.

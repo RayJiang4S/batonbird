@@ -511,8 +511,12 @@ impl CloneRegistry {
             state.clones.contains_key(peer_b),
         ) {
             (true, true) => {
-                let a = state.clones.get(peer_a).unwrap();
-                let b = state.clones.get(peer_b).unwrap();
+                let Some(a) = state.clones.get(peer_a) else {
+                    return Err("clone_not_found");
+                };
+                let Some(b) = state.clones.get(peer_b) else {
+                    return Err("clone_not_found");
+                };
                 if a.status != CloneStatus::Active || b.status != CloneStatus::Active {
                     return Err("clone_archived");
                 }
@@ -524,18 +528,12 @@ impl CloneRegistry {
                 if a.trust_domain != b.trust_domain {
                     return Err("clone_link_domain_mismatch");
                 }
-                state
-                    .clones
-                    .get_mut(peer_a)
-                    .unwrap()
-                    .linked_clones
-                    .insert(peer_b.to_owned());
-                state
-                    .clones
-                    .get_mut(peer_b)
-                    .unwrap()
-                    .linked_clones
-                    .insert(peer_a.to_owned());
+                if let Some(a_mut) = state.clones.get_mut(peer_a) {
+                    a_mut.linked_clones.insert(peer_b.to_owned());
+                }
+                if let Some(b_mut) = state.clones.get_mut(peer_b) {
+                    b_mut.linked_clones.insert(peer_a.to_owned());
+                }
                 self.persist_locked(&state)
             }
             (true, false) | (false, true) => {
@@ -552,7 +550,9 @@ impl CloneRegistry {
                 let root_dom = daemon
                     .actor_trust_domain(root_id)
                     .ok_or("clone_not_found")?;
-                let c = state.clones.get(clone_id).unwrap();
+                let Some(c) = state.clones.get(clone_id) else {
+                    return Err("clone_not_found");
+                };
                 if c.status != CloneStatus::Active {
                     return Err("clone_archived");
                 }
@@ -567,12 +567,9 @@ impl CloneRegistry {
                 if root_id == c.owner_bot {
                     return Ok(());
                 }
-                state
-                    .clones
-                    .get_mut(clone_id)
-                    .unwrap()
-                    .linked_roots
-                    .insert(root_id.to_owned());
+                if let Some(c_mut) = state.clones.get_mut(clone_id) {
+                    c_mut.linked_roots.insert(root_id.to_owned());
+                }
                 self.persist_locked(&state)
             }
             (false, false) => Err("clone_not_found"),
@@ -601,18 +598,12 @@ impl CloneRegistry {
         if a.trust_domain != b.trust_domain {
             return Err("clone_link_domain_mismatch");
         }
-        state
-            .clones
-            .get_mut(clone_a)
-            .unwrap()
-            .linked_clones
-            .insert(clone_b.to_owned());
-        state
-            .clones
-            .get_mut(clone_b)
-            .unwrap()
-            .linked_clones
-            .insert(clone_a.to_owned());
+        if let Some(a_mut) = state.clones.get_mut(clone_a) {
+            a_mut.linked_clones.insert(clone_b.to_owned());
+        }
+        if let Some(b_mut) = state.clones.get_mut(clone_b) {
+            b_mut.linked_clones.insert(clone_a.to_owned());
+        }
         self.persist_locked(&state)
     }
 
@@ -662,7 +653,11 @@ impl CloneRegistry {
         for other in state.clones.values_mut() {
             other.linked_clones.remove(clone_id);
         }
-        let out = state.clones.get(clone_id).cloned().unwrap();
+        let out = state
+            .clones
+            .get(clone_id)
+            .cloned()
+            .ok_or("clone_not_found")?;
         self.persist_locked(&state)?;
         Ok(out)
     }
@@ -696,7 +691,11 @@ impl CloneRegistry {
         for other in state.clones.values_mut() {
             other.linked_clones.remove(clone_id);
         }
-        let out = state.clones.get(clone_id).cloned().unwrap();
+        let out = state
+            .clones
+            .get(clone_id)
+            .cloned()
+            .ok_or("clone_not_found")?;
         self.persist_locked(&state)?;
         Ok(Some(out))
     }
@@ -906,7 +905,7 @@ pub(crate) fn fallback_agy_ids(
     }
     (
         owner_bot_id,
-        Id::new(1).unwrap(),
+        Id::MIN,
         vec![MODEL.to_owned(), PLANNER.to_owned()],
     )
 }

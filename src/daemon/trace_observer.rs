@@ -6,7 +6,7 @@
 //!   to `-# ⚠️ 后台服务热重启，本轮任务已中断`.
 //! - Desktop in-flight cards are adopted in-place by the passive observer.
 //! - Passive observer strictly enforces privacy isolation: only `SYSTEM_MESSAGE`
-//!   turns open a Discord blue Embed card; direct desktop `USER` turns stay silent.
+//!   turns open a Discord Components V2 trace card; direct desktop `USER` turns stay silent.
 use super::clone::CloneRegistry;
 use crate::{
     daemon_config::{DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
@@ -64,7 +64,7 @@ struct ActiveTracesState {
     entries: BTreeMap<u64, ActiveTraceEntry>,
 }
 
-/// Persistent `0600` ledger of currently active blue Embed trace cards.
+/// Persistent `0600` ledger of currently active Components V2 trace cards.
 pub struct ActiveTraceRegistry {
     path: PathBuf,
     state: Mutex<ActiveTracesState>,
@@ -856,7 +856,7 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
         assert!(reg.list().is_empty());
 
-        // SYSTEM_MESSAGE turn -> posts blue Embed card and registers in active-traces.json.
+        // SYSTEM_MESSAGE turn -> posts Components V2 trace card and registers in active-traces.json.
         append_line(
             &tp,
             r#"{"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>cron</SYSTEM_MESSAGE>"}"#,

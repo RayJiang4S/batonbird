@@ -200,15 +200,21 @@ mod macos_proc {
     }
 
     fn read_u32(buf: &[u8], offset: usize) -> u32 {
-        u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap())
+        buf.get(offset..offset + 4)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u32::from_ne_bytes)
     }
 
     fn read_i32(buf: &[u8], offset: usize) -> i32 {
-        i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap())
+        buf.get(offset..offset + 4)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, i32::from_ne_bytes)
     }
 
     fn read_u64(buf: &[u8], offset: usize) -> u64 {
-        u64::from_ne_bytes(buf[offset..offset + 8].try_into().unwrap())
+        buf.get(offset..offset + 8)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u64::from_ne_bytes)
     }
 
     fn read_cstr(slice: &[u8]) -> String {

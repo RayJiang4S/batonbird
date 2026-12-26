@@ -1,6 +1,6 @@
 //! Zero-token `/jobs` multi-dimensional Discord Embed dashboard reading
 //! `Scheduled-Jobs/jobs/*.json` and `state/last-run.json` directly from disk.
-use super::slash::{COLOR_AMBER, COLOR_GREEN, COLOR_RED};
+use super::quota::{COLOR_AMBER, COLOR_GREEN, COLOR_RED};
 use crate::{daemon_config::ValidatedDaemon, i18n::Locale};
 use serde_json::{Value, json};
 use std::{
@@ -395,10 +395,7 @@ fn clean_title(raw_title: &str, id: &str) -> String {
 }
 
 fn normalize_owner_key(raw: &str) -> String {
-    match raw.trim() {
-        "agent-relay" | "batonbird" => "batonbird".to_owned(),
-        other => other.to_owned(),
-    }
+    raw.trim().to_owned()
 }
 
 pub fn owner_display_label(owner: &str, daemon: Option<&ValidatedDaemon>) -> String {

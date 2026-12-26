@@ -1,7 +1,7 @@
 //! Dynamic model discovery, suffix-based `model × effort` grouping, unified
 //! display labels, and 20-minute TTL memory caching for AGY, plus reserved
 //! parsers for Grok (`grok models`, hard-locked to `grok-*`) and Codex JSON.
-use super::slash::QuotaPool;
+use super::quota::QuotaPool;
 use crate::{
     daemon_config::{DaemonRuntimeSpec, ValidatedDaemon},
     neon::{

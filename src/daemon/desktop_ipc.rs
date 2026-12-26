@@ -705,24 +705,24 @@ pub(crate) fn handle_desktop_send(
             };
             let receipt = match receipt_res {
                 Ok(v) => v,
-                Err(reason)
+                Err(reason) => {
                     if idx == 0
                         && matches!(reason, "receipt_no_pair" | "preflight")
-                        && overflow_fallback_text.is_some() =>
-                {
-                    let fb_text = overflow_fallback_text.take().unwrap();
-                    let fb_parts =
-                        split_reply_owned(wire_text(&fb_text)).map_err(|_| "oversize")?;
-                    for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
-                        let fb_flags = super::turn::segment_flags(base_flags, fb_idx, fb_part);
-                        let mid = api
-                            .send_standalone_segment(ch, fb_part, fb_flags, out_mention, &[])
-                            .ok_or("discord_send_failed")?;
-                        sent_ids.push(mid);
+                        && let Some(fb_text) = overflow_fallback_text.take()
+                    {
+                        let fb_parts =
+                            split_reply_owned(wire_text(&fb_text)).map_err(|_| "oversize")?;
+                        for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
+                            let fb_flags = super::turn::segment_flags(base_flags, fb_idx, fb_part);
+                            let mid = api
+                                .send_standalone_segment(ch, fb_part, fb_flags, out_mention, &[])
+                                .ok_or("discord_send_failed")?;
+                            sent_ids.push(mid);
+                        }
+                        break;
                     }
-                    break;
+                    return Err(reason);
                 }
-                Err(reason) => return Err(reason),
             };
             let rid: Id = receipt["receipt"]["id"]
                 .as_str()

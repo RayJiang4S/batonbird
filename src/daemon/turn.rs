@@ -2298,53 +2298,51 @@ fn deliver_inline_turn(
         };
         let receipt = match part_res {
             Ok(v) => v,
-            Err(reason)
+            Err(reason) => {
                 if idx == 0
                     && matches!(reason, "receipt_no_pair" | "preflight")
-                    && overflow_fallback_text.is_some() =>
-            {
-                // Overflow attachment upload never landed on Discord; degrade cleanly
-                // to standard segmented plain-text delivery without dropping the reply.
-                let fb_text = overflow_fallback_text.take().unwrap();
-                if let Ok(fb_parts) = split_reply_owned(wire_text(&fb_text)) {
-                    let mut fb_prev: Option<Id> = None;
-                    for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
-                        let fb_flags = segment_flags(base_flags, fb_idx, fb_part);
-                        let Some(fid) = ctx.api.send_standalone_segment(
-                            msg.channel,
-                            fb_part,
-                            fb_flags,
-                            None,
-                            &[],
-                        ) else {
-                            return Err("discord_send_failed");
-                        };
-                        if first_reply_id.is_none() {
-                            first_reply_id = Some(fid);
+                    && let Some(fb_text) = overflow_fallback_text.take()
+                {
+                    // Overflow attachment upload never landed on Discord; degrade cleanly
+                    // to standard segmented plain-text delivery without dropping the reply.
+                    if let Ok(fb_parts) = split_reply_owned(wire_text(&fb_text)) {
+                        let mut fb_prev: Option<Id> = None;
+                        for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
+                            let fb_flags = segment_flags(base_flags, fb_idx, fb_part);
+                            let Some(fid) = ctx.api.send_standalone_segment(
+                                msg.channel,
+                                fb_part,
+                                fb_flags,
+                                None,
+                                &[],
+                            ) else {
+                                return Err("discord_send_failed");
+                            };
+                            if first_reply_id.is_none() {
+                                first_reply_id = Some(fid);
+                            }
+                            fb_prev = Some(fid);
                         }
-                        fb_prev = Some(fid);
+                        if let Some((card, ref summary)) = progress_card {
+                            let _ = ctx
+                                .api
+                                .trace_collapse_v2(trace_channel, msg.id, card, summary);
+                        }
+                        let _ = mark("overflow-fallback-sent");
+                        if let Some(last) = fb_prev {
+                            bump_watermark(&ctx.watermark, &ctx.state_dir, last);
+                        }
+                        return super::emit(json!({
+                            "sent": msg.id,
+                            "lane": ctx.route.spec.lane_key,
+                            "bot": ctx.route.bot.actor_key,
+                            "reply": first_reply_id,
+                            "parts": fb_parts.len(),
+                            "overflow_fallback": true,
+                        }));
                     }
-                    if let Some((card, ref summary)) = progress_card {
-                        let _ = ctx
-                            .api
-                            .trace_collapse_v2(trace_channel, msg.id, card, summary);
-                    }
-                    let _ = mark("overflow-fallback-sent");
-                    if let Some(last) = fb_prev {
-                        bump_watermark(&ctx.watermark, &ctx.state_dir, last);
-                    }
-                    return super::emit(json!({
-                        "sent": msg.id,
-                        "lane": ctx.route.spec.lane_key,
-                        "bot": ctx.route.bot.actor_key,
-                        "reply": first_reply_id,
-                        "parts": fb_parts.len(),
-                        "overflow_fallback": true,
-                    }));
+                    return Err(reason);
                 }
-                return Err(reason);
-            }
-            Err(reason) => {
                 let _ = mark("unconfirmed");
                 if let Some((card, ref summary)) = progress_card {
                     let _ = ctx

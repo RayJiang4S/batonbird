@@ -13,9 +13,10 @@ use super::{
         self, ActiveEngine, CodexTurnSpec, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL,
         EngineTurnOutput,
     },
+    quota::{COLOR_AMBER, COLOR_GREEN, COLOR_RED},
     slash::{
-        COLOR_AMBER, COLOR_GREEN, COLOR_RED, ParsedSlashInteraction, SlashContext,
-        default_engine_for_route, effective_engine_for_route, sibling_lane_keys,
+        ParsedSlashInteraction, SlashContext, default_engine_for_route, effective_engine_for_route,
+        sibling_lane_keys,
     },
     turn::{bump_watermark, send_standalone_with_overflow_fallback},
 };
@@ -1046,7 +1047,9 @@ pub(crate) fn handle_compact_slash(
             return;
         }
     };
-    let target = target.unwrap();
+    let Some(target) = target else {
+        return;
+    };
     if !ctx
         .api
         .respond_interaction_deferred_ephemeral(&parsed.interaction_id, &parsed.token)
@@ -1084,7 +1087,7 @@ pub(crate) fn handle_compact_slash(
         .parse::<u64>()
         .ok()
         .and_then(Id::new)
-        .unwrap_or_else(|| Id::new(1).unwrap());
+        .unwrap_or(Id::MIN);
 
     let _ = thread::Builder::new()
         .name("slash-compact".to_owned())
@@ -1128,7 +1131,18 @@ pub(crate) fn handle_compact_slash(
             let _cancel_guard = ResetBoolGuard(Arc::clone(&cancel_flag));
 
             let before = resolve_target_context(&daemon, &target, &overrides);
-            let target_ch = Id::new(target.channel_id()).unwrap();
+            let Some(target_ch) = Id::new(target.channel_id()) else {
+                patch_notice_card(
+                    &slash_api,
+                    &app_id,
+                    &tok,
+                    COLOR_RED,
+                    locale.pick("❌ Failed", "❌ 执行失败"),
+                    "invalid_channel",
+                    locale,
+                );
+                return;
+            };
             let ws_root = resolve_target_exec_env(&daemon, &target).map(|e| e.cwd);
             let progress = ProgressHandle::start_standalone_with_stop(
                 Arc::clone(&target_api),
@@ -1310,7 +1324,9 @@ pub(crate) fn handle_cmd_slash(
             return;
         }
     };
-    let target = target.unwrap();
+    let Some(target) = target else {
+        return;
+    };
     if !ctx
         .api
         .respond_interaction_deferred_ephemeral(&parsed.interaction_id, &parsed.token)
@@ -1348,7 +1364,7 @@ pub(crate) fn handle_cmd_slash(
         .parse::<u64>()
         .ok()
         .and_then(Id::new)
-        .unwrap_or_else(|| Id::new(1).unwrap());
+        .unwrap_or(Id::MIN);
 
     let _ = thread::Builder::new()
         .name("slash-cmd".to_owned())
@@ -1391,7 +1407,18 @@ pub(crate) fn handle_cmd_slash(
             cancel_flag.store(false, Ordering::Release);
             let _cancel_guard = ResetBoolGuard(Arc::clone(&cancel_flag));
 
-            let target_ch = Id::new(target.channel_id()).unwrap();
+            let Some(target_ch) = Id::new(target.channel_id()) else {
+                patch_notice_card(
+                    &slash_api,
+                    &app_id,
+                    &tok,
+                    COLOR_RED,
+                    locale.pick("❌ Failed", "❌ 执行失败"),
+                    "invalid_channel",
+                    locale,
+                );
+                return;
+            };
             let ws_root = resolve_target_exec_env(&daemon, &target).map(|e| e.cwd);
             let header = format!("-# ⚡ `/cmd {}`", plan.command);
             let progress = ProgressHandle::start_standalone_with_stop(

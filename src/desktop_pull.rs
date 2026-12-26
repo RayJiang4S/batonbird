@@ -181,7 +181,9 @@ impl DesktopQueue {
         let Some(idx) = pos else {
             return Ok(None);
         };
-        let item = self.state.pending.remove(idx).unwrap();
+        let Some(item) = self.state.pending.remove(idx) else {
+            return Ok(None);
+        };
         // One-way terminal wakeups (`[完结]`/`[通知]`/`[失败通知]`) have no paired
         // reply to close them, so never occupy `in_flight` or report fake BUSY status.
         if !item.one_way_wakeup {
@@ -286,7 +288,7 @@ pub(crate) fn is_self_relay_command_str(raw: &str) -> bool {
         .collect();
     for (idx, tok) in tokens.iter().enumerate() {
         let base = tok.rsplit('/').next().unwrap_or(tok);
-        if !matches!(base, "batonbird-daemon" | "batonbird" | "agent-relay") {
+        if !matches!(base, "batonbird-daemon" | "batonbird") {
             continue;
         }
         let mut j = idx + 1;
@@ -466,7 +468,7 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
 
 /// Extract safe tool-call summaries from one Antigravity `transcript.jsonl` line.
 /// Strictly ignores `thinking`/`thought`/`reasoning`/`content`/`response` fields
-/// and skips self-calls (`batonbird-daemon` / `batonbird` / `agent-relay`).
+/// and skips self-calls (`batonbird-daemon` / `batonbird`).
 pub fn parse_transcript_line(line: &str) -> Vec<(String, String)> {
     parse_transcript_record(line).tool_calls
 }
@@ -1257,10 +1259,13 @@ impl DesktopHub {
                     header_note: header_note.clone(),
                 },
             );
-            if inner.waiters.contains_key(&bot_key) {
-                let q = inner.queues.get_mut(&bot_key).unwrap();
-                if let Some(claimed) = q.claim_next(&bot_key)? {
-                    let waiter = inner.waiters.remove(&bot_key).unwrap();
+            if let Some(waiter) = inner.waiters.remove(&bot_key) {
+                let claimed = inner
+                    .queues
+                    .get_mut(&bot_key)
+                    .ok_or("desktop_bot_unknown")?
+                    .claim_next(&bot_key)?;
+                if let Some(claimed) = claimed {
                     if notify_waiter(
                         &waiter.signal,
                         WaitOutcome::Delivered(Box::new(claimed.clone())),
@@ -1287,11 +1292,13 @@ impl DesktopHub {
                         }
                         true
                     } else {
-                        let q = inner.queues.get_mut(&bot_key).unwrap();
-                        let _ = q.requeue_front(&bot_key, claimed);
+                        if let Some(q) = inner.queues.get_mut(&bot_key) {
+                            let _ = q.requeue_front(&bot_key, claimed);
+                        }
                         false
                     }
                 } else {
+                    inner.waiters.insert(bot_key.clone(), waiter);
                     false
                 }
             } else {
@@ -1452,11 +1459,11 @@ impl DesktopHub {
             if !inner.queues.contains_key(bot) {
                 return Err("desktop_bot_unknown");
             }
-            if inner.waiters.contains_key(bot) {
+            if let Some(prev) = inner.waiters.remove(bot) {
                 if !replace {
+                    inner.waiters.insert(bot.to_owned(), prev);
                     return Err("waiter_already_active");
                 }
-                let prev = inner.waiters.remove(bot).unwrap();
                 let _ = notify_waiter(&prev.signal, WaitOutcome::Replaced);
             }
             let stale_turn = self.take_in_flight_locked(&mut inner, bot)?;
@@ -1465,7 +1472,11 @@ impl DesktopHub {
             } else {
                 None
             };
-            let claimed = inner.queues.get_mut(bot).unwrap().claim_next(bot)?;
+            let claimed = inner
+                .queues
+                .get_mut(bot)
+                .ok_or("desktop_bot_unknown")?
+                .claim_next(bot)?;
             if let Some(item) = claimed {
                 self.start_trace_locked(&mut inner, &item);
                 (
@@ -2006,7 +2017,7 @@ mod tests {
                 {"name": "run_command", "args": {"toolSummary": "Listen", "CommandLine": "batonbird-daemon wait lead-main --replace"}},
                 {"name": "run_command", "args": {"toolSummary": "Short name wait", "CommandLine": "batonbird wait lead-main --replace"}},
                 {"name": "run_command", "args": {"toolSummary": "Short name reply", "CommandLine": "/usr/local/bin/batonbird reply lead-main --socket /tmp/d.sock --stdin"}},
-                {"name": "run_command", "args": {"toolSummary": "Old relay", "CommandLine": "agent-relay reply lead-main --stdin"}}
+                {"name": "run_command", "args": {"toolSummary": "Daemon send", "CommandLine": "batonbird-daemon send lead-main --stdin"}}
             ]
         })
         .to_string();

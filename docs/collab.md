@@ -77,7 +77,7 @@ All regressions use synthetic IDs and local scratch directories.
 | `PrivateCollab` thread rejects `invitable: true`, archived/locked state, extra members, and non-whitelisted `MANAGE_THREADS`. | `gateway::audience::tests::private_collab_thread_blocks_invitable_archive_and_manage_threads` |
 | `post_collab` enforces single-bot mention, stripping on `None`/`0`, and explicit flag receipt verification. | `discord_projection::tests::post_collab_allows_single_bot_mention_and_silent_flags` |
 
-## Phase 1 wiring in `batonbird-center`
+## Phase 1 wiring in `batonbird-daemon`
 
 - **Optional `StandaloneConfig` fields**: `actor_key` (default `"batonbird"`)
   and `collab_channels` (default `[]`; omitted configs keep `PrivateSolo`
@@ -114,9 +114,9 @@ All regressions use synthetic IDs and local scratch directories.
 
 | Phase 1 regression | Coverage |
 | --- | --- |
-| `batonbird-center::tests::solo_and_collab_channels_coexist_with_config_and_legacy_guard` | Backwards-compatible config, invalid config rejections, legacy conflict check on solo + collab channels, and `check_collab_scope` fail-closed check. |
-| `batonbird-center::tests::collab_inbound_envelope_notify_unmentioned_echo_and_non_whitelist` | Explicit `@`, `type: 19` reply to self, `[完结]`/`[通知]` classification, echo/stranger/unmentioned/webhook/edited rejections, owner `🟥` brake parsing, and envelope format. |
-| `batonbird-center::tests::collab_outbound_handoff_hop3_cap_4turn_cap_and_owner_brake_reset` | Handoff parsing, hop 1–2 silent `@bot`, hop 3 stripping + cap notice, closed chain rejection, 4-turn unreferenced cap, and owner brake/reset. |
+| `daemon_config::tests::solo_and_collab_channels_coexist_with_config_and_legacy_guard` | Backwards-compatible config, invalid config rejections, legacy conflict check on solo + collab channels, and `check_collab_scope` fail-closed check. |
+| `lane_runtime::tests::collab_inbound_envelope_notify_unmentioned_echo_and_non_whitelist` | Explicit `@`, `type: 19` reply to self, `[完结]`/`[通知]` classification, echo/stranger/unmentioned/webhook/edited rejections, owner `🟥` brake parsing, and envelope format. |
+| `lane_runtime::tests::collab_outbound_handoff_hop3_cap_4turn_cap_and_owner_brake_reset` | Handoff parsing, hop 1–2 silent `@bot`, hop 3 stripping + cap notice, closed chain rejection, 4-turn unreferenced cap, and owner brake/reset. |
 | `gateway::wire::discord::receipts::collab_silent_reply_and_followup_accept_flags_4096_and_peer_sender` | Silent `flags: 4096` segment 0 + follow-up delivery and `by_id` reconciliation against a verified peer-bot original. |
 
 ## Phase 2.0.5 — Bridge Handshake Only (`deliver_to_home`)
@@ -150,7 +150,7 @@ channel minimal:
 | `gateway::wire::discord::receipts::home_segment_delivery_and_readback_work_cross_channel_with_silent_and_normal_flags` | Cross-channel 2-part `ReservedHomeSegment` delivery (`4096` / `0`), `by_id` readback, and same-channel rejection. |
 | `lane_runtime::tests::extract_deterministic_summary_skips_fences_and_picks_conclusion` | Fence/prefix skipping and commit/conclusion extraction. |
 | `lane_runtime::tests::format_bridge_receipt_respects_380_char_cap_and_strips_mentions_on_cap_terminal_failure` | Strict `<= 380` char cap, mention stripping on cap/terminal/failure, and preserved `CAP_REACHED_NOTICE`. |
-| `batonbird-center::tests::collab_deliver_to_home_config_default_true_and_opt_out_false` | Default `true` and opt-out `false`, optional `display_name`, home header, and jump-URL bridge receipt. |
+| `daemon_config::tests::collab_deliver_to_home_config_default_true_and_opt_out_false` | Default `true` and opt-out `false`, optional `display_name`, home header, and jump-URL bridge receipt. |
 
 ## Phase 2.1 — Independent-Task `auto_turns` Reset
 

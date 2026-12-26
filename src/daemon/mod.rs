@@ -20,6 +20,7 @@ pub mod model_catalog;
 pub mod pagination;
 pub mod peer_bus;
 pub mod permissions;
+pub mod quota;
 pub mod reaction_hooks;
 pub mod slash;
 pub mod slash_exec;
@@ -41,6 +42,16 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn format_version_line() -> String {
+    format!("batonbird {VERSION}")
+}
+
+pub(crate) fn is_version_flag(arg: &str) -> bool {
+    matches!(arg, "--version" | "-V")
+}
 
 pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
 
@@ -80,6 +91,12 @@ fn start() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = args.first().map(String::as_str).ok_or("usage")?;
     match action {
+        flag if is_version_flag(flag) => {
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", format_version_line())
+                .and_then(|_| out.flush())
+                .map_err(|_| "operator")
+        }
         "--offline-check" => {
             let path = args.get(1).ok_or("config_path")?;
             emit(check::offline_check(Path::new(path))?)
@@ -200,5 +217,20 @@ pub fn main_entry() -> ExitCode {
             eprintln!("daemon: {reason}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_flag_and_line_match_cargo_pkg_version() {
+        assert_eq!(VERSION, "0.5.2");
+        assert_eq!(format_version_line(), "batonbird 0.5.2");
+        assert!(is_version_flag("--version"));
+        assert!(is_version_flag("-V"));
+        assert!(!is_version_flag("-v"));
+        assert!(!is_version_flag("status"));
     }
 }

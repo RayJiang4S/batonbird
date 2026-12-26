@@ -525,19 +525,11 @@ impl LiveTraceCard {
                     .map(|d| redact_and_clip(d, self.workspace_root.as_deref(), 56))
                     .filter(|s| !s.is_empty())
                     .unwrap_or_default();
-                self.steer_events.push(cleaned_detail.clone());
+                self.steer_events.push(cleaned_detail);
                 if self.steer_events.len() > 3 {
                     let drain = self.steer_events.len() - 3;
                     self.steer_events.drain(..drain);
                 }
-                self.steps.push(TraceStep {
-                    index: None,
-                    kind: "steer".to_owned(),
-                    detail: cleaned_detail,
-                    started_at: now,
-                    finished_at: Some(now),
-                    ok: Some(true),
-                });
                 self.dirty = true;
             }
         }
@@ -613,14 +605,6 @@ impl LiveTraceCard {
                     Locale::ZhCn => format!("…另有 {rem} 项"),
                 });
             }
-            for steer in &self.steer_events {
-                let label = crate::i18n::steer_injected_label(self.locale);
-                if steer.is_empty() {
-                    desc_lines.push(label.to_owned());
-                } else {
-                    desc_lines.push(format!("{label} · {steer}"));
-                }
-            }
         } else if !self.steps.is_empty() {
             let total = self.steps.len();
             let start = total.saturating_sub(MAX_SHORT_TRACE_STEPS);
@@ -641,8 +625,18 @@ impl LiveTraceCard {
                     desc_lines.push(format!("{sym} {label} ({dur})"));
                 }
             }
-        } else {
+        } else if self.steer_events.is_empty() {
             desc_lines.push(self.locale.pick("▸ Preparing…", "▸ 准备中…").to_owned());
+        }
+
+        // Always keep steer banners pinned regardless of whether `plan_steps` exists.
+        for steer in &self.steer_events {
+            let label = crate::i18n::steer_injected_label(self.locale);
+            if steer.is_empty() {
+                desc_lines.push(label.to_owned());
+            } else {
+                desc_lines.push(format!("{label} · {steer}"));
+            }
         }
 
         let count = self.steps.len();
@@ -784,6 +778,17 @@ impl LiveTraceCard {
             }
         }
 
+        if !self.steer_events.is_empty() {
+            for steer in &self.steer_events {
+                let label = crate::i18n::steer_injected_label(self.locale);
+                if steer.is_empty() {
+                    lines.push(label.to_owned());
+                } else {
+                    lines.push(format!("{label} · {steer}"));
+                }
+            }
+        }
+
         if !self.preview_tail.is_empty() {
             lines.push(format!("💬 {}", self.preview_tail));
         }
@@ -918,6 +923,49 @@ mod tests {
                 .unwrap()
                 .contains("↪️ Steered with owner follow-up · also check docs")
         );
+    }
+
+    #[test]
+    fn steer_banner_stays_pinned_without_plan_steps_after_many_tool_calls() {
+        let t0 = Instant::now();
+        let mut card = LiveTraceCard::with_start(None, 1_798_176_155, t0).with_locale(Locale::ZhCn);
+        card.apply(
+            LiveEvent::SteerInjected {
+                excerpt: Some("补查 6 张附图".to_owned()),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        for i in 1..=6u64 {
+            card.apply(
+                LiveEvent::StepStart {
+                    step_index: Some(i),
+                    kind: "execute".to_owned(),
+                    detail: Some(format!("cmd-{i}")),
+                },
+                t0 + Duration::from_secs(1 + i),
+            );
+            card.apply(
+                LiveEvent::StepDone {
+                    step_index: Some(i),
+                    ok: true,
+                },
+                t0 + Duration::from_secs(2 + i),
+            );
+        }
+        assert_eq!(card.step_count(), 6);
+        let (_, embed) = card.render_running_embed(t0 + Duration::from_secs(10));
+        let desc = embed["description"].as_str().unwrap();
+        assert_eq!(
+            desc.matches("↪️ 已融入主人新指令 · 补查 6 张附图").count(),
+            1
+        );
+        assert!(desc.contains("cmd-6"));
+        assert!(!desc.contains("cmd-1"));
+        let v2 = card.render_running_v2(t0 + Duration::from_secs(10), &[]);
+        let v2_str = serde_json::to_string(&v2).unwrap();
+        assert!(v2_str.contains("↪️ 已融入主人新指令 · 补查 6 张附图"));
+        let plain = card.render_running(t0 + Duration::from_secs(10));
+        assert!(plain.contains("↪️ 已融入主人新指令 · 补查 6 张附图"));
     }
 
     #[test]

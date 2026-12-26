@@ -314,25 +314,30 @@ pub fn semantic_tool_label(raw_tool: &str, locale: Locale) -> String {
         return locale.pick("🔧 Working", "🔧 处理中").to_owned();
     }
     match trimmed.to_ascii_lowercase().as_str() {
-        "read_file" | "view_file" | "read" | "glob" | "grep" | "find_by_name" | "grep_search"
+        "read" => locale.pick("📖 Reading", "📖 阅读文件").to_owned(),
+        "read_file" | "view_file" | "glob" | "grep" | "find_by_name" | "grep_search"
         | "list_dir" => locale.pick("📖 Reading files", "📖 阅读文件").to_owned(),
+        "edit" => locale.pick("✏️ Editing", "✏️ 编辑文件").to_owned(),
         "edit_file"
         | "write_file"
         | "write"
-        | "edit"
         | "file_change"
         | "replace_file_content"
         | "multi_replace_file_content" => locale.pick("✏️ Editing code", "✏️ 编辑代码").to_owned(),
-        "run_command" | "command_execution" | "bash" | "shell" => {
+        "execute" | "run_command" | "command_execution" | "bash" | "shell" => {
             locale.pick("⚙️ Running command", "⚙️ 执行命令").to_owned()
         }
+        "search" => locale.pick("🔎 Searching", "🔎 检索信息").to_owned(),
+        "fetch" => locale.pick("🌐 Fetching", "🌐 抓取网页").to_owned(),
         "search_web" | "websearch" | "webfetch" | "web_search" | "web_fetch"
         | "x_keyword_search" | "x_semantic_search" => {
             locale.pick("🌐 Searching web", "🌐 检索信息").to_owned()
         }
+        "think" => locale.pick("🧠 Thinking", "🧠 思考规划").to_owned(),
         "thinking" | "reasoning" | "update_focus" | "update_steps" | "todo_list" | "todowrite" => {
             locale.pick("🧠 Planning", "🧠 思考规划").to_owned()
         }
+        "other" => locale.pick("⚙️ Working", "⚙️ 处理任务").to_owned(),
         "invoke_subagent" | "send_message" | "spawn_subagent" | "peer_send" => {
             locale.pick("🤝 Collaborating", "🤝 协同处理").to_owned()
         }
@@ -428,7 +433,14 @@ mod tests {
         for (raw, en, zh) in [
             ("read_file", "📖 Reading files", "📖 阅读文件"),
             ("view_file", "📖 Reading files", "📖 阅读文件"),
-            ("Read", "📖 Reading files", "📖 阅读文件"),
+            ("Read", "📖 Reading", "📖 阅读文件"),
+            ("read", "📖 Reading", "📖 阅读文件"),
+            ("edit", "✏️ Editing", "✏️ 编辑文件"),
+            ("execute", "⚙️ Running command", "⚙️ 执行命令"),
+            ("search", "🔎 Searching", "🔎 检索信息"),
+            ("fetch", "🌐 Fetching", "🌐 抓取网页"),
+            ("think", "🧠 Thinking", "🧠 思考规划"),
+            ("other", "⚙️ Working", "⚙️ 处理任务"),
             ("Glob", "📖 Reading files", "📖 阅读文件"),
             ("grep_search", "📖 Reading files", "📖 阅读文件"),
             ("list_dir", "📖 Reading files", "📖 阅读文件"),

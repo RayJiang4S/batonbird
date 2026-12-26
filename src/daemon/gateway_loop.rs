@@ -460,6 +460,305 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     Ok(())
 }
 
+const DISCORD_EPOCH_MS: u64 = 1_420_070_400_000;
+const CATCHUP_MAX_AGE_MS: u64 = 15 * 60 * 1000;
+const CATCHUP_LIMIT: u8 = 20;
+const RECENT_MSG_DEDUPE_CAP: usize = 512;
+
+fn snowflake_epoch_ms(id: u64) -> u64 {
+    (id >> 22).saturating_add(DISCORD_EPOCH_MS)
+}
+
+fn is_recent_catchup_message(msg_id: u64, floor: u64, now_epoch_ms: u64, max_age_ms: u64) -> bool {
+    if msg_id <= floor {
+        return false;
+    }
+    let ts_ms = snowflake_epoch_ms(msg_id);
+    ts_ms <= now_epoch_ms.saturating_add(60_000) && now_epoch_ms.saturating_sub(ts_ms) <= max_age_ms
+}
+
+fn current_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct RecentMsgDedupe {
+    inner: Mutex<(
+        std::collections::VecDeque<u64>,
+        std::collections::HashSet<u64>,
+    )>,
+    cap: usize,
+}
+
+impl RecentMsgDedupe {
+    fn new(cap: usize) -> Self {
+        Self {
+            inner: Mutex::new((
+                std::collections::VecDeque::with_capacity(cap.min(64)),
+                std::collections::HashSet::with_capacity(cap.min(64)),
+            )),
+            cap: cap.max(1),
+        }
+    }
+
+    /// Returns `true` the first time `msg_id` is claimed, `false` if already seen recently.
+    fn try_claim(&self, msg_id: u64) -> bool {
+        let Ok(mut guard) = self.inner.lock() else {
+            return true;
+        };
+        let (order, set) = &mut *guard;
+        if !set.insert(msg_id) {
+            return false;
+        }
+        order.push_back(msg_id);
+        while order.len() > self.cap {
+            if let Some(old) = order.pop_front() {
+                set.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+fn collect_catchup_frames(
+    api: &DiscordPreview,
+    guild: Id,
+    targets: &[(Id, u64)],
+    now_epoch_ms: u64,
+    max_age_ms: u64,
+) -> Vec<Value> {
+    let mut frames = Vec::new();
+    let guild_str = guild.to_string();
+    for &(ch, floor) in targets {
+        if super::STOPPING.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(msgs) = api.fetch_messages_after(ch, floor, CATCHUP_LIMIT) else {
+            continue;
+        };
+        for mut msg in msgs {
+            let Some(msg_id) = msg["id"].as_str().and_then(|s| s.parse::<u64>().ok()) else {
+                continue;
+            };
+            if !is_recent_catchup_message(msg_id, floor, now_epoch_ms, max_age_ms) {
+                continue;
+            }
+            if let Some(obj) = msg.as_object_mut() {
+                obj.entry("guild_id").or_insert_with(|| json!(guild_str));
+            }
+            frames.push(json!({
+                "t": "MESSAGE_CREATE",
+                "d": msg,
+            }));
+        }
+    }
+    frames
+}
+
+fn dispatch_inbound_message(
+    spec: &BotGatewaySpec,
+    daemon: &Arc<ValidatedDaemon>,
+    pool: &Arc<LanePool<InboundMessage>>,
+    collab_ledger: &Option<Arc<Mutex<CollabLedger>>>,
+    telemetry: &Arc<DaemonTelemetry>,
+    dedupe: &RecentMsgDedupe,
+    frame: &Value,
+) -> bool {
+    for r in &spec.live_routes {
+        if r.spec.mode == LaneMode::Disabled {
+            continue;
+        }
+        let floor = spec.watermarks[&r.spec.lane_key]
+            .load(Ordering::Acquire)
+            .max(r.spec.channel.get());
+        let matched = match &r.collab {
+            Some(cr) => select_collab_inbound(frame, cr, floor),
+            None => match &r.spec.surface {
+                RouteSurfaceSpec::PrivateSolo => select_solo_inbound(
+                    frame,
+                    daemon.config.guild,
+                    r.spec.channel,
+                    daemon.config.owner,
+                    floor,
+                ),
+                RouteSurfaceSpec::SharedLocked {
+                    allowed_senders,
+                    require_mention,
+                } => select_shared_inbound(
+                    frame,
+                    daemon.config.guild,
+                    r.spec.channel,
+                    spec.bot.bot,
+                    allowed_senders,
+                    *require_mention,
+                    floor,
+                ),
+                RouteSurfaceSpec::PrivateCollab { .. } => None,
+            },
+        };
+        if let Some(event) = matched {
+            if !dedupe.try_claim(event.id.get()) {
+                return false;
+            }
+            if r.spec.mode == LaneMode::Shadow {
+                let _ = super::emit(json!({
+                    "shadow_observed": event.id,
+                    "lane": r.spec.lane_key,
+                    "bot": spec.bot.actor_key,
+                }));
+            } else {
+                let steer_allowed = matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                    && super::codex_app_server::can_attempt_owner_steer(
+                        true,
+                        &r.spec.trust_domain,
+                        matches!(event.origin, crate::lane_runtime::InboundOrigin::SoloOwner),
+                        r.spec.channel.get(),
+                        &spec.ipc_ctx.ask_store,
+                        Instant::now(),
+                    )
+                    && spec
+                        .ipc_ctx
+                        .session_pool
+                        .has_active_turn(&spec.bot.actor_key);
+                if steer_allowed {
+                    let d_bg = Arc::clone(daemon);
+                    let api_bg = Arc::clone(&spec.api);
+                    let pool_bg = Arc::clone(pool);
+                    let sp_bg = Arc::clone(&spec.ipc_ctx.session_pool);
+                    let wm_bg = Arc::clone(&spec.watermarks[&r.spec.lane_key]);
+                    let tel_bg = Arc::clone(telemetry);
+                    let actor_bg = spec.bot.actor_key.clone();
+                    let bot_id_bg = spec.bot.bot;
+                    let bot_label_bg = spec
+                        .bot
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| spec.bot.actor_key.clone());
+                    let lane_key_bg = r.spec.lane_key.clone();
+                    let lane_dir_bg = spec
+                        .ipc_ctx
+                        .lane_contexts
+                        .get(&r.spec.lane_key)
+                        .map(|c| c.state_dir.clone());
+                    let attach_dir_bg = lane_dir_bg
+                        .clone()
+                        .unwrap_or_else(|| d_bg.config.state_dir.join("lanes").join(&lane_key_bg));
+                    let guild_bg = daemon.config.guild;
+                    let owner_bg = daemon.config.owner;
+                    let _ = thread::Builder::new()
+                        .name(format!("steer-solo-{actor_bg}"))
+                        .spawn(move || {
+                            let Some(authoritative) = api_bg.fetch_verified_message(
+                                guild_bg,
+                                event.channel,
+                                owner_bg,
+                                event.id,
+                            ) else {
+                                return;
+                            };
+                            if !crate::lane_runtime::verify_authoritative_matches(
+                                &authoritative,
+                                &event,
+                            ) {
+                                return;
+                            }
+                            let prompt = compose_solo_steer_prompt(
+                                &event,
+                                &authoritative,
+                                owner_bg,
+                                bot_id_bg,
+                                Some(bot_label_bg.as_str()),
+                                |ref_id| api_bg.fetch_message_optional(event.channel, ref_id),
+                                |atts| {
+                                    crate::lane_runtime::download_attachments(
+                                        &attach_dir_bg,
+                                        event.id,
+                                        atts,
+                                    )
+                                },
+                            );
+                            let text = prompt.trim();
+                            if !text.is_empty()
+                                && sp_bg.try_steer(&actor_bg, text, d_bg.default_locale)
+                                    == super::codex_app_server::SteerOutcome::Steered
+                            {
+                                if let Some(dir) = lane_dir_bg {
+                                    super::turn::bump_watermark(&wm_bg, &dir, event.id);
+                                }
+                                let _ = super::emit(json!({
+                                    "steered": event.id,
+                                    "lane": lane_key_bg,
+                                    "bot": actor_bg,
+                                }));
+                                return;
+                            }
+                            tel_bg.inc_lane_queued(&lane_key_bg);
+                            if pool_bg.dispatch(&lane_key_bg, event).is_err() {
+                                tel_bg.dec_lane_queued(&lane_key_bg);
+                            }
+                        });
+                    return true;
+                }
+                telemetry.inc_lane_queued(&r.spec.lane_key);
+                if pool.dispatch(&r.spec.lane_key, event).is_err() {
+                    telemetry.dec_lane_queued(&r.spec.lane_key);
+                    let _ = super::emit(json!({
+                        "lane_dropped": r.spec.lane_key,
+                        "bot": spec.bot.actor_key,
+                    }));
+                }
+            }
+            return true;
+        }
+    }
+    if let Some((rec, event)) = super::clone::select_clone_thread_inbound(
+        frame,
+        &spec.clones,
+        daemon.config.guild,
+        daemon.config.owner,
+        &spec.bot.actor_key,
+    ) {
+        if !dedupe.try_claim(event.id.get()) {
+            return false;
+        }
+        if let Some(m) = collab_ledger
+            && let Ok(mut ledger) = m.lock()
+        {
+            let _ = ledger.refresh_auto_turns_from_solo_owner();
+        }
+        if rec.desktop_actor.is_some()
+            && let Some(ref hub) = spec.desktop_hub
+        {
+            super::clone::spawn_owner_clone_desktop_proxy_turn(
+                Arc::clone(daemon),
+                Arc::clone(&spec.clones),
+                Arc::clone(&spec.api),
+                Arc::clone(hub),
+                rec,
+                event,
+            );
+        } else {
+            super::clone::spawn_owner_clone_turn(
+                Arc::clone(daemon),
+                Arc::clone(&spec.clones),
+                Arc::clone(&spec.api),
+                Arc::clone(&spec.conv_locks),
+                Arc::clone(&spec.overrides),
+                Arc::clone(&spec.model_catalog),
+                Arc::clone(&spec.ipc_ctx.session_pool),
+                Arc::clone(&spec.ipc_ctx.ask_store),
+                Arc::clone(&spec.live),
+                rec,
+                event,
+            );
+        }
+        return true;
+    }
+    false
+}
+
 fn run_bot_gateway(
     spec: BotGatewaySpec,
     daemon: Arc<ValidatedDaemon>,
@@ -467,6 +766,8 @@ fn run_bot_gateway(
     collab_ledger: Option<Arc<Mutex<CollabLedger>>>,
     telemetry: Arc<DaemonTelemetry>,
 ) {
+    let spec = Arc::new(spec);
+    let dedupe = Arc::new(RecentMsgDedupe::new(RECENT_MSG_DEDUPE_CAP));
     let backoffs = [2u64, 5, 10, 20, 30];
     let mut attempt = 0usize;
     let mut commands_synced = false;
@@ -522,6 +823,64 @@ fn run_bot_gateway(
             "bot_online": spec.bot.actor_key,
             "routes": spec.live_routes.len(),
         }));
+        {
+            let spec_cu = Arc::clone(&spec);
+            let d_cu = Arc::clone(&daemon);
+            let pool_cu = Arc::clone(&pool);
+            let ledger_cu = collab_ledger.clone();
+            let tel_cu = Arc::clone(&telemetry);
+            let dedupe_cu = Arc::clone(&dedupe);
+            let actor_cu = spec.bot.actor_key.clone();
+            let _ = thread::Builder::new()
+                .name(format!("catchup-{actor_cu}"))
+                .spawn(move || {
+                    let mut targets: Vec<(Id, u64)> = Vec::new();
+                    for r in &spec_cu.live_routes {
+                        if r.spec.mode == LaneMode::Disabled {
+                            continue;
+                        }
+                        let floor = spec_cu.watermarks[&r.spec.lane_key]
+                            .load(Ordering::Acquire)
+                            .max(r.spec.channel.get());
+                        targets.push((r.spec.channel, floor));
+                    }
+                    for rec in spec_cu.clones.list(Some(&spec_cu.bot.actor_key), false) {
+                        if rec.status == super::clone::CloneStatus::Active
+                            && rec.owner_bot == spec_cu.bot.actor_key
+                            && let Some(tid) = Id::new(rec.thread_id)
+                        {
+                            let floor = rec.watermark.max(rec.thread_id);
+                            targets.push((tid, floor));
+                        }
+                    }
+                    let ch_count = targets.len();
+                    let frames = collect_catchup_frames(
+                        &spec_cu.api,
+                        d_cu.config.guild,
+                        &targets,
+                        current_epoch_ms(),
+                        CATCHUP_MAX_AGE_MS,
+                    );
+                    let mut recovered = 0usize;
+                    for frame in &frames {
+                        if super::STOPPING.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if dispatch_inbound_message(
+                            &spec_cu, &d_cu, &pool_cu, &ledger_cu, &tel_cu, &dedupe_cu, frame,
+                        ) {
+                            recovered += 1;
+                        }
+                    }
+                    if recovered > 0 {
+                        let _ = super::emit(json!({
+                            "gateway_catchup": actor_cu,
+                            "channels": ch_count,
+                            "recovered": recovered,
+                        }));
+                    }
+                });
+        }
         let dispatch = |frame: &Value| {
             if let Some(ev) = super::clone::parse_thread_update_event(frame, daemon.config.guild) {
                 let decision = super::clone::handle_thread_update_sync(
@@ -961,191 +1320,15 @@ fn run_bot_gateway(
                     );
                 }
             }
-            for r in &spec.live_routes {
-                let floor = spec.watermarks[&r.spec.lane_key]
-                    .load(Ordering::Acquire)
-                    .max(r.spec.channel.get());
-                let matched = match &r.collab {
-                    Some(cr) => select_collab_inbound(frame, cr, floor),
-                    None => match &r.spec.surface {
-                        RouteSurfaceSpec::PrivateSolo => select_solo_inbound(
-                            frame,
-                            daemon.config.guild,
-                            r.spec.channel,
-                            daemon.config.owner,
-                            floor,
-                        ),
-                        RouteSurfaceSpec::SharedLocked {
-                            allowed_senders,
-                            require_mention,
-                        } => select_shared_inbound(
-                            frame,
-                            daemon.config.guild,
-                            r.spec.channel,
-                            spec.bot.bot,
-                            allowed_senders,
-                            *require_mention,
-                            floor,
-                        ),
-                        RouteSurfaceSpec::PrivateCollab { .. } => None,
-                    },
-                };
-                if let Some(event) = matched {
-                    if r.spec.mode == LaneMode::Shadow {
-                        let _ = super::emit(json!({
-                            "shadow_observed": event.id,
-                            "lane": r.spec.lane_key,
-                            "bot": spec.bot.actor_key,
-                        }));
-                    } else {
-                        let steer_allowed = matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
-                            && super::codex_app_server::can_attempt_owner_steer(
-                                true,
-                                &r.spec.trust_domain,
-                                matches!(
-                                    event.origin,
-                                    crate::lane_runtime::InboundOrigin::SoloOwner
-                                ),
-                                r.spec.channel.get(),
-                                &spec.ipc_ctx.ask_store,
-                                Instant::now(),
-                            )
-                            && spec
-                                .ipc_ctx
-                                .session_pool
-                                .has_active_turn(&spec.bot.actor_key);
-                        if steer_allowed {
-                            let d_bg = Arc::clone(&daemon);
-                            let api_bg = Arc::clone(&spec.api);
-                            let pool_bg = Arc::clone(&pool);
-                            let sp_bg = Arc::clone(&spec.ipc_ctx.session_pool);
-                            let wm_bg = Arc::clone(&spec.watermarks[&r.spec.lane_key]);
-                            let tel_bg = Arc::clone(&telemetry);
-                            let actor_bg = spec.bot.actor_key.clone();
-                            let bot_id_bg = spec.bot.bot;
-                            let bot_label_bg = spec
-                                .bot
-                                .display_name
-                                .clone()
-                                .unwrap_or_else(|| spec.bot.actor_key.clone());
-                            let lane_key_bg = r.spec.lane_key.clone();
-                            let lane_dir_bg = spec
-                                .ipc_ctx
-                                .lane_contexts
-                                .get(&r.spec.lane_key)
-                                .map(|c| c.state_dir.clone());
-                            let attach_dir_bg = lane_dir_bg.clone().unwrap_or_else(|| {
-                                d_bg.config.state_dir.join("lanes").join(&lane_key_bg)
-                            });
-                            let guild_bg = daemon.config.guild;
-                            let owner_bg = daemon.config.owner;
-                            let _ = thread::Builder::new()
-                                .name(format!("steer-solo-{actor_bg}"))
-                                .spawn(move || {
-                                    let Some(authoritative) = api_bg.fetch_verified_message(
-                                        guild_bg,
-                                        event.channel,
-                                        owner_bg,
-                                        event.id,
-                                    ) else {
-                                        return;
-                                    };
-                                    if !crate::lane_runtime::verify_authoritative_matches(
-                                        &authoritative,
-                                        &event,
-                                    ) {
-                                        return;
-                                    }
-                                    let prompt = compose_solo_steer_prompt(
-                                        &event,
-                                        &authoritative,
-                                        owner_bg,
-                                        bot_id_bg,
-                                        Some(bot_label_bg.as_str()),
-                                        |ref_id| {
-                                            api_bg.fetch_message_optional(event.channel, ref_id)
-                                        },
-                                        |atts| {
-                                            crate::lane_runtime::download_attachments(
-                                                &attach_dir_bg,
-                                                event.id,
-                                                atts,
-                                            )
-                                        },
-                                    );
-                                    let text = prompt.trim();
-                                    if !text.is_empty()
-                                        && sp_bg.try_steer(&actor_bg, text, d_bg.default_locale)
-                                            == super::codex_app_server::SteerOutcome::Steered
-                                    {
-                                        if let Some(dir) = lane_dir_bg {
-                                            super::turn::bump_watermark(&wm_bg, &dir, event.id);
-                                        }
-                                        let _ = super::emit(json!({
-                                            "steered": event.id,
-                                            "lane": lane_key_bg,
-                                            "bot": actor_bg,
-                                        }));
-                                        return;
-                                    }
-                                    tel_bg.inc_lane_queued(&lane_key_bg);
-                                    if pool_bg.dispatch(&lane_key_bg, event).is_err() {
-                                        tel_bg.dec_lane_queued(&lane_key_bg);
-                                    }
-                                });
-                            return;
-                        }
-                        telemetry.inc_lane_queued(&r.spec.lane_key);
-                        if pool.dispatch(&r.spec.lane_key, event).is_err() {
-                            telemetry.dec_lane_queued(&r.spec.lane_key);
-                            let _ = super::emit(json!({
-                                "lane_dropped": r.spec.lane_key,
-                                "bot": spec.bot.actor_key,
-                            }));
-                        }
-                    }
-                    return;
-                }
-            }
-            if let Some((rec, event)) = super::clone::select_clone_thread_inbound(
+            let _ = dispatch_inbound_message(
+                &spec,
+                &daemon,
+                &pool,
+                &collab_ledger,
+                &telemetry,
+                &dedupe,
                 frame,
-                &spec.clones,
-                daemon.config.guild,
-                daemon.config.owner,
-                &spec.bot.actor_key,
-            ) {
-                if let Some(m) = &collab_ledger
-                    && let Ok(mut ledger) = m.lock()
-                {
-                    let _ = ledger.refresh_auto_turns_from_solo_owner();
-                }
-                if rec.desktop_actor.is_some()
-                    && let Some(ref hub) = spec.desktop_hub
-                {
-                    super::clone::spawn_owner_clone_desktop_proxy_turn(
-                        Arc::clone(&daemon),
-                        Arc::clone(&spec.clones),
-                        Arc::clone(&spec.api),
-                        Arc::clone(hub),
-                        rec,
-                        event,
-                    );
-                } else {
-                    super::clone::spawn_owner_clone_turn(
-                        Arc::clone(&daemon),
-                        Arc::clone(&spec.clones),
-                        Arc::clone(&spec.api),
-                        Arc::clone(&spec.conv_locks),
-                        Arc::clone(&spec.overrides),
-                        Arc::clone(&spec.model_catalog),
-                        Arc::clone(&spec.ipc_ctx.session_pool),
-                        Arc::clone(&spec.ipc_ctx.ask_store),
-                        Arc::clone(&spec.live),
-                        rec,
-                        event,
-                    );
-                }
-            }
+            );
         };
         let mut healthy = false;
         while !super::STOPPING.load(Ordering::Acquire) {
@@ -1545,5 +1728,88 @@ mod tests {
             |_| Vec::new(),
         );
         assert!(prompt_empty.trim().is_empty());
+    }
+
+    #[test]
+    fn ready_catchup_filters_15min_window_sorts_ascending_and_dedupes_idempotently() {
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+
+        let now_ms = 1_798_260_000_000u64;
+        let mk_id = |age_ms: u64, seq: u64| -> u64 {
+            let ts = now_ms - age_ms - DISCORD_EPOCH_MS;
+            (ts << 22) | seq
+        };
+        let floor_id = mk_id(20 * 60 * 1000, 1);
+        let old_id = mk_id(16 * 60 * 1000, 2); // > 15 min old -> skip
+        let recent_1 = mk_id(30 * 1000, 3);
+        let recent_2 = mk_id(5 * 1000, 4);
+
+        struct MockCatchup {
+            old_id: u64,
+            recent_1: u64,
+            recent_2: u64,
+        }
+        impl Middleware for MockCatchup {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let path = req.uri().path();
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(r#"{"id":"11","bot":true}"#))
+                        .unwrap());
+                }
+                if path == "/api/v10/channels/200/messages" {
+                    let body = json!([
+                        {"id": self.recent_2.to_string(), "channel_id": "200", "content": "second", "author": {"id": "1", "bot": false}},
+                        {"id": self.old_id.to_string(), "channel_id": "200", "content": "too old", "author": {"id": "1", "bot": false}},
+                        {"id": self.recent_1.to_string(), "channel_id": "200", "content": "first", "author": {"id": "1", "bot": false}},
+                    ]);
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(body.to_string()))
+                        .unwrap());
+                }
+                Ok(Response::builder()
+                    .status(404)
+                    .body(Body::builder().data(""))
+                    .unwrap())
+            }
+        }
+
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(MockCatchup {
+                old_id,
+                recent_1,
+                recent_2,
+            }),
+            Id::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let guild = Id::new(3).unwrap();
+        let ch = Id::new(200).unwrap();
+        let frames =
+            collect_catchup_frames(&api, guild, &[(ch, floor_id)], now_ms, CATCHUP_MAX_AGE_MS);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["t"], "MESSAGE_CREATE");
+        assert_eq!(frames[0]["d"]["id"], recent_1.to_string());
+        assert_eq!(frames[0]["d"]["guild_id"], "3");
+        assert_eq!(frames[1]["d"]["id"], recent_2.to_string());
+        assert_eq!(frames[1]["d"]["guild_id"], "3");
+
+        let dedupe = RecentMsgDedupe::new(2);
+        assert!(dedupe.try_claim(recent_1));
+        assert!(!dedupe.try_claim(recent_1));
+        assert!(dedupe.try_claim(recent_2));
+        assert!(dedupe.try_claim(recent_2 + 1)); // evicts recent_1
+        assert!(dedupe.try_claim(recent_1));
     }
 }

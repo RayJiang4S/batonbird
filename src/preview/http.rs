@@ -322,6 +322,43 @@ impl PreviewHttp {
         self.send(method, &path, body)
     }
 
+    /// Read-only GET helper for bounded message list sweeps (512 KiB limit, 5s timeout).
+    fn send_list_get(&self, path: &str) -> Option<Value> {
+        let agent = self.scope_agent.as_ref().unwrap_or(&self.agent);
+        let request = Request::builder()
+            .method("GET")
+            .uri(format!("https://discord.com/api/v10{path}"))
+            .header("Authorization", self.authorization.clone())
+            .body(Vec::<u8>::new())
+            .ok()?;
+        let mut reply = agent.run(request).ok()?;
+        let status = reply.status().as_u16();
+        let mut result = json!({"status": status});
+        if matches!(status, 401 | 403 | 404) {
+            return Some(result);
+        }
+        if !matches!(status, 200 | 429) {
+            return None;
+        }
+        if status == 429 {
+            let mut headers = reply.headers().get_all("retry-after").iter();
+            if let Some(value) = headers.next() {
+                result["retry_after"] = json!(value.to_str().ok()?);
+                if headers.next().is_some() {
+                    return Some(json!({"status": 429}));
+                }
+            }
+        }
+        let data = reply
+            .body_mut()
+            .with_config()
+            .limit(512 * 1024)
+            .read_to_vec()
+            .ok()?;
+        result["body"] = json!(String::from_utf8(data).ok()?);
+        Some(result)
+    }
+
     fn send(&self, method: &str, path: &str, body: Vec<u8>) -> Option<Value> {
         self.send_with_agent(&self.agent, method, path, "application/json", body)
     }
@@ -523,6 +560,38 @@ impl DiscordPreview {
                 vec![],
             )
         }))
+    }
+
+    /// Fetch up to `limit` messages strictly after `after_id`, sorted ascending by Snowflake ID.
+    pub fn fetch_messages_after(
+        &self,
+        channel: NonZeroU64,
+        after_id: u64,
+        limit: u8,
+    ) -> Option<Vec<Value>> {
+        let clamped = limit.clamp(1, 100);
+        let path = format!("/channels/{channel}/messages?after={after_id}&limit={clamped}");
+        let parsed = success(&self.guarded(|| self.http.send_list_get(&path)))?;
+        let arr = parsed.as_array()?;
+        let mut items: Vec<(u64, Value)> = arr
+            .iter()
+            .filter_map(|m| {
+                let id = m["id"].as_str()?.parse::<u64>().ok()?;
+                (id > after_id).then(|| (id, m.clone()))
+            })
+            .collect();
+        items.sort_by_key(|(id, _)| *id);
+        Some(items.into_iter().map(|(_, v)| v).collect())
+    }
+
+    /// Best-effort DELETE of a bot message (returns true on 204 or already-deleted 404).
+    pub fn delete_message(&self, channel: NonZeroU64, msg_id: NonZeroU64) -> bool {
+        if msg_id <= channel {
+            return false;
+        }
+        let path = format!("/channels/{channel}/messages/{msg_id}");
+        let resp = self.guarded(|| self.http.send("DELETE", &path, Vec::new()));
+        matches!(resp["status"].as_u64(), Some(204 | 404))
     }
 
     #[cfg(unix)]
@@ -1101,6 +1170,38 @@ impl DiscordPreview {
             .parse::<NonZeroU64>()
             .ok()
             .filter(|id| *id > channel)
+    }
+
+    /// Repost a live Components V2 trace card silently at the bottom of the channel.
+    /// Intentionally omits `enforce_nonce` so it never collides with an earlier card.
+    pub fn trace_repost_v2_silent(
+        &self,
+        channel: NonZeroU64,
+        original: NonZeroU64,
+        components: &Value,
+    ) -> Option<NonZeroU64> {
+        if components.as_array().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let path = format!("/channels/{channel}/messages");
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        });
+        let bytes = serde_json::to_vec(&body).ok()?;
+        let resp = self.guarded(|| self.http.send_post(&path, bytes));
+        let status = resp["status"].as_u64()?;
+        if !matches!(status, 200 | 201) {
+            return None;
+        }
+        let raw = resp["body"].as_str()?;
+        let parsed = crate::turn_stream::decode_json(raw.as_bytes()).ok()?;
+        parsed["id"]
+            .as_str()?
+            .parse::<NonZeroU64>()
+            .ok()
+            .filter(|id| *id > original && *id != channel)
     }
 
     /// Update an existing silent Components V2 trace card (no `content` or `embeds`).
@@ -3799,5 +3900,77 @@ mod scope_tests {
             ThreadRenameOutcome::RateLimited
         );
         assert!(g_api.blocked_until().is_some());
+    }
+
+    #[test]
+    fn fetch_messages_after_sorts_ascending_and_delete_handles_204_404() {
+        use std::sync::{Arc, Mutex};
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+
+        struct CatchupMw(Arc<Mutex<Vec<String>>>);
+        impl Middleware for CatchupMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                let query = req.uri().query().unwrap_or("");
+                let method = req.method().as_str().to_owned();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{method} {path}?{query}"));
+                if method == "GET" && path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(r#"{"id":"11","bot":true}"#))
+                        .unwrap());
+                }
+                if method == "GET" && path == "/api/v10/channels/22/messages" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(
+                            r#"[{"id":"300","content":"third"},{"id":"100","content":"old"},{"id":"200","content":"second"}]"#,
+                        ))
+                        .unwrap());
+                }
+                if method == "DELETE" && path == "/api/v10/channels/22/messages/500" {
+                    return Ok(Response::builder()
+                        .status(204)
+                        .body(Body::builder().data(""))
+                        .unwrap());
+                }
+                if method == "DELETE" && path == "/api/v10/channels/22/messages/501" {
+                    return Ok(Response::builder()
+                        .status(404)
+                        .body(Body::builder().data(""))
+                        .unwrap());
+                }
+                Ok(Response::builder()
+                    .status(400)
+                    .body(Body::builder().data(""))
+                    .unwrap())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(CatchupMw(Arc::clone(&log))),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let ch = NonZeroU64::new(22).unwrap();
+        let msgs = api.fetch_messages_after(ch, 150, 20).unwrap();
+        let ids: Vec<&str> = msgs.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["200", "300"]);
+        assert!(api.delete_message(ch, NonZeroU64::new(500).unwrap()));
+        assert!(api.delete_message(ch, NonZeroU64::new(501).unwrap()));
+        assert!(!api.delete_message(ch, NonZeroU64::new(10).unwrap()));
     }
 }

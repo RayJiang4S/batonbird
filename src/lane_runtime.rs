@@ -2694,6 +2694,39 @@ pub fn run_agy_turn_with_session(
     answer.map(|text| (text, captured_conv))
 }
 
+fn reposition_trace_card_on_steer(
+    api: &DiscordPreview,
+    channel: Id,
+    original: Id,
+    old_card: Id,
+    v2: &Value,
+    actor_key: &str,
+    runtime_kind: crate::daemon::trace_observer::TraceRuntimeKind,
+) -> Option<Id> {
+    let deleted = api.delete_message(channel, old_card);
+    match api.trace_repost_v2_silent(channel, original, v2) {
+        Some(new_id) => {
+            crate::daemon::trace_observer::unregister_global_trace(old_card.get());
+            crate::daemon::trace_observer::register_global_trace(
+                crate::daemon::trace_observer::ActiveTraceEntry {
+                    channel_id: channel.get(),
+                    card_msg_id: new_id.get(),
+                    actor_key: actor_key.to_owned(),
+                    runtime_kind,
+                    started_epoch: now_epoch_secs(),
+                    is_v2: true,
+                },
+            );
+            Some(new_id)
+        }
+        None if deleted => {
+            crate::daemon::trace_observer::unregister_global_trace(old_card.get());
+            None
+        }
+        None => Some(old_card),
+    }
+}
+
 pub struct ProgressHandle {
     done: Arc<AtomicBool>,
     succeeded: Arc<AtomicBool>,
@@ -2800,12 +2833,24 @@ impl ProgressHandle {
             let mut card: Option<Id> = None;
             let mut last_rendered: Option<Value> = None;
             let mut last_patch = Instant::now();
+            let runtime_kind = if trace_actor_key.starts_with("clone-") {
+                crate::daemon::trace_observer::TraceRuntimeKind::Clone
+            } else {
+                crate::daemon::trace_observer::TraceRuntimeKind::Headless
+            };
             while !done_bg.load(Ordering::Acquire) {
+                let mut steer_repost_needed = false;
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(ev) => {
                         let now = Instant::now();
+                        if matches!(ev, LiveEvent::SteerInjected { .. }) {
+                            steer_repost_needed = true;
+                        }
                         trace.apply(ev, now);
                         while let Ok(more) = rx.try_recv() {
+                            if matches!(more, LiveEvent::SteerInjected { .. }) {
+                                steer_repost_needed = true;
+                            }
                             trace.apply(more, now);
                         }
                     }
@@ -2820,7 +2865,26 @@ impl ProgressHandle {
                     let _ = api.trigger_typing(channel);
                     last_typing = now;
                 }
-                if card.is_none() && now.duration_since(started) >= PROGRESS_CARD_DELAY {
+                if steer_repost_needed && let Some(old_id) = card {
+                    let v2 = trace.render_running_v2(now, &stop_rows);
+                    let next_card = reposition_trace_card_on_steer(
+                        &api,
+                        channel,
+                        original,
+                        old_id,
+                        &v2,
+                        &trace_actor_key,
+                        runtime_kind,
+                    );
+                    if next_card != Some(old_id) {
+                        card = next_card;
+                        last_rendered = card.is_some().then_some(v2);
+                        trace.mark_clean();
+                        last_patch = now;
+                    }
+                } else if card.is_none()
+                    && (steer_repost_needed || now.duration_since(started) >= PROGRESS_CARD_DELAY)
+                {
                     let v2 = trace.render_running_v2(now, &stop_rows);
                     let posted = if standalone {
                         api.trace_post_standalone_v2_with_components(channel, original, &v2)
@@ -2828,11 +2892,6 @@ impl ProgressHandle {
                         api.trace_post_v2_with_components(channel, original, &v2)
                     };
                     if let Some(id) = posted {
-                        let runtime_kind = if trace_actor_key.starts_with("clone-") {
-                            crate::daemon::trace_observer::TraceRuntimeKind::Clone
-                        } else {
-                            crate::daemon::trace_observer::TraceRuntimeKind::Headless
-                        };
                         crate::daemon::trace_observer::register_global_trace(
                             crate::daemon::trace_observer::ActiveTraceEntry {
                                 channel_id: channel.get(),
@@ -3746,5 +3805,114 @@ let ignored = 1;
             arch_card[0]["components"][2]["components"][0]["custom_id"],
             "bb:clone_arch:clone-1"
         );
+    }
+
+    #[test]
+    fn steer_reposition_deletes_old_card_and_reposts_silent_v2_bottom_card() {
+        use crate::preview::PreviewHttp;
+        use std::io::Read;
+        use std::sync::Mutex;
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+
+        type ReqLog = Arc<Mutex<Vec<(String, String, Option<Value>)>>>;
+        struct SteerRepostMw(ReqLog);
+        impl Middleware for SteerRepostMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                let mut bytes = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut bytes);
+                let payload = (!bytes.is_empty())
+                    .then(|| serde_json::from_slice::<Value>(&bytes).ok())
+                    .flatten();
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), payload));
+                if method == "GET" && path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(r#"{"id":"11","bot":true}"#))
+                        .unwrap());
+                }
+                if method == "DELETE" && path == "/api/v10/channels/22/messages/100" {
+                    return Ok(Response::builder()
+                        .status(204)
+                        .body(Body::builder().data(""))
+                        .unwrap());
+                }
+                if method == "POST" && path == "/api/v10/channels/22/messages" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(r#"{"id":"250"}"#))
+                        .unwrap());
+                }
+                if method == "PATCH" && path == "/api/v10/channels/22/messages/250" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(r#"{"id":"250"}"#))
+                        .unwrap());
+                }
+                Ok(Response::builder()
+                    .status(400)
+                    .body(Body::builder().data(""))
+                    .unwrap())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(SteerRepostMw(Arc::clone(&log))),
+            Id::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let ch = Id::new(22).unwrap();
+        let orig = Id::new(50).unwrap();
+        let old_card = Id::new(100).unwrap();
+        let v2 = crate::components_v2::card_container(
+            0x3498DB,
+            None,
+            "⚙️ 执行中",
+            "↪️ 已融入主人新指令",
+            None,
+            &[],
+        );
+        let new_card = reposition_trace_card_on_steer(
+            &api,
+            ch,
+            orig,
+            old_card,
+            &v2,
+            "test-actor",
+            crate::daemon::trace_observer::TraceRuntimeKind::Headless,
+        )
+        .unwrap();
+        assert_eq!(new_card.get(), 250);
+        assert!(api.trace_collapse_v2(ch, orig, new_card, "-# ✅ 已完成"));
+
+        let calls = log.lock().unwrap();
+        assert_eq!(calls.len(), 4); // @me, DELETE 100, POST new, PATCH 250
+        assert_eq!(calls[1].0, "DELETE");
+        assert_eq!(calls[1].1, "/api/v10/channels/22/messages/100");
+        assert_eq!(calls[2].0, "POST");
+        assert_eq!(calls[2].1, "/api/v10/channels/22/messages");
+        let post_body = calls[2].2.as_ref().unwrap();
+        assert_eq!(post_body["flags"], crate::components_v2::FLAGS_V2_SILENT);
+        assert_eq!(post_body["flags"], 36864);
+        assert!(post_body.get("content").is_none());
+        assert!(post_body.get("embeds").is_none());
+        assert!(post_body.get("nonce").is_none());
+        assert!(post_body.get("enforce_nonce").is_none());
+        assert_eq!(calls[3].0, "PATCH");
+        assert_eq!(calls[3].1, "/api/v10/channels/22/messages/250");
     }
 }

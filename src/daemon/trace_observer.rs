@@ -196,7 +196,11 @@ pub(crate) fn reconcile_startup_traces(
                         .and_then(|r| clients.get(&r.bot.actor_key))
                 });
                 if let Some(api) = api {
-                    let _ = api.trace_collapse_by_id(ch, card, RESTART_INTERRUPTED_NOTICE);
+                    let _ = api.trace_collapse_by_id(
+                        ch,
+                        card,
+                        crate::i18n::restart_orphan_notice(crate::i18n::process_locale()),
+                    );
                 }
                 registry.unregister(entry.card_msg_id);
             }
@@ -205,7 +209,11 @@ pub(crate) fn reconcile_startup_traces(
                     .get(&entry.actor_key)
                     .and_then(|c| clients.get(&c.owner_bot));
                 if let Some(api) = api {
-                    let _ = api.trace_collapse_by_id(ch, card, RESTART_INTERRUPTED_NOTICE);
+                    let _ = api.trace_collapse_by_id(
+                        ch,
+                        card,
+                        crate::i18n::restart_orphan_notice(crate::i18n::process_locale()),
+                    );
                 }
                 registry.unregister(entry.card_msg_id);
             }
@@ -408,7 +416,8 @@ impl PassiveObserverState {
                 registry.unregister(entry.card_msg_id);
             } else {
                 let mut t =
-                    LiveTraceCard::with_start(workspace_root.clone(), entry.started_epoch, now);
+                    LiveTraceCard::with_start(workspace_root.clone(), entry.started_epoch, now)
+                        .with_locale(crate::i18n::process_locale());
                 if let Some(ref m) = last_model {
                     t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
                 }
@@ -540,7 +549,8 @@ impl PassiveObserverState {
                 self.step_seq = 0;
                 self.trace =
                     (new_origin == TurnOrigin::SystemMessage && !explicit_active).then(|| {
-                        let mut t = LiveTraceCard::new(self.workspace_root.clone());
+                        let mut t = LiveTraceCard::new(self.workspace_root.clone())
+                            .with_locale(crate::i18n::process_locale());
                         if let Some(ref m) = self.last_model {
                             t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
                         }
@@ -554,7 +564,8 @@ impl PassiveObserverState {
                 continue;
             }
             let trace = self.trace.get_or_insert_with(|| {
-                let mut t = LiveTraceCard::new(self.workspace_root.clone());
+                let mut t = LiveTraceCard::new(self.workspace_root.clone())
+                    .with_locale(crate::i18n::process_locale());
                 if let Some(ref m) = self.last_model {
                     t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
                 }
@@ -946,7 +957,10 @@ mod tests {
             assert!(recorded.iter().any(|(m, p, b)| {
                 m == "PATCH"
                     && p.ends_with("/2001")
-                    && b["content"].as_str() == Some(RESTART_INTERRUPTED_NOTICE)
+                    && b["content"].as_str()
+                        == Some(crate::i18n::restart_orphan_notice(
+                            crate::i18n::process_locale(),
+                        ))
                     && b["embeds"] == json!([])
             }));
         }

@@ -16,6 +16,7 @@ use crate::{
         ValidatedDaemon,
     },
     desktop_pull::{DesktopHub, read_latest_transcript_model},
+    i18n::Locale,
     lane_runtime::{
         ButtonAction, ParsedButtonInteraction, Result, build_sandboxed_command, ensure_private_dir,
         resolve_tmpdir,
@@ -1081,25 +1082,47 @@ fn is_pool_healthy(snap: &QuotaSnapshot, pool: QuotaPool) -> bool {
 }
 
 pub fn alternate_healthy_pool_hint(snap: &QuotaSnapshot, low_pool: QuotaPool) -> Option<String> {
+    alternate_healthy_pool_hint_in(snap, low_pool, Locale::ZhCn)
+}
+
+pub fn alternate_healthy_pool_hint_in(
+    snap: &QuotaSnapshot,
+    low_pool: QuotaPool,
+    locale: Locale,
+) -> Option<String> {
     if !is_pool_low(snap, low_pool) {
         return None;
     }
     match low_pool {
-        QuotaPool::Gemini if is_pool_healthy(snap, QuotaPool::Claude) => {
-            Some("（Claude 池余量充足，可随时 /model 切用）".to_owned())
-        }
-        QuotaPool::Claude if is_pool_healthy(snap, QuotaPool::Gemini) => {
-            Some("（Gemini 池余量充足，可随时 /model 切用）".to_owned())
-        }
+        QuotaPool::Gemini if is_pool_healthy(snap, QuotaPool::Claude) => Some(
+            locale
+                .pick(
+                    "(Claude pool is healthy — switch anytime via /model)",
+                    "（Claude 池余量充足，可随时 /model 切用）",
+                )
+                .to_owned(),
+        ),
+        QuotaPool::Claude if is_pool_healthy(snap, QuotaPool::Gemini) => Some(
+            locale
+                .pick(
+                    "(Gemini pool is healthy — switch anytime via /model)",
+                    "（Gemini 池余量充足，可随时 /model 切用）",
+                )
+                .to_owned(),
+        ),
         _ => None,
     }
 }
 
 pub fn build_quota_refresh_components(disabled: bool) -> Value {
-    build_quota_view_components(QuotaView::Overview, disabled)
+    build_quota_view_components_in(QuotaView::Overview, disabled, Locale::ZhCn)
 }
 
 pub fn build_quota_view_components(active: QuotaView, disabled: bool) -> Value {
+    build_quota_view_components_in(active, disabled, Locale::ZhCn)
+}
+
+pub fn build_quota_view_components_in(active: QuotaView, disabled: bool, locale: Locale) -> Value {
     let btn = |label: &str, view: QuotaView| {
         json!({
             "type": 2,
@@ -1112,14 +1135,14 @@ pub fn build_quota_view_components(active: QuotaView, disabled: bool) -> Value {
     json!([{
         "type": 1,
         "components": [
-            btn("总览", QuotaView::Overview),
+            btn(locale.pick("Overview", "总览"), QuotaView::Overview),
             btn("AGY", QuotaView::Agy),
             btn("Codex", QuotaView::Codex),
             btn("Grok", QuotaView::Grok),
             {
                 "type": 2,
                 "style": 2,
-                "label": "🔄 刷新",
+                "label": locale.pick("🔄 Refresh", "🔄 刷新"),
                 "custom_id": format!("{QUOTA_REFRESH_CUSTOM_ID}:{}", active.as_str()),
                 "disabled": disabled
             }
@@ -1176,19 +1199,6 @@ fn human_bot_title(bot: &BotSpec) -> String {
     }
 }
 
-fn format_uptime_zh(secs: u64) -> String {
-    let days = secs / 86_400;
-    let hours = (secs % 86_400) / 3600;
-    let mins = (secs % 3600) / 60;
-    if days > 0 {
-        format!("{days}天{hours}小时")
-    } else if hours > 0 {
-        format!("{hours}小时{mins}分")
-    } else {
-        format!("{}分", mins.max(1))
-    }
-}
-
 fn grok_heading(plan: Option<&str>) -> String {
     match plan.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p)
@@ -1202,24 +1212,31 @@ fn grok_heading(plan: Option<&str>) -> String {
     }
 }
 
-fn format_window_tag(window_mins: Option<u64>) -> &'static str {
-    match window_mins {
-        Some(m) if m >= 40_000 => " · 月额度",
-        Some(m) if m >= 7_200 => " · 周额度",
-        Some(300) => " · 5小时",
+fn format_window_tag_in(window_mins: Option<u64>, locale: Locale) -> &'static str {
+    match (window_mins, locale) {
+        (Some(m), Locale::En) if m >= 40_000 => " · Monthly",
+        (Some(m), Locale::En) if m >= 7_200 => " · Weekly",
+        (Some(300), Locale::En) => " · 5h",
+        (Some(m), Locale::ZhCn) if m >= 40_000 => " · 月额度",
+        (Some(m), Locale::ZhCn) if m >= 7_200 => " · 周额度",
+        (Some(300), Locale::ZhCn) => " · 5小时",
         _ => "",
     }
 }
 
-fn format_mobile_window_block(
+fn format_mobile_window_block_in(
     heading: Option<&str>,
     primary: &QuotaBucket,
     five_h: Option<&QuotaBucket>,
     now_epoch: i64,
+    locale: Locale,
 ) -> String {
     let mut lines = Vec::new();
     if let Some(h) = heading {
-        lines.push(format!("**{h}{}**", format_window_tag(primary.window_mins)));
+        lines.push(format!(
+            "**{h}{}**",
+            format_window_tag_in(primary.window_mins, locale)
+        ));
     }
     let bar = format_progress_bar(primary.remaining_pct);
     lines.push(format!(
@@ -1233,54 +1250,100 @@ fn format_mobile_window_block(
             .as_deref()
             .and_then(parse_iso8601_utc_epoch)
     }) {
-        lines.push(format!(
-            "{} 重置 · {}",
-            format_beijing_slash_mmdd_hhmm(ep),
-            format_zh_countdown(now_epoch, ep)
-        ));
+        let stamp = format_beijing_slash_mmdd_hhmm(ep);
+        let cd = locale.format_countdown(ep - now_epoch);
+        lines.push(match locale {
+            Locale::En => format!("Resets {stamp} · {cd}"),
+            Locale::ZhCn => format!("{stamp} 重置 · {cd}"),
+        });
     }
     if let Some(f5) = five_h {
         let reset_str = f5
             .reset_epoch
             .or_else(|| f5.reset_time.as_deref().and_then(parse_iso8601_utc_epoch))
-            .map(|ep| format!(" · {} 重置", format_beijing_compact_reset(ep, now_epoch)))
+            .map(|ep| match locale {
+                Locale::En => format!(" · resets {}", format_beijing_compact_reset(ep, now_epoch)),
+                Locale::ZhCn => format!(" · {} 重置", format_beijing_compact_reset(ep, now_epoch)),
+            })
             .unwrap_or_default();
-        lines.push(format!(
-            "5小时：{}%{}{reset_str}",
-            f5.remaining_pct,
-            low_mark(f5.remaining_pct)
-        ));
+        lines.push(match locale {
+            Locale::En => format!(
+                "5h: {}%{}{reset_str}",
+                f5.remaining_pct,
+                low_mark(f5.remaining_pct)
+            ),
+            Locale::ZhCn => format!(
+                "5小时：{}%{}{reset_str}",
+                f5.remaining_pct,
+                low_mark(f5.remaining_pct)
+            ),
+        });
     }
     lines.join("\n")
 }
 
-fn format_pool_detail_value(snap: &QuotaSnapshot, pool: QuotaPool, now_epoch: i64) -> String {
+fn format_stale_line_in(
+    observed_epoch: Option<i64>,
+    reset_epoch: Option<i64>,
+    locale: Locale,
+) -> String {
+    let stamp = observed_epoch
+        .or(reset_epoch)
+        .map(format_beijing_mmdd_hhmm)
+        .unwrap_or_else(|| locale.pick("unknown time", "未知时间").to_owned());
+    match locale {
+        Locale::En => format!("⚪ Snapshot stale ({stamp}, pending refresh)"),
+        Locale::ZhCn => format!("⚪ 快照已过期（{stamp}，待重新采样）"),
+    }
+}
+
+fn format_pool_detail_value_in(
+    snap: &QuotaSnapshot,
+    pool: QuotaPool,
+    now_epoch: i64,
+    locale: Locale,
+) -> String {
     match pool {
         QuotaPool::Gemini => {
             if let Some(err) = &snap.agy_error {
-                return format!("⚪ 暂不可用（{err}）");
+                return match locale {
+                    Locale::En => format!("⚪ Unavailable ({err})"),
+                    Locale::ZhCn => format!("⚪ 暂不可用（{err}）"),
+                };
             }
             match (&snap.agy_gemini_weekly, &snap.agy_gemini_5h) {
-                (Some(wk), f5) => format_mobile_window_block(None, wk, f5.as_ref(), now_epoch),
-                (None, Some(f5)) => format_mobile_window_block(None, f5, None, now_epoch),
-                (None, None) => "⚪ 暂无数据".to_owned(),
+                (Some(wk), f5) => {
+                    format_mobile_window_block_in(None, wk, f5.as_ref(), now_epoch, locale)
+                }
+                (None, Some(f5)) => {
+                    format_mobile_window_block_in(None, f5, None, now_epoch, locale)
+                }
+                (None, None) => locale.pick("⚪ No data", "⚪ 暂无数据").to_owned(),
             }
         }
         QuotaPool::Claude => {
             if let Some(err) = &snap.agy_error {
-                return format!("⚪ 暂不可用（{err}）");
+                return match locale {
+                    Locale::En => format!("⚪ Unavailable ({err})"),
+                    Locale::ZhCn => format!("⚪ 暂不可用（{err}）"),
+                };
             }
             match (&snap.agy_claude_weekly, &snap.agy_claude_5h) {
-                (Some(wk), f5) => format_mobile_window_block(None, wk, f5.as_ref(), now_epoch),
-                (None, Some(f5)) => format_mobile_window_block(None, f5, None, now_epoch),
-                (None, None) => "⚪ 暂无数据".to_owned(),
+                (Some(wk), f5) => {
+                    format_mobile_window_block_in(None, wk, f5.as_ref(), now_epoch, locale)
+                }
+                (None, Some(f5)) => {
+                    format_mobile_window_block_in(None, f5, None, now_epoch, locale)
+                }
+                (None, None) => locale.pick("⚪ No data", "⚪ 暂无数据").to_owned(),
             }
         }
         QuotaPool::Codex => {
             if snap.codex_stale {
-                format_stale_line(
+                format_stale_line_in(
                     snap.codex_observed_epoch,
                     snap.codex_primary.as_ref().and_then(|b| b.reset_epoch),
+                    locale,
                 )
             } else if let Some(p) = &snap.codex_primary {
                 let (primary, five_h) = if p.window_mins == Some(300) {
@@ -1296,61 +1359,74 @@ fn format_pool_detail_value(snap: &QuotaSnapshot, pool: QuotaPool, now_epoch: i6
                             .filter(|s| s.window_mins == Some(300)),
                     )
                 };
-                format_mobile_window_block(None, primary, five_h, now_epoch)
+                format_mobile_window_block_in(None, primary, five_h, now_epoch, locale)
             } else {
-                "⚪ 暂无数据".to_owned()
+                locale.pick("⚪ No data", "⚪ 暂无数据").to_owned()
             }
         }
         QuotaPool::Grok => {
             if snap.grok_stale {
-                format_stale_line(
+                format_stale_line_in(
                     snap.grok_observed_epoch,
                     snap.grok_weekly.as_ref().and_then(|b| b.reset_epoch),
+                    locale,
                 )
             } else if let Some(wk) = &snap.grok_weekly {
-                format_mobile_window_block(None, wk, None, now_epoch)
+                format_mobile_window_block_in(None, wk, None, now_epoch, locale)
             } else {
-                "⚪ 本地快照缺失".to_owned()
+                locale
+                    .pick("⚪ Local snapshot missing", "⚪ 本地快照缺失")
+                    .to_owned()
             }
         }
     }
 }
 
-fn format_pool_section_with_heading(
+fn format_pool_section_with_heading_in(
     snap: &QuotaSnapshot,
     pool: QuotaPool,
     now_epoch: i64,
+    locale: Locale,
 ) -> String {
     match pool {
         QuotaPool::Gemini => {
+            let title = locale.pick("💎 Gemini (AGY)", "💎 Gemini（AGY）");
             if let Some(err) = &snap.agy_error {
-                return format!("**💎 Gemini（AGY）**\n⚪ 暂不可用（{err}）");
+                return match locale {
+                    Locale::En => format!("**{title}**\n⚪ Unavailable ({err})"),
+                    Locale::ZhCn => format!("**{title}**\n⚪ 暂不可用（{err}）"),
+                };
             }
             match (&snap.agy_gemini_weekly, &snap.agy_gemini_5h) {
                 (Some(wk), f5) => {
-                    format_mobile_window_block(Some("💎 Gemini（AGY）"), wk, f5.as_ref(), now_epoch)
+                    format_mobile_window_block_in(Some(title), wk, f5.as_ref(), now_epoch, locale)
                 }
                 (None, Some(f5)) => {
-                    format_mobile_window_block(Some("💎 Gemini（AGY）"), f5, None, now_epoch)
+                    format_mobile_window_block_in(Some(title), f5, None, now_epoch, locale)
                 }
-                (None, None) => "**💎 Gemini（AGY）**\n⚪ 暂无数据".to_owned(),
+                (None, None) => {
+                    format!("**{title}**\n{}", locale.pick("⚪ No data", "⚪ 暂无数据"))
+                }
             }
         }
         QuotaPool::Claude => {
+            let title = locale.pick("🟠 Claude & GPT (AGY)", "🟠 Claude & GPT（AGY）");
             if let Some(err) = &snap.agy_error {
-                return format!("**🟠 Claude & GPT（AGY）**\n⚪ 暂不可用（{err}）");
+                return match locale {
+                    Locale::En => format!("**{title}**\n⚪ Unavailable ({err})"),
+                    Locale::ZhCn => format!("**{title}**\n⚪ 暂不可用（{err}）"),
+                };
             }
             match (&snap.agy_claude_weekly, &snap.agy_claude_5h) {
-                (Some(wk), f5) => format_mobile_window_block(
-                    Some("🟠 Claude & GPT（AGY）"),
-                    wk,
-                    f5.as_ref(),
-                    now_epoch,
-                ),
-                (None, Some(f5)) => {
-                    format_mobile_window_block(Some("🟠 Claude & GPT（AGY）"), f5, None, now_epoch)
+                (Some(wk), f5) => {
+                    format_mobile_window_block_in(Some(title), wk, f5.as_ref(), now_epoch, locale)
                 }
-                (None, None) => "**🟠 Claude & GPT（AGY）**\n⚪ 暂无数据".to_owned(),
+                (None, Some(f5)) => {
+                    format_mobile_window_block_in(Some(title), f5, None, now_epoch, locale)
+                }
+                (None, None) => {
+                    format!("**{title}**\n{}", locale.pick("⚪ No data", "⚪ 暂无数据"))
+                }
             }
         }
         QuotaPool::Codex => {
@@ -1361,9 +1437,10 @@ fn format_pool_section_with_heading(
             if snap.codex_stale {
                 return format!(
                     "**{head}**\n{}",
-                    format_stale_line(
+                    format_stale_line_in(
                         snap.codex_observed_epoch,
                         snap.codex_primary.as_ref().and_then(|b| b.reset_epoch),
+                        locale,
                     )
                 );
             }
@@ -1382,9 +1459,9 @@ fn format_pool_section_with_heading(
                                 .filter(|s| s.window_mins == Some(300)),
                         )
                     };
-                    format_mobile_window_block(Some(&head), primary, five_h, now_epoch)
+                    format_mobile_window_block_in(Some(&head), primary, five_h, now_epoch, locale)
                 }
-                None => format!("**{head}**\n⚪ 暂无数据"),
+                None => format!("**{head}**\n{}", locale.pick("⚪ No data", "⚪ 暂无数据")),
             }
         }
         QuotaPool::Grok => {
@@ -1392,32 +1469,59 @@ fn format_pool_section_with_heading(
             if snap.grok_stale {
                 return format!(
                     "**{head}**\n{}",
-                    format_stale_line(
+                    format_stale_line_in(
                         snap.grok_observed_epoch,
                         snap.grok_weekly.as_ref().and_then(|b| b.reset_epoch),
+                        locale,
                     )
                 );
             }
             match &snap.grok_weekly {
-                Some(wk) => format_mobile_window_block(Some(&head), wk, None, now_epoch),
-                None => format!("**{head}**\n⚪ 本地快照缺失"),
+                Some(wk) => format_mobile_window_block_in(Some(&head), wk, None, now_epoch, locale),
+                None => format!(
+                    "**{head}**\n{}",
+                    locale.pick("⚪ Local snapshot missing", "⚪ 本地快照缺失")
+                ),
             }
         }
     }
 }
 
 pub fn build_quota_embed(snap: &QuotaSnapshot, view: QuotaView) -> Value {
-    build_quota_embed_at(snap, view, now_epoch_secs())
+    build_quota_embed_at_in(snap, view, now_epoch_secs(), Locale::ZhCn)
+}
+
+pub fn build_quota_embed_in(snap: &QuotaSnapshot, view: QuotaView, locale: Locale) -> Value {
+    build_quota_embed_at_in(snap, view, now_epoch_secs(), locale)
 }
 
 pub fn build_quota_embed_at(snap: &QuotaSnapshot, view: QuotaView, now_epoch: i64) -> Value {
+    build_quota_embed_at_in(snap, view, now_epoch, Locale::ZhCn)
+}
+
+pub fn build_quota_embed_at_in(
+    snap: &QuotaSnapshot,
+    view: QuotaView,
+    now_epoch: i64,
+    locale: Locale,
+) -> Value {
     let age = now_epoch.saturating_sub(snap.fetched_epoch).max(0);
-    let footer = json!({"text": format!("缓存 {age}s · 0-Token · 仅自己可见")});
-    let agy_hint = alternate_healthy_pool_hint(snap, QuotaPool::Gemini)
-        .map(|h| format!("⚠️ Gemini 池偏低{h}"))
+    let footer = json!({
+        "text": match locale {
+            Locale::En => format!("Cached {age}s · 0-Token · Only visible to you"),
+            Locale::ZhCn => format!("缓存 {age}s · 0-Token · 仅自己可见"),
+        }
+    });
+    let agy_hint = alternate_healthy_pool_hint_in(snap, QuotaPool::Gemini, locale)
+        .map(|h| match locale {
+            Locale::En => format!("⚠️ Gemini pool low {h}"),
+            Locale::ZhCn => format!("⚠️ Gemini 池偏低{h}"),
+        })
         .or_else(|| {
-            alternate_healthy_pool_hint(snap, QuotaPool::Claude)
-                .map(|h| format!("⚠️ Claude 池偏低{h}"))
+            alternate_healthy_pool_hint_in(snap, QuotaPool::Claude, locale).map(|h| match locale {
+                Locale::En => format!("⚠️ Claude pool low {h}"),
+                Locale::ZhCn => format!("⚠️ Claude 池偏低{h}"),
+            })
         });
 
     match view {
@@ -1445,28 +1549,18 @@ pub fn build_quota_embed_at(snap: &QuotaSnapshot, view: QuotaView, now_epoch: i6
             if let Some(hint) = agy_hint {
                 sections.push(hint);
             }
-            sections.push(format_pool_section_with_heading(
-                snap,
+            for p in [
                 QuotaPool::Gemini,
-                now_epoch,
-            ));
-            sections.push(format_pool_section_with_heading(
-                snap,
                 QuotaPool::Claude,
-                now_epoch,
-            ));
-            sections.push(format_pool_section_with_heading(
-                snap,
                 QuotaPool::Codex,
-                now_epoch,
-            ));
-            sections.push(format_pool_section_with_heading(
-                snap,
                 QuotaPool::Grok,
-                now_epoch,
-            ));
+            ] {
+                sections.push(format_pool_section_with_heading_in(
+                    snap, p, now_epoch, locale,
+                ));
+            }
             json!({
-                "title": "📊 实时额度总览",
+                "title": locale.pick("📊 Live Quota Overview", "📊 实时额度总览"),
                 "color": color,
                 "description": sections.join("\n\n"),
                 "footer": footer
@@ -1489,18 +1583,20 @@ pub fn build_quota_embed_at(snap: &QuotaSnapshot, view: QuotaView, now_epoch: i6
             if let Some(hint) = agy_hint {
                 sections.push(hint);
             }
-            sections.push(format_pool_section_with_heading(
+            sections.push(format_pool_section_with_heading_in(
                 snap,
                 QuotaPool::Gemini,
                 now_epoch,
+                locale,
             ));
-            sections.push(format_pool_section_with_heading(
+            sections.push(format_pool_section_with_heading_in(
                 snap,
                 QuotaPool::Claude,
                 now_epoch,
+                locale,
             ));
             json!({
-                "title": "💎 AGY 额度详情",
+                "title": locale.pick("💎 AGY Quota Details", "💎 AGY 额度详情"),
                 "color": color,
                 "description": sections.join("\n\n"),
                 "footer": footer
@@ -1512,18 +1608,22 @@ pub fn build_quota_embed_at(snap: &QuotaSnapshot, view: QuotaView, now_epoch: i6
             } else {
                 pool_color(Some(snap), QuotaPool::Codex)
             };
-            let mut desc = format_pool_section_with_heading(snap, QuotaPool::Codex, now_epoch);
+            let mut desc =
+                format_pool_section_with_heading_in(snap, QuotaPool::Codex, now_epoch, locale);
             if !snap.codex_stale
                 && let Some(obs) = snap.codex_observed_epoch
             {
-                desc.push_str(&format!(
-                    "\n数据采样：{}",
-                    format_beijing_slash_mmdd_hhmm(obs)
-                ));
+                let stamp = format_beijing_slash_mmdd_hhmm(obs);
+                desc.push_str(&match locale {
+                    Locale::En => format!("\nSampled: {stamp}"),
+                    Locale::ZhCn => format!("\n数据采样：{stamp}"),
+                });
             }
-            let title = match snap.codex_plan.as_deref() {
-                Some(p) => format!("⚡ Codex 额度详情（{p}）"),
-                None => "⚡ Codex 额度详情".to_owned(),
+            let title = match (snap.codex_plan.as_deref(), locale) {
+                (Some(p), Locale::En) => format!("⚡ Codex Quota Details ({p})"),
+                (None, Locale::En) => "⚡ Codex Quota Details".to_owned(),
+                (Some(p), Locale::ZhCn) => format!("⚡ Codex 额度详情（{p}）"),
+                (None, Locale::ZhCn) => "⚡ Codex 额度详情".to_owned(),
             };
             json!({
                 "title": title,
@@ -1538,18 +1638,22 @@ pub fn build_quota_embed_at(snap: &QuotaSnapshot, view: QuotaView, now_epoch: i6
             } else {
                 pool_color(Some(snap), QuotaPool::Grok)
             };
-            let mut desc = format_pool_section_with_heading(snap, QuotaPool::Grok, now_epoch);
+            let mut desc =
+                format_pool_section_with_heading_in(snap, QuotaPool::Grok, now_epoch, locale);
             if !snap.grok_stale
                 && let Some(obs) = snap.grok_observed_epoch
             {
-                desc.push_str(&format!(
-                    "\n数据采样：{}",
-                    format_beijing_slash_mmdd_hhmm(obs)
-                ));
+                let stamp = format_beijing_slash_mmdd_hhmm(obs);
+                desc.push_str(&match locale {
+                    Locale::En => format!("\nSampled: {stamp}"),
+                    Locale::ZhCn => format!("\n数据采样：{stamp}"),
+                });
             }
-            let title = match snap.grok_plan.as_deref() {
-                Some(p) => format!("🚀 Grok 额度详情（{p}）"),
-                None => "🚀 Grok 额度详情".to_owned(),
+            let title = match (snap.grok_plan.as_deref(), locale) {
+                (Some(p), Locale::En) => format!("🚀 Grok Quota Details ({p})"),
+                (None, Locale::En) => "🚀 Grok Quota Details".to_owned(),
+                (Some(p), Locale::ZhCn) => format!("🚀 Grok 额度详情（{p}）"),
+                (None, Locale::ZhCn) => "🚀 Grok 额度详情".to_owned(),
             };
             json!({
                 "title": title,
@@ -1862,22 +1966,46 @@ impl RuntimeOverridesStore {
 }
 
 /// Build Discord Guild application command definitions for `sync_guild_commands`.
+/// Primary descriptions use concise English; `description_localizations` and
+/// `name_localizations` supply `zh-CN` and `zh-TW` natively for Discord clients.
 pub fn build_guild_command_defs(cmds: &[SlashCommandKind]) -> Vec<Value> {
     cmds.iter()
         .map(|cmd| match cmd {
             SlashCommandKind::Status => json!({
                 "name": "status",
                 "type": 1,
-                "description": "0-Token 查看当前车道或全机运行状态与额度摘要",
+                "description": "0-Token live status and quota summary for this channel or all assistants",
+                "description_localizations": {
+                    "zh-CN": "0-Token 查看当前车道或全机运行状态与额度摘要",
+                    "zh-TW": "0-Token 查看目前車道或全機執行狀態與額度摘要"
+                },
                 "options": [
                     {
                         "name": "scope",
-                        "description": "查看范围（默认当前频道）",
+                        "description": "Scope (defaults to current channel)",
+                        "description_localizations": {
+                            "zh-CN": "查看范围（默认当前频道）",
+                            "zh-TW": "查看範圍（預設目前頻道）"
+                        },
                         "type": 3,
                         "required": false,
                         "choices": [
-                            {"name": "current - 当前频道", "value": "current"},
-                            {"name": "all - 全机总览", "value": "all"}
+                            {
+                                "name": "current - This channel",
+                                "name_localizations": {
+                                    "zh-CN": "current - 当前频道",
+                                    "zh-TW": "current - 目前頻道"
+                                },
+                                "value": "current"
+                            },
+                            {
+                                "name": "all - All assistants",
+                                "name_localizations": {
+                                    "zh-CN": "all - 全机总览",
+                                    "zh-TW": "all - 全機總覽"
+                                },
+                                "value": "all"
+                            }
                         ]
                     }
                 ]
@@ -1885,22 +2013,38 @@ pub fn build_guild_command_defs(cmds: &[SlashCommandKind]) -> Vec<Value> {
             SlashCommandKind::Model => json!({
                 "name": "model",
                 "type": 1,
-                "description": "打开当前频道模型与思考强度选型卡（无头热切，桌面只读）"
+                "description": "Open model, effort, and engine selector (live for headless, read-only for desktop)",
+                "description_localizations": {
+                    "zh-CN": "打开当前频道模型与思考强度选型卡（无头热切，桌面只读）",
+                    "zh-TW": "開啟目前頻道模型與思考強度選型卡（無頭熱切，桌面唯讀）"
+                }
             }),
             SlashCommandKind::Quota => json!({
                 "name": "quota",
                 "type": 1,
-                "description": "0-Token 查看 AGY / Grok / Codex 实时额度余量与重置时间"
+                "description": "0-Token live quota balances and reset countdowns for AGY, Codex, and Grok",
+                "description_localizations": {
+                    "zh-CN": "0-Token 查看 AGY / Grok / Codex 实时额度余量与重置时间",
+                    "zh-TW": "0-Token 查看 AGY / Grok / Codex 即時額度餘量與重設時間"
+                }
             }),
             SlashCommandKind::Stop => json!({
                 "name": "stop",
                 "type": 1,
-                "description": "立即安全中断当前无头任务或触发协作频道急刹"
+                "description": "Safely interrupt the active headless turn or trigger collab channel brake",
+                "description_localizations": {
+                    "zh-CN": "立即安全中断当前无头任务或触发协作频道急刹",
+                    "zh-TW": "立即安全中斷目前無頭任務或觸發協作頻道急煞"
+                }
             }),
             SlashCommandKind::Jobs => json!({
                 "name": "jobs",
                 "type": 1,
-                "description": "0-Token 查看全机自动化定时任务多维看板（按助理/周期/档位/异常）"
+                "description": "0-Token scheduled jobs dashboard (by assistant, cadence, tier, or issues)",
+                "description_localizations": {
+                    "zh-CN": "0-Token 查看全机自动化定时任务多维看板（按助理/周期/档位/异常）",
+                    "zh-TW": "0-Token 查看全機自動化排程任務多維看板（按助理/週期/檔位/異常）"
+                }
             }),
         })
         .collect()
@@ -1920,6 +2064,8 @@ pub struct ParsedSlashInteraction {
     pub token: String,
     pub channel_id: u64,
     pub is_owner: bool,
+    pub locale: Option<String>,
+    pub guild_locale: Option<String>,
     pub command_name: String,
     pub string_options: BTreeMap<String, String>,
     pub bool_options: BTreeMap<String, bool>,
@@ -1979,6 +2125,8 @@ pub fn parse_slash_interaction(
         token,
         channel_id,
         is_owner,
+        locale: d["locale"].as_str().map(str::to_owned),
+        guild_locale: d["guild_locale"].as_str().map(str::to_owned),
         command_name,
         string_options,
         bool_options,
@@ -2484,6 +2632,7 @@ pub(crate) fn build_status_embed_at(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_status_embed_with_quota(
     daemon: &ValidatedDaemon,
@@ -2498,6 +2647,39 @@ pub(crate) fn build_status_embed_with_quota(
     scope: &str,
     quota: Option<&QuotaSnapshot>,
     now_epoch: i64,
+) -> Value {
+    build_status_embed_with_quota_in(
+        daemon,
+        live_routes,
+        clones,
+        telemetry,
+        desktop_hub,
+        overrides,
+        model_catalog,
+        socket_path,
+        channel_id,
+        scope,
+        quota,
+        now_epoch,
+        Locale::ZhCn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_status_embed_with_quota_in(
+    daemon: &ValidatedDaemon,
+    live_routes: &[CompiledRoute],
+    clones: Option<&Arc<super::clone::CloneRegistry>>,
+    telemetry: &DaemonTelemetry,
+    desktop_hub: Option<&Arc<DesktopHub>>,
+    overrides: &RuntimeOverridesStore,
+    model_catalog: &ModelCatalogStore,
+    socket_path: &Path,
+    channel_id: u64,
+    scope: &str,
+    quota: Option<&QuotaSnapshot>,
+    now_epoch: i64,
+    locale: Locale,
 ) -> Value {
     let snap = telemetry.snapshot(daemon, desktop_hub.map(Arc::as_ref), socket_path);
     let catalog = model_catalog.cached_agy();
@@ -2536,11 +2718,11 @@ pub(crate) fn build_status_embed_with_quota(
                 "🟢"
             };
             let state_text = if !bot_online {
-                "离线"
+                locale.pick("Offline", "离线")
             } else if lane_busy {
-                "执行中"
+                locale.pick("Running", "执行中")
             } else {
-                "空闲"
+                locale.pick("Idle", "空闲")
             };
             let ov = overrides.get(&route.spec.lane_key);
             let (_, model_label, _, _, _) =
@@ -2557,16 +2739,28 @@ pub(crate) fn build_status_embed_with_quota(
         } else {
             COLOR_GREEN
         };
-        let mut desc = format!(
-            "运行状态：{} · 已持续运行 {}\n\n{}",
-            if healthy {
-                "全部正常"
-            } else {
-                "存在离线成员"
-            },
-            format_uptime_zh(uptime),
-            bot_lines.join("\n")
-        );
+        let mut desc = match locale {
+            Locale::En => format!(
+                "Status: {} · Uptime {}\n\n{}",
+                if healthy {
+                    "All healthy"
+                } else {
+                    "Offline member detected"
+                },
+                locale.format_uptime(uptime),
+                bot_lines.join("\n")
+            ),
+            Locale::ZhCn => format!(
+                "运行状态：{} · 已持续运行 {}\n\n{}",
+                if healthy {
+                    "全部正常"
+                } else {
+                    "存在离线成员"
+                },
+                locale.format_uptime(uptime),
+                bot_lines.join("\n")
+            ),
+        };
         if let Some(q) = quota {
             let badges: Vec<String> = [
                 QuotaPool::Gemini,
@@ -2582,24 +2776,30 @@ pub(crate) fn build_status_embed_with_quota(
             })
             .collect();
             if !badges.is_empty() {
-                desc.push_str(&format!("\n\n额度速览：{}", badges.join(" ")));
+                desc.push_str(&match locale {
+                    Locale::En => format!("\n\nQuota: {}", badges.join(" ")),
+                    Locale::ZhCn => format!("\n\n额度速览：{}", badges.join(" ")),
+                });
             }
         }
         return json!({
-            "title": "📡 全机运行总览",
+            "title": locale.pick("📡 All Assistants Overview", "📡 全机运行总览"),
             "color": color,
             "description": desc,
-            "footer": {"text": "0-Token · 仅自己可见"}
+            "footer": {"text": locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见")}
         });
     }
 
     let Some(target_owned) = find_target_route_or_clone(daemon, live_routes, clones, channel_id)
     else {
         return json!({
-            "title": "⚪ 未找到绑定负责人",
+            "title": locale.pick("⚪ No Assistant Bound", "⚪ 未找到绑定负责人"),
             "color": COLOR_AMBER,
-            "description": "当前频道暂未绑定活跃负责人。",
-            "footer": {"text": "0-Token · 仅自己可见"}
+            "description": locale.pick(
+                "No active assistant is bound to this channel.",
+                "当前频道暂未绑定活跃负责人。"
+            ),
+            "footer": {"text": locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见")}
         });
     };
     let target = &target_owned;
@@ -2639,41 +2839,68 @@ pub(crate) fn build_status_embed_with_quota(
             .is_some_and(|s| s["waiter_online"].as_bool() == Some(true));
         let busy = st.as_ref().is_some_and(|s| !s["in_flight"].is_null());
         if !consumer_online {
-            format!("🔴 桌面代理离线（`batonbird wait {actor}`）")
+            match locale {
+                Locale::En => format!("🔴 Desktop proxy offline (`batonbird wait {actor}`)"),
+                Locale::ZhCn => format!("🔴 桌面代理离线（`batonbird wait {actor}`）"),
+            }
         } else if busy {
-            format!("🟡 桌面代理在线 · 执行中（`{actor}`）")
+            match locale {
+                Locale::En => format!("🟡 Desktop proxy online · Running (`{actor}`)"),
+                Locale::ZhCn => format!("🟡 桌面代理在线 · 执行中（`{actor}`）"),
+            }
         } else {
-            format!("🟢 桌面代理在线 · 空闲（`{actor}`）")
+            match locale {
+                Locale::En => format!("🟢 Desktop proxy online · Idle (`{actor}`)"),
+                Locale::ZhCn => format!("🟢 桌面代理在线 · 空闲（`{actor}`）"),
+            }
         }
     } else if !bot_online {
-        format!("🔴 离线（{rt_desc}）")
+        match locale {
+            Locale::En => format!("🔴 Offline ({rt_desc})"),
+            Locale::ZhCn => format!("🔴 离线（{rt_desc}）"),
+        }
     } else if in_flight {
-        format!("🟡 在线 · 执行中（{rt_desc}）")
+        match locale {
+            Locale::En => format!("🟡 Online · Running ({rt_desc})"),
+            Locale::ZhCn => format!("🟡 在线 · 执行中（{rt_desc}）"),
+        }
     } else if queued > 0 {
-        format!("🟡 在线 · 排队 {queued} 条（{rt_desc}）")
+        match locale {
+            Locale::En => format!("🟡 Online · {queued} queued ({rt_desc})"),
+            Locale::ZhCn => format!("🟡 在线 · 排队 {queued} 条（{rt_desc}）"),
+        }
     } else {
-        format!("🟢 在线 · 空闲（{rt_desc}）")
+        match locale {
+            Locale::En => format!("🟢 Online · Idle ({rt_desc})"),
+            Locale::ZhCn => format!("🟢 在线 · 空闲（{rt_desc}）"),
+        }
     };
     let mut model_val = if has_active_override(target, ov.as_ref()) {
-        format!("`{model_label}` · 已切换")
+        format!("`{model_label}` · {}", locale.pick("overridden", "已切换"))
     } else {
         format!("`{model_label}`")
     };
     if let Some(fast) = fast_opt {
         model_val.push_str(&format!(
-            "\n⚡ Fast：{}",
-            if fast { "开启" } else { "关闭" }
+            "\n⚡ Fast: {}",
+            if fast {
+                locale.pick("On", "开启")
+            } else {
+                locale.pick("Off", "关闭")
+            }
         ));
     }
     let pool_val = match quota {
         Some(q) => {
-            let mut txt = format_pool_detail_value(q, pool, now_epoch);
-            if let Some(hint) = alternate_healthy_pool_hint(q, pool) {
+            let mut txt = format_pool_detail_value_in(q, pool, now_epoch, locale);
+            if let Some(hint) = alternate_healthy_pool_hint_in(q, pool, locale) {
                 txt.push_str(&format!("\n⚠️ {hint}"));
             }
             txt
         }
-        None => "⚪ 正在获取实时额度…".to_owned(),
+        None => locale
+            .pick("⚪ Fetching live quota…", "⚪ 正在获取实时额度…")
+            .to_owned(),
     };
     let p_min = quota.and_then(|q| pool_min_pct(q, pool));
     let color = if !bot_online || p_min.is_some_and(|m| m < LOW_QUOTA_PCT) {
@@ -2683,17 +2910,22 @@ pub(crate) fn build_status_embed_with_quota(
     } else {
         COLOR_GREEN
     };
-    let footer_text = match conv_short {
-        Some(cid) => format!("会话 {cid} · 0-Token · 仅自己可见"),
-        None => "0-Token · 仅自己可见".to_owned(),
+    let footer_text = match (conv_short, locale) {
+        (Some(cid), Locale::En) => format!("Session {cid} · 0-Token · Only visible to you"),
+        (None, Locale::En) => "0-Token · Only visible to you".to_owned(),
+        (Some(cid), Locale::ZhCn) => format!("会话 {cid} · 0-Token · 仅自己可见"),
+        (None, Locale::ZhCn) => "0-Token · 仅自己可见".to_owned(),
     };
     json!({
-        "title": format!("{} · 运行状态", human_bot_title(&target.bot)),
+        "title": match locale {
+            Locale::En => format!("{} · Status", human_bot_title(&target.bot)),
+            Locale::ZhCn => format!("{} · 运行状态", human_bot_title(&target.bot)),
+        },
         "color": color,
         "fields": [
-            {"name": "运行状态", "value": status_val, "inline": true},
-            {"name": "当前模型", "value": model_val, "inline": true},
-            {"name": "所属额度池", "value": pool_val, "inline": false}
+            {"name": locale.pick("Status", "运行状态"), "value": status_val, "inline": true},
+            {"name": locale.pick("Model", "当前模型"), "value": model_val, "inline": true},
+            {"name": locale.pick("Quota Pool", "所属额度池"), "value": pool_val, "inline": false}
         ],
         "footer": {"text": footer_text}
     })
@@ -2755,10 +2987,11 @@ fn saved_sessions_summary(
     ))
 }
 
-fn build_engine_row(
+fn build_engine_row_in(
     target: &CompiledRoute,
     active_engine: ActiveEngine,
     has_override: bool,
+    locale: Locale,
 ) -> Value {
     let eng_btn = |eng: ActiveEngine, label: &str| {
         json!({
@@ -2777,7 +3010,7 @@ fn build_engine_row(
             {
                 "type": 2,
                 "style": 2,
-                "label": "恢复默认",
+                "label": locale.pick("Reset", "恢复默认"),
                 "custom_id": format!("bb:model_reset:{}", target.spec.lane_key),
                 "disabled": !has_override
             }
@@ -2841,31 +3074,69 @@ pub fn build_model_panel(
     notice: Option<&str>,
     now_epoch: i64,
 ) -> (Value, Value) {
+    build_model_panel_in(
+        target,
+        ov,
+        model_catalog,
+        quota,
+        in_flight,
+        notice,
+        now_epoch,
+        Locale::ZhCn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_model_panel_in(
+    target: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+    model_catalog: &ModelCatalogStore,
+    quota: Option<&QuotaSnapshot>,
+    in_flight: bool,
+    notice: Option<&str>,
+    now_epoch: i64,
+    locale: Locale,
+) -> (Value, Value) {
     let catalog = model_catalog.cached_agy();
     let (rt_desc, model_label, _, pool, fast_opt) =
         effective_lane_model_and_pool(target, ov, &catalog);
     let override_active = has_active_override(target, ov);
-    let title = format!("{} · 模型配置", human_bot_title(&target.bot));
+    let title = match locale {
+        Locale::En => format!("{} · Model Settings", human_bot_title(&target.bot)),
+        Locale::ZhCn => format!("{} · 模型配置", human_bot_title(&target.bot)),
+    };
     let mut model_val = if override_active {
-        format!("{rt_desc}\n`{model_label}` · 已切换")
+        format!(
+            "{rt_desc}\n`{model_label}` · {}",
+            locale.pick("overridden", "已切换")
+        )
     } else {
-        format!("{rt_desc}\n`{model_label}` · 默认")
+        format!(
+            "{rt_desc}\n`{model_label}` · {}",
+            locale.pick("default", "默认")
+        )
     };
     if let Some(fast) = fast_opt {
         model_val.push_str(&format!(
-            "\n⚡ Fast：{}",
-            if fast { "开启" } else { "关闭" }
+            "\n⚡ Fast: {}",
+            if fast {
+                locale.pick("On", "开启")
+            } else {
+                locale.pick("Off", "关闭")
+            }
         ));
     }
     let pool_val = match quota {
         Some(q) => {
-            let mut txt = format_pool_detail_value(q, pool, now_epoch);
-            if let Some(hint) = alternate_healthy_pool_hint(q, pool) {
+            let mut txt = format_pool_detail_value_in(q, pool, now_epoch, locale);
+            if let Some(hint) = alternate_healthy_pool_hint_in(q, pool, locale) {
                 txt.push_str(&format!("\n⚠️ {hint}"));
             }
             txt
         }
-        None => "⚪ 正在获取实时额度…".to_owned(),
+        None => locale
+            .pick("⚪ Fetching live quota…", "⚪ 正在获取实时额度…")
+            .to_owned(),
     };
     let color = if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
         pool_color(quota, pool)
@@ -2880,24 +3151,40 @@ pub fn build_model_panel(
         desc_parts.push(n.to_owned());
     }
     if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
-        desc_parts
-            .push("桌面协同会话由 Antigravity 客户端直接管理，请在桌面端切换模型。".to_owned());
+        desc_parts.push(
+            locale
+                .pick(
+                    "Desktop sessions are managed directly in the Antigravity client; switch models in the desktop UI.",
+                    "桌面协同会话由 Antigravity 客户端直接管理，请在桌面端切换模型。",
+                )
+                .to_owned(),
+        );
     } else {
         if let Some(sess_line) = saved_sessions_summary(target, ov) {
             desc_parts.push(sess_line);
         }
         if in_flight {
-            desc_parts.push("⏳ 当前正在执行中，如需立即生效可先敲 `/stop`。".to_owned());
+            desc_parts.push(
+                locale
+                    .pick(
+                        "⏳ A turn is currently running; use `/stop` to apply immediately.",
+                        "⏳ 当前正在执行中，如需立即生效可先敲 `/stop`。",
+                    )
+                    .to_owned(),
+            );
         }
     }
     let mut embed = json!({
         "title": title,
         "color": color,
         "fields": [
-            {"name": "当前引擎 / 模型", "value": model_val, "inline": true},
-            {"name": "所属额度池", "value": pool_val, "inline": false}
+            {"name": locale.pick("Engine / Model", "当前引擎 / 模型"), "value": model_val, "inline": true},
+            {"name": locale.pick("Quota Pool", "所属额度池"), "value": pool_val, "inline": false}
         ],
-        "footer": {"text": "切换后下一条消息生效 · 原引擎会话保留不删 · 仅自己可见"}
+        "footer": {"text": locale.pick(
+            "Applies on next message · Saved sessions kept intact · Only visible to you",
+            "切换后下一条消息生效 · 原引擎会话保留不删 · 仅自己可见"
+        )}
     });
     if !desc_parts.is_empty() {
         embed["description"] = json!(desc_parts.join("\n"));
@@ -2908,7 +3195,7 @@ pub fn build_model_panel(
     }
 
     let active_engine = effective_engine_for_route(target, ov);
-    let row1 = build_engine_row(target, active_engine, override_active);
+    let row1 = build_engine_row_in(target, active_engine, override_active, locale);
     let (row2, row3) = match active_engine {
         ActiveEngine::Agy => {
             let cur_cli = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
@@ -2952,7 +3239,7 @@ pub fn build_model_panel(
                     "components": [{
                         "type": 3,
                         "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
-                        "placeholder": "选择 AGY 模型...",
+                        "placeholder": locale.pick("Select AGY model…", "选择 AGY 模型..."),
                         "options": options
                     }]
                 }),
@@ -3000,7 +3287,7 @@ pub fn build_model_panel(
                     "components": [{
                         "type": 3,
                         "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
-                        "placeholder": "选择 Codex 模型...",
+                        "placeholder": locale.pick("Select Codex model…", "选择 Codex 模型..."),
                         "options": options
                     }]
                 }),
@@ -3031,7 +3318,7 @@ pub fn build_model_panel(
                     "components": [{
                         "type": 3,
                         "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
-                        "placeholder": "选择 Grok 模型...",
+                        "placeholder": locale.pick("Select Grok model…", "选择 Grok 模型..."),
                         "options": options
                     }]
                 }),
@@ -3367,7 +3654,7 @@ pub fn validate_grok_model_switch(model: &str) -> Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn respond_model_panel_with_swr(
+fn respond_model_panel_with_swr_in(
     ctx: &SlashContext<'_>,
     interaction_id: &str,
     application_id: &str,
@@ -3376,12 +3663,13 @@ fn respond_model_panel_with_swr(
     in_flight: bool,
     notice: Option<&str>,
     is_component_update: bool,
+    locale: Locale,
 ) {
     let cached = ctx.quota_store.cached_latest();
     let updated_ov = ctx.overrides.get(&target.spec.lane_key);
     match cached {
         Some((snap, true)) => {
-            let (embed, comps) = build_model_panel(
+            let (embed, comps) = build_model_panel_in(
                 target,
                 updated_ov.as_ref(),
                 ctx.model_catalog,
@@ -3389,6 +3677,7 @@ fn respond_model_panel_with_swr(
                 in_flight,
                 notice,
                 now_epoch_secs(),
+                locale,
             );
             if is_component_update {
                 let _ = ctx.api.respond_interaction_update_embed(
@@ -3407,7 +3696,7 @@ fn respond_model_panel_with_swr(
             }
         }
         Some((stale, false)) => {
-            let (embed, comps) = build_model_panel(
+            let (embed, comps) = build_model_panel_in(
                 target,
                 updated_ov.as_ref(),
                 ctx.model_catalog,
@@ -3415,6 +3704,7 @@ fn respond_model_panel_with_swr(
                 in_flight,
                 notice,
                 now_epoch_secs(),
+                locale,
             );
             let sent = if is_component_update {
                 ctx.api
@@ -3439,7 +3729,7 @@ fn respond_model_panel_with_swr(
                 .spawn(move || {
                     let fresh = quota_store.get_or_refresh();
                     let latest_ov = overrides.get(&target_owned.spec.lane_key);
-                    let (fresh_embed, fresh_comps) = build_model_panel(
+                    let (fresh_embed, fresh_comps) = build_model_panel_in(
                         &target_owned,
                         latest_ov.as_ref(),
                         &catalog,
@@ -3447,6 +3737,7 @@ fn respond_model_panel_with_swr(
                         in_flight,
                         notice_owned.as_deref(),
                         now_epoch_secs(),
+                        locale,
                     );
                     let _ = api.patch_interaction_original_embed(
                         &app_id,
@@ -3480,7 +3771,7 @@ fn respond_model_panel_with_swr(
                 .spawn(move || {
                     let fresh = quota_store.get_or_refresh();
                     let latest_ov = overrides.get(&target_owned.spec.lane_key);
-                    let (fresh_embed, fresh_comps) = build_model_panel(
+                    let (fresh_embed, fresh_comps) = build_model_panel_in(
                         &target_owned,
                         latest_ov.as_ref(),
                         &catalog,
@@ -3488,6 +3779,7 @@ fn respond_model_panel_with_swr(
                         in_flight,
                         notice_owned.as_deref(),
                         now_epoch_secs(),
+                        locale,
                     );
                     let _ = api.patch_interaction_original_embed(
                         &app_id,
@@ -3501,13 +3793,20 @@ fn respond_model_panel_with_swr(
 }
 
 pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSlashInteraction) {
+    let locale = ctx
+        .daemon
+        .locale_setting
+        .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
     if !parsed.is_owner {
         match parsed.kind {
             SlashInteractionKind::Command => {
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    "仅限 Owner 使用此斜线命令。",
+                    locale.pick(
+                        "Only the owner can use this slash command.",
+                        "仅限 Owner 使用此斜线命令。",
+                    ),
                 );
             }
             SlashInteractionKind::Autocomplete => {
@@ -3555,7 +3854,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .unwrap_or("current");
             match ctx.quota_store.cached_latest() {
                 Some((snap, true)) => {
-                    let embed = build_status_embed_with_quota(
+                    let embed = build_status_embed_with_quota_in(
                         ctx.daemon,
                         ctx.live_routes,
                         ctx.clones,
@@ -3568,6 +3867,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         scope,
                         Some(&snap),
                         now_epoch_secs(),
+                        locale,
                     );
                     let _ = ctx.api.respond_interaction_ephemeral_embed(
                         &parsed.interaction_id,
@@ -3577,7 +3877,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                     );
                 }
                 Some((stale, false)) => {
-                    let embed = build_status_embed_with_quota(
+                    let embed = build_status_embed_with_quota_in(
                         ctx.daemon,
                         ctx.live_routes,
                         ctx.clones,
@@ -3590,6 +3890,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         scope,
                         Some(&stale),
                         now_epoch_secs(),
+                        locale,
                     );
                     if !ctx.api.respond_interaction_ephemeral_embed(
                         &parsed.interaction_id,
@@ -3617,7 +3918,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         .name("status-quota-swr".to_owned())
                         .spawn(move || {
                             let fresh = quota_store.get_or_refresh();
-                            let fresh_embed = build_status_embed_with_quota(
+                            let fresh_embed = build_status_embed_with_quota_in(
                                 &daemon,
                                 &live_routes,
                                 clones_bg.as_ref(),
@@ -3630,6 +3931,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                                 &scope_owned,
                                 Some(&fresh),
                                 now_epoch_secs(),
+                                locale,
                             );
                             let _ = api.patch_interaction_original_embed(
                                 &app_id,
@@ -3664,7 +3966,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         .name("status-quota-cold".to_owned())
                         .spawn(move || {
                             let fresh = quota_store.get_or_refresh();
-                            let fresh_embed = build_status_embed_with_quota(
+                            let fresh_embed = build_status_embed_with_quota_in(
                                 &daemon,
                                 &live_routes,
                                 clones_bg.as_ref(),
@@ -3677,6 +3979,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                                 &scope_owned,
                                 Some(&fresh),
                                 now_epoch_secs(),
+                                locale,
                             );
                             let _ = api.patch_interaction_original_embed(
                                 &app_id,
@@ -3698,7 +4001,10 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    "当前频道未绑定活跃负责人。",
+                    locale.pick(
+                        "No active assistant is bound to this channel.",
+                        "当前频道未绑定活跃负责人。",
+                    ),
                 );
                 return;
             };
@@ -3722,7 +4028,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                     sync_clone_override(ctx.clones, ctx.overrides, &target.spec.lane_key);
                     msg
                 });
-            respond_model_panel_with_swr(
+            respond_model_panel_with_swr_in(
                 ctx,
                 &parsed.interaction_id,
                 &parsed.application_id,
@@ -3731,12 +4037,13 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 in_flight,
                 notice.as_deref(),
                 false,
+                locale,
             );
         }
         "quota" => {
-            let comps = build_quota_view_components(QuotaView::Overview, false);
+            let comps = build_quota_view_components_in(QuotaView::Overview, false, locale);
             if let Some(cached) = ctx.quota_store.cached_if_fresh() {
-                let embed = build_quota_embed(&cached, QuotaView::Overview);
+                let embed = build_quota_embed_in(&cached, QuotaView::Overview, locale);
                 let _ = ctx.api.respond_interaction_ephemeral_embed(
                     &parsed.interaction_id,
                     &parsed.token,
@@ -3759,12 +4066,12 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .name("quota-refresh".to_owned())
                 .spawn(move || {
                     let snap = store.get_or_refresh();
-                    let embed = build_quota_embed(&snap, QuotaView::Overview);
+                    let embed = build_quota_embed_in(&snap, QuotaView::Overview, locale);
                     let _ = api.patch_interaction_original_embed(
                         &app_id,
                         &token,
                         &[embed],
-                        &build_quota_view_components(QuotaView::Overview, false),
+                        &build_quota_view_components_in(QuotaView::Overview, false, locale),
                     );
                 });
         }
@@ -3778,7 +4085,10 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    "当前频道未绑定活跃负责人。",
+                    locale.pick(
+                        "No active assistant is bound to this channel.",
+                        "当前频道未绑定活跃负责人。",
+                    ),
                 );
                 return;
             };
@@ -3788,10 +4098,16 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                     .and_then(|h| h.in_flight(&target.bot.actor_key))
                     .is_some();
                 if busy {
-                    "桌面会话正在运行中，请在 Antigravity 客户端 UI 点击停止（已保留队头安全）。"
+                    locale
+                        .pick(
+                            "Desktop session is busy; stop it in the Antigravity desktop UI (queue head kept safe).",
+                            "桌面会话正在运行中，请在 Antigravity 客户端 UI 点击停止（已保留队头安全）。",
+                        )
                         .to_owned()
                 } else {
-                    "当前桌面车道空闲，无需停止。".to_owned()
+                    locale
+                        .pick("Desktop lane is idle.", "当前桌面车道空闲，无需停止。")
+                        .to_owned()
                 }
             } else if matches!(target.spec.surface, RouteSurfaceSpec::PrivateCollab { .. }) {
                 if let Some(ledger_m) = ctx.collab_ledger
@@ -3808,7 +4124,12 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         flag.store(true, Ordering::Release);
                     }
                 }
-                "⏹ 已触发协作频道急刹并请求中断在途任务。".to_owned()
+                locale
+                    .pick(
+                        "⏹ Collaboration brake engaged; stop signal sent.",
+                        "⏹ 已触发协作频道急刹并请求中断在途任务。",
+                    )
+                    .to_owned()
             } else {
                 if let Some(flag) = ctx.cancellers.get(&target.spec.lane_key) {
                     flag.store(true, Ordering::Release);
@@ -3818,9 +4139,19 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 let in_flight = lane_in_flight(ctx.telemetry, ctx.clones, &target.spec.lane_key);
                 let title = human_bot_title(&target.bot);
                 if in_flight {
-                    format!("⏹ 已向 **{title}** 发送停止信号，正在安全中断…")
+                    match locale {
+                        Locale::En => {
+                            format!("⏹ Stop signal sent to **{title}**; interrupting safely…")
+                        }
+                        Locale::ZhCn => {
+                            format!("⏹ 已向 **{title}** 发送停止信号，正在安全中断…")
+                        }
+                    }
                 } else {
-                    format!("当前 **{title}** 空闲（已置位取消标记防护）。")
+                    match locale {
+                        Locale::En => format!("**{title}** is currently idle."),
+                        Locale::ZhCn => format!("当前 **{title}** 空闲（已置位取消标记防护）。"),
+                    }
                 }
             };
             let _ = ctx.api.respond_interaction_ephemeral(
@@ -3838,11 +4169,12 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .clone()
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
-            let (embed, comps) = super::jobs::build_jobs_panel(
+            let (embed, comps) = super::jobs::build_jobs_panel_in(
                 &snap,
                 super::jobs::JobsView::Overview,
                 "all",
                 Some(ctx.daemon),
+                locale,
             );
             let _ = ctx.api.respond_interaction_ephemeral_embed(
                 &parsed.interaction_id,
@@ -3855,7 +4187,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
             let _ = ctx.api.respond_interaction_ephemeral(
                 &parsed.interaction_id,
                 &parsed.token,
-                "未识别的命令。",
+                locale.pick("Unknown command.", "未识别的命令。"),
             );
         }
     }
@@ -3865,16 +4197,20 @@ pub(crate) fn handle_component_interaction(
     ctx: &SlashContext<'_>,
     parsed: ParsedButtonInteraction,
 ) {
+    let locale = ctx
+        .daemon
+        .locale_setting
+        .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
     match parsed.action {
         ButtonAction::QuotaView { view } => {
             let qv = QuotaView::parse(&view);
             if let Some(cached) = ctx.quota_store.cached_if_fresh() {
-                let embed = build_quota_embed(&cached, qv);
+                let embed = build_quota_embed_in(&cached, qv, locale);
                 let _ = ctx.api.respond_interaction_update_embed(
                     &parsed.interaction_id,
                     &parsed.token,
                     &[embed],
-                    &build_quota_view_components(qv, false),
+                    &build_quota_view_components_in(qv, false, locale),
                 );
                 return;
             }
@@ -3892,12 +4228,12 @@ pub(crate) fn handle_component_interaction(
                 .name("quota-view-refresh".to_owned())
                 .spawn(move || {
                     let snap = store.get_or_refresh();
-                    let embed = build_quota_embed(&snap, qv);
+                    let embed = build_quota_embed_in(&snap, qv, locale);
                     let _ = api.patch_interaction_original_embed(
                         &app_id,
                         &token,
                         &[embed],
-                        &build_quota_view_components(qv, false),
+                        &build_quota_view_components_in(qv, false, locale),
                     );
                 });
         }
@@ -3917,12 +4253,12 @@ pub(crate) fn handle_component_interaction(
                 .name("quota-btn-refresh".to_owned())
                 .spawn(move || {
                     let snap = store.force_refresh();
-                    let embed = build_quota_embed(&snap, qv);
+                    let embed = build_quota_embed_in(&snap, qv, locale);
                     let _ = api.patch_interaction_original_embed(
                         &app_id,
                         &token,
                         &[embed],
-                        &build_quota_view_components(qv, false),
+                        &build_quota_view_components_in(qv, false, locale),
                     );
                 });
         }
@@ -3932,7 +4268,7 @@ pub(crate) fn handle_component_interaction(
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    "未找到目标车道。",
+                    locale.pick("Target lane not found.", "未找到目标车道。"),
                 );
                 return;
             };
@@ -3940,7 +4276,7 @@ pub(crate) fn handle_component_interaction(
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    "不支持的引擎标识。",
+                    locale.pick("Unsupported engine.", "不支持的引擎标识。"),
                 );
                 return;
             };
@@ -3948,7 +4284,7 @@ pub(crate) fn handle_component_interaction(
             let notice =
                 apply_engine_switch(ctx.daemon, &target, ctx.overrides, in_flight, new_eng);
             sync_clone_override(ctx.clones, ctx.overrides, &target.spec.lane_key);
-            respond_model_panel_with_swr(
+            respond_model_panel_with_swr_in(
                 ctx,
                 &parsed.interaction_id,
                 &parsed.application_id,
@@ -3957,6 +4293,7 @@ pub(crate) fn handle_component_interaction(
                 in_flight,
                 Some(&notice),
                 true,
+                locale,
             );
         }
         ButtonAction::ModelSelect { lane_key, value } => {
@@ -3982,7 +4319,7 @@ pub(crate) fn handle_component_interaction(
                 None,
             );
             sync_clone_override(ctx.clones, ctx.overrides, &target.spec.lane_key);
-            respond_model_panel_with_swr(
+            respond_model_panel_with_swr_in(
                 ctx,
                 &parsed.interaction_id,
                 &parsed.application_id,
@@ -3991,6 +4328,7 @@ pub(crate) fn handle_component_interaction(
                 in_flight,
                 Some(&notice),
                 true,
+                locale,
             );
         }
         ButtonAction::ModelEffort { lane_key, effort } => {
@@ -4016,7 +4354,7 @@ pub(crate) fn handle_component_interaction(
                 None,
             );
             sync_clone_override(ctx.clones, ctx.overrides, &target.spec.lane_key);
-            respond_model_panel_with_swr(
+            respond_model_panel_with_swr_in(
                 ctx,
                 &parsed.interaction_id,
                 &parsed.application_id,
@@ -4025,6 +4363,7 @@ pub(crate) fn handle_component_interaction(
                 in_flight,
                 Some(&notice),
                 true,
+                locale,
             );
         }
         ButtonAction::ModelReset { lane_key } => {
@@ -4050,7 +4389,7 @@ pub(crate) fn handle_component_interaction(
                 None,
             );
             sync_clone_override(ctx.clones, ctx.overrides, &target.spec.lane_key);
-            respond_model_panel_with_swr(
+            respond_model_panel_with_swr_in(
                 ctx,
                 &parsed.interaction_id,
                 &parsed.application_id,
@@ -4059,6 +4398,7 @@ pub(crate) fn handle_component_interaction(
                 in_flight,
                 Some(&notice),
                 true,
+                locale,
             );
         }
         ButtonAction::ModelFastToggle { lane_key } => {
@@ -4092,7 +4432,7 @@ pub(crate) fn handle_component_interaction(
                 Some(!current_fast),
             );
             sync_clone_override(ctx.clones, ctx.overrides, &target.spec.lane_key);
-            respond_model_panel_with_swr(
+            respond_model_panel_with_swr_in(
                 ctx,
                 &parsed.interaction_id,
                 &parsed.application_id,
@@ -4101,6 +4441,7 @@ pub(crate) fn handle_component_interaction(
                 in_flight,
                 Some(&notice),
                 true,
+                locale,
             );
         }
         ButtonAction::JobsOwner { view, owner }
@@ -4115,7 +4456,8 @@ pub(crate) fn handle_component_interaction(
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
             let jv = super::jobs::JobsView::parse(&view);
-            let (embed, comps) = super::jobs::build_jobs_panel(&snap, jv, &owner, Some(ctx.daemon));
+            let (embed, comps) =
+                super::jobs::build_jobs_panel_in(&snap, jv, &owner, Some(ctx.daemon), locale);
             let _ = ctx.api.respond_interaction_update_embed(
                 &parsed.interaction_id,
                 &parsed.token,
@@ -4140,7 +4482,14 @@ pub(crate) fn handle_component_interaction(
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    &format!("⚠️ 未找到定时任务 `{job_id}`，请先点击「🔄 刷新」。"),
+                    &match locale {
+                        Locale::En => format!(
+                            "⚠️ Scheduled job `{job_id}` not found. Click **Refresh** first."
+                        ),
+                        Locale::ZhCn => {
+                            format!("⚠️ 未找到定时任务 `{job_id}`，请先点击「🔄 刷新」。")
+                        }
+                    },
                 );
                 return;
             };
@@ -4148,10 +4497,16 @@ pub(crate) fn handle_component_interaction(
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    &format!(
-                        "ℹ️ 任务「{}」（`{}`）当前已恢复正常，无需派发排查。",
-                        job.title, job.id
-                    ),
+                    &match locale {
+                        Locale::En => format!(
+                            "ℹ️ Job **{}** (`{}`) is already healthy; no dispatch needed.",
+                            job.title, job.id
+                        ),
+                        Locale::ZhCn => format!(
+                            "ℹ️ 任务「{}」（`{}`）当前已恢复正常，无需派发排查。",
+                            job.title, job.id
+                        ),
+                    },
                 );
                 return;
             }
@@ -4159,14 +4514,21 @@ pub(crate) fn handle_component_interaction(
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    &format!(
-                        "⚠️ 任务「{}」归属负责人 `{}` 尚未接入接力鸟，无法自动派发。",
-                        job.title, job.owner
-                    ),
+                    &match locale {
+                        Locale::En => format!(
+                            "⚠️ Owner `{}` for job **{}** is not connected to BatonBird.",
+                            job.owner, job.title
+                        ),
+                        Locale::ZhCn => format!(
+                            "⚠️ 任务「{}」归属负责人 `{}` 尚未接入接力鸟，无法自动派发。",
+                            job.title, job.owner
+                        ),
+                    },
                 );
                 return;
             };
-            let owner_label = super::jobs::owner_display_label(&job.owner, Some(ctx.daemon));
+            let owner_label =
+                super::jobs::owner_display_label_in(&job.owner, Some(ctx.daemon), locale);
             let cooldowns = JOBS_DISPATCH_COOLDOWNS
                 .get_or_init(|| Mutex::new(std::collections::HashMap::new()));
             if let Ok(mut map) = cooldowns.lock()
@@ -4180,14 +4542,20 @@ pub(crate) fn handle_component_interaction(
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
-                    &format!(
-                        "⏳ 任务「{}」刚刚已派给 {owner_label} 排查（冷却还剩 {rem}s），进展会直接出现在 <#{ch_id}>，无需重复点击。",
-                        job.title
-                    ),
+                    &match locale {
+                        Locale::En => format!(
+                            "⏳ Job **{}** was just dispatched to {owner_label} ({rem}s cooldown left). Progress will appear in <#{ch_id}>.",
+                            job.title
+                        ),
+                        Locale::ZhCn => format!(
+                            "⏳ 任务「{}」刚刚已派给 {owner_label} 排查（冷却还剩 {rem}s），进展会直接出现在 <#{ch_id}>，无需重复点击。",
+                            job.title
+                        ),
+                    },
                 );
                 return;
             }
-            let prompt = super::jobs::build_job_troubleshoot_prompt(job);
+            let prompt = super::jobs::build_job_troubleshoot_prompt_in(job, locale);
             let req = crate::desktop_pull::DesktopIpcRequest::Notify {
                 bot: job.owner.clone(),
                 from: Some("jobs-panel".to_owned()),
@@ -4202,14 +4570,23 @@ pub(crate) fn handle_component_interaction(
                 Ok(resp) if resp["ok"] == true => {
                     let suffix = if resp["mode"] == "desktop_pull" && resp["delivered_now"] == false
                     {
-                        "（桌面会话当前忙碌或离线，已安全入队，恢复后自动投递）"
+                        locale.pick(
+                            " (desktop session busy or offline; safely queued)",
+                            "（桌面会话当前忙碌或离线，已安全入队，恢复后自动投递）",
+                        )
                     } else {
                         ""
                     };
-                    let msg = format!(
-                        "✅ 已派 {owner_label} 排查「{}」（`{}`），进展会直接出现在 <#{ch_id}>！{suffix}",
-                        job.title, job.id
-                    );
+                    let msg = match locale {
+                        Locale::En => format!(
+                            "✅ Dispatched **{}** (`{}`) to {owner_label}; updates will appear in <#{ch_id}>!{suffix}",
+                            job.title, job.id
+                        ),
+                        Locale::ZhCn => format!(
+                            "✅ 已派 {owner_label} 排查「{}」（`{}`），进展会直接出现在 <#{ch_id}>！{suffix}",
+                            job.title, job.id
+                        ),
+                    };
                     let _ = ctx.api.respond_interaction_ephemeral(
                         &parsed.interaction_id,
                         &parsed.token,
@@ -4316,6 +4693,27 @@ mod tests {
         assert_eq!(names, vec!["status", "model", "quota", "stop"]);
         assert!(defs[1].get("options").is_none());
         assert!(build_guild_command_defs(&[]).is_empty());
+
+        let all_defs = build_guild_command_defs(&[
+            SlashCommandKind::Status,
+            SlashCommandKind::Model,
+            SlashCommandKind::Quota,
+            SlashCommandKind::Stop,
+            SlashCommandKind::Jobs,
+        ]);
+        for def in &all_defs {
+            let desc = def["description"].as_str().unwrap();
+            assert!(
+                desc.is_ascii(),
+                "primary description should be English: {desc}"
+            );
+            assert!(def["description_localizations"]["zh-CN"].as_str().is_some());
+            assert!(def["description_localizations"]["zh-TW"].as_str().is_some());
+        }
+        let choices = all_defs[0]["options"][0]["choices"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        assert!(choices[0]["name_localizations"]["zh-CN"].as_str().is_some());
+        assert!(choices[1]["name_localizations"]["zh-TW"].as_str().is_some());
     }
 
     #[test]
@@ -5174,6 +5572,8 @@ mod tests {
             message_id: 999,
             user_id: 1,
             is_owner: true,
+            locale: None,
+            guild_locale: None,
             original_content: String::new(),
             action: ButtonAction::JobsDispatch {
                 view: "overview".to_owned(),
@@ -5336,5 +5736,64 @@ mod tests {
         assert!(clones.cancel("clone-lead-main-deadbeef"));
         assert!(cancel_flag.load(Ordering::Acquire));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bilingual_panels_render_en_and_zh_cn() {
+        let now = 1_798_200_000i64;
+        let snap = QuotaSnapshot {
+            fetched_epoch: now - 5,
+            agy_gemini_weekly: Some(QuotaBucket {
+                remaining_pct: 80,
+                reset_time: None,
+                reset_epoch: Some(now + 7200),
+                window_mins: Some(10_080),
+            }),
+            ..Default::default()
+        };
+        let en_q = build_quota_embed_at_in(&snap, QuotaView::Overview, now, Locale::En);
+        assert_eq!(en_q["title"], "📊 Live Quota Overview");
+        assert!(en_q["description"].as_str().unwrap().contains("Resets "));
+        assert!(
+            en_q["footer"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Cached 5s")
+        );
+        let en_btns = build_quota_view_components_in(QuotaView::Overview, false, Locale::En);
+        assert_eq!(en_btns[0]["components"][0]["label"], "Overview");
+        assert_eq!(en_btns[0]["components"][4]["label"], "🔄 Refresh");
+
+        let zh_q = build_quota_embed_at_in(&snap, QuotaView::Overview, now, Locale::ZhCn);
+        assert_eq!(zh_q["title"], "📊 实时额度总览");
+        assert!(zh_q["description"].as_str().unwrap().contains("重置"));
+        let zh_btns = build_quota_view_components_in(QuotaView::Overview, false, Locale::ZhCn);
+        assert_eq!(zh_btns[0]["components"][0]["label"], "总览");
+        assert_eq!(zh_btns[0]["components"][4]["label"], "🔄 刷新");
+
+        // Verify /jobs bilingual panel
+        let jsnap = super::super::jobs::JobsSnapshot {
+            entries: vec![],
+            source_missing: true,
+        };
+        let (en_j, en_jc) = super::super::jobs::build_jobs_panel_in(
+            &jsnap,
+            super::super::jobs::JobsView::Overview,
+            "all",
+            None,
+            Locale::En,
+        );
+        assert!(en_j["title"].as_str().unwrap().contains("Scheduled Jobs"));
+        assert_eq!(en_jc[1]["components"][0]["label"], "📊 Overview");
+
+        let (zh_j, zh_jc) = super::super::jobs::build_jobs_panel_in(
+            &jsnap,
+            super::super::jobs::JobsView::Overview,
+            "all",
+            None,
+            Locale::ZhCn,
+        );
+        assert!(zh_j["title"].as_str().unwrap().contains("自动化任务看板"));
+        assert_eq!(zh_jc[1]["components"][0]["label"], "📊 总览");
     }
 }

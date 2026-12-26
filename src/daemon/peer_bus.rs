@@ -13,10 +13,7 @@ use crate::{
     daemon_config::DaemonRuntimeSpec,
     desktop_pull::DesktopQueueItem,
     discord_projection::FLAG_SUPPRESS_EMBEDS,
-    lane_runtime::{
-        build_collab_escalation_components, discord_jump_url, extract_deterministic_summary,
-        format_escalation_notice,
-    },
+    lane_runtime::{discord_jump_url, extract_deterministic_summary},
     live_trace::now_epoch_secs,
     presentation::suppress_embeds_for_text,
 };
@@ -287,13 +284,24 @@ fn post_foreground_escalation(
         }
     }
     let (api, ch) = target?;
-    let notice = format_escalation_notice(None, reason, ch, None, last_progress);
+    let notice = crate::lane_runtime::format_escalation_notice_in(
+        None,
+        reason,
+        ch,
+        None,
+        last_progress,
+        ctx.daemon.default_locale,
+    );
     let flags = if suppress_embeds_for_text(&notice) {
         FLAG_SUPPRESS_EMBEDS
     } else {
         0
     };
-    let comps = build_collab_escalation_components(chain_root, false);
+    let comps = crate::lane_runtime::build_collab_escalation_components_in(
+        chain_root,
+        false,
+        ctx.daemon.default_locale,
+    );
     let msg_id = api.send_standalone_interactive(ch, &notice, flags, None, &comps)?;
     Some((ch, msg_id))
 }

@@ -1,5 +1,6 @@
 //! Native three-layer real-time execution trace card and deterministic
 //! local-timestamp final summary (0 tokens).
+use crate::i18n::Locale;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -278,6 +279,7 @@ pub struct LiveTraceCard {
     renew_count: u32,
     model_name: Option<String>,
     preview_tail: String,
+    locale: Locale,
     dirty: bool,
 }
 
@@ -332,8 +334,15 @@ impl LiveTraceCard {
             renew_count: 0,
             model_name: None,
             preview_tail: String::new(),
+            locale: Locale::ZhCn,
             dirty: true,
         }
+    }
+
+    pub fn with_locale(mut self, locale: Locale) -> Self {
+        self.locale = locale;
+        self.dirty = true;
+        self
     }
 
     /// True once at least one real tool call, focus line, or plan step arrived.
@@ -513,9 +522,12 @@ impl LiveTraceCard {
         let elapsed = format_duration_compact(now.saturating_duration_since(self.started_at));
         let title = if !self.plan_steps.is_empty() {
             let done = plan_done_count(&self.plan_steps);
-            format!("⚙️ 执行中 · 进度 {done}/{}", self.plan_steps.len())
+            match self.locale {
+                Locale::En => format!("⚙️ Running · Progress {done}/{}", self.plan_steps.len()),
+                Locale::ZhCn => format!("⚙️ 执行中 · 进度 {done}/{}", self.plan_steps.len()),
+            }
         } else {
-            "⚙️ 执行中".to_owned()
+            self.locale.pick("⚙️ Running", "⚙️ 执行中").to_owned()
         };
 
         let mut desc_lines = Vec::new();
@@ -533,10 +545,11 @@ impl LiveTraceCard {
                 }
             }
             if self.plan_steps.len() > MAX_PLAN_STEPS_RENDER {
-                desc_lines.push(format!(
-                    "…另有 {} 项",
-                    self.plan_steps.len() - MAX_PLAN_STEPS_RENDER
-                ));
+                let rem = self.plan_steps.len() - MAX_PLAN_STEPS_RENDER;
+                desc_lines.push(match self.locale {
+                    Locale::En => format!("…{rem} more"),
+                    Locale::ZhCn => format!("…另有 {rem} 项"),
+                });
             }
         } else if !self.steps.is_empty() {
             let total = self.steps.len();
@@ -559,14 +572,14 @@ impl LiveTraceCard {
                 }
             }
         } else {
-            desc_lines.push("▸ 准备中…".to_owned());
+            desc_lines.push(self.locale.pick("▸ Preparing…", "▸ 准备中…").to_owned());
         }
 
         let count = self.steps.len();
         let current_hb = if let Some((cmd, renewed)) = &self.active_subprocess {
             let short = redact_and_clip(cmd, None, MAX_FOOTER_ITEM_CHARS);
             if *renewed {
-                Some(format!("{short} · 续期"))
+                Some(format!("{short} · {}", self.locale.pick("renewed", "续期")))
             } else {
                 Some(short)
             }
@@ -580,11 +593,19 @@ impl LiveTraceCard {
                 format!("{short} ({dur})")
             })
         };
-        let footer_text = match (current_hb, count > 0) {
-            (Some(hb), true) => format!("当前：{hb} · 累计 {count} 步 · 耗时 {elapsed}"),
-            (Some(hb), false) => format!("当前：{hb} · 耗时 {elapsed}"),
-            (None, true) => format!("累计 {count} 步 · 耗时 {elapsed}"),
-            (None, false) => format!("耗时 {elapsed}"),
+        let footer_text = match (self.locale, current_hb, count > 0) {
+            (Locale::En, Some(hb), true) => {
+                format!("Current: {hb} · {count} steps · Elapsed {elapsed}")
+            }
+            (Locale::En, Some(hb), false) => format!("Current: {hb} · Elapsed {elapsed}"),
+            (Locale::En, None, true) => format!("{count} steps · Elapsed {elapsed}"),
+            (Locale::En, None, false) => format!("Elapsed {elapsed}"),
+            (Locale::ZhCn, Some(hb), true) => {
+                format!("当前：{hb} · 累计 {count} 步 · 耗时 {elapsed}")
+            }
+            (Locale::ZhCn, Some(hb), false) => format!("当前：{hb} · 耗时 {elapsed}"),
+            (Locale::ZhCn, None, true) => format!("累计 {count} 步 · 耗时 {elapsed}"),
+            (Locale::ZhCn, None, false) => format!("耗时 {elapsed}"),
         };
 
         let embed = json!({
@@ -601,12 +622,21 @@ impl LiveTraceCard {
     /// lower layer rolls recent raw event names (4 with plan, 7 without).
     pub fn render_running(&self, now: Instant) -> String {
         let elapsed = format_duration_compact(now.saturating_duration_since(self.started_at));
-        let mut header = format!("🔄 执行中 · 已耗时 {elapsed}");
+        let mut header = match self.locale {
+            Locale::En => format!("🔄 Running · Elapsed {elapsed}"),
+            Locale::ZhCn => format!("🔄 执行中 · 已耗时 {elapsed}"),
+        };
         if let Some((cmd, renewed)) = &self.active_subprocess {
             if *renewed {
-                header.push_str(&format!("（活跃：{cmd} · 活跃续期）"));
+                header.push_str(&match self.locale {
+                    Locale::En => format!(" (active: {cmd} · renewed)"),
+                    Locale::ZhCn => format!("（活跃：{cmd} · 活跃续期）"),
+                });
             } else {
-                header.push_str(&format!("（活跃：{cmd}）"));
+                header.push_str(&match self.locale {
+                    Locale::En => format!(" (active: {cmd})"),
+                    Locale::ZhCn => format!("（活跃：{cmd}）"),
+                });
             }
         }
         let mut lines = Vec::new();
@@ -671,10 +701,11 @@ impl LiveTraceCard {
     /// Render the collapsed single-line deterministic subtext summary (0 tokens).
     /// Always returns 1 clean gray subtext line (`-# ...`), clearing any Embed bloat.
     pub fn render_final_summary(&self, _ended_epoch: i64, now: Instant, succeeded: bool) -> String {
-        let status = if succeeded {
-            "✅ 已完成"
-        } else {
-            "⚠️ 执行异常"
+        let status = match (self.locale, succeeded) {
+            (Locale::En, true) => "✅ Completed",
+            (Locale::En, false) => "⚠️ Failed",
+            (Locale::ZhCn, true) => "✅ 已完成",
+            (Locale::ZhCn, false) => "⚠️ 执行异常",
         };
         let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
         let count = self.steps.len();
@@ -682,16 +713,25 @@ impl LiveTraceCard {
             let done = plan_done_count(&self.plan_steps);
             format!(" {done}/{}", self.plan_steps.len())
         } else if count > 0 {
-            format!(" · {count} 步")
+            match self.locale {
+                Locale::En => format!(" · {count} steps"),
+                Locale::ZhCn => format!(" · {count} 步"),
+            }
         } else {
             String::new()
         };
-        let mut line = format!("{status}{progress_part} · 耗时 {dur}");
+        let mut line = match self.locale {
+            Locale::En => format!("{status}{progress_part} · {dur}"),
+            Locale::ZhCn => format!("{status}{progress_part} · 耗时 {dur}"),
+        };
         if let Some(ref model) = self.model_name {
             line.push_str(&format!(" · {model}"));
         }
         if self.renew_count > 0 {
-            line.push_str(&format!(" · 续期 {} 次", self.renew_count));
+            match self.locale {
+                Locale::En => line.push_str(&format!(" · renewed {}×", self.renew_count)),
+                Locale::ZhCn => line.push_str(&format!(" · 续期 {} 次", self.renew_count)),
+            }
         }
         clip_utf16(to_subtext(&line), MAX_RENDER_UTF16)
     }
@@ -715,6 +755,52 @@ mod tests {
         assert!(!out.contains("secret99"));
         assert!(!out.contains("sk-1234567890abcdef"));
         assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn live_trace_renders_bilingual_en_and_zh_cn() {
+        let t0 = Instant::now();
+        let mut en_card =
+            LiveTraceCard::with_start(None, 1_798_176_155, t0).with_locale(Locale::En);
+        en_card.apply(
+            LiveEvent::StepsUpdate {
+                steps: vec![
+                    PlanStep {
+                        title: "Check".to_owned(),
+                        status: "done".to_owned(),
+                    },
+                    PlanStep {
+                        title: "Build".to_owned(),
+                        status: "in_progress".to_owned(),
+                    },
+                ],
+            },
+            t0 + Duration::from_secs(2),
+        );
+        let (_, en_embed) = en_card.render_running_embed(t0 + Duration::from_secs(5));
+        assert_eq!(en_embed["title"], "⚙️ Running · Progress 1/2");
+        assert!(
+            en_embed["footer"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Elapsed")
+        );
+        let en_done =
+            en_card.render_final_summary(1_798_176_160, t0 + Duration::from_secs(5), true);
+        assert!(en_done.starts_with("-# ✅ Completed 1/2"));
+
+        let zh_card = en_card.with_locale(Locale::ZhCn);
+        let (_, zh_embed) = zh_card.render_running_embed(t0 + Duration::from_secs(5));
+        assert_eq!(zh_embed["title"], "⚙️ 执行中 · 进度 1/2");
+        assert!(
+            zh_embed["footer"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("耗时")
+        );
+        let zh_done =
+            zh_card.render_final_summary(1_798_176_160, t0 + Duration::from_secs(5), true);
+        assert!(zh_done.starts_with("-# ✅ 已完成 1/2"));
     }
 
     #[test]

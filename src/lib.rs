@@ -14,6 +14,7 @@ pub use gateway::audience::{private_collab_channel, private_collab_thread};
 #[cfg(unix)]
 pub use gateway::wire::discord;
 pub mod heartbeat;
+pub mod i18n;
 #[cfg(unix)]
 pub mod lane_runtime;
 pub mod live_trace;

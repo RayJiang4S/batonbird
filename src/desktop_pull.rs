@@ -37,9 +37,6 @@ const MAX_IPC_LINE_BYTES: u64 = 256 * 1024;
 const IPC_FIRST_LINE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CONCURRENT_IPC_CONNS: usize = 32;
-const OFFLINE_QUEUED_NOTICE: &str = "-# 📥 桌面会话暂离线，消息已安全入队，上线后自动处理。";
-const BUSY_QUEUED_NOTICE: &str =
-    "-# ⏳ 桌面会话正在处理上一轮任务，新消息已安全排队，完成后会自动接续。";
 const TRANSCRIPT_ACTIVE_WINDOW: Duration = Duration::from_secs(60);
 
 pub(crate) fn is_transcript_recently_active(path: Option<&Path>, max_age: Duration) -> bool {
@@ -578,7 +575,9 @@ impl DesktopTraceSession {
             if !lazy_post {
                 let _ = api.trigger_typing(channel);
             }
-            let mut trace = LiveTraceCard::new(workspace_root).with_header_note(header_note);
+            let mut trace = LiveTraceCard::new(workspace_root)
+                .with_locale(crate::i18n::process_locale())
+                .with_header_note(header_note);
             let mut card = existing_card;
             let mut last_rendered: Option<(String, Value)> = None;
             let mut last_patch = Instant::now();
@@ -1181,13 +1180,14 @@ impl DesktopHub {
                 let Some(orig) = Id::new(msg_id) else {
                     return;
                 };
+                let loc = crate::i18n::process_locale();
                 let notice = if is_transcript_recently_active(
                     transcript_bg.as_deref(),
                     TRANSCRIPT_ACTIVE_WINDOW,
                 ) {
-                    BUSY_QUEUED_NOTICE
+                    crate::i18n::busy_queued_notice(loc)
                 } else {
-                    OFFLINE_QUEUED_NOTICE
+                    crate::i18n::offline_queued_notice(loc)
                 };
                 let posted = if standalone {
                     api.trace_post_standalone(trace_ch, orig, notice)

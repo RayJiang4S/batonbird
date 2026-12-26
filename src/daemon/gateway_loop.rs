@@ -17,10 +17,9 @@ use crate::{
     discord::Reader,
     lane_runtime::{
         ButtonAction, CollabRoute, EXTERNAL_VOLUME_PROBE_TIMEOUT, InboundMessage, Result,
-        build_collab_escalation_components, ensure_private_dir, load_keychain_token,
-        load_watermark, parse_button_interaction, parse_owner_brake_reaction,
-        probe_external_volume_dir, save_watermark, select_collab_inbound, select_shared_inbound,
-        select_solo_inbound,
+        ensure_private_dir, load_keychain_token, load_watermark, parse_button_interaction,
+        parse_owner_brake_reaction, probe_external_volume_dir, save_watermark,
+        select_collab_inbound, select_shared_inbound, select_solo_inbound,
     },
     multi_gateway::PollOutcome,
     preview::{DiscordPreview, PreviewHttp},
@@ -179,6 +178,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         (!desktop_queues.is_empty()).then(|| Arc::new(DesktopHub::new(desktop_queues)));
 
     let conv_locks = Arc::new(super::turn::ConversationLocks::default());
+    crate::i18n::set_process_locale(daemon.default_locale);
     let clones = Arc::new(super::clone::CloneRegistry::open(&daemon.config.state_dir)?);
     let overrides = Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir));
     let quota_store = Arc::new(QuotaStore::from_daemon(&daemon));
@@ -483,11 +483,14 @@ fn run_bot_gateway(
             if let Some(parsed) =
                 parse_button_interaction(frame, daemon.config.guild, daemon.config.owner)
             {
+                let locale = daemon
+                    .locale_setting
+                    .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
                 if !parsed.is_owner {
                     let _ = spec.api.respond_interaction_ephemeral(
                         &parsed.interaction_id,
                         &parsed.token,
-                        "仅限主人操作此按钮。",
+                        locale.pick("Owner only.", "仅限主人操作此按钮。"),
                     );
                     return;
                 }
@@ -501,7 +504,10 @@ fn run_bot_gateway(
                         let _ = spec.api.respond_interaction_update_clear(
                             &parsed.interaction_id,
                             &parsed.token,
-                            "-# ⏹ 主人已点击停止，正在安全中断…",
+                            locale.pick(
+                                "-# ⏹ Stop requested; interrupting safely…",
+                                "-# ⏹ 主人已点击停止，正在安全中断…",
+                            ),
                         );
                         let _ = super::emit(json!({
                             "owner_button_stop": msg_id,
@@ -530,15 +536,23 @@ fn run_bot_gateway(
                                 },
                             );
                         }
-                        let updated = format!(
-                            "{}\n-# ▶️ 主人已放行 +{OWNER_RESUME_BONUS_TURNS} 轮。",
-                            parsed.original_content.trim_end()
-                        );
+                        let updated = match locale {
+                            crate::i18n::Locale::En => format!(
+                                "{}\n-# ▶️ Owner granted +{OWNER_RESUME_BONUS_TURNS} turns.",
+                                parsed.original_content.trim_end()
+                            ),
+                            crate::i18n::Locale::ZhCn => format!(
+                                "{}\n-# ▶️ 主人已放行 +{OWNER_RESUME_BONUS_TURNS} 轮。",
+                                parsed.original_content.trim_end()
+                            ),
+                        };
                         let _ = spec.api.respond_interaction_update(
                             &parsed.interaction_id,
                             &parsed.token,
                             Some(&updated),
-                            &build_collab_escalation_components(chain_root, true),
+                            &crate::lane_runtime::build_collab_escalation_components_in(
+                                chain_root, true, locale,
+                            ),
                         );
                         let _ = super::emit(json!({
                             "owner_button_resume": chain_root,
@@ -571,14 +585,20 @@ fn run_bot_gateway(
                             }
                         }
                         let updated = format!(
-                            "{}\n-# ⏹ 主人已结案关闭此协作链。",
-                            parsed.original_content.trim_end()
+                            "{}\n{}",
+                            parsed.original_content.trim_end(),
+                            locale.pick(
+                                "-# ⏹ Owner closed this collaboration chain.",
+                                "-# ⏹ 主人已结案关闭此协作链。",
+                            )
                         );
                         let _ = spec.api.respond_interaction_update(
                             &parsed.interaction_id,
                             &parsed.token,
                             Some(&updated),
-                            &build_collab_escalation_components(chain_root, true),
+                            &crate::lane_runtime::build_collab_escalation_components_in(
+                                chain_root, true, locale,
+                            ),
                         );
                         let _ = super::emit(json!({
                             "owner_button_close": chain_root,

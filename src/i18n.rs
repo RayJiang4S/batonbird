@@ -1,0 +1,379 @@
+//! Zero-dependency bilingual internationalization (`en` + `zh-CN`).
+//!
+//! Resolution precedence:
+//! - Interactive slash commands & components:
+//!   explicit config `locale` (when not `"auto"`) -> `interaction.locale`
+//!   -> `interaction.guild_locale` -> `Locale::En`.
+//! - Background / proactive messages (`LiveTraceCard`, watchdog, escalation,
+//!   queued notices, clone lifecycle):
+//!   explicit config `locale` (when not `"auto"`) -> `BATONBIRD_LOCALE`
+//!   -> `LC_ALL` -> `LANG` -> `Locale::En`.
+//!
+//! Adding a new locale later (e.g. `Ja`, `De`, `Ko`) only requires adding an
+//! enum variant and filling the exhaustive `match` arms — missing translations
+//! are caught at compile time with zero runtime panics.
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Locale {
+    #[default]
+    En,
+    ZhCn,
+}
+
+impl Locale {
+    /// Parse a BCP-47 / POSIX locale tag (case-insensitive, `_` treated as `-`).
+    /// Any `zh*` tag maps to `Locale::ZhCn`; everything else falls back to `Locale::En`.
+    pub fn parse_tag(raw: &str) -> Self {
+        let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+        let base = normalized.split('.').next().unwrap_or("");
+        if base == "zh" || base.starts_with("zh-") {
+            Self::ZhCn
+        } else {
+            Self::En
+        }
+    }
+
+    /// Infer background locale from `BATONBIRD_LOCALE`, `LC_ALL`, or `LANG`.
+    /// Ignores empty values, `"C"`, `"POSIX"`, and `"auto"`. Defaults to `Locale::En`.
+    pub fn from_env() -> Self {
+        for key in ["BATONBIRD_LOCALE", "LC_ALL", "LANG"] {
+            if let Some(val) = std::env::var(key).ok().and_then(|s| {
+                let t = s.trim();
+                (!t.is_empty()
+                    && !t.eq_ignore_ascii_case("c")
+                    && !t.eq_ignore_ascii_case("posix")
+                    && !t.eq_ignore_ascii_case("auto"))
+                .then(|| t.to_owned())
+            }) {
+                return Self::parse_tag(&val);
+            }
+        }
+        Self::En
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::ZhCn => "zh-CN",
+        }
+    }
+
+    /// Compile-time exhaustive selector between English and Simplified Chinese.
+    #[inline]
+    pub fn pick<'a>(self, en: &'a str, zh: &'a str) -> &'a str {
+        match self {
+            Self::En => en,
+            Self::ZhCn => zh,
+        }
+    }
+
+    pub fn format_countdown(self, secs_left: i64) -> String {
+        if secs_left <= 0 {
+            return self.pick("soon", "即将重置").to_owned();
+        }
+        let mins = secs_left / 60;
+        let hours = mins / 60;
+        let days = hours / 24;
+        let rem_h = hours % 24;
+        let rem_m = mins % 60;
+        match self {
+            Self::En => {
+                if days > 0 {
+                    format!("in {days}d {rem_h}h")
+                } else if hours > 0 {
+                    format!("in {hours}h {rem_m}m")
+                } else {
+                    format!("in {}m", rem_m.max(1))
+                }
+            }
+            Self::ZhCn => {
+                if days > 0 {
+                    format!("还剩 {days}天{rem_h}小时")
+                } else if hours > 0 {
+                    format!("还剩 {hours}小时{rem_m}分")
+                } else {
+                    format!("还剩 {}分", rem_m.max(1))
+                }
+            }
+        }
+    }
+
+    pub fn format_uptime(self, secs: u64) -> String {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3600;
+        let mins = (secs % 3600) / 60;
+        match self {
+            Self::En => {
+                if days > 0 {
+                    format!("{days}d {hours}h")
+                } else if hours > 0 {
+                    format!("{hours}h {mins}m")
+                } else {
+                    format!("{}m", mins.max(1))
+                }
+            }
+            Self::ZhCn => {
+                if days > 0 {
+                    format!("{days}天{hours}小时")
+                } else if hours > 0 {
+                    format!("{hours}小时{mins}分")
+                } else {
+                    format!("{}分", mins.max(1))
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LocaleSetting {
+    #[default]
+    Auto,
+    Fixed(Locale),
+}
+
+impl LocaleSetting {
+    /// Strict config parser for `daemon.json` `"locale"`.
+    /// Accepts `"auto"`, `"en"`/`"en-US"`/`"en-GB"`, and `"zh-CN"`/`"zh"`/`"zh-TW"`.
+    /// Rejects any unknown tag fail-closed with `"config_locale_invalid"`.
+    pub fn parse_config(raw: &str) -> Result<Self, &'static str> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match normalized.as_str() {
+            "auto" => Ok(Self::Auto),
+            "en" | "en-us" | "en-gb" => Ok(Self::Fixed(Locale::En)),
+            "zh" | "zh-cn" | "zh-tw" => Ok(Self::Fixed(Locale::ZhCn)),
+            _ => Err("config_locale_invalid"),
+        }
+    }
+
+    /// Resolve locale for an interactive Discord command or component:
+    /// fixed config > `interaction.locale` > `interaction.guild_locale` > `Locale::En`.
+    pub fn resolve_interaction(
+        self,
+        interaction_locale: Option<&str>,
+        guild_locale: Option<&str>,
+    ) -> Locale {
+        match self {
+            Self::Fixed(loc) => loc,
+            Self::Auto => interaction_locale
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| guild_locale.map(str::trim).filter(|s| !s.is_empty()))
+                .map(Locale::parse_tag)
+                .unwrap_or(Locale::En),
+        }
+    }
+
+    /// Resolve locale for background/proactive output:
+    /// fixed config > `BATONBIRD_LOCALE`/`LC_ALL`/`LANG` > `Locale::En`.
+    pub fn resolve_background(self) -> Locale {
+        match self {
+            Self::Fixed(loc) => loc,
+            Self::Auto => Locale::from_env(),
+        }
+    }
+}
+
+static PROCESS_LOCALE: AtomicU8 = AtomicU8::new(0);
+
+/// Initialize the process-wide default background locale (called by `serve()`).
+pub fn set_process_locale(locale: Locale) {
+    let v = match locale {
+        Locale::En => 0,
+        Locale::ZhCn => 1,
+    };
+    PROCESS_LOCALE.store(v, Ordering::Release);
+}
+
+/// Read the process-wide default background locale (defaults to `Locale::En`).
+pub fn process_locale() -> Locale {
+    match PROCESS_LOCALE.load(Ordering::Acquire) {
+        1 => Locale::ZhCn,
+        _ => Locale::En,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared domain UI strings
+// ---------------------------------------------------------------------------
+
+pub fn offline_queued_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "-# 📥 Desktop session is offline; message queued and will run when back online.",
+        "-# 📥 桌面会话暂离线，消息已安全入队，上线后自动处理。",
+    )
+}
+
+pub fn busy_queued_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "-# 📥 Desktop session is busy with another task; message queued and will run automatically.",
+        "-# 📥 桌面会话正在处理其他任务，消息已排队，完成后自动接续。",
+    )
+}
+
+pub fn restart_orphan_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "-# ⚠️ Daemon restarted; this turn was interrupted.",
+        "-# ⚠️ 后台服务热重启，本轮任务已中断",
+    )
+}
+
+pub fn stop_button_label(locale: Locale) -> &'static str {
+    locale.pick("⏹ Stop", "⏹ 停止")
+}
+
+pub fn resume_button_label(locale: Locale) -> &'static str {
+    locale.pick("▶️ Resume +10", "▶️ 继续 +10轮")
+}
+
+pub fn close_button_label(locale: Locale) -> &'static str {
+    locale.pick("⏹ Close", "⏹ 结案")
+}
+
+pub fn watchdog_desktop_recovered(locale: Locale, label: &str, bot: &str) -> String {
+    match locale {
+        Locale::En => {
+            format!("✅ **Desktop listener recovered**: {label} (`{bot}`) is back online.")
+        }
+        Locale::ZhCn => format!("✅ **桌面监听已恢复**：{label}（`{bot}`）已重新上线。"),
+    }
+}
+
+pub fn watchdog_desktop_offline(locale: Locale, label: &str, bot: &str, mins: i64) -> String {
+    match locale {
+        Locale::En => format!(
+            "⚠️ **Desktop listener offline**: {label} (`{bot}`) has been offline for ~{mins}m. Check the desktop session and re-attach `batonbird wait {bot} --replace`."
+        ),
+        Locale::ZhCn => format!(
+            "⚠️ **桌面监听掉线告警**：{label}（`{bot}`）已离线约 {mins} 分钟，请检查对应桌面窗口并重新挂载 `batonbird wait {bot} --replace`。"
+        ),
+    }
+}
+
+pub fn watchdog_headless_failures(locale: Locale, lane_key: &str, streak: u64) -> String {
+    match locale {
+        Locale::En => format!(
+            "🚨 **Headless lane failing**: `{lane_key}` failed {streak} times in a row. Check engine logs or run `/status`."
+        ),
+        Locale::ZhCn => format!(
+            "🚨 **无头车道连续失败**：`{lane_key}` 已连续失败 {streak} 次，请排查对应引擎日志或运行 `/status`。"
+        ),
+    }
+}
+
+pub fn watchdog_quota_redline(locale: Locale, pool_name: &str, pct: u8) -> String {
+    match locale {
+        Locale::En => format!(
+            "⚠️ **Quota low**: **{pool_name}** is down to **{pct}%**. Check `/quota` or switch to a healthier pool with `/model`."
+        ),
+        Locale::ZhCn => format!(
+            "⚠️ **额度红线提醒**：**{pool_name}** 余量已降至 **{pct}%**，建议打开 `/quota` 或用 `/model` 切至健康池分流。"
+        ),
+    }
+}
+
+pub fn watchdog_quota_recovered(locale: Locale, pool_name: &str, pct: u8) -> String {
+    match locale {
+        Locale::En => format!("✅ **Quota reset**: **{pool_name}** is back at **{pct}%**."),
+        Locale::ZhCn => format!("✅ **额度已重置满血**：**{pool_name}** 当前余量 **{pct}%**。"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_tag_maps_chinese_and_defaults_english() {
+        assert_eq!(Locale::parse_tag("zh-CN"), Locale::ZhCn);
+        assert_eq!(Locale::parse_tag("zh-TW"), Locale::ZhCn);
+        assert_eq!(Locale::parse_tag("zh"), Locale::ZhCn);
+        assert_eq!(Locale::parse_tag("zh_CN.UTF-8"), Locale::ZhCn);
+        assert_eq!(Locale::parse_tag("en-US"), Locale::En);
+        assert_eq!(Locale::parse_tag("en"), Locale::En);
+        assert_eq!(Locale::parse_tag("ja-JP"), Locale::En);
+        assert_eq!(Locale::parse_tag(""), Locale::En);
+    }
+
+    #[test]
+    fn locale_setting_validates_config_and_enforces_three_tier_precedence() {
+        assert_eq!(LocaleSetting::parse_config("auto"), Ok(LocaleSetting::Auto));
+        assert_eq!(
+            LocaleSetting::parse_config("en"),
+            Ok(LocaleSetting::Fixed(Locale::En))
+        );
+        assert_eq!(
+            LocaleSetting::parse_config("zh-CN"),
+            Ok(LocaleSetting::Fixed(Locale::ZhCn))
+        );
+        assert_eq!(
+            LocaleSetting::parse_config("zh-TW"),
+            Ok(LocaleSetting::Fixed(Locale::ZhCn))
+        );
+        assert_eq!(
+            LocaleSetting::parse_config("klingon"),
+            Err("config_locale_invalid")
+        );
+
+        // Fixed config always wins over interaction and guild locales.
+        assert_eq!(
+            LocaleSetting::Fixed(Locale::En).resolve_interaction(Some("zh-CN"), Some("zh-TW")),
+            Locale::En
+        );
+        assert_eq!(
+            LocaleSetting::Fixed(Locale::ZhCn).resolve_interaction(Some("en-US"), Some("en-GB")),
+            Locale::ZhCn
+        );
+
+        // Auto falls back: interaction.locale -> guild_locale -> En.
+        assert_eq!(
+            LocaleSetting::Auto.resolve_interaction(Some("zh-CN"), Some("en-US")),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            LocaleSetting::Auto.resolve_interaction(Some("en-US"), Some("zh-CN")),
+            Locale::En
+        );
+        assert_eq!(
+            LocaleSetting::Auto.resolve_interaction(None, Some("zh-TW")),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            LocaleSetting::Auto.resolve_interaction(Some(""), Some("")),
+            Locale::En
+        );
+        assert_eq!(
+            LocaleSetting::Auto.resolve_interaction(None, None),
+            Locale::En
+        );
+
+        // Background fixed config wins unconditionally.
+        assert_eq!(
+            LocaleSetting::Fixed(Locale::ZhCn).resolve_background(),
+            Locale::ZhCn
+        );
+        assert_eq!(
+            LocaleSetting::Fixed(Locale::En).resolve_background(),
+            Locale::En
+        );
+    }
+
+    #[test]
+    fn bilingual_helpers_cover_en_and_zh_cn() {
+        assert_eq!(Locale::En.code(), "en");
+        assert_eq!(Locale::ZhCn.code(), "zh-CN");
+        assert!(Locale::En.format_countdown(3600).contains("1h"));
+        assert!(Locale::ZhCn.format_countdown(3600).contains("1小时"));
+        assert!(Locale::En.format_uptime(90_000).contains("1d"));
+        assert!(Locale::ZhCn.format_uptime(90_000).contains("1天"));
+        assert!(offline_queued_notice(Locale::En).contains("offline"));
+        assert!(offline_queued_notice(Locale::ZhCn).contains("离线"));
+        assert_eq!(stop_button_label(Locale::En), "⏹ Stop");
+        assert_eq!(stop_button_label(Locale::ZhCn), "⏹ 停止");
+        assert!(watchdog_desktop_offline(Locale::En, "Bot", "b", 5).contains("~5m"));
+        assert!(watchdog_desktop_offline(Locale::ZhCn, "Bot", "b", 5).contains("5 分钟"));
+        assert!(watchdog_quota_redline(Locale::En, "Codex", 10).contains("10%"));
+        assert!(watchdog_quota_redline(Locale::ZhCn, "Codex", 10).contains("额度红线"));
+    }
+}

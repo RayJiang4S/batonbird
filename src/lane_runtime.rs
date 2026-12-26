@@ -574,35 +574,51 @@ pub fn ensure_mention_prefix(text: &str, mention_bot: Option<u64>) -> String {
     }
 }
 
-/// Discord ActionRow with a single red `⏹ 停止` button for headless running trace cards.
+/// Discord ActionRow with a single red stop button for headless running trace cards.
 pub fn build_stop_button_components(lane_key: &str, msg_id: u64) -> Value {
+    build_stop_button_components_in(lane_key, msg_id, crate::i18n::process_locale())
+}
+
+pub fn build_stop_button_components_in(
+    lane_key: &str,
+    msg_id: u64,
+    locale: crate::i18n::Locale,
+) -> Value {
     json!([{
         "type": 1,
         "components": [{
             "type": 2,
             "style": 4,
-            "label": "⏹ 停止",
+            "label": crate::i18n::stop_button_label(locale),
             "custom_id": format!("bb:stop:{lane_key}:{msg_id}")
         }]
     }])
 }
 
-/// Discord ActionRow with `▶️ 继续 +10轮` and `⏹ 结案` buttons for collab escalation cards.
+/// Discord ActionRow with resume & close buttons for collab escalation cards.
 pub fn build_collab_escalation_components(chain_root: u64, disabled: bool) -> Value {
+    build_collab_escalation_components_in(chain_root, disabled, crate::i18n::Locale::ZhCn)
+}
+
+pub fn build_collab_escalation_components_in(
+    chain_root: u64,
+    disabled: bool,
+    locale: crate::i18n::Locale,
+) -> Value {
     json!([{
         "type": 1,
         "components": [
             {
                 "type": 2,
                 "style": 3,
-                "label": "▶️ 继续 +10轮",
+                "label": crate::i18n::resume_button_label(locale),
                 "custom_id": format!("bb:collab_resume:{chain_root}"),
                 "disabled": disabled
             },
             {
                 "type": 2,
                 "style": 4,
-                "label": "⏹ 结案",
+                "label": crate::i18n::close_button_label(locale),
                 "custom_id": format!("bb:collab_close:{chain_root}"),
                 "disabled": disabled
             }
@@ -701,6 +717,8 @@ pub struct ParsedButtonInteraction {
     pub message_id: u64,
     pub user_id: u64,
     pub is_owner: bool,
+    pub locale: Option<String>,
+    pub guild_locale: Option<String>,
     pub original_content: String,
     pub action: ButtonAction,
 }
@@ -865,6 +883,8 @@ pub fn parse_button_interaction(
         message_id,
         user_id,
         is_owner: user_id == expected_owner.get(),
+        locale: d["locale"].as_str().map(str::to_owned),
+        guild_locale: d["guild_locale"].as_str().map(str::to_owned),
         original_content: d["message"]["content"].as_str().unwrap_or("").to_owned(),
         action,
     })
@@ -1923,25 +1943,55 @@ pub fn format_escalation_notice(
     jump_url: Option<&str>,
     last_progress: &str,
 ) -> String {
+    format_escalation_notice_in(
+        initiator_bot,
+        reason,
+        home_channel,
+        jump_url,
+        last_progress,
+        crate::i18n::Locale::ZhCn,
+    )
+}
+
+pub fn format_escalation_notice_in(
+    initiator_bot: Option<u64>,
+    reason: &EscalationReason,
+    home_channel: Id,
+    jump_url: Option<&str>,
+    last_progress: &str,
+    locale: crate::i18n::Locale,
+) -> String {
     let mention = match initiator_bot.filter(|id| *id != 0) {
         Some(bot_id) => format!("<@{bot_id}> "),
         None => String::new(),
     };
     let link = match jump_url {
-        Some(url) if !url.is_empty() => format!("：[直达详情]({url})"),
+        Some(url) if !url.is_empty() => match locale {
+            crate::i18n::Locale::En => format!(": [Jump]({url})"),
+            crate::i18n::Locale::ZhCn => format!("：[直达详情]({url})"),
+        },
         _ => String::new(),
     };
-    let head = format!(
-        "{mention}[升级人工] 原因：{} · 详情：<#{home_channel}>{link}",
-        reason.summary_zh()
+    let head = match locale {
+        crate::i18n::Locale::En => format!(
+            "{mention}[Escalated] Reason: {} · Channel: <#{home_channel}>{link}",
+            reason.summary_zh()
+        ),
+        crate::i18n::Locale::ZhCn => format!(
+            "{mention}[升级人工] 原因：{} · 详情：<#{home_channel}>{link}",
+            reason.summary_zh()
+        ),
+    };
+    let tail = locale.pick(
+        "Owner: reply \"continue\" (+10 turns) or \"🟥\" to close.",
+        "Owner 回复「继续」放行 +10 轮，回复「🟥」彻底关闭。",
     );
-    let tail = "Owner 回复「继续」放行 +10 轮，回复「🟥」彻底关闭。";
     let clean_progress = last_progress.trim().replace(['\r', '\n'], " ");
     let tail_len = 1 + tail.chars().count();
     let max_body = MAX_BRIDGE_RECEIPT_CHARS.saturating_sub(head.chars().count() + tail_len);
     let mut out = head;
     if !clean_progress.is_empty() && max_body > 8 {
-        let label = "\n最后进展：";
+        let label = locale.pick("\nLast progress: ", "\n最后进展：");
         let budget = max_body.saturating_sub(label.chars().count());
         if budget > 0 {
             out.push_str(label);
@@ -2463,7 +2513,9 @@ impl ProgressHandle {
             let started = Instant::now();
             let mut last_typing = Instant::now();
             let _ = api.trigger_typing(channel);
-            let mut trace = LiveTraceCard::new(workspace_root).with_header_note(header_note);
+            let mut trace = LiveTraceCard::new(workspace_root)
+                .with_locale(crate::i18n::process_locale())
+                .with_header_note(header_note);
             let mut card: Option<Id> = None;
             let mut last_rendered: Option<(String, Value)> = None;
             let mut last_patch = Instant::now();

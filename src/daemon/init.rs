@@ -206,6 +206,7 @@ pub fn build_starter_config(home: &Path, env: &EnvReport) -> Value {
 
     json!({
         "version": 1,
+        "locale": "auto",
         "guild": 100000000000000001u64,
         "owner": 100000000000000002u64,
         "state_dir": state_dir,
@@ -264,7 +265,7 @@ fn five_step_guide(config_path: &Path) -> Vec<String> {
     vec![
         "1. Discord Developer Portal: create a Bot, enable **Message Content Intent**, and invite it to your private server.".to_owned(),
         "2. Store the Bot token in macOS Keychain: `security add-generic-password -s batonbird -a assistant -w '<TOKEN>'`.".to_owned(),
-        format!("3. Edit `{cfg}`: replace placeholder `guild`, `owner`, `bot`, `channel`, and `conversation` UUID/paths."),
+        format!("3. Edit `{cfg}`: replace placeholder `guild`, `owner`, `bot`, `channel`, and `conversation` UUID/paths (optional `\"locale\"`: `\"auto\"`, `\"en\"`, or `\"zh-CN\"`)."),
         format!("4. Validate config & permissions: `batonbird --offline-check {cfg}` then `batonbird --check {cfg}`."),
         format!("5. Start the daemon: `batonbird --serve {cfg}` (optional LaunchAgent: `~/Library/LaunchAgents/com.batonbird.daemon.plist`), then test `/status`, `/quota`, and `/model` in Discord."),
     ]

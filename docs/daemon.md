@@ -327,6 +327,7 @@ old context-menu apps) in a single atomic request.
 - **Guardrail 2.0 cross-solo refresh**:
   - Verified owner messages in any `PrivateSolo` 1:1 channel call `CollabLedger::refresh_auto_turns_from_solo_owner()`, resetting `auto_turns_since_owner = 0` on non-braked collaboration surfaces without clearing `🟥` brakes, resetting per-chain `hop` counts (`max_hops = 10`), or unfreezing escalated chains.
 - **Optional config fields**:
+  - `locale` — `"auto"` (default), `"en"`, or `"zh-CN"`. Invalid tags fail closed (`config_locale_invalid`). Interactive commands follow `fixed config > interaction.locale > guild_locale > en`; background output follows `fixed config > BATONBIRD_LOCALE/LC_ALL/LANG > en`.
   - `bots[].display_name` — real display name used in reply quote headers (`format_quote_block_named`) and `/status`.
   - `bots[].slash_commands` — subset of `["status", "model", "quota", "stop"]` (defaults to all 4; `[]` clears all commands for a bot).
   - `quota` — optional `{ agy_executable, grok_cache_path, codex_cache_path, cache_ttl_secs }` (default TTL `60`, paths validated absolute with no `..`).

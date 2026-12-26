@@ -10,6 +10,7 @@ use crate::{
     daemon_config::{DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
     desktop_pull::DesktopHub,
     discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+    i18n,
     lane_runtime::resolve_tmpdir,
     live_trace::now_epoch_secs,
     preview::DiscordPreview,
@@ -275,7 +276,11 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
                         send_silent_alert(
                             api,
                             ch,
-                            &format!("✅ **桌面监听已恢复**：{label}（`{bot}`）已重新上线。"),
+                            &i18n::watchdog_desktop_recovered(
+                                ctx.daemon.default_locale,
+                                label,
+                                bot,
+                            ),
                         );
                     }
                 } else {
@@ -295,8 +300,11 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
                             send_silent_alert(
                                 api,
                                 ch,
-                                &format!(
-                                    "⚠️ **桌面监听掉线告警**：{label}（`{bot}`）已离线约 {mins} 分钟，请检查对应桌面窗口并重新挂载 `batonbird wait {bot} --replace`。"
+                                &i18n::watchdog_desktop_offline(
+                                    ctx.daemon.default_locale,
+                                    label,
+                                    bot,
+                                    mins,
                                 ),
                             );
                         }
@@ -305,7 +313,7 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
             }
         }
 
-        // 2. Headless consecutive failure check -> `#🐦·接力鸟`
+        // 2. Headless consecutive failure check
         for (lane_key, lt) in &ctx.telemetry.lanes {
             let streak = lt.consecutive_errors();
             if streak >= HEADLESS_CONSECUTIVE_FAIL_THRESHOLD {
@@ -315,8 +323,10 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
                         send_silent_alert(
                             api,
                             ch,
-                            &format!(
-                                "🚨 **无头车道连续失败**：`{lane_key}` 已连续失败 {streak} 次，请排查对应引擎日志或运行 `/status`。"
+                            &i18n::watchdog_headless_failures(
+                                ctx.daemon.default_locale,
+                                lane_key,
+                                streak,
                             ),
                         );
                     }
@@ -349,15 +359,13 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
                     send_silent_alert(
                         api,
                         ch,
-                        &format!(
-                            "⚠️ **额度红线提醒**：**{name}** 余量已降至 **{pct}%**，建议打开 `/quota` 或用 `/model` 切至健康池分流。"
-                        ),
+                        &i18n::watchdog_quota_redline(ctx.daemon.default_locale, name, pct),
                     );
                 } else if pct >= QUOTA_RECOVERED_PCT && redline_pools.remove(name) {
                     send_silent_alert(
                         api,
                         ch,
-                        &format!("✅ **额度已重置满血**：**{name}** 当前余量 **{pct}%**。"),
+                        &i18n::watchdog_quota_recovered(ctx.daemon.default_locale, name, pct),
                     );
                 }
             }

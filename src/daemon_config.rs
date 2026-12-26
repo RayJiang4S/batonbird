@@ -227,10 +227,16 @@ impl Default for PeerBusConfig {
     }
 }
 
+fn default_locale() -> String {
+    "auto".to_owned()
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     pub version: u32,
+    #[serde(default = "default_locale")]
+    pub locale: String,
     pub guild: Id,
     pub owner: Id,
     pub state_dir: PathBuf,
@@ -335,6 +341,7 @@ impl LegacyCenterConfig {
         }
         DaemonConfig {
             version: 1,
+            locale: default_locale(),
             guild: self.guild,
             owner: self.owner,
             state_dir: self.state_dir,
@@ -368,6 +375,8 @@ pub struct CompiledRoute {
 #[derive(Clone, Debug)]
 pub struct ValidatedDaemon {
     pub config: DaemonConfig,
+    pub locale_setting: crate::i18n::LocaleSetting,
+    pub default_locale: crate::i18n::Locale,
     pub bots: BTreeMap<String, BotSpec>,
     pub local_peers: BTreeMap<String, LocalPeerSpec>,
     pub routes: Vec<CompiledRoute>,
@@ -378,6 +387,8 @@ impl ValidatedDaemon {
         if cfg.version != 1 || cfg.bots.is_empty() || cfg.routes.is_empty() {
             return Err("daemon_config");
         }
+        let locale_setting = crate::i18n::LocaleSetting::parse_config(&cfg.locale)?;
+        let default_locale = locale_setting.resolve_background();
         let mut bots = BTreeMap::new();
         let mut bot_ids = BTreeSet::new();
         for bot in &cfg.bots {
@@ -641,6 +652,8 @@ impl ValidatedDaemon {
 
         Ok(Self {
             config: cfg,
+            locale_setting,
+            default_locale,
             bots,
             local_peers,
             routes,
@@ -1634,5 +1647,50 @@ mod tests {
         assert!(d.peer_bus_allowed("lead-main", "lead-ops"));
         assert!(!d.peer_bus_allowed("lead-ops", "lead-main"));
         assert!(!d.peer_bus_allowed("batonbird", "lead-ops"));
+    }
+
+    #[test]
+    fn daemon_config_validates_locale_setting_fail_closed() {
+        let doc = synthetic_multi_bot_json();
+        let d_auto = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(d_auto.config.locale, "auto");
+        assert_eq!(d_auto.locale_setting, crate::i18n::LocaleSetting::Auto);
+
+        let mut en_doc = doc.clone();
+        en_doc["locale"] = json!("en");
+        let d_en = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&en_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            d_en.locale_setting,
+            crate::i18n::LocaleSetting::Fixed(crate::i18n::Locale::En)
+        );
+        assert_eq!(d_en.default_locale, crate::i18n::Locale::En);
+
+        let mut zh_doc = doc.clone();
+        zh_doc["locale"] = json!("zh-CN");
+        let d_zh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&zh_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            d_zh.locale_setting,
+            crate::i18n::LocaleSetting::Fixed(crate::i18n::Locale::ZhCn)
+        );
+        assert_eq!(d_zh.default_locale, crate::i18n::Locale::ZhCn);
+
+        let mut bad_doc = doc;
+        bad_doc["locale"] = json!("invalid-xx");
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_doc).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "config_locale_invalid"
+        );
     }
 }

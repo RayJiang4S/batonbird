@@ -1,7 +1,7 @@
 //! Zero-token `/jobs` multi-dimensional Discord Embed dashboard reading
 //! `Scheduled-Jobs/jobs/*.json` and `state/last-run.json` directly from disk.
 use super::slash::{COLOR_AMBER, COLOR_GREEN, COLOR_RED};
-use crate::daemon_config::ValidatedDaemon;
+use crate::{daemon_config::ValidatedDaemon, i18n::Locale};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -68,12 +68,16 @@ impl JobTier {
         }
     }
 
-    fn heading(self) -> &'static str {
-        match self {
-            Self::T0 => "🟢 T0 零 Token 本地哨兵",
-            Self::T1 => "🔵 T1 轻量模型任务",
-            Self::T2 => "🟣 T2 强模型深度任务",
-            Self::Other => "⚪ 其他档位",
+    fn heading_in(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::T0, Locale::En) => "🟢 T0 Zero-Token Local Sentinels",
+            (Self::T1, Locale::En) => "🔵 T1 Lightweight Model Jobs",
+            (Self::T2, Locale::En) => "🟣 T2 Deep Strong-Model Jobs",
+            (Self::Other, Locale::En) => "⚪ Other Tiers",
+            (Self::T0, Locale::ZhCn) => "🟢 T0 零 Token 本地哨兵",
+            (Self::T1, Locale::ZhCn) => "🔵 T1 轻量模型任务",
+            (Self::T2, Locale::ZhCn) => "🟣 T2 强模型深度任务",
+            (Self::Other, Locale::ZhCn) => "⚪ 其他档位",
         }
     }
 }
@@ -118,23 +122,33 @@ impl JobCadence {
         Self::Daily
     }
 
-    fn short_label(self) -> &'static str {
-        match self {
-            Self::Realtime => "高频",
-            Self::Daily => "每日",
-            Self::Weekly => "每周",
-            Self::Monthly => "每月",
-            Self::LongTerm => "长期/一次",
+    fn short_label_in(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Realtime, Locale::En) => "Frequent",
+            (Self::Daily, Locale::En) => "Daily",
+            (Self::Weekly, Locale::En) => "Weekly",
+            (Self::Monthly, Locale::En) => "Monthly",
+            (Self::LongTerm, Locale::En) => "Long-term",
+            (Self::Realtime, Locale::ZhCn) => "高频",
+            (Self::Daily, Locale::ZhCn) => "每日",
+            (Self::Weekly, Locale::ZhCn) => "每周",
+            (Self::Monthly, Locale::ZhCn) => "每月",
+            (Self::LongTerm, Locale::ZhCn) => "长期/一次",
         }
     }
 
-    fn heading(self) -> &'static str {
-        match self {
-            Self::Realtime => "⚡ 短期 / 高频盯盘",
-            Self::Daily => "📅 每日运行",
-            Self::Weekly => "📆 每周运行",
-            Self::Monthly => "🗓️ 每月 / 半月",
-            Self::LongTerm => "🎯 长期 / 年度 / 一次性",
+    fn heading_in(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Realtime, Locale::En) => "⚡ High-Frequency Watches",
+            (Self::Daily, Locale::En) => "📅 Daily",
+            (Self::Weekly, Locale::En) => "📆 Weekly",
+            (Self::Monthly, Locale::En) => "🗓️ Monthly / Bi-weekly",
+            (Self::LongTerm, Locale::En) => "🎯 Annual / One-off",
+            (Self::Realtime, Locale::ZhCn) => "⚡ 短期 / 高频盯盘",
+            (Self::Daily, Locale::ZhCn) => "📅 每日运行",
+            (Self::Weekly, Locale::ZhCn) => "📆 每周运行",
+            (Self::Monthly, Locale::ZhCn) => "🗓️ 每月 / 半月",
+            (Self::LongTerm, Locale::ZhCn) => "🎯 长期 / 年度 / 一次性",
         }
     }
 }
@@ -198,12 +212,16 @@ impl JobNature {
         Self::Watch
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Watch => "盯盘",
-            Self::Brief => "简报",
-            Self::Audit => "深检",
-            Self::Remind => "提醒",
+    fn label_in(self, locale: Locale) -> &'static str {
+        match (self, locale) {
+            (Self::Watch, Locale::En) => "Watch",
+            (Self::Brief, Locale::En) => "Brief",
+            (Self::Audit, Locale::En) => "Audit",
+            (Self::Remind, Locale::En) => "Remind",
+            (Self::Watch, Locale::ZhCn) => "盯盘",
+            (Self::Brief, Locale::ZhCn) => "简报",
+            (Self::Audit, Locale::ZhCn) => "深检",
+            (Self::Remind, Locale::ZhCn) => "提醒",
         }
     }
 }
@@ -275,27 +293,49 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 pub fn build_job_troubleshoot_prompt(job: &JobEntry) -> String {
+    build_job_troubleshoot_prompt_in(job, Locale::ZhCn)
+}
+
+pub fn build_job_troubleshoot_prompt_in(job: &JobEntry, locale: Locale) -> String {
     let status = job.last_status.as_deref().unwrap_or("UNKNOWN");
     let rc_part = job
         .last_rc
-        .map(|code| format!("（rc={code}）"))
+        .map(|code| match locale {
+            Locale::En => format!(" (rc={code})"),
+            Locale::ZhCn => format!("（rc={code}）"),
+        })
         .unwrap_or_default();
     let ts = job
         .last_timestamp
         .as_deref()
         .or(job.last_time_short.as_deref())
-        .unwrap_or("未记录");
-    let log = job.last_log.as_deref().unwrap_or("未记录");
-    format!(
-        "主人刚刚在 `/jobs` 看板点击了「一键派对应负责人排查」，请你先做只读排查并在当前主频道直接汇报：\n\
-         - 任务 ID：`{}`\n\
-         - 任务名称：{}\n\
-         - 当前状态：`{}`{}\n\
-         - 上次运行时间：`{}`\n\
-         - 日志路径：`{}`\n\n\
-         请先只读查看该日志与相关状态（不要在未经确认前执行高风险写操作、重发或修改线上配置），然后简洁汇报根因、当前影响与建议下一步动作。",
-        job.id, job.title, status, rc_part, ts, log
-    )
+        .unwrap_or(locale.pick("not recorded", "未记录"));
+    let log = job
+        .last_log
+        .as_deref()
+        .unwrap_or(locale.pick("not recorded", "未记录"));
+    match locale {
+        Locale::En => format!(
+            "The owner clicked \"Dispatch to Owner\" in `/jobs`. Please run a read-only investigation and report back in your main channel:\n\
+             - Job ID: `{}`\n\
+             - Title: {}\n\
+             - Status: `{}`{}\n\
+             - Last run: `{}`\n\
+             - Log path: `{}`\n\n\
+             Inspect the log and state read-only first (do not run risky writes, re-send alerts, or edit live config without approval), then concisely report root cause, impact, and suggested next step.",
+            job.id, job.title, status, rc_part, ts, log
+        ),
+        Locale::ZhCn => format!(
+            "主人刚刚在 `/jobs` 看板点击了「一键派对应负责人排查」，请你先做只读排查并在当前主频道直接汇报：\n\
+             - 任务 ID：`{}`\n\
+             - 任务名称：{}\n\
+             - 当前状态：`{}`{}\n\
+             - 上次运行时间：`{}`\n\
+             - 日志路径：`{}`\n\n\
+             请先只读查看该日志与相关状态（不要在未经确认前执行高风险写操作、重发或修改线上配置），然后简洁汇报根因、当前影响与建议下一步动作。",
+            job.id, job.title, status, rc_part, ts, log
+        ),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -362,8 +402,16 @@ fn normalize_owner_key(raw: &str) -> String {
 }
 
 pub fn owner_display_label(owner: &str, daemon: Option<&ValidatedDaemon>) -> String {
+    owner_display_label_in(owner, daemon, Locale::ZhCn)
+}
+
+pub fn owner_display_label_in(
+    owner: &str,
+    daemon: Option<&ValidatedDaemon>,
+    locale: Locale,
+) -> String {
     if owner == "all" {
-        return "全部助理".to_owned();
+        return locale.pick("All Assistants", "全部助理").to_owned();
     }
     if let Some(name) = daemon
         .and_then(|d| d.bots.get(owner))
@@ -374,7 +422,7 @@ pub fn owner_display_label(owner: &str, daemon: Option<&ValidatedDaemon>) -> Str
         return name.to_owned();
     }
     if owner == "batonbird" {
-        "🐦 接力鸟".to_owned()
+        locale.pick("🐦 BatonBird", "🐦 接力鸟").to_owned()
     } else {
         format!("🤖 {owner}")
     }
@@ -511,36 +559,41 @@ pub fn load_jobs_snapshot(jobs_dir: Option<&Path>) -> JobsSnapshot {
     }
 }
 
-fn format_job_line(j: &JobEntry, show_owner: bool, daemon: Option<&ValidatedDaemon>) -> String {
+fn format_job_line(
+    j: &JobEntry,
+    show_owner: bool,
+    daemon: Option<&ValidatedDaemon>,
+    locale: Locale,
+) -> String {
     let time_part = j
         .last_time_short
         .as_deref()
         .map(|t| format!("`{t}`"))
-        .unwrap_or_else(|| "`待触发`".to_owned());
+        .unwrap_or_else(|| locale.pick("`pending`", "`待触发`").to_owned());
     let status_suffix = match j.health {
-        JobHealth::Failed => " ❌失败",
-        JobHealth::Blocked => " ⚠️阻塞",
+        JobHealth::Failed => locale.pick(" ❌failed", " ❌失败"),
+        JobHealth::Blocked => locale.pick(" ⚠️blocked", " ⚠️阻塞"),
         JobHealth::Ok => " ✅",
         JobHealth::Pending => " ⏳",
     };
     let owner_tag = if show_owner {
-        format!(" · {}", owner_display_label(&j.owner, daemon))
+        format!(" · {}", owner_display_label_in(&j.owner, daemon, locale))
     } else {
         String::new()
     };
     format!(
         "{} `{}` **{}**{} · {} · {}{}",
         j.tier.dot(),
-        j.nature.label(),
+        j.nature.label_in(locale),
         j.title,
         owner_tag,
-        j.cadence.short_label(),
+        j.cadence.short_label_in(locale),
         time_part,
         status_suffix
     )
 }
 
-fn append_bounded_lines(out: &mut String, lines: &[String], max_items: usize) {
+fn append_bounded_lines(out: &mut String, lines: &[String], max_items: usize, locale: Locale) {
     let mut shown = 0usize;
     for line in lines.iter().take(max_items) {
         if out.len() + line.len() + 40 > MAX_EMBED_DESC_CHARS {
@@ -554,10 +607,11 @@ fn append_bounded_lines(out: &mut String, lines: &[String], max_items: usize) {
     }
     if lines.len() > shown {
         let rem = lines.len() - shown;
-        let _ = std::fmt::Write::write_fmt(
-            out,
-            format_args!("\n-# …其余 {rem} 项已折叠，可按助理或维度筛选查看"),
-        );
+        let msg = match locale {
+            Locale::En => format!("\n-# …{rem} more hidden; filter by assistant or view"),
+            Locale::ZhCn => format!("\n-# …其余 {rem} 项已折叠，可按助理或维度筛选查看"),
+        };
+        out.push_str(&msg);
     }
 }
 
@@ -566,6 +620,16 @@ pub fn build_jobs_panel(
     view: JobsView,
     owner_filter: &str,
     daemon: Option<&ValidatedDaemon>,
+) -> (Value, Value) {
+    build_jobs_panel_in(snap, view, owner_filter, daemon, Locale::ZhCn)
+}
+
+pub fn build_jobs_panel_in(
+    snap: &JobsSnapshot,
+    view: JobsView,
+    owner_filter: &str,
+    daemon: Option<&ValidatedDaemon>,
+    locale: Locale,
 ) -> (Value, Value) {
     let owner = if owner_filter.is_empty() {
         "all"
@@ -608,28 +672,37 @@ pub fn build_jobs_panel(
     };
 
     let scope_title = if owner == "all" {
-        "全盘".to_owned()
+        locale.pick("All", "全盘").to_owned()
     } else {
-        owner_display_label(owner, daemon)
+        owner_display_label_in(owner, daemon, locale)
     };
     let ordered_owners = collect_ordered_owners(snap, daemon);
-    let view_name = match view {
-        JobsView::Overview => "总览",
-        JobsView::Cadence => "按周期",
-        JobsView::Tier => "按档位",
-        JobsView::Issues => "异常项",
+    let view_name = match (view, locale) {
+        (JobsView::Overview, Locale::En) => "Overview",
+        (JobsView::Cadence, Locale::En) => "Cadence",
+        (JobsView::Tier, Locale::En) => "Tier",
+        (JobsView::Issues, Locale::En) => "Issues",
+        (JobsView::Overview, Locale::ZhCn) => "总览",
+        (JobsView::Cadence, Locale::ZhCn) => "按周期",
+        (JobsView::Tier, Locale::ZhCn) => "按档位",
+        (JobsView::Issues, Locale::ZhCn) => "异常项",
     };
-    let title = format!("⏰ 自动化任务看板 · {scope_title}（{view_name}）");
+    let title = match locale {
+        Locale::En => format!("⏰ Scheduled Jobs · {scope_title} ({view_name})"),
+        Locale::ZhCn => format!("⏰ 自动化任务看板 · {scope_title}（{view_name}）"),
+    };
 
     let mut desc = String::new();
     if snap.source_missing {
-        desc.push_str(
+        desc.push_str(locale.pick(
+            "⚪ Jobs directory not found (configure `quota.jobs_dir` in `daemon.json` or set `BATONBIRD_JOBS_DIR`).",
             "⚪ 未找到定时任务目录（请在 daemon.json 配置 quota.jobs_dir 或设置 BATONBIRD_JOBS_DIR）。",
-        );
-    } else if active.is_empty() {
-        desc.push_str(&format!(
-            "当前筛选范围暂无运行中任务（已停用 {disabled_count} 项）。"
         ));
+    } else if active.is_empty() {
+        desc.push_str(&match locale {
+            Locale::En => format!("No active jobs in this filter ({disabled_count} disabled)."),
+            Locale::ZhCn => format!("当前筛选范围暂无运行中任务（已停用 {disabled_count} 项）。"),
+        });
     } else {
         match view {
             JobsView::Overview => {
@@ -658,43 +731,63 @@ pub fn build_jobs_panel(
                     }
                     *by_owner.entry(j.owner.as_str()).or_insert(0) += 1;
                 }
-                desc.push_str(&format!(
-                    "**运行中 `{}` 项** · 已停用 `{disabled_count}` 项\n\
-                     **按档位**：🟢 T0 零 Token `{t0}` · 🔵 T1 轻量 `{t1}` · 🟣 T2 强模型 `{t2}`\n\
-                     **按周期**：⚡ 高频 `{c_rt}` · 📅 每日 `{c_day}` · 📆 每周 `{c_wk}` · 🗓️ 月/长期 `{}`",
-                    active.len(),
-                    c_mo + c_lt
-                ));
+                desc.push_str(&match locale {
+                    Locale::En => format!(
+                        "**Active `{}`** · Disabled `{disabled_count}`\n\
+                         **By tier**: 🟢 T0 `{t0}` · 🔵 T1 `{t1}` · 🟣 T2 `{t2}`\n\
+                         **By cadence**: ⚡ Frequent `{c_rt}` · 📅 Daily `{c_day}` · 📆 Weekly `{c_wk}` · 🗓️ Monthly/Long `{}`",
+                        active.len(),
+                        c_mo + c_lt
+                    ),
+                    Locale::ZhCn => format!(
+                        "**运行中 `{}` 项** · 已停用 `{disabled_count}` 项\n\
+                         **按档位**：🟢 T0 零 Token `{t0}` · 🔵 T1 轻量 `{t1}` · 🟣 T2 强模型 `{t2}`\n\
+                         **按周期**：⚡ 高频 `{c_rt}` · 📅 每日 `{c_day}` · 📆 每周 `{c_wk}` · 🗓️ 月/长期 `{}`",
+                        active.len(),
+                        c_mo + c_lt
+                    ),
+                });
 
                 if issues.is_empty() {
-                    desc.push_str("\n\n✅ **全盘健康，0 项异常**");
+                    desc.push_str(locale.pick(
+                        "\n\n✅ **All healthy, 0 issues**",
+                        "\n\n✅ **全盘健康，0 项异常**",
+                    ));
                 } else {
-                    desc.push_str(&format!("\n\n🚨 **异常置顶（{} 项）**", issues.len()));
+                    desc.push_str(&match locale {
+                        Locale::En => format!("\n\n🚨 **Issues ({})**", issues.len()),
+                        Locale::ZhCn => format!("\n\n🚨 **异常置顶（{} 项）**", issues.len()),
+                    });
                     let issue_lines: Vec<String> = issues
                         .iter()
-                        .map(|j| format_job_line(j, owner == "all", daemon))
+                        .map(|j| format_job_line(j, owner == "all", daemon, locale))
                         .collect();
-                    append_bounded_lines(&mut desc, &issue_lines, 10);
+                    append_bounded_lines(&mut desc, &issue_lines, 10, locale);
                 }
 
                 if owner == "all" {
                     let mut owner_parts = Vec::new();
                     for &k in &ordered_owners {
                         if let Some(&cnt) = by_owner.get(k) {
-                            owner_parts.push(format!("{} `{cnt}`", owner_display_label(k, daemon)));
+                            owner_parts.push(format!(
+                                "{} `{cnt}`",
+                                owner_display_label_in(k, daemon, locale)
+                            ));
                         }
                     }
                     if !owner_parts.is_empty() {
-                        desc.push_str("\n\n**按助理分布**\n");
+                        desc.push_str(
+                            locale.pick("\n\n**By assistant**\n", "\n\n**按助理分布**\n"),
+                        );
                         desc.push_str(&owner_parts.join(" · "));
                     }
                 } else {
-                    desc.push_str("\n\n**任务明细**");
+                    desc.push_str(locale.pick("\n\n**Jobs**", "\n\n**任务明细**"));
                     let lines: Vec<String> = active
                         .iter()
-                        .map(|j| format_job_line(j, false, daemon))
+                        .map(|j| format_job_line(j, false, daemon, locale))
                         .collect();
-                    append_bounded_lines(&mut desc, &lines, 24);
+                    append_bounded_lines(&mut desc, &lines, 24, locale);
                 }
             }
             JobsView::Cadence => {
@@ -708,7 +801,7 @@ pub fn build_jobs_panel(
                     let group: Vec<String> = active
                         .iter()
                         .filter(|j| j.cadence == cad)
-                        .map(|j| format_job_line(j, owner == "all", daemon))
+                        .map(|j| format_job_line(j, owner == "all", daemon, locale))
                         .collect();
                     if group.is_empty() {
                         continue;
@@ -716,9 +809,14 @@ pub fn build_jobs_panel(
                     if !desc.is_empty() {
                         desc.push_str("\n\n");
                     }
-                    desc.push_str(&format!("**{}（{}）**", cad.heading(), group.len()));
+                    desc.push_str(&match locale {
+                        Locale::En => format!("**{} ({})**", cad.heading_in(locale), group.len()),
+                        Locale::ZhCn => {
+                            format!("**{}（{}）**", cad.heading_in(locale), group.len())
+                        }
+                    });
                     let cap = if owner == "all" { 6 } else { 15 };
-                    append_bounded_lines(&mut desc, &group, cap);
+                    append_bounded_lines(&mut desc, &group, cap, locale);
                 }
             }
             JobsView::Tier => {
@@ -726,7 +824,7 @@ pub fn build_jobs_panel(
                     let group: Vec<String> = active
                         .iter()
                         .filter(|j| j.tier == tier)
-                        .map(|j| format_job_line(j, owner == "all", daemon))
+                        .map(|j| format_job_line(j, owner == "all", daemon, locale))
                         .collect();
                     if group.is_empty() {
                         continue;
@@ -734,30 +832,47 @@ pub fn build_jobs_panel(
                     if !desc.is_empty() {
                         desc.push_str("\n\n");
                     }
-                    desc.push_str(&format!("**{}（{}）**", tier.heading(), group.len()));
+                    desc.push_str(&match locale {
+                        Locale::En => format!("**{} ({})**", tier.heading_in(locale), group.len()),
+                        Locale::ZhCn => {
+                            format!("**{}（{}）**", tier.heading_in(locale), group.len())
+                        }
+                    });
                     let cap = if owner == "all" { 8 } else { 16 };
-                    append_bounded_lines(&mut desc, &group, cap);
+                    append_bounded_lines(&mut desc, &group, cap, locale);
                 }
             }
             JobsView::Issues => {
                 if issues.is_empty() {
-                    desc.push_str("✅ **当前筛选范围 0 项失败或阻塞，全部健康！**");
+                    desc.push_str(locale.pick(
+                        "✅ **0 failed or blocked jobs in this filter!**",
+                        "✅ **当前筛选范围 0 项失败或阻塞，全部健康！**",
+                    ));
                 } else {
-                    desc.push_str(&format!("🚨 **待关注异常（{} 项）**", issues.len()));
+                    desc.push_str(&match locale {
+                        Locale::En => format!("🚨 **Open issues ({})**", issues.len()),
+                        Locale::ZhCn => format!("🚨 **待关注异常（{} 项）**", issues.len()),
+                    });
                     let lines: Vec<String> = issues
                         .iter()
-                        .map(|j| format_job_line(j, owner == "all", daemon))
+                        .map(|j| format_job_line(j, owner == "all", daemon, locale))
                         .collect();
-                    append_bounded_lines(&mut desc, &lines, 20);
+                    append_bounded_lines(&mut desc, &lines, 20, locale);
                 }
             }
         }
     }
 
     let footer_text = if issues.is_empty() {
-        "0-Token 只读看板 · 🟢T0零Token 🔵T1轻量 🟣T2强模型 · 需停改请直接对话"
+        locale.pick(
+            "0-Token read-only dashboard · 🟢T0 🔵T1 🟣T2 · Chat to pause or edit",
+            "0-Token 只读看板 · 🟢T0零Token 🔵T1轻量 🟣T2强模型 · 需停改请直接对话",
+        )
     } else {
-        "0-Token 看板 · 异常项可一键派对应负责人排查 · 🟢T0 🔵T1 🟣T2"
+        locale.pick(
+            "0-Token dashboard · Dispatch issues directly to their owner · 🟢T0 🔵T1 🟣T2",
+            "0-Token 看板 · 异常项可一键派对应负责人排查 · 🟢T0 🔵T1 🟣T2",
+        )
     };
     let embed = json!({
         "title": title,
@@ -778,9 +893,12 @@ pub fn build_jobs_panel(
         }
     }
     let mut select_options = vec![json!({
-        "label": "全部助理（全盘）",
+        "label": locale.pick("All Assistants", "全部助理（全盘）"),
         "value": "all",
-        "description": format!("运行中 {total_enabled} 项"),
+        "description": match locale {
+            Locale::En => format!("{total_enabled} active"),
+            Locale::ZhCn => format!("运行中 {total_enabled} 项"),
+        },
         "default": owner == "all"
     })];
     for &k in &ordered_owners {
@@ -789,9 +907,12 @@ pub fn build_jobs_panel(
             continue;
         }
         select_options.push(json!({
-            "label": owner_display_label(k, daemon),
+            "label": owner_display_label_in(k, daemon, locale),
             "value": k,
-            "description": format!("运行中 {cnt} 项"),
+            "description": match locale {
+                Locale::En => format!("{cnt} active"),
+                Locale::ZhCn => format!("运行中 {cnt} 项"),
+            },
             "default": owner == k
         }));
     }
@@ -807,9 +928,12 @@ pub fn build_jobs_panel(
         })
     };
     let issues_label = if issues.is_empty() {
-        "🚨 仅看异常".to_owned()
+        locale.pick("🚨 Issues", "🚨 仅看异常").to_owned()
     } else {
-        format!("🚨 异常({})", issues.len())
+        match locale {
+            Locale::En => format!("🚨 Issues ({})", issues.len()),
+            Locale::ZhCn => format!("🚨 异常({})", issues.len()),
+        }
     };
     let mut component_rows = vec![
         json!({
@@ -817,21 +941,21 @@ pub fn build_jobs_panel(
             "components": [{
                 "type": 3,
                 "custom_id": format!("bb:jobs_owner:{}", view.as_str()),
-                "placeholder": "按助理筛选定时任务…",
+                "placeholder": locale.pick("Filter jobs by assistant…", "按助理筛选定时任务…"),
                 "options": select_options
             }]
         }),
         json!({
             "type": 1,
             "components": [
-                btn(JobsView::Overview, "📊 总览"),
-                btn(JobsView::Cadence, "⏱ 按周期"),
-                btn(JobsView::Tier, "🏷 按档位"),
+                btn(JobsView::Overview, locale.pick("📊 Overview", "📊 总览")),
+                btn(JobsView::Cadence, locale.pick("⏱ Cadence", "⏱ 按周期")),
+                btn(JobsView::Tier, locale.pick("🏷 Tier", "🏷 按档位")),
                 btn(JobsView::Issues, &issues_label),
                 {
                     "type": 2,
                     "style": 2,
-                    "label": "🔄 刷新",
+                    "label": locale.pick("🔄 Refresh", "🔄 刷新"),
                     "custom_id": format!("bb:jobs_refresh:{}:{owner}", view.as_str())
                 }
             ]
@@ -857,12 +981,20 @@ pub fn build_jobs_panel(
                 };
                 let label = truncate_chars(&format!("{icon} {}", j.title), 100);
                 let description = truncate_chars(
-                    &format!(
-                        "派给 {} · {} · {}",
-                        owner_display_label(&j.owner, daemon),
-                        j.last_status.as_deref().unwrap_or("ISSUE"),
-                        j.last_time_short.as_deref().unwrap_or("待触发")
-                    ),
+                    &match locale {
+                        Locale::En => format!(
+                            "Assign to {} · {} · {}",
+                            owner_display_label_in(&j.owner, daemon, locale),
+                            j.last_status.as_deref().unwrap_or("ISSUE"),
+                            j.last_time_short.as_deref().unwrap_or("pending")
+                        ),
+                        Locale::ZhCn => format!(
+                            "派给 {} · {} · {}",
+                            owner_display_label_in(&j.owner, daemon, locale),
+                            j.last_status.as_deref().unwrap_or("ISSUE"),
+                            j.last_time_short.as_deref().unwrap_or("待触发")
+                        ),
+                    },
                     100,
                 );
                 json!({
@@ -878,7 +1010,10 @@ pub fn build_jobs_panel(
                 "components": [{
                     "type": 3,
                     "custom_id": format!("bb:jobs_dispatch:{}:{owner}", view.as_str()),
-                    "placeholder": "🔧 一键派对应负责人排查异常任务…",
+                    "placeholder": locale.pick(
+                        "🔧 Dispatch an issue to its owner…",
+                        "🔧 一键派对应负责人排查异常任务…"
+                    ),
                     "options": dispatch_options
                 }]
             }));

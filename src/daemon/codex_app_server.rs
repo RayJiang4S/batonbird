@@ -530,7 +530,7 @@ fn item_summary(item: &Value) -> (String, Option<String>) {
         "commandExecution" | "command_execution" => {
             let cmd = item["command"]
                 .as_str()
-                .map(|s| redact_and_clip(s, None, 96));
+                .map(|s| redact_and_clip(s, None, 256));
             ("command_execution".to_owned(), cmd)
         }
         "fileChange" | "file_change" => {
@@ -539,7 +539,7 @@ fn item_summary(item: &Value) -> (String, Option<String>) {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|c| c["path"].as_str().or_else(|| c.as_str()))
-                        .map(|s| redact_and_clip(s, None, 40))
+                        .map(|s| redact_and_clip(s, None, 256))
                         .take(3)
                         .collect()
                 })

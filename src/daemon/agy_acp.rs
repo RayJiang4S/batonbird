@@ -703,7 +703,7 @@ fn tool_call_summary(update: &Value) -> (String, Option<String>) {
         .filter(|s| !s.is_empty());
     let detail = raw_title
         .filter(|t| *t != raw_kind)
-        .map(|t| redact_and_clip(t, None, 96));
+        .map(|t| redact_and_clip(t, None, 256));
     let kind = if raw_kind == "tool_call" {
         raw_title.unwrap_or(raw_kind).to_owned()
     } else {

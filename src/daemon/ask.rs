@@ -342,12 +342,13 @@ pub fn build_ask_v2_card(prompt: &AskPrompt, resolved: Option<&AskResolution>) -
     } else {
         None
     };
-    let body = prompt.body.as_deref().unwrap_or("");
+    let title = crate::live_trace::shorten_long_paths_in_text(&prompt.title);
+    let body = crate::live_trace::shorten_long_paths_in_text(prompt.body.as_deref().unwrap_or(""));
     components_v2::card_container(
         color,
         header_note.as_deref(),
-        &prompt.title,
-        body,
+        &title,
+        &body,
         Some(&footer),
         &[row],
     )
@@ -870,5 +871,30 @@ mod tests {
         let done_m = build_ask_v2_card(&p_m, Some(&res_m));
         assert_eq!(done_m.as_array().unwrap().len(), 1);
         assert_eq!(done_m[0]["type"], 17);
+
+        // 5. Long absolute paths shorten cleanly while preserving https:// URLs.
+        let tok_p = store.register(
+            AskPrompt::new(
+                String::new(),
+                "clone-audit".to_owned(),
+                7777,
+                "Approve /Users/alice/Repositories/org/subproj/src/daemon/slash_exec.rs?".to_owned(),
+                Some("Inspect /Users/alice/Repositories/org/subproj/src/daemon/slash_exec.rs and https://example.com/a/b/c/d/very/long/page".to_owned()),
+                AskKind::Confirm { danger: false },
+                Locale::En,
+                60,
+                t0,
+            ),
+            t0,
+        );
+        let p_p = store.prompts.lock().unwrap().get(&tok_p).cloned().unwrap();
+        let card_p = build_ask_v2_card(&p_p, None);
+        let rendered = card_p[0]["components"][0]["content"].as_str().unwrap();
+        assert!(
+            rendered.contains("~/…/daemon/slash_exec.rs"),
+            "got: {rendered}"
+        );
+        assert!(!rendered.contains("/Users/alice/"));
+        assert!(rendered.contains("https://example.com/a/b/c/d/very/long/page"));
     }
 }

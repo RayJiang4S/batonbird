@@ -2204,13 +2204,67 @@ pub(crate) struct SlashContext<'a> {
     pub(crate) socket_path: &'a Path,
 }
 
-fn truncate_choice_name(s: &str) -> String {
-    if s.chars().count() <= MAX_DISCORD_CHOICE_NAME {
+fn split_trailing_badge(s: &str, max_chars: usize) -> Option<(&str, &str)> {
+    // 1. Trailing `[...]` badge (with optional warning marker), preceded by space.
+    let without_warn = s.strip_suffix(" ⚠️").unwrap_or(s);
+    if without_warn.ends_with(']')
+        && let Some(open) = without_warn.rfind(" [")
+    {
+        let tail = &s[open..];
+        if open > 0 && tail.chars().count() * 2 <= max_chars {
+            return Some((s[..open].trim_end(), tail));
+        }
+    }
+    // 2. Trailing `（...）` or `(...)` badge (e.g. `（当前）`, ` (current)`).
+    for (open_ch, close_ch) in [('（', '）'), ('(', ')')] {
+        if s.ends_with(close_ch)
+            && let Some(open_idx) = s.rfind(open_ch)
+        {
+            let start_idx = if open_idx > 0 && s[..open_idx].ends_with(' ') {
+                open_idx - 1
+            } else {
+                open_idx
+            };
+            let tail = &s[start_idx..];
+            if start_idx > 0 && tail.chars().count() * 2 <= max_chars {
+                return Some((s[..start_idx].trim_end(), tail));
+            }
+        }
+    }
+    // 3. Trailing ` · <suffix>` (e.g. ` · low/medium/high/xhigh`).
+    if let Some(sep_idx) = s.rfind(" · ") {
+        let tail = &s[sep_idx..];
+        if sep_idx > 0 && tail.chars().count() * 2 <= max_chars {
+            return Some((s[..sep_idx].trim_end(), tail));
+        }
+    }
+    None
+}
+
+/// Truncate Discord option/choice labels while preserving trailing badges such
+/// as `（当前）`, `(current)`, `[Gemini 71%/79%] ⚠️`, or ` · low/medium/high`.
+pub(crate) fn truncate_choice_name_with_limit(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
         return s.to_owned();
     }
-    let mut out: String = s.chars().take(MAX_DISCORD_CHOICE_NAME - 1).collect();
+    if max_chars <= 1 {
+        return "…".to_owned();
+    }
+    if let Some((head, tail)) = split_trailing_badge(s, max_chars) {
+        let tail_len = tail.chars().count();
+        if tail_len + 2 <= max_chars {
+            let head_budget = max_chars - tail_len - 1;
+            let kept: String = head.chars().take(head_budget).collect();
+            return format!("{}…{tail}", kept.trim_end());
+        }
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
     out.push('…');
     out
+}
+
+fn truncate_choice_name(s: &str) -> String {
+    truncate_choice_name_with_limit(s, MAX_DISCORD_CHOICE_NAME)
 }
 
 /// Full-guild single-entry route lookup:
@@ -2876,7 +2930,7 @@ pub(crate) fn build_status_embed_with_quota_in(
         return json!({
             "title": locale.pick("📡 All Assistants Overview", "📡 全机运行总览"),
             "color": color,
-            "description": desc,
+            "description": crate::live_trace::shorten_long_paths_in_text(&desc),
             "footer": {"text": locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见")}
         });
     }
@@ -3013,6 +3067,8 @@ pub(crate) fn build_status_embed_with_quota_in(
         ov.as_ref(),
         clone_rec.as_ref(),
     );
+    let status_val = crate::live_trace::shorten_long_paths_in_text(&status_val);
+    let pool_val = crate::live_trace::shorten_long_paths_in_text(&pool_val);
     let mut fields = vec![
         json!({"name": locale.pick("Status", "运行状态"), "value": status_val, "inline": true}),
         json!({"name": locale.pick("Model", "当前模型"), "value": model_val, "inline": true}),
@@ -6010,5 +6066,51 @@ mod tests {
         );
         assert!(zh_j["title"].as_str().unwrap().contains("自动化任务看板"));
         assert_eq!(zh_jc[1]["components"][0]["label"], "📊 总览");
+    }
+
+    #[test]
+    fn truncate_choice_name_preserves_trailing_badges() {
+        let zh_cur = truncate_choice_name_with_limit(
+            "Super Long Model Display Name For Mobile Dropdown（当前）",
+            28,
+        );
+        assert!(zh_cur.ends_with("（当前）"), "got: {zh_cur}");
+        assert!(zh_cur.contains('…'));
+        assert!(zh_cur.chars().count() <= 28);
+
+        let en_cur = truncate_choice_name_with_limit(
+            "Super Long Model Display Name For Mobile Dropdown (current)",
+            30,
+        );
+        assert!(en_cur.ends_with(" (current)"), "got: {en_cur}");
+        assert!(en_cur.contains('…'));
+        assert!(en_cur.chars().count() <= 30);
+
+        let quota_badge = truncate_choice_name_with_limit(
+            "Super Long Orchestrator Model Name [Gemini 12%/79%] ⚠️",
+            44,
+        );
+        assert!(
+            quota_badge.ends_with(" [Gemini 12%/79%] ⚠️"),
+            "got: {quota_badge}"
+        );
+        assert!(quota_badge.contains('…'));
+        assert!(quota_badge.chars().count() <= 44);
+
+        let effort_tail = truncate_choice_name_with_limit(
+            "[Gemini 71%/79%] Extra Verbose Pool Details · low/medium/high",
+            40,
+        );
+        assert!(
+            effort_tail.ends_with(" · low/medium/high"),
+            "got: {effort_tail}"
+        );
+        assert!(effort_tail.contains('…'));
+        assert!(effort_tail.chars().count() <= 40);
+
+        assert_eq!(
+            truncate_choice_name_with_limit("Short（当前）", 40),
+            "Short（当前）"
+        );
     }
 }

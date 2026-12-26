@@ -14,9 +14,12 @@ const MAX_SHORT_TRACE_STEPS: usize = 3;
 const MAX_PLAN_STEPS: usize = 12;
 const MAX_PLAN_STEPS_RENDER: usize = 10;
 const MAX_FOCUS_CHARS: usize = 96;
-const MAX_PLAN_TITLE_CHARS: usize = 42;
-const MAX_FOOTER_ITEM_CHARS: usize = 42;
-const MAX_DETAIL_CHARS: usize = 96;
+const MAX_PLAN_TITLE_COLS: usize = 38;
+const MAX_STEP_LINE_COLS: usize = 38;
+const MAX_FOOTER_ITEM_COLS: usize = 36;
+const MAX_SINGLE_FILENAME_COLS: usize = 24;
+const MAX_FILE_DETAIL_COLS: usize = 24;
+const MAX_DETAIL_CHARS: usize = 256;
 const MAX_PREVIEW_CHARS: usize = 220;
 const MAX_RENDER_UTF16: usize = 1800;
 
@@ -234,6 +237,481 @@ pub fn format_local_timestamp_pair(start_epoch: i64, end_epoch: i64) -> String {
     }
 }
 
+/// Approximate terminal/mobile display width for one Unicode scalar value.
+/// CJK ideographs, fullwidth forms, and common emoji count as 2 columns;
+/// variation selectors, ZWJ, and combining marks count as 0.
+pub fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if matches!(cp, 0xFE0E | 0xFE0F | 0x200D) || (0x0300..=0x036F).contains(&cp) {
+        return 0;
+    }
+    if (0x1100..=0x115F).contains(&cp)
+        || (0x2300..=0x23FF).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || (0x2E80..=0x33FF).contains(&cp)
+        || (0x3400..=0x4DBF).contains(&cp)
+        || (0x4E00..=0x9FFF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0xF900..=0xFAFF).contains(&cp)
+        || (0xFF01..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
+        || (0x20000..=0x2FA1F).contains(&cp)
+    {
+        return 2;
+    }
+    1
+}
+
+/// Total approximate display column width of `s`.
+pub fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+/// Clip `s` to at most `max_cols` display columns, appending `'…'` if clipped.
+pub fn clip_by_display_width(s: &str, max_cols: usize) -> String {
+    if display_width(s) <= max_cols {
+        return s.to_owned();
+    }
+    if max_cols == 0 {
+        return String::new();
+    }
+    if max_cols == 1 {
+        return "…".to_owned();
+    }
+    let limit = max_cols - 1;
+    let mut used = 0usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let w = char_display_width(ch);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    let trimmed = out.trim_end();
+    format!("{trimmed}…")
+}
+
+/// Middle-ellipsis truncation for a single filename preserving both its prefix
+/// and extension (e.g. `very_long_…_name.rs`) within `max_cols` display columns.
+pub fn middle_ellipsis_filename(name: &str, max_cols: usize) -> String {
+    if display_width(name) <= max_cols {
+        return name.to_owned();
+    }
+    if max_cols <= 2 {
+        return clip_by_display_width(name, max_cols);
+    }
+    let budget = max_cols - 1;
+    let ext_cols = name
+        .rfind('.')
+        .filter(|&idx| idx > 0)
+        .map(|idx| display_width(&name[idx..]))
+        .filter(|&w| w <= 8 && w + 3 <= max_cols);
+    let tail_budget = match ext_cols {
+        Some(ew) => ((budget * 42) / 100)
+            .max(ew + 2)
+            .min(budget.saturating_sub(2)),
+        None => ((budget * 40) / 100).max(2).min(budget.saturating_sub(2)),
+    };
+    let head_budget = budget.saturating_sub(tail_budget);
+
+    let mut head = String::new();
+    let mut head_used = 0usize;
+    for ch in name.chars() {
+        let w = char_display_width(ch);
+        if head_used + w > head_budget {
+            break;
+        }
+        head.push(ch);
+        head_used += w;
+    }
+
+    let mut tail_rev = Vec::new();
+    let mut tail_used = 0usize;
+    for ch in name.chars().rev() {
+        let w = char_display_width(ch);
+        if tail_used + w > tail_budget {
+            break;
+        }
+        tail_rev.push(ch);
+        tail_used += w;
+    }
+    tail_rev.reverse();
+    let tail: String = tail_rev.into_iter().collect();
+    format!("{head}…{tail}")
+}
+
+fn is_home_user_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
+}
+
+/// Replace `/Users/<user>/` and `/home/<user>/` prefixes with `~/`, skipping URLs.
+pub fn abbreviate_home_paths(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let prefix_len = if rest.starts_with("/Users/") {
+            Some(7)
+        } else if rest.starts_with("/home/") {
+            Some(6)
+        } else {
+            None
+        };
+        if let Some(plen) = prefix_len {
+            let prev_is_scheme = i >= 2 && &bytes[i - 2..i] == b":/"
+                || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b':'));
+            if !prev_is_scheme {
+                let after = &bytes[i + plen..];
+                let mut ulen = 0usize;
+                while ulen < after.len() && is_home_user_char(after[ulen]) {
+                    ulen += 1;
+                }
+                if ulen > 0 && ulen < after.len() && after[ulen] == b'/' {
+                    out.push_str("~/");
+                    i += plen + ulen + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn shorten_single_long_token(tok: &str) -> String {
+    if tok.contains("://") || display_width(tok) <= 40 {
+        return tok.to_owned();
+    }
+    if let Some(rest) = tok.strip_prefix("~/") {
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 3 {
+            let file = middle_ellipsis_filename(segs[segs.len() - 1], MAX_SINGLE_FILENAME_COLS);
+            let parent = segs[segs.len() - 2];
+            let suffix = if rest.ends_with('/') { "/" } else { "" };
+            return format!("~/…/{parent}/{file}{suffix}");
+        }
+    } else if let Some(rest) = tok.strip_prefix('/') {
+        let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() >= 4 {
+            let file = middle_ellipsis_filename(segs[segs.len() - 1], MAX_SINGLE_FILENAME_COLS);
+            let parent = segs[segs.len() - 2];
+            let suffix = if rest.ends_with('/') { "/" } else { "" };
+            return format!("…/{parent}/{file}{suffix}");
+        }
+    }
+    tok.to_owned()
+}
+
+/// Abbreviate `/Users/<user>/` and `/home/<user>/` to `~/` and compact overly
+/// long absolute paths (`> 40` cols) down to `~/…/<parent>/<file>` or
+/// `…/<parent>/<file>`, leaving `http(s)://` URLs verbatim.
+pub fn shorten_long_paths_in_text(text: &str) -> String {
+    let homed = abbreviate_home_paths(text);
+    let mut out = String::with_capacity(homed.len());
+    let mut chars = homed.char_indices().peekable();
+    let is_delim = |c: char| {
+        c.is_whitespace() || matches!(c, '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';')
+    };
+    while let Some((start, ch)) = chars.next() {
+        if is_delim(ch) {
+            out.push(ch);
+            continue;
+        }
+        let mut end = start + ch.len_utf8();
+        while let Some(&(next_i, next_ch)) = chars.peek() {
+            if is_delim(next_ch) {
+                break;
+            }
+            chars.next();
+            end = next_i + next_ch.len_utf8();
+        }
+        let tok = &homed[start..end];
+        out.push_str(&shorten_single_long_token(tok));
+    }
+    out
+}
+
+fn is_file_step_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "read"
+            | "edit"
+            | "read_file"
+            | "view_file"
+            | "edit_file"
+            | "write_file"
+            | "write"
+            | "file_change"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "list_dir"
+            | "glob"
+    )
+}
+
+fn is_command_step_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "execute" | "run_command" | "command_execution" | "bash" | "shell"
+    )
+}
+
+fn format_single_file_path(raw: &str, workspace_root: Option<&Path>) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\''))
+        .trim();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let matched = ["file", "read", "edit", "write", "view"]
+            .iter()
+            .find_map(|p| {
+                let len = p.len();
+                if lower.len() > len && lower.starts_with(p) {
+                    let after = &s[len..];
+                    if after.starts_with([' ', ':']) {
+                        return Some(after.trim_start_matches([' ', ':', '\t']));
+                    }
+                }
+                None
+            });
+        if let Some(rest) = matched {
+            s = rest.trim_matches(|c| matches!(c, '`' | '"' | '\'')).trim();
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("file://") {
+            s = rest.trim();
+            continue;
+        }
+        break;
+    }
+    let mut owned = s.to_owned();
+    if let Some(root) = workspace_root
+        && let Some(root_str) = root.to_str()
+        && !root_str.is_empty()
+    {
+        let with_slash = if root_str.ends_with('/') {
+            root_str.to_owned()
+        } else {
+            format!("{root_str}/")
+        };
+        if let Some(rel) = owned.strip_prefix(&with_slash) {
+            owned = rel.to_owned();
+        } else if owned == root_str {
+            return ".".to_owned();
+        }
+    }
+    let homed = abbreviate_home_paths(&owned);
+    let cleaned = homed.strip_prefix("~/").unwrap_or(&homed);
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in cleaned.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    let Some(&file) = stack.last() else {
+        return cleaned.to_owned();
+    };
+    let file_short = middle_ellipsis_filename(file, MAX_SINGLE_FILENAME_COLS);
+    if stack.len() >= 2 {
+        let parent = stack[stack.len() - 2];
+        let candidate = format!("{parent}/{file_short}");
+        if display_width(&candidate) <= MAX_FILE_DETAIL_COLS {
+            return candidate;
+        }
+    }
+    file_short
+}
+
+/// Tail-first formatter for file steps: strips redundant prefixes (`File `,
+/// `Read `, etc.), `../` jumps, and home/workspace prefixes, keeping
+/// `<parent>/<file>` or a middle-ellipsized filename.
+pub fn format_file_step_detail(raw: &str, workspace_root: Option<&Path>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains(", ") {
+        return trimmed
+            .split(", ")
+            .map(|part| format_single_file_path(part, workspace_root))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    format_single_file_path(trimmed, workspace_root)
+}
+
+fn consume_shell_arg(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    if let Some(quote) = trimmed.chars().next().filter(|&c| c == '"' || c == '\'') {
+        let rest = &trimmed[1..];
+        let mut escaped = false;
+        for (i, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && quote == '"' {
+                escaped = true;
+                continue;
+            }
+            if ch == quote {
+                return Some(&rest[i + 1..]);
+            }
+        }
+        None
+    } else {
+        let end = trimmed
+            .find(|c: char| c.is_whitespace() || matches!(c, '&' | ';'))
+            .unwrap_or(trimmed.len());
+        (end > 0).then_some(&trimmed[end..])
+    }
+}
+
+fn strip_matching_outer_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next().filter(|&c| c == '\'' || c == '"') else {
+        return trimmed;
+    };
+    if trimmed.len() < 2 || !trimmed.ends_with(first) {
+        return trimmed;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && first == '"' {
+            escaped = true;
+            continue;
+        }
+        if ch == first {
+            return trimmed;
+        }
+    }
+    inner.trim()
+}
+
+fn strip_shell_wrapper(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let end_tok = trimmed.find(char::is_whitespace)?;
+    let exe = &trimmed[..end_tok];
+    let base = exe.rsplit('/').next().unwrap_or(exe);
+    if !matches!(base, "zsh" | "bash" | "sh" | "fish") {
+        return None;
+    }
+    let after_exe = trimmed[end_tok..].trim_start();
+    let flag_end = after_exe
+        .find(char::is_whitespace)
+        .unwrap_or(after_exe.len());
+    let flag = &after_exe[..flag_end];
+    if !matches!(flag, "-c" | "-lc" | "-ic" | "-cl" | "-ci") {
+        return None;
+    }
+    let body = strip_matching_outer_quotes(after_exe[flag_end..].trim_start());
+    (!body.is_empty()).then_some(body)
+}
+
+fn strip_leading_cd(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let after_cd = trimmed.strip_prefix("cd")?;
+    if !after_cd.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after_arg = consume_shell_arg(after_cd)?.trim_start();
+    let rest = if let Some(r) = after_arg.strip_prefix("&&") {
+        r.trim_start()
+    } else {
+        let r = after_arg.strip_prefix(';')?;
+        r.trim_start()
+    };
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn strip_leading_env_wrapper(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let after_env = trimmed.strip_prefix("env")?;
+    if !after_env.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut rest = after_env.trim_start();
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("-i")
+            && r.starts_with(char::is_whitespace)
+        {
+            rest = r.trim_start();
+            continue;
+        }
+        if let Some(r) = rest.strip_prefix("-u")
+            && r.starts_with(char::is_whitespace)
+        {
+            if let Some(after_var) = consume_shell_arg(r) {
+                rest = after_var.trim_start();
+                continue;
+            }
+            return None;
+        }
+        break;
+    }
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn strip_leading_env_assignment(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    let bytes = trimmed.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut eq_idx = 1usize;
+    while eq_idx < bytes.len() && (bytes[eq_idx].is_ascii_alphanumeric() || bytes[eq_idx] == b'_') {
+        eq_idx += 1;
+    }
+    if eq_idx >= bytes.len() || bytes[eq_idx] != b'=' {
+        return None;
+    }
+    let after_eq = &trimmed[eq_idx + 1..];
+    let after_val = if after_eq.starts_with(['"', '\'']) {
+        consume_shell_arg(after_eq)?
+    } else {
+        let end = after_eq.find(char::is_whitespace)?;
+        &after_eq[end..]
+    };
+    let rest = after_val.trim_start();
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Strip leading shell boilerplate (`cd <dir> &&`, `TMPDIR=...`, `env`,
+/// `zsh -c`) and abbreviate remaining home directory prefixes to `~/`.
+pub fn format_command_step_detail(raw: &str) -> String {
+    let mut cur = raw.trim();
+    for _ in 0..8 {
+        if let Some(next) = strip_shell_wrapper(cur)
+            .or_else(|| strip_leading_cd(cur))
+            .or_else(|| strip_leading_env_wrapper(cur))
+            .or_else(|| strip_leading_env_assignment(cur))
+        {
+            cur = next;
+        } else {
+            break;
+        }
+    }
+    abbreviate_home_paths(cur)
+}
+
 fn step_label(kind: &str, detail: &str) -> String {
     if !detail.is_empty() {
         return detail.to_owned();
@@ -267,10 +745,17 @@ pub fn format_step_display(kind: &str, detail: &str, locale: Locale) -> String {
             }
         })
         .unwrap_or(trimmed);
-    if stripped.is_empty() {
+    let formatted = if is_file_step_kind(kind) {
+        format_file_step_detail(stripped, None)
+    } else if is_command_step_kind(kind) {
+        format_command_step_detail(stripped)
+    } else {
+        stripped.to_owned()
+    };
+    if formatted.is_empty() {
         semantic
     } else {
-        format!("{semantic} · {stripped}")
+        format!("{semantic} · {formatted}")
     }
 }
 
@@ -425,7 +910,17 @@ impl LiveTraceCard {
                 let cleaned_detail = detail
                     .as_deref()
                     .filter(|_| !is_response)
-                    .map(|d| redact_and_clip(d, self.workspace_root.as_deref(), MAX_DETAIL_CHARS))
+                    .map(|d| {
+                        let base =
+                            redact_and_clip(d, self.workspace_root.as_deref(), MAX_DETAIL_CHARS);
+                        if is_file_step_kind(&kind) {
+                            format_file_step_detail(&base, self.workspace_root.as_deref())
+                        } else if is_command_step_kind(&kind) {
+                            format_command_step_detail(&base)
+                        } else {
+                            base
+                        }
+                    })
                     .unwrap_or_default();
                 if let Some(last) = self.steps.last_mut()
                     && step_index.is_some()
@@ -469,8 +964,8 @@ impl LiveTraceCard {
                 }
             }
             LiveEvent::SubprocessAlive { cmd, renewed } => {
-                let cleaned =
-                    redact_and_clip(&cmd, self.workspace_root.as_deref(), MAX_DETAIL_CHARS);
+                let raw = redact_and_clip(&cmd, self.workspace_root.as_deref(), MAX_DETAIL_CHARS);
+                let cleaned = format_command_step_detail(&raw);
                 if renewed {
                     self.renew_count = self.renew_count.saturating_add(1);
                 }
@@ -499,11 +994,12 @@ impl LiveTraceCard {
                 let cleaned: Vec<PlanStep> = steps
                     .into_iter()
                     .filter_map(|s| {
-                        let title = redact_and_clip(
+                        let redacted = redact_and_clip(
                             &s.title,
                             self.workspace_root.as_deref(),
-                            MAX_PLAN_TITLE_CHARS,
+                            MAX_DETAIL_CHARS,
                         );
+                        let title = clip_by_display_width(&redacted, MAX_PLAN_TITLE_COLS);
                         if title.is_empty() {
                             return None;
                         }
@@ -618,7 +1114,7 @@ impl LiveTraceCard {
                 let dur =
                     format_duration_compact(dur_end.saturating_duration_since(step.started_at));
                 let raw = format_step_display(&step.kind, &step.detail, self.locale);
-                let label = redact_and_clip(&raw, None, MAX_PLAN_TITLE_CHARS);
+                let label = clip_by_display_width(&raw, MAX_STEP_LINE_COLS);
                 if step.ok.is_none() {
                     desc_lines.push(format!("{sym} **{label}** ({dur})"));
                 } else {
@@ -641,28 +1137,31 @@ impl LiveTraceCard {
 
         let count = self.steps.len();
         let current_hb = if let Some((cmd, renewed)) = &self.active_subprocess {
-            let short = redact_and_clip(cmd, None, MAX_FOOTER_ITEM_CHARS);
+            let short = clip_by_display_width(cmd, MAX_FOOTER_ITEM_COLS);
             if *renewed {
                 Some(format!("{short} · {}", self.locale.pick("renewed", "续期")))
             } else {
                 Some(short)
             }
-        } else {
+        } else if !self.plan_steps.is_empty() {
+            // Only repeat the latest raw step in the footer when the checklist above hides it.
             self.steps.last().map(|step| {
                 let dur_end = step.finished_at.unwrap_or(now);
                 let dur =
                     format_duration_compact(dur_end.saturating_duration_since(step.started_at));
                 let raw = format_step_display(&step.kind, &step.detail, self.locale);
-                let short = redact_and_clip(&raw, None, MAX_FOOTER_ITEM_CHARS);
+                let short = clip_by_display_width(&raw, MAX_FOOTER_ITEM_COLS);
                 format!("{short} ({dur})")
             })
+        } else {
+            None
         };
         let footer_text = match (self.locale, current_hb, count > 0) {
             (Locale::En, Some(hb), true) => {
-                format!("Current: {hb} · {count} steps · Elapsed {elapsed}")
+                format!("Current: {hb} · {count} steps · {elapsed}")
             }
-            (Locale::En, Some(hb), false) => format!("Current: {hb} · Elapsed {elapsed}"),
-            (Locale::En, None, true) => format!("{count} steps · Elapsed {elapsed}"),
+            (Locale::En, Some(hb), false) => format!("Current: {hb} · {elapsed}"),
+            (Locale::En, None, true) => format!("{count} steps · {elapsed}"),
             (Locale::En, None, false) => format!("Elapsed {elapsed}"),
             (Locale::ZhCn, Some(hb), true) => {
                 format!("当前：{hb} · 累计 {count} 步 · 耗时 {elapsed}")
@@ -1245,5 +1744,142 @@ mod tests {
         assert!(desc.contains("cmd-3"));
         assert!(desc.contains("cmd-4"));
         assert_eq!(desc.lines().count(), 3);
+    }
+
+    #[test]
+    fn file_paths_format_tail_first_with_cjk_and_middle_ellipsis() {
+        assert_eq!(
+            format_file_step_detail(
+                "File ../../../../../Repositories/proj/src/daemon/slash_exec.rs",
+                None
+            ),
+            "daemon/slash_exec.rs"
+        );
+        assert_eq!(
+            format_file_step_detail("Read /Users/alice/Repositories/proj/docs/guide.md", None),
+            "docs/guide.md"
+        );
+        assert_eq!(
+            format_file_step_detail("Edit src/lib.rs", None),
+            "src/lib.rs"
+        );
+        assert_eq!(
+            format_file_step_detail("/Users/alice/文档/工作记录/季度汇报方案.md", None),
+            "工作记录/季度汇报方案.md"
+        );
+        let long_ascii = middle_ellipsis_filename("very_long_configuration_handler.rs", 24);
+        assert!(display_width(&long_ascii) <= 24, "got: {long_ascii}");
+        assert!(long_ascii.starts_with("very_long"), "got: {long_ascii}");
+        assert!(long_ascii.contains('…'), "got: {long_ascii}");
+        assert!(long_ascii.ends_with(".rs"), "got: {long_ascii}");
+
+        let long_cjk = middle_ellipsis_filename("超级无敌非常非常长的重要产品需求说明文档.md", 24);
+        assert!(display_width(&long_cjk) <= 24, "got: {long_cjk}");
+        assert!(long_cjk.contains('…'), "got: {long_cjk}");
+        assert!(long_cjk.ends_with(".md"), "got: {long_cjk}");
+
+        let mut card = LiveTraceCard::new(None).with_locale(Locale::ZhCn);
+        card.apply(
+            LiveEvent::StepStart {
+                step_index: Some(1),
+                kind: "read_file".to_owned(),
+                detail: Some(
+                    "File ../../../../../Repositories/proj/src/daemon/slash_exec.rs".to_owned(),
+                ),
+            },
+            Instant::now(),
+        );
+        let (_, embed) = card.render_running_embed(Instant::now());
+        let desc = embed["description"].as_str().unwrap();
+        assert!(desc.contains("daemon/slash_exec.rs"), "got: {desc}");
+        assert!(!desc.contains("../"), "got: {desc}");
+    }
+
+    #[test]
+    fn command_steps_strip_boilerplate_and_abbreviate_home() {
+        assert_eq!(
+            format_command_step_detail(
+                "cd /Users/alice/Repositories/proj && TMPDIR=/tmp cargo test --offline"
+            ),
+            "cargo test --offline"
+        );
+        assert_eq!(
+            format_command_step_detail(
+                "/bin/zsh -lc 'cd \"/Users/alice/My App\"; env FOO=1 git commit -m \"ok\"'"
+            ),
+            "git commit -m \"ok\""
+        );
+        assert_eq!(
+            format_command_step_detail("cat /Users/alice/docs/a.md"),
+            "cat ~/docs/a.md"
+        );
+        assert_eq!(
+            format_command_step_detail(
+                "env -i -u BAD TMPDIR=/tmp /bin/sh -c 'ls -la /home/bob/ws'"
+            ),
+            "ls -la ~/ws"
+        );
+    }
+
+    #[test]
+    fn running_embed_dedups_footer_when_steps_visible_and_clips_cjk_width() {
+        let t0 = Instant::now();
+        let mut card = LiveTraceCard::with_start(None, 1_798_176_155, t0).with_locale(Locale::ZhCn);
+        card.apply(
+            LiveEvent::StepStart {
+                step_index: Some(1),
+                kind: "execute".to_owned(),
+                detail: Some(
+                    "cd /Users/alice/Repositories/proj && TMPDIR=/tmp 这是一段非常非常长包含中文宽字符的命令输出测试参数".to_owned(),
+                ),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        let (_, embed) = card.render_running_embed(t0 + Duration::from_secs(5));
+        assert_eq!(embed["footer"]["text"], "累计 1 步 · 耗时 5s");
+        let desc = embed["description"].as_str().unwrap();
+        assert!(!desc.contains("cd "), "got: {desc}");
+        // Strip leading `▸ **` and trailing `** (4s)` to measure the rendered step label width.
+        let inner = desc
+            .strip_prefix("▸ **")
+            .and_then(|s| s.rsplit_once("** ("))
+            .map(|(l, _)| l)
+            .unwrap();
+        assert!(
+            display_width(inner) <= MAX_STEP_LINE_COLS,
+            "width {} > {MAX_STEP_LINE_COLS}: {inner}",
+            display_width(inner)
+        );
+
+        let en_embed = card
+            .with_locale(Locale::En)
+            .render_running_embed(t0 + Duration::from_secs(5))
+            .1;
+        assert_eq!(en_embed["footer"]["text"], "1 steps · 5s");
+
+        // Subprocess heartbeat still appears in the footer when active.
+        let mut sub_card =
+            LiveTraceCard::with_start(None, 1_798_176_155, t0).with_locale(Locale::ZhCn);
+        sub_card.apply(
+            LiveEvent::StepStart {
+                step_index: Some(1),
+                kind: "execute".to_owned(),
+                detail: Some("cargo test".to_owned()),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        sub_card.apply(
+            LiveEvent::SubprocessAlive {
+                cmd: "cd /Users/alice/ws && cargo test --offline".to_owned(),
+                renewed: true,
+            },
+            t0 + Duration::from_secs(3),
+        );
+        let (_, sub_embed) = sub_card.render_running_embed(t0 + Duration::from_secs(5));
+        let sub_footer = sub_embed["footer"]["text"].as_str().unwrap();
+        assert!(
+            sub_footer.contains("当前：cargo test --offline · 续期"),
+            "got: {sub_footer}"
+        );
     }
 }

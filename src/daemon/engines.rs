@@ -502,7 +502,7 @@ fn codex_item_summary(item: &Value) -> (String, Option<String>) {
         "command_execution" => {
             let cmd = item["command"]
                 .as_str()
-                .map(|s| redact_and_clip(s, None, 96));
+                .map(|s| redact_and_clip(s, None, 256));
             ("command_execution".to_owned(), cmd)
         }
         "file_change" => {
@@ -511,7 +511,7 @@ fn codex_item_summary(item: &Value) -> (String, Option<String>) {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|c| c["path"].as_str().or_else(|| c.as_str()))
-                        .map(|s| redact_and_clip(s, None, 40))
+                        .map(|s| redact_and_clip(s, None, 256))
                         .take(3)
                         .collect()
                 })
@@ -873,7 +873,7 @@ pub fn build_grok_args(
 fn grok_tool_detail(input: &Value) -> Option<String> {
     for key in ["command", "file_path", "path", "query", "pattern"] {
         if let Some(val) = input[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(redact_and_clip(val, None, 96));
+            return Some(redact_and_clip(val, None, 256));
         }
     }
     None

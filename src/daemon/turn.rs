@@ -784,16 +784,12 @@ pub(crate) fn execute_local_notify_agy(
             let _ = super::emit(json!({"local_notify_first_step": notify_id, "lane": lane_key}));
         },
     );
-    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
-        let t = out.text.trim();
-        t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
-    });
     let progress_card = progress.finish(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
-        if is_silent_no_reply {
+        if run_result.is_ok() {
             let _ = ctx
                 .api
                 .trace_delete_or_collapse_v2_by_id(channel, card, summary);
@@ -924,16 +920,12 @@ pub(crate) fn execute_peer_bus_headless(
             let _ = super::emit(json!({"peer_bus_first_step": msg_id, "lane": lane_key}));
         },
     );
-    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
-        let t = out.text.trim();
-        t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
-    });
     let progress_card = progress.finish(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
-        if is_silent_no_reply {
+        if run_result.is_ok() {
             let _ = ctx
                 .api
                 .trace_delete_or_collapse_v2_by_id(channel, card, summary);
@@ -2147,9 +2139,15 @@ fn deliver_collab_to_home(
         }
     }
     if let Some((card, ref summary)) = progress_card {
-        let _ = ctx
-            .api
-            .trace_collapse_v2(trace_channel, msg.id, card, summary);
+        if failure.is_none() {
+            let _ = ctx
+                .api
+                .trace_delete_or_collapse_v2_by_id(trace_channel, card, summary);
+        } else {
+            let _ = ctx
+                .api
+                .trace_collapse_v2(trace_channel, msg.id, card, summary);
+        }
     }
     bump_watermark(&home.watermark, &home.state_dir, prev_home_id);
     let jump_url = first_home_id.map(|hid| discord_jump_url(guild, home.channel, hid));
@@ -2650,9 +2648,17 @@ fn deliver_inline_turn(
                             fb_prev = Some(fid);
                         }
                         if let Some((card, ref summary)) = progress_card {
-                            let _ = ctx
-                                .api
-                                .trace_collapse_v2(trace_channel, msg.id, card, summary);
+                            if failure.is_none() {
+                                let _ = ctx.api.trace_delete_or_collapse_v2_by_id(
+                                    trace_channel,
+                                    card,
+                                    summary,
+                                );
+                            } else {
+                                let _ =
+                                    ctx.api
+                                        .trace_collapse_v2(trace_channel, msg.id, card, summary);
+                            }
                         }
                         let _ = mark("overflow-fallback-sent");
                         if let Some(last) = fb_prev {
@@ -2692,9 +2698,15 @@ fn deliver_inline_turn(
         }
     }
     if let Some((card, ref summary)) = progress_card {
-        let _ = ctx
-            .api
-            .trace_collapse_v2(trace_channel, msg.id, card, summary);
+        if failure.is_none() {
+            let _ = ctx
+                .api
+                .trace_delete_or_collapse_v2_by_id(trace_channel, card, summary);
+        } else {
+            let _ = ctx
+                .api
+                .trace_collapse_v2(trace_channel, msg.id, card, summary);
+        }
     }
     if is_collab
         && let Some(ledger_mutex) = &ctx.collab_ledger

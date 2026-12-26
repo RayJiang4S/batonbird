@@ -1264,7 +1264,11 @@ pub(crate) fn handle_compact_slash(
 
             let progress_card = progress.finish(result.is_ok());
             if let Some((card, ref summary)) = progress_card {
-                let _ = target_api.trace_collapse_v2(target_ch, synth_id, card, summary);
+                if result.is_ok() {
+                    let _ = target_api.trace_delete_or_collapse_v2_by_id(target_ch, card, summary);
+                } else {
+                    let _ = target_api.trace_collapse_v2(target_ch, synth_id, card, summary);
+                }
             }
             match result {
                 Ok(()) => {
@@ -1596,7 +1600,11 @@ pub(crate) fn handle_cmd_slash(
 
             let progress_card = progress.finish(run_res.is_ok());
             if let Some((card, ref summary)) = progress_card {
-                let _ = target_api.trace_collapse_v2(target_ch, synth_id, card, summary);
+                if run_res.is_ok() {
+                    let _ = target_api.trace_delete_or_collapse_v2_by_id(target_ch, card, summary);
+                } else {
+                    let _ = target_api.trace_collapse_v2(target_ch, synth_id, card, summary);
+                }
             }
             let out = match run_res {
                 Ok(o) => o,

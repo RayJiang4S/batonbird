@@ -592,7 +592,6 @@ pub(crate) struct PassiveObserverState {
     pending_background_task: bool,
     last_had_non_self_cmd: bool,
     last_batch_had_self_wait: bool,
-    replied_this_turn: bool,
     suppress_new_cards_this_turn: bool,
     recent_wait_fold_at: Option<Instant>,
     last_progress_gen: u64,
@@ -716,7 +715,6 @@ impl PassiveObserverState {
             pending_background_task: false,
             last_had_non_self_cmd: false,
             last_batch_had_self_wait: false,
-            replied_this_turn: false,
             suppress_new_cards_this_turn: false,
             recent_wait_fold_at: None,
             last_progress_gen: 0,
@@ -880,40 +878,6 @@ impl PassiveObserverState {
         self.reset_wait_state();
     }
 
-    fn collapse_active(
-        &mut self,
-        api: &DiscordPreview,
-        registry: &ActiveTraceRegistry,
-        succeeded: bool,
-        now: Instant,
-    ) {
-        if let Some(card_id) = self.active_card.take() {
-            let summary = self
-                .trace
-                .as_ref()
-                .map(|t| t.render_final_summary(now_epoch_secs(), now, succeeded))
-                .unwrap_or_else(|| {
-                    let loc = crate::i18n::process_locale();
-                    if succeeded {
-                        loc.pick("-# ✅ Completed", "-# ✅ 已完成").to_owned()
-                    } else {
-                        loc.pick("-# ⚠️ Failed", "-# ⚠️ 执行异常").to_owned()
-                    }
-                });
-            if self.active_card_is_v2 {
-                let _ = api.trace_collapse_v2_by_id(self.channel, card_id, &summary);
-            } else {
-                let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
-            }
-            registry.unregister(card_id.get());
-        }
-        self.active_card_is_v2 = false;
-        self.adopted_awaiting_data = false;
-        self.trace = None;
-        self.last_rendered = None;
-        self.reset_wait_state();
-    }
-
     #[cfg(test)]
     pub(crate) fn tick(
         &mut self,
@@ -960,10 +924,9 @@ impl PassiveObserverState {
     ) {
         if channel_reply_gen != self.last_channel_reply_gen {
             self.last_channel_reply_gen = channel_reply_gen;
-            self.replied_this_turn = true;
             self.suppress_new_cards_this_turn = true;
             if self.active_card.is_some() {
-                self.collapse_active(api, registry, true, now);
+                self.delete_active(api, registry, now);
             }
         }
 
@@ -971,19 +934,14 @@ impl PassiveObserverState {
         if fold_gen != self.last_fold_gen {
             self.last_fold_gen = fold_gen;
             if replied_in_channel {
-                self.replied_this_turn = true;
                 self.suppress_new_cards_this_turn = true;
                 if self.active_card.is_some() {
-                    self.collapse_active(api, registry, true, now);
+                    self.delete_active(api, registry, now);
                 }
             } else {
                 self.recent_wait_fold_at = Some(now);
                 if self.active_card.is_some() {
-                    if self.replied_this_turn {
-                        self.collapse_active(api, registry, true, now);
-                    } else {
-                        self.delete_active(api, registry, now);
-                    }
+                    self.delete_active(api, registry, now);
                 } else {
                     self.trace = None;
                     self.reset_wait_state();
@@ -1054,18 +1012,13 @@ impl PassiveObserverState {
                                 continue;
                             }
                             if self.active_card.is_some() {
-                                if self.replied_this_turn {
-                                    self.collapse_active(api, registry, true, now);
-                                } else {
-                                    self.delete_active(api, registry, now);
-                                }
+                                self.delete_active(api, registry, now);
                             } else {
                                 self.reset_wait_state();
                             }
                             self.last_origin = new_origin;
                             self.step_seq = 0;
                             self.adopted_awaiting_data = false;
-                            self.replied_this_turn = false;
                             self.suppress_new_cards_this_turn = false;
                             self.recent_wait_fold_at = None;
                             self.last_activity_at = now;
@@ -1107,7 +1060,6 @@ impl PassiveObserverState {
                             self.last_had_non_self_cmd = ev.has_non_self_run_command;
                             self.last_batch_had_self_wait = ev.has_self_wait;
                             if ev.has_self_reply_or_send {
-                                self.replied_this_turn = true;
                                 self.suppress_new_cards_this_turn = true;
                             }
                             self.last_activity_at = now;
@@ -1186,11 +1138,7 @@ impl PassiveObserverState {
                                 self.last_activity_at = now;
                                 force_patch_wait = true;
                             } else if self.active_card.is_some() {
-                                if self.replied_this_turn {
-                                    self.collapse_active(api, registry, true, now);
-                                } else {
-                                    self.delete_active(api, registry, now);
-                                }
+                                self.delete_active(api, registry, now);
                             } else {
                                 self.trace = None;
                                 self.reset_wait_state();
@@ -2031,7 +1979,7 @@ mod tests {
         assert!(obs.active_card.is_none());
         assert_eq!(obs.task_state, ObserverTaskState::Idle);
 
-        // 7. `fold_gen` (batonbird reply/send) collapses active Waiting card as completed.
+        // 7. `fold_gen` (batonbird reply/send) cleanly deletes the active Waiting card.
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
         append_line(
             &tp,
@@ -2050,8 +1998,7 @@ mod tests {
         {
             let recorded = calls.lock().unwrap();
             let last = recorded.last().unwrap();
-            let txt = last.2["components"][0]["content"].as_str().unwrap();
-            assert!(txt.contains("✅"), "fold_gen must mark completed: {txt}");
+            assert_eq!(last.0, "DELETE", "fold_gen must delete active Waiting card");
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2397,7 +2344,7 @@ mod tests {
     }
 
     #[test]
-    fn passive_observer_deletes_on_silent_fold_and_collapses_on_replied_fold() {
+    fn passive_observer_deletes_on_both_silent_and_replied_fold() {
         let dir = temp_dir("fold-modes");
         let tp = dir.join("transcript.jsonl");
         fs::write(&tp, "").unwrap();
@@ -2438,7 +2385,7 @@ mod tests {
         assert!(obs.active_card.is_none());
         assert_eq!(calls.lock().unwrap().last().unwrap().0, "DELETE");
 
-        // Second turn with replied fold (replied_in_channel = true) -> PATCH collapse.
+        // Second turn with replied fold (replied_in_channel = true) -> DELETE as well.
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer_bus"}"#);
         append_line(
             &tp,
@@ -2462,7 +2409,7 @@ mod tests {
             t0 + Duration::from_secs(3),
         );
         assert!(obs.active_card.is_none());
-        assert_eq!(calls.lock().unwrap().last().unwrap().0, "PATCH");
+        assert_eq!(calls.lock().unwrap().last().unwrap().0, "DELETE");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2692,14 +2639,7 @@ mod tests {
         assert!(obs.active_card.is_none());
         assert_eq!(obs.task_state, ObserverTaskState::Idle);
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.last().unwrap().0, "PATCH");
-        let txt = recorded.last().unwrap().2["components"][0]["content"]
-            .as_str()
-            .unwrap();
-        assert!(
-            txt.contains("✅"),
-            "expected collapsed ✅ summary, got: {txt}"
-        );
+        assert_eq!(recorded.last().unwrap().0, "DELETE");
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1351,14 +1351,14 @@ fn finish_trace_session(
     sess: DesktopTraceSession,
     api: Option<Arc<DiscordPreview>>,
     succeeded: bool,
-    delete_card: bool,
+    _delete_card: bool,
 ) -> Option<(Id, Id, String)> {
     let (card_id, summary) = sess.finish(succeeded)?;
     let api = api?;
     let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
         return None;
     };
-    if succeeded && delete_card {
+    if succeeded {
         let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
     } else {
         let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
@@ -1908,17 +1908,17 @@ impl DesktopHub {
             .insert(item.bot.clone(), (ch, orig, Arc::clone(&cfg.api)));
     }
 
-    /// Finish and fold (or delete when `delete_card` is true on silent success)
-    /// any active trace session. No-op if no trace or no card was posted.
+    /// Finish any active trace session: delete on clean success (falling back
+    /// to 1-line collapse if DELETE fails), or collapse on failure.
     pub fn finish_active_trace(&self, bot: &str, succeeded: bool) -> Option<(Id, Id, String)> {
-        self.finish_active_trace_ex(bot, succeeded, false)
+        self.finish_active_trace_ex(bot, succeeded, true)
     }
 
     pub fn finish_active_trace_ex(
         &self,
         bot: &str,
         succeeded: bool,
-        delete_card: bool,
+        _delete_card: bool,
     ) -> Option<(Id, Id, String)> {
         let (sess, (ch, orig, api)) = {
             let mut inner = self.inner.lock().ok()?;
@@ -1927,7 +1927,7 @@ impl DesktopHub {
             (sess, meta)
         };
         let (card_id, summary) = sess.finish(succeeded)?;
-        if succeeded && delete_card {
+        if succeeded {
             let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
         } else {
             let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
@@ -1935,7 +1935,8 @@ impl DesktopHub {
         Some((ch, card_id, summary))
     }
 
-    /// Finish and collapse an active trace only when its channel matches `channel`.
+    /// Finish an active trace only when its channel matches `channel`: delete
+    /// on clean success (collapse fallback), or collapse on failure.
     /// Prevents replies on another channel/thread from disturbing an unrelated trace.
     pub fn finish_active_trace_for_channel(
         &self,
@@ -1957,7 +1958,11 @@ impl DesktopHub {
             (sess, meta)
         };
         let (card_id, summary) = sess.finish(succeeded)?;
-        let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
+        if succeeded {
+            let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+        } else {
+            let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
+        }
         Some((ch, card_id, summary))
     }
 
@@ -2051,7 +2056,7 @@ impl DesktopHub {
         msg_id: Option<u64>,
         succeeded: bool,
     ) -> Option<(Id, Id, String)> {
-        self.complete_turn_ex(bot, msg_id, succeeded, false)
+        self.complete_turn_ex(bot, msg_id, succeeded, true)
     }
 
     pub fn complete_turn_ex(
@@ -2894,14 +2899,21 @@ mod tests {
                 let mut buf = Vec::new();
                 let _ = req.into_body().into_reader().read_to_end(&mut buf);
                 let body = String::from_utf8_lossy(&buf).into_owned();
-                let resp = if path.ends_with("/users/@me") {
-                    json!({"id": "40", "bot": true}).to_string()
+                let is_delete = method == "DELETE";
+                let (status, resp) = if path.ends_with("/users/@me") {
+                    (200, json!({"id": "40", "bot": true}).to_string())
+                } else if is_delete {
+                    self.0.lock().unwrap().push((method, path, body));
+                    (204, String::new())
                 } else {
                     self.0.lock().unwrap().push((method, path, body));
-                    json!({"id": "9001", "channel_id": "100", "content": "ok"}).to_string()
+                    (
+                        200,
+                        json!({"id": "9001", "channel_id": "100", "content": "ok"}).to_string(),
+                    )
                 };
                 Ok(ureq::http::Response::builder()
-                    .status(200)
+                    .status(status)
                     .body(ureq::Body::builder().data(resp.into_bytes()))?)
             }
         }
@@ -2967,18 +2979,18 @@ mod tests {
             }));
         }
 
-        // Finishing active trace collapses the V2 card cleanly to bare Text Display.
+        // Finishing active trace cleanly deletes the transient V2 card.
         let folded = hub.finish_active_trace("lead-main", true);
         assert!(folded.is_some());
         assert!(!hub.has_active_trace("lead-main"));
         {
             let recorded = posts.lock().unwrap();
-            assert!(recorded.iter().any(|(m, _, b)| {
-                m == "PATCH"
-                    && b.contains("\"flags\":36864")
-                    && !b.contains("\"embeds\"")
-                    && b.contains("\"type\":10")
-            }));
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(m, p, _)| m == "DELETE" && p.ends_with("/9001")),
+                "expected DELETE on clean finish, got: {recorded:?}"
+            );
         }
         let _ = fs::remove_dir_all(&dir);
     }
@@ -3436,7 +3448,8 @@ mod tests {
             log.lock().unwrap()
         );
 
-        // Contrast: `complete_turn_ex(..., false)` collapses via PATCH.
+        // Contrast: `finish_active_trace_for_channel(..., true)` deletes on clean success;
+        // mismatched channel leaves trace untouched.
         log.lock().unwrap().clear();
         let item2 = DesktopQueueItem {
             seq: 0,
@@ -3466,8 +3479,8 @@ mod tests {
         };
         let _ = hub
             .enqueue_local_notify_traced(
-                item2,
-                api,
+                item2.clone(),
+                Arc::clone(&api),
                 Some(transcript.clone()),
                 None,
                 Some("-# From Alpha".to_owned()),
@@ -3497,7 +3510,7 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(25));
         }
-        // Contrast: mismatched channel leaves trace untouched; matched channel collapses via PATCH.
+        // Mismatched channel leaves trace untouched; matched channel deletes on clean success.
         assert!(
             hub.finish_active_trace_for_channel("lead-main", Id::new(200).unwrap(), true)
                 .is_none()
@@ -3512,8 +3525,57 @@ mod tests {
             log.lock()
                 .unwrap()
                 .iter()
+                .any(|(m, p)| m == "DELETE" && p.ends_with("/9500")),
+            "expected DELETE when channel matches on success, folded={folded:?}, got: {:?}",
+            log.lock().unwrap()
+        );
+
+        // Failure MUST still collapse via PATCH so the warning card remains visible.
+        log.lock().unwrap().clear();
+        let mut item3 = item2;
+        item3.msg_id = 9003;
+        item3.chain_root = 9003;
+        let _ = hub
+            .enqueue_local_notify_traced(
+                item3,
+                api,
+                Some(transcript.clone()),
+                None,
+                Some("-# From Alpha".to_owned()),
+            )
+            .unwrap();
+        let got3 = hub
+            .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+            .unwrap();
+        assert_eq!(got3["item"]["msg_id"], 9003);
+        thread::sleep(Duration::from_millis(120));
+        let mut f3 = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f3,
+            r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"read_file","args":{{"Path":"\"/tmp/c.rs\""}}}}]}}"#
+        )
+        .unwrap();
+        drop(f3);
+        let deadline3 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline3 {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "POST" && p.ends_with("/messages"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        let failed = hub.finish_active_trace_for_channel("lead-main", Id::new(100).unwrap(), false);
+        assert!(failed.is_some());
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
                 .any(|(m, p)| m == "PATCH" && p.ends_with("/9500")),
-            "expected PATCH collapse when channel matches, folded={folded:?}, got: {:?}",
+            "expected PATCH collapse on failure, got: {:?}",
             log.lock().unwrap()
         );
         let _ = fs::remove_dir_all(&dir);

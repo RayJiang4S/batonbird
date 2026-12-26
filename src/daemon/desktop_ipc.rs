@@ -1021,10 +1021,9 @@ pub(crate) fn handle_desktop_send_ex(
         .actor_solo_channel(bot)
         .is_some_and(|home| home == ch);
     if let Some(item) = active_item.as_ref().filter(|i| i.one_way_wakeup) {
-        let delete_card = item.trace_channel != ch.get();
-        let _ = hub.complete_turn_ex(bot, Some(item.msg_id), true, delete_card);
+        let _ = hub.complete_turn_ex(bot, Some(item.msg_id), true, true);
     } else if active_item.as_ref().is_some_and(|i| i.channel == ch.get()) {
-        let _ = hub.finish_active_trace_ex(bot, true, false);
+        let _ = hub.finish_active_trace_ex(bot, true, true);
     } else if active_item.is_none() {
         let _ = hub.finish_active_trace_for_channel(bot, ch, true);
     }

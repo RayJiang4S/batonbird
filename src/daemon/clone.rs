@@ -1519,16 +1519,12 @@ pub(crate) fn execute_clone_turn(
         }
     })();
 
-    let is_silent_no_reply = run_result.as_ref().is_ok_and(|out| {
-        let t = out.text.trim();
-        t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
-    });
     let progress_card = progress.finish(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !cancel_flag.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
-        if is_silent_no_reply {
+        if run_result.is_ok() {
             let _ = api.trace_delete_or_collapse_v2_by_id(thread_ch, card, summary);
         } else {
             let collapse_summary = super::turn::select_collapse_summary_with_context(

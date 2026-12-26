@@ -140,6 +140,7 @@ where
 }
 
 pub(crate) fn serve(config_path: &Path) -> Result<()> {
+    let _serve_guard = super::enter_daemon_serve_mode();
     super::install_signal_handlers();
     let daemon = Arc::new(super::check::load_and_compile(config_path)?);
     daemon.check_daemon_legacy_guard()?;

@@ -15,6 +15,121 @@ use std::{
     time::Instant,
 };
 
+struct RuntimeEventCounters {
+    trace_post_ok: AtomicU64,
+    trace_post_fail: AtomicU64,
+    trace_edit_ok: AtomicU64,
+    trace_edit_fail: AtomicU64,
+    trace_delete_ok: AtomicU64,
+    trace_delete_fail: AtomicU64,
+    trace_stale_collapsed: AtomicU64,
+    trace_orphan_recovered: AtomicU64,
+    mirror_sent: AtomicU64,
+    mirror_fail: AtomicU64,
+    mirror_skipped: AtomicU64,
+    stdout_rotations: AtomicU64,
+}
+
+static RUNTIME_COUNTERS: RuntimeEventCounters = RuntimeEventCounters {
+    trace_post_ok: AtomicU64::new(0),
+    trace_post_fail: AtomicU64::new(0),
+    trace_edit_ok: AtomicU64::new(0),
+    trace_edit_fail: AtomicU64::new(0),
+    trace_delete_ok: AtomicU64::new(0),
+    trace_delete_fail: AtomicU64::new(0),
+    trace_stale_collapsed: AtomicU64::new(0),
+    trace_orphan_recovered: AtomicU64::new(0),
+    mirror_sent: AtomicU64::new(0),
+    mirror_fail: AtomicU64::new(0),
+    mirror_skipped: AtomicU64::new(0),
+    stdout_rotations: AtomicU64::new(0),
+};
+
+pub(crate) fn record_trace_post(ok: bool) {
+    if ok {
+        RUNTIME_COUNTERS
+            .trace_post_ok
+            .fetch_add(1, Ordering::Relaxed);
+    } else {
+        RUNTIME_COUNTERS
+            .trace_post_fail
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_trace_edit(ok: bool) {
+    if ok {
+        RUNTIME_COUNTERS
+            .trace_edit_ok
+            .fetch_add(1, Ordering::Relaxed);
+    } else {
+        RUNTIME_COUNTERS
+            .trace_edit_fail
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_trace_delete(ok: bool) {
+    if ok {
+        RUNTIME_COUNTERS
+            .trace_delete_ok
+            .fetch_add(1, Ordering::Relaxed);
+    } else {
+        RUNTIME_COUNTERS
+            .trace_delete_fail
+            .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn record_trace_stale_collapsed() {
+    RUNTIME_COUNTERS
+        .trace_stale_collapsed
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_trace_orphan_recovered() {
+    RUNTIME_COUNTERS
+        .trace_orphan_recovered
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_mirror_sent() {
+    RUNTIME_COUNTERS.mirror_sent.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_mirror_fail() {
+    RUNTIME_COUNTERS.mirror_fail.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_mirror_skipped() {
+    RUNTIME_COUNTERS
+        .mirror_skipped
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_stdout_rotation() {
+    RUNTIME_COUNTERS
+        .stdout_rotations
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn runtime_counters_snapshot() -> Value {
+    json!({
+        "trace_post_ok": RUNTIME_COUNTERS.trace_post_ok.load(Ordering::Relaxed),
+        "trace_post_fail": RUNTIME_COUNTERS.trace_post_fail.load(Ordering::Relaxed),
+        "trace_edit_ok": RUNTIME_COUNTERS.trace_edit_ok.load(Ordering::Relaxed),
+        "trace_edit_fail": RUNTIME_COUNTERS.trace_edit_fail.load(Ordering::Relaxed),
+        "trace_delete_ok": RUNTIME_COUNTERS.trace_delete_ok.load(Ordering::Relaxed),
+        "trace_delete_fail": RUNTIME_COUNTERS.trace_delete_fail.load(Ordering::Relaxed),
+        "trace_stale_collapsed": RUNTIME_COUNTERS.trace_stale_collapsed.load(Ordering::Relaxed),
+        "trace_orphan_recovered": RUNTIME_COUNTERS.trace_orphan_recovered.load(Ordering::Relaxed),
+        "mirror_sent": RUNTIME_COUNTERS.mirror_sent.load(Ordering::Relaxed),
+        "mirror_fail": RUNTIME_COUNTERS.mirror_fail.load(Ordering::Relaxed),
+        "mirror_skipped": RUNTIME_COUNTERS.mirror_skipped.load(Ordering::Relaxed),
+        "stdout_rotations": RUNTIME_COUNTERS.stdout_rotations.load(Ordering::Relaxed),
+    })
+}
+
 pub(crate) struct BotTelemetry {
     online: AtomicBool,
     reconnects: AtomicU64,
@@ -349,6 +464,7 @@ impl DaemonTelemetry {
             "bots": bots_json,
             "lanes": lanes_json,
             "desktop": desktop,
+            "runtime_stats": runtime_counters_snapshot(),
         })
     }
 }
@@ -515,5 +631,41 @@ mod tests {
         assert_eq!(s3["in_flight_clones"], json!([]));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_counters_snapshot_increments_cleanly() {
+        let before = runtime_counters_snapshot();
+        record_trace_post(true);
+        record_trace_post(false);
+        record_trace_edit(true);
+        record_trace_edit(false);
+        record_trace_delete(true);
+        record_trace_delete(false);
+        record_trace_stale_collapsed();
+        record_trace_orphan_recovered();
+        record_mirror_sent();
+        record_mirror_fail();
+        record_mirror_skipped();
+        record_stdout_rotation();
+        let after = runtime_counters_snapshot();
+        for key in [
+            "trace_post_ok",
+            "trace_post_fail",
+            "trace_edit_ok",
+            "trace_edit_fail",
+            "trace_delete_ok",
+            "trace_delete_fail",
+            "trace_stale_collapsed",
+            "trace_orphan_recovered",
+            "mirror_sent",
+            "mirror_fail",
+            "mirror_skipped",
+            "stdout_rotations",
+        ] {
+            let b = before[key].as_u64().unwrap();
+            let a = after[key].as_u64().unwrap();
+            assert!(a > b, "counter {key} did not increment: {b} -> {a}");
+        }
     }
 }

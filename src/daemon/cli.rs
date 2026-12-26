@@ -1400,6 +1400,24 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
             lines.push(format!("in_flight_clones: {}", ids.join(", ")));
         }
     }
+    if show_stats && let Some(rs) = resp.get("runtime_stats").and_then(Value::as_object) {
+        let g = |k: &str| rs.get(k).and_then(Value::as_u64).unwrap_or(0);
+        lines.push(format!(
+            "stats: trace(post={}/{} edit={}/{} del={}/{} stale={} orphan={}) mirror(sent={} fail={} skip={}) rotations={}",
+            g("trace_post_ok"),
+            g("trace_post_fail"),
+            g("trace_edit_ok"),
+            g("trace_edit_fail"),
+            g("trace_delete_ok"),
+            g("trace_delete_fail"),
+            g("trace_stale_collapsed"),
+            g("trace_orphan_recovered"),
+            g("mirror_sent"),
+            g("mirror_fail"),
+            g("mirror_skipped"),
+            g("stdout_rotations"),
+        ));
+    }
     lines.join("\n")
 }
 
@@ -2524,5 +2542,50 @@ mod tests {
         assert!(timeout_msg.contains("drain_timeout"));
         assert!(timeout_msg.contains("a-solo"));
         assert!(timeout_msg.contains("lead"));
+    }
+
+    #[test]
+    fn status_stats_human_formats_runtime_stats_line() {
+        let rendered = format_status_human_ext(
+            &json!({
+                "healthy": true,
+                "idle": true,
+                "legacy_guard_ok": true,
+                "pid": 42,
+                "uptime_secs": 120,
+                "socket": "/tmp/d.sock",
+                "runtime_stats": {
+                    "trace_post_ok": 10,
+                    "trace_post_fail": 1,
+                    "trace_edit_ok": 20,
+                    "trace_edit_fail": 2,
+                    "trace_delete_ok": 8,
+                    "trace_delete_fail": 0,
+                    "trace_stale_collapsed": 1,
+                    "trace_orphan_recovered": 3,
+                    "mirror_sent": 5,
+                    "mirror_fail": 1,
+                    "mirror_skipped": 7,
+                    "stdout_rotations": 2
+                }
+            }),
+            true,
+        );
+        assert!(rendered.contains(
+            "stats: trace(post=10/1 edit=20/2 del=8/0 stale=1 orphan=3) mirror(sent=5 fail=1 skip=7) rotations=2"
+        ));
+        let compact = format_status_human_ext(
+            &json!({
+                "healthy": true,
+                "idle": true,
+                "legacy_guard_ok": true,
+                "pid": 42,
+                "uptime_secs": 120,
+                "socket": "/tmp/d.sock",
+                "runtime_stats": {"trace_post_ok": 1}
+            }),
+            false,
+        );
+        assert!(!compact.contains("stats: trace("));
     }
 }

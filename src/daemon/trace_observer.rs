@@ -264,6 +264,11 @@ pub(crate) fn reconcile_startup_traces(
                     } else {
                         let _ = api.trace_collapse_by_id(ch, card, &notice);
                     }
+                    super::telemetry::record_trace_orphan_recovered();
+                    let _ = super::emit(serde_json::json!({
+                        "trace_orphan_recovered": entry.actor_key,
+                        "kind": "headless",
+                    }));
                 }
                 registry.unregister(entry.card_msg_id);
             }
@@ -281,6 +286,11 @@ pub(crate) fn reconcile_startup_traces(
                     } else {
                         let _ = api.trace_collapse_by_id(ch, card, &notice);
                     }
+                    super::telemetry::record_trace_orphan_recovered();
+                    let _ = super::emit(serde_json::json!({
+                        "trace_orphan_recovered": entry.actor_key,
+                        "kind": "clone",
+                    }));
                 }
                 registry.unregister(entry.card_msg_id);
             }
@@ -852,6 +862,10 @@ impl PassiveObserverState {
             } else {
                 let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
             }
+            super::telemetry::record_trace_stale_collapsed();
+            let _ = super::emit(serde_json::json!({
+                "trace_stale_collapsed": self.bot_key,
+            }));
             registry.unregister(card_id.get());
         }
         self.active_card_is_v2 = false;

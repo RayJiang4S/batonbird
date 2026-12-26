@@ -864,6 +864,11 @@ impl DiscordPreview {
             return false;
         };
         let ok = self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200;
+        crate::daemon::telemetry::record_trace_edit(ok);
+        if !ok {
+            let _ =
+                crate::daemon::emit(json!({"trace_op_failed": "edit", "channel": channel.get()}));
+        }
         if ok && components.is_some() {
             crate::daemon::trace_observer::unregister_global_trace(card.get());
         }
@@ -989,12 +994,19 @@ impl DiscordPreview {
         });
         let bytes = serde_json::to_vec(&body).ok()?;
         let resp = self.guarded(|| self.http.send("POST", &path, bytes));
-        let parsed = success(&resp)?;
-        parsed["id"]
-            .as_str()?
-            .parse::<NonZeroU64>()
-            .ok()
-            .filter(|id| *id > original && *id != channel)
+        let res = success(&resp).and_then(|parsed| {
+            parsed["id"]
+                .as_str()?
+                .parse::<NonZeroU64>()
+                .ok()
+                .filter(|id| *id > original && *id != channel)
+        });
+        crate::daemon::telemetry::record_trace_post(res.is_some());
+        if res.is_none() {
+            let _ =
+                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
+        }
+        res
     }
 
     /// Post a standalone silent Components V2 trace card (no `message_reference`).
@@ -1017,12 +1029,19 @@ impl DiscordPreview {
         });
         let bytes = serde_json::to_vec(&body).ok()?;
         let resp = self.guarded(|| self.http.send("POST", &path, bytes));
-        let parsed = success(&resp)?;
-        parsed["id"]
-            .as_str()?
-            .parse::<NonZeroU64>()
-            .ok()
-            .filter(|id| *id > original && *id != channel)
+        let res = success(&resp).and_then(|parsed| {
+            parsed["id"]
+                .as_str()?
+                .parse::<NonZeroU64>()
+                .ok()
+                .filter(|id| *id > original && *id != channel)
+        });
+        crate::daemon::telemetry::record_trace_post(res.is_some());
+        if res.is_none() {
+            let _ =
+                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
+        }
+        res
     }
 
     /// Post an unanchored standalone silent Components V2 trace card (passive observer).
@@ -1042,17 +1061,24 @@ impl DiscordPreview {
         });
         let bytes = serde_json::to_vec(&body).ok()?;
         let resp = self.guarded(|| self.http.send_post(&path, bytes));
-        let status = resp["status"].as_u64()?;
-        if !matches!(status, 200 | 201) {
-            return None;
+        let res = resp["status"]
+            .as_u64()
+            .filter(|s| matches!(s, 200 | 201))
+            .and_then(|_| resp["body"].as_str())
+            .and_then(|raw| crate::turn_stream::decode_json(raw.as_bytes()).ok())
+            .and_then(|parsed| {
+                parsed["id"]
+                    .as_str()?
+                    .parse::<NonZeroU64>()
+                    .ok()
+                    .filter(|id| *id > channel)
+            });
+        crate::daemon::telemetry::record_trace_post(res.is_some());
+        if res.is_none() {
+            let _ =
+                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
         }
-        let raw = resp["body"].as_str()?;
-        let parsed = crate::turn_stream::decode_json(raw.as_bytes()).ok()?;
-        parsed["id"]
-            .as_str()?
-            .parse::<NonZeroU64>()
-            .ok()
-            .filter(|id| *id > channel)
+        res
     }
 
     /// Repost a live Components V2 trace card silently at the bottom of the channel.
@@ -1074,17 +1100,24 @@ impl DiscordPreview {
         });
         let bytes = serde_json::to_vec(&body).ok()?;
         let resp = self.guarded(|| self.http.send_post(&path, bytes));
-        let status = resp["status"].as_u64()?;
-        if !matches!(status, 200 | 201) {
-            return None;
+        let res = resp["status"]
+            .as_u64()
+            .filter(|s| matches!(s, 200 | 201))
+            .and_then(|_| resp["body"].as_str())
+            .and_then(|raw| crate::turn_stream::decode_json(raw.as_bytes()).ok())
+            .and_then(|parsed| {
+                parsed["id"]
+                    .as_str()?
+                    .parse::<NonZeroU64>()
+                    .ok()
+                    .filter(|id| *id > original && *id != channel)
+            });
+        crate::daemon::telemetry::record_trace_post(res.is_some());
+        if res.is_none() {
+            let _ =
+                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
         }
-        let raw = resp["body"].as_str()?;
-        let parsed = crate::turn_stream::decode_json(raw.as_bytes()).ok()?;
-        parsed["id"]
-            .as_str()?
-            .parse::<NonZeroU64>()
-            .ok()
-            .filter(|id| *id > original && *id != channel)
+        res
     }
 
     /// Update an existing silent Components V2 trace card (no `content` or `embeds`).
@@ -1107,7 +1140,13 @@ impl DiscordPreview {
         let Ok(bytes) = serde_json::to_vec(&body) else {
             return false;
         };
-        self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200
+        let ok = self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200;
+        crate::daemon::telemetry::record_trace_edit(ok);
+        if !ok {
+            let _ =
+                crate::daemon::emit(json!({"trace_op_failed": "edit", "channel": channel.get()}));
+        }
+        ok
     }
 
     /// Update an existing silent Components V2 trace card by `(channel, card)`.
@@ -1129,7 +1168,13 @@ impl DiscordPreview {
         let Ok(bytes) = serde_json::to_vec(&body) else {
             return false;
         };
-        self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200
+        let ok = self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200;
+        crate::daemon::telemetry::record_trace_edit(ok);
+        if !ok {
+            let _ =
+                crate::daemon::emit(json!({"trace_op_failed": "edit", "channel": channel.get()}));
+        }
+        ok
     }
 
     /// Collapse an existing Components V2 trace card to a bare single-line Text Display.
@@ -1191,9 +1236,16 @@ impl DiscordPreview {
         fallback_summary: &str,
     ) -> bool {
         if self.delete_message(channel, card) {
+            crate::daemon::telemetry::record_trace_delete(true);
             crate::daemon::trace_observer::unregister_global_trace(card.get());
             return true;
         }
+        crate::daemon::telemetry::record_trace_delete(false);
+        let _ = crate::daemon::emit(json!({
+            "trace_op_failed": "delete",
+            "channel": channel.get(),
+            "fallback": true,
+        }));
         if is_v2 {
             self.trace_collapse_v2_by_id(channel, card, fallback_summary)
         } else {
@@ -1231,12 +1283,19 @@ impl DiscordPreview {
         let path = req["path"].as_str()?.to_owned();
         let bytes = serde_json::to_vec(&req["body"]).ok()?;
         let resp = self.guarded(|| self.http.send("POST", &path, bytes));
-        let body = success(&resp)?;
-        body["id"]
-            .as_str()?
-            .parse::<NonZeroU64>()
-            .ok()
-            .filter(|id| *id > original && *id != channel)
+        let res = success(&resp).and_then(|body| {
+            body["id"]
+                .as_str()?
+                .parse::<NonZeroU64>()
+                .ok()
+                .filter(|id| *id > original && *id != channel)
+        });
+        crate::daemon::telemetry::record_trace_post(res.is_some());
+        if res.is_none() {
+            let _ =
+                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
+        }
+        res
     }
 
     /// Post a standalone silent Embed trace card into `channel` with optional components.

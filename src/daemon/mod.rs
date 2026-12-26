@@ -45,7 +45,7 @@ use std::{
     process::ExitCode,
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -60,6 +60,36 @@ pub(crate) fn is_version_flag(arg: &str) -> bool {
 
 pub(crate) static STOPPING: AtomicBool = AtomicBool::new(false);
 pub(crate) static HARD_STOP: AtomicBool = AtomicBool::new(false);
+static DAEMON_SERVE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) struct ServeModeGuard;
+
+impl Drop for ServeModeGuard {
+    fn drop(&mut self) {
+        DAEMON_SERVE_MODE.store(false, Ordering::Release);
+    }
+}
+
+pub(crate) fn enter_daemon_serve_mode() -> ServeModeGuard {
+    DAEMON_SERVE_MODE.store(true, Ordering::Release);
+    ServeModeGuard
+}
+
+pub(crate) fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+pub(crate) fn stamp_event_value(mut v: Value, serve_mode: bool, ts_ms: u64) -> Value {
+    if serve_mode
+        && let Some(obj) = v.as_object_mut()
+        && !obj.contains_key("ts")
+    {
+        obj.insert("ts".to_owned(), Value::from(ts_ms));
+    }
+    v
+}
 
 pub(crate) fn is_hard_stopping() -> bool {
     HARD_STOP.load(Ordering::Acquire)
@@ -91,8 +121,9 @@ pub(crate) fn sleep_interruptible(duration: Duration) {
 }
 
 pub(crate) fn emit(v: Value) -> Result<()> {
+    let stamped = stamp_event_value(v, DAEMON_SERVE_MODE.load(Ordering::Acquire), now_epoch_ms());
     let mut out = io::stdout().lock();
-    writeln!(out, "{v}")
+    writeln!(out, "{stamped}")
         .and_then(|_| out.flush())
         .map_err(|_| "operator")
 }
@@ -304,5 +335,17 @@ mod tests {
         assert!(is_version_flag("-V"));
         assert!(!is_version_flag("-v"));
         assert!(!is_version_flag("status"));
+    }
+
+    #[test]
+    fn stamp_event_value_adds_ts_only_in_serve_mode_and_preserves_existing_ts() {
+        let cli_val = stamp_event_value(serde_json::json!({"ok": true}), false, 1234);
+        assert!(cli_val.get("ts").is_none());
+
+        let serve_val = stamp_event_value(serde_json::json!({"bot_online": "a"}), true, 5678);
+        assert_eq!(serve_val["ts"], 5678);
+
+        let existing = stamp_event_value(serde_json::json!({"ev": 1, "ts": 99}), true, 5678);
+        assert_eq!(existing["ts"], 99);
     }
 }

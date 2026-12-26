@@ -1636,6 +1636,7 @@ fn handle_connection(
                     "degraded_lanes": ops.degraded_lanes,
                     "draining": ctx.telemetry.is_draining(),
                     "rebind_count": fed.listener_snapshot().rebind_count,
+                    "runtime_stats": super::telemetry::runtime_counters_snapshot(),
                 }),
             );
         }

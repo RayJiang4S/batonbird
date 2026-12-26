@@ -682,6 +682,7 @@ impl DesktopMirrorState {
                         || is_slash_control_command(&raw)
                         || is_pasted_bus_envelope(&raw)
                     {
+                        super::telemetry::record_mirror_skipped();
                         self.in_user_turn = false;
                         self.self_sent_in_turn = false;
                         continue;
@@ -704,9 +705,22 @@ impl DesktopMirrorState {
                             self.home_dir.as_deref(),
                             locale,
                         ) {
+                            super::telemetry::record_mirror_sent();
+                            let _ = super::emit(serde_json::json!({
+                                "mirror_delivered": self.target_key,
+                                "kind": "prompt",
+                                "step": step_index,
+                            }));
                             self.last_mirrored_step = step_index;
                             cursors.advance(&self.target_key, step_index);
                             sent_in_tick = true;
+                        } else {
+                            super::telemetry::record_mirror_fail();
+                            let _ = super::emit(serde_json::json!({
+                                "mirror_failed": self.target_key,
+                                "kind": "prompt",
+                                "step": step_index,
+                            }));
                         }
                     }
                 }
@@ -743,6 +757,7 @@ impl DesktopMirrorState {
                         continue;
                     }
                     if self.self_sent_in_turn || current_reply_gen > self.turn_start_reply_gen {
+                        super::telemetry::record_mirror_skipped();
                         self.in_user_turn = false;
                         continue;
                     }
@@ -762,6 +777,7 @@ impl DesktopMirrorState {
                     .unwrap_or_default();
                     self.in_user_turn = false;
                     if is_silent_reply_marker(&raw) {
+                        super::telemetry::record_mirror_skipped();
                         continue;
                     }
                     if step_index > self.last_mirrored_step {
@@ -782,9 +798,22 @@ impl DesktopMirrorState {
                             self.home_dir.as_deref(),
                             locale,
                         ) {
+                            super::telemetry::record_mirror_sent();
+                            let _ = super::emit(serde_json::json!({
+                                "mirror_delivered": self.target_key,
+                                "kind": "reply",
+                                "step": step_index,
+                            }));
                             self.last_mirrored_step = step_index;
                             cursors.advance(&self.target_key, step_index);
                             sent_in_tick = true;
+                        } else {
+                            super::telemetry::record_mirror_fail();
+                            let _ = super::emit(serde_json::json!({
+                                "mirror_failed": self.target_key,
+                                "kind": "reply",
+                                "step": step_index,
+                            }));
                         }
                     }
                 }

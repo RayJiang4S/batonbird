@@ -442,7 +442,9 @@ impl TranscriptParser for AgyTranscriptParser {
                     calls.iter().any(|c| {
                         let cmdline = c["args"]["CommandLine"].as_str().unwrap_or("");
                         let summary = c["args"]["toolSummary"].as_str().unwrap_or("");
-                        is_self_relay_command_str(cmdline) || is_self_relay_command_str(summary)
+                        is_self_relay_command_str(cmdline)
+                            || is_self_relay_command_str(summary)
+                            || crate::desktop_pull::arg_is_true(&c["args"]["IsDaemon"])
                     })
                 });
                 let has_plan_meta = rec.focus.is_some() || rec.steps.is_some();
@@ -2809,6 +2811,170 @@ mod tests {
             txt.contains("⏸️"),
             "expected stale timeout collapse, got: {txt}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_wait_and_is_daemon_commands_never_open_card_or_stall_in_waiting() {
+        let dir = temp_dir("relay-wait-daemon");
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        // Case 1: `bridge-relay wait` with `"IsDaemon": "true"` + GENERIC RUNNING + turn end -> 0 cards, Idle.
+        let tp1 = dir.join("c1.jsonl");
+        fs::write(&tp1, "").unwrap();
+        let mut obs1 = PassiveObserverState::new(
+            "worker".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp1.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_stale_timeout(Duration::from_secs(10));
+        append_line(&tp1, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp1,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"PATH=\"$HOME/.local/bin:$PATH\" bridge-relay wait factory --replace","IsDaemon":"true"}}]}"#,
+        );
+        append_line(
+            &tp1,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"Task Description: PATH=\"$HOME/.local/bin:$PATH\" bridge-relay wait factory --replace\n"}"#,
+        );
+        append_line(
+            &tp1,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs1.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        obs1.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(20),
+        );
+        assert!(obs1.active_card.is_none());
+        assert_eq!(obs1.task_state, ObserverTaskState::Idle);
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Case 2: Same `bridge-relay wait` command WITHOUT IsDaemon -> still 0 cards, Idle.
+        let tp2 = dir.join("c2.jsonl");
+        fs::write(&tp2, "").unwrap();
+        let mut obs2 = PassiveObserverState::new(
+            "worker".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp2.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        append_line(&tp2, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp2,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"PATH=\"$HOME/.local/bin:$PATH\" bridge-relay wait factory --replace"}}]}"#,
+        );
+        append_line(
+            &tp2,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"Task Description: PATH=\"$HOME/.local/bin:$PATH\" bridge-relay wait factory --replace\n"}"#,
+        );
+        append_line(
+            &tp2,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs2.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        assert!(obs2.active_card.is_none());
+        assert_eq!(obs2.task_state, ObserverTaskState::Idle);
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Case 3: Real read_file opens card, then daemon `bridge-relay wait` + turn end deletes card (Plan A).
+        let tp3 = dir.join("c3.jsonl");
+        fs::write(&tp3, "").unwrap();
+        let mut obs3 = PassiveObserverState::new(
+            "worker".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp3.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_stale_timeout(Duration::from_secs(10));
+        append_line(&tp3, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp3,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs3.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        assert_eq!(obs3.active_card.map(Id::get), Some(5001));
+        append_line(
+            &tp3,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"bridge-relay wait factory --replace","IsDaemon":"true"}}]}"#,
+        );
+        append_line(
+            &tp3,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"waiting"}"#,
+        );
+        append_line(
+            &tp3,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs3.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(1),
+        );
+        assert!(obs3.active_card.is_none());
+        assert_eq!(obs3.task_state, ObserverTaskState::Idle);
+        assert_eq!(calls.lock().unwrap().last().unwrap().0, "DELETE");
+
+        // Case 4: Standing `schedule` cron with `"IsDaemon": "true"` -> 0 cards, Idle.
+        calls.lock().unwrap().clear();
+        let tp4 = dir.join("c4.jsonl");
+        fs::write(&tp4, "").unwrap();
+        let mut obs4 = PassiveObserverState::new(
+            "worker".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp4.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        append_line(&tp4, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp4,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"schedule","args":{"CronExpression":"\"0 9 * * *\"","IsDaemon":"true"}}]}"#,
+        );
+        append_line(
+            &tp4,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs4.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        assert!(obs4.active_card.is_none());
+        assert_eq!(obs4.task_state, ObserverTaskState::Idle);
+        assert!(calls.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

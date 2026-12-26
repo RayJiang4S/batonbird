@@ -279,6 +279,13 @@ pub fn unquote_json_string(raw: &str) -> String {
     cur
 }
 
+pub(crate) fn arg_is_true(val: &Value) -> bool {
+    val.as_bool() == Some(true)
+        || val
+            .as_str()
+            .is_some_and(|s| unquote_json_string(s).eq_ignore_ascii_case("true"))
+}
+
 fn batonbird_subcommand(raw: &str) -> Option<&'static str> {
     let s = raw.to_ascii_lowercase();
     let tokens: Vec<&str> = s
@@ -288,7 +295,9 @@ fn batonbird_subcommand(raw: &str) -> Option<&'static str> {
         .collect();
     for (idx, tok) in tokens.iter().enumerate() {
         let base = tok.rsplit('/').next().unwrap_or(tok);
-        if !matches!(base, "batonbird-daemon" | "batonbird") {
+        let is_batonbird = matches!(base, "batonbird-daemon" | "batonbird");
+        let is_generic_relay = base == "relay" || base.ends_with("-relay");
+        if !is_batonbird && !is_generic_relay {
             continue;
         }
         let mut j = idx + 1;
@@ -305,13 +314,13 @@ fn batonbird_subcommand(raw: &str) -> Option<&'static str> {
                 skipped += 1;
                 continue;
             }
-            return match arg {
-                "wait" => Some("wait"),
-                "reply" => Some("reply"),
-                "send" => Some("send"),
-                "progress" => Some("progress"),
-                _ => None,
-            };
+            match arg {
+                "wait" => return Some("wait"),
+                "reply" if is_batonbird => return Some("reply"),
+                "send" if is_batonbird => return Some("send"),
+                "progress" if is_batonbird => return Some("progress"),
+                _ => break,
+            }
         }
     }
     None
@@ -524,16 +533,23 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
                 continue;
             }
             if name == "schedule" {
+                let is_daemon = arg_is_true(&args["IsDaemon"]);
+                if is_daemon {
+                    continue;
+                }
                 let has_dur = args["DurationSeconds"].as_u64().is_some()
                     || args["DurationSeconds"]
                         .as_str()
                         .and_then(|s| unquote_json_string(s).parse::<u64>().ok())
                         .is_some();
-                let is_daemon = args["IsDaemon"].as_bool() == Some(true);
-                if has_dur && !is_daemon {
+                if has_dur {
                     has_schedule_wait = true;
                 }
                 tool_calls.push((name.to_owned(), format_schedule_detail(args)));
+                continue;
+            }
+            if name == "run_command" && arg_is_true(&args["IsDaemon"]) {
+                has_self_wait = true;
                 continue;
             }
             let cmdline = args["CommandLine"]
@@ -3501,5 +3517,51 @@ mod tests {
             log.lock().unwrap()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generic_relay_wait_and_is_daemon_commands_are_classified_non_business() {
+        assert!(is_self_wait_command_str(
+            r#"PATH="$HOME/.local/bin:$PATH" custom-relay wait worker-a --replace"#
+        ));
+        assert!(is_self_wait_command_str(
+            "/abs/path/batonbird wait lead --replace"
+        ));
+        assert!(is_self_wait_command_str(
+            "batonbird peer send --from a --to b --intent handback && batonbird wait a --replace"
+        ));
+        assert!(!is_self_reply_or_send_command_str(
+            "custom-relay send worker-a --text hi"
+        ));
+
+        let generic_ev = json!({
+            "type": "GENERIC",
+            "status": "RUNNING",
+            "content": "Task Description: PATH=\"$HOME/.local/bin:$PATH\" custom-relay wait worker-a --replace\n"
+        });
+        assert_eq!(
+            classify_generic_background_task(&generic_ev),
+            (false, false)
+        );
+
+        let daemon_str = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python3 daemon.py","IsDaemon":"true"}}]}"#,
+        );
+        assert!(daemon_str.tool_calls.is_empty());
+        assert!(!daemon_str.has_non_self_run_command);
+        assert!(daemon_str.has_self_wait);
+
+        let daemon_bool = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"python3 daemon.py","IsDaemon":true}}]}"#,
+        );
+        assert!(daemon_bool.tool_calls.is_empty());
+        assert!(!daemon_bool.has_non_self_run_command);
+        assert!(daemon_bool.has_self_wait);
+
+        let daemon_sched = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"CronExpression":"\"0 9 * * *\"","IsDaemon":"true"}}]}"#,
+        );
+        assert!(daemon_sched.tool_calls.is_empty());
+        assert!(!daemon_sched.has_schedule_wait);
     }
 }

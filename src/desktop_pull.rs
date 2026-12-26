@@ -947,6 +947,7 @@ impl DesktopTraceSession {
                                     crate::daemon::trace_observer::TraceRuntimeKind::Desktop,
                                 started_epoch: crate::live_trace::now_epoch_secs(),
                                 is_v2: true,
+                                header_note: trace.header_note().map(str::to_owned),
                             },
                         );
                         card = Some(id);
@@ -1293,13 +1294,18 @@ fn finish_trace_session(
     sess: DesktopTraceSession,
     api: Option<Arc<DiscordPreview>>,
     succeeded: bool,
+    delete_card: bool,
 ) -> Option<(Id, Id, String)> {
     let (card_id, summary) = sess.finish(succeeded)?;
     let api = api?;
     let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
         return None;
     };
-    let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
+    if succeeded && delete_card {
+        let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+    } else {
+        let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
+    }
     Some((ch, card_id, summary))
 }
 
@@ -1327,7 +1333,7 @@ struct HubInner {
     trace_meta: BTreeMap<String, ActiveTraceMeta>,
     trace_configs: BTreeMap<String, TraceConfig>,
     recent_items: BTreeMap<String, VecDeque<DesktopQueueItem>>,
-    passive_fold_gen: BTreeMap<String, u64>,
+    passive_fold_state: BTreeMap<String, (u64, bool)>,
     passive_progress: BTreeMap<String, (u64, String)>,
     next_gen: u64,
 }
@@ -1361,7 +1367,7 @@ impl DesktopHub {
                 trace_meta: BTreeMap::new(),
                 trace_configs: BTreeMap::new(),
                 recent_items: BTreeMap::new(),
-                passive_fold_gen: BTreeMap::new(),
+                passive_fold_state: BTreeMap::new(),
                 passive_progress: BTreeMap::new(),
                 next_gen: 1,
             }),
@@ -1414,18 +1420,28 @@ impl DesktopHub {
     }
 
     pub fn bump_passive_fold(&self, bot: &str) {
+        self.bump_passive_fold_with_reply(bot, true);
+    }
+
+    pub fn bump_passive_fold_with_reply(&self, bot: &str, replied_in_channel: bool) {
         if let Ok(mut inner) = self.inner.lock() {
-            let entry = inner.passive_fold_gen.entry(bot.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(1);
+            let next = inner
+                .passive_fold_state
+                .get(bot)
+                .map(|(g, _)| g.saturating_add(1))
+                .unwrap_or(1);
+            inner
+                .passive_fold_state
+                .insert(bot.to_owned(), (next, replied_in_channel));
         }
     }
 
-    pub fn passive_fold_gen(&self, bot: &str) -> u64 {
+    pub fn passive_fold_state(&self, bot: &str) -> (u64, bool) {
         self.inner
             .lock()
             .ok()
-            .and_then(|inner| inner.passive_fold_gen.get(bot).copied())
-            .unwrap_or(0)
+            .and_then(|inner| inner.passive_fold_state.get(bot).copied())
+            .unwrap_or((0, true))
     }
 
     pub fn passive_progress(&self, bot: &str) -> Option<(u64, String)> {
@@ -1667,10 +1683,7 @@ impl DesktopHub {
         timeout: Option<Duration>,
         stopping: &AtomicBool,
     ) -> Result<Value> {
-        if let Ok(mut inner) = self.inner.lock() {
-            let entry = inner.passive_fold_gen.entry(bot.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
+        self.bump_passive_fold_with_reply(bot, false);
         let (stale_turn, orphan_trace, next_step) = {
             let mut inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
             if !inner.queues.contains_key(bot) {
@@ -1722,11 +1735,11 @@ impl DesktopHub {
         };
 
         if let Some((item, Some(sess), api)) = stale_turn {
-            let _ = finish_trace_session(&item, sess, api, true);
-        } else if let Some((sess, (ch, orig, api))) = orphan_trace
+            let _ = finish_trace_session(&item, sess, api, true, true);
+        } else if let Some((sess, (ch, _orig, api))) = orphan_trace
             && let Some((card_id, summary)) = sess.finish(true)
         {
-            let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
+            let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
         }
 
         let (generation, signal) = match next_step {
@@ -1821,11 +1834,50 @@ impl DesktopHub {
             .insert(item.bot.clone(), (ch, orig, Arc::clone(&cfg.api)));
     }
 
-    /// Finish and fold any active trace session (including lazy `one_way_wakeup` traces
-    /// where `in_flight` is `None`). No-op if no trace or no card was posted.
+    /// Finish and fold (or delete when `delete_card` is true on silent success)
+    /// any active trace session. No-op if no trace or no card was posted.
     pub fn finish_active_trace(&self, bot: &str, succeeded: bool) -> Option<(Id, Id, String)> {
+        self.finish_active_trace_ex(bot, succeeded, false)
+    }
+
+    pub fn finish_active_trace_ex(
+        &self,
+        bot: &str,
+        succeeded: bool,
+        delete_card: bool,
+    ) -> Option<(Id, Id, String)> {
         let (sess, (ch, orig, api)) = {
             let mut inner = self.inner.lock().ok()?;
+            let sess = inner.traces.remove(bot)?;
+            let meta = inner.trace_meta.remove(bot)?;
+            (sess, meta)
+        };
+        let (card_id, summary) = sess.finish(succeeded)?;
+        if succeeded && delete_card {
+            let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+        } else {
+            let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
+        }
+        Some((ch, card_id, summary))
+    }
+
+    /// Finish and collapse an active trace only when its channel matches `channel`.
+    /// Prevents replies on another channel/thread from disturbing an unrelated trace.
+    pub fn finish_active_trace_for_channel(
+        &self,
+        bot: &str,
+        channel: Id,
+        succeeded: bool,
+    ) -> Option<(Id, Id, String)> {
+        let (sess, (ch, orig, api)) = {
+            let mut inner = self.inner.lock().ok()?;
+            if !inner
+                .trace_meta
+                .get(bot)
+                .is_some_and(|(ch, _, _)| *ch == channel)
+            {
+                return None;
+            }
             let sess = inner.traces.remove(bot)?;
             let meta = inner.trace_meta.remove(bot)?;
             (sess, meta)
@@ -1925,6 +1977,16 @@ impl DesktopHub {
         msg_id: Option<u64>,
         succeeded: bool,
     ) -> Option<(Id, Id, String)> {
+        self.complete_turn_ex(bot, msg_id, succeeded, false)
+    }
+
+    pub fn complete_turn_ex(
+        &self,
+        bot: &str,
+        msg_id: Option<u64>,
+        succeeded: bool,
+        delete_card: bool,
+    ) -> Option<(Id, Id, String)> {
         let (item, trace_sess, api) = {
             let mut inner = self.inner.lock().ok()?;
             let q = inner.queues.get_mut(bot)?;
@@ -1937,7 +1999,7 @@ impl DesktopHub {
             (item, sess, cfg.map(|c| c.api))
         };
         if let Some(sess) = trace_sess {
-            return finish_trace_session(&item, sess, api, succeeded);
+            return finish_trace_session(&item, sess, api, succeeded, delete_card);
         }
         None
     }
@@ -3153,6 +3215,232 @@ mod tests {
         assert_eq!(hub.recent_item("lead-main", 3).unwrap().msg_id, 3);
         assert_eq!(hub.recent_item("lead-main", 18).unwrap().msg_id, 18);
         assert!(hub.recent_item("lead-main", 999).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_for_next_deletes_unreplied_active_card_and_marks_silent_fold() {
+        use crate::preview::PreviewHttp;
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+        struct DelMock(Arc<Mutex<Vec<(String, String)>>>);
+        impl Middleware for DelMock {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                self.0.lock().unwrap().push((method.clone(), path.clone()));
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()))?);
+                }
+                if method == "POST" && path.ends_with("/typing") {
+                    return Ok(Response::builder()
+                        .status(204)
+                        .body(Body::builder().data(Vec::new()))?);
+                }
+                if method == "POST" && path.ends_with("/messages") {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"9500"}"#.to_vec()))?);
+                }
+                if method == "DELETE" {
+                    return Ok(Response::builder()
+                        .status(204)
+                        .body(Body::builder().data(Vec::new()))?);
+                }
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(br#"{"id":"9500"}"#.to_vec()))?)
+            }
+        }
+
+        let dir = temp_dir("wait-del-trace");
+        let transcript = dir.join("t.jsonl");
+        fs::write(&transcript, "").unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "lead-main".to_owned(),
+            DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let api = Arc::new(
+            DiscordPreview::connect(
+                PreviewHttp::fixture(DelMock(Arc::clone(&log))),
+                Id::new(40).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let item = DesktopQueueItem {
+            seq: 0,
+            bot: "lead-main".to_owned(),
+            lane_key: "lead-main-solo".to_owned(),
+            guild: 3,
+            channel: 100,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 9001,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: true,
+            sender_actor: Some("alpha".to_owned()),
+            sender_label: "Alpha".to_owned(),
+            content: "silent task".to_owned(),
+            prompt: "silent task".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 9001,
+            hop: 1,
+            effective_max_hops: 10,
+            one_way_wakeup: true,
+            received_epoch: 100,
+            trace_channel: 100,
+            trace_card_id: None,
+            offline_notified: true,
+        };
+        let _ = hub
+            .enqueue_local_notify_traced(
+                item,
+                Arc::clone(&api),
+                Some(transcript.clone()),
+                None,
+                Some("-# From Alpha".to_owned()),
+            )
+            .unwrap();
+        let stopping = AtomicBool::new(false);
+        let got = hub
+            .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+            .unwrap();
+        assert_eq!(got["item"]["msg_id"], 9001);
+
+        thread::sleep(Duration::from_millis(120));
+        let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"read_file","args":{{"Path":"\"/tmp/a.rs\""}}}}]}}"#
+        )
+        .unwrap();
+        drop(f);
+        let deadline1 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline1 {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "POST" && p.ends_with("/messages"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        // Next `wait_for_next` without replying must DELETE the transient card & mark replied=false.
+        let _ = hub
+            .wait_for_next(
+                "lead-main",
+                true,
+                Some(Duration::from_millis(20)),
+                &stopping,
+            )
+            .unwrap();
+        assert!(!hub.passive_fold_state("lead-main").1);
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "DELETE" && p.ends_with("/9500")),
+            "expected DELETE for unreplied active trace card, got: {:?}",
+            log.lock().unwrap()
+        );
+
+        // Contrast: `complete_turn_ex(..., false)` collapses via PATCH.
+        log.lock().unwrap().clear();
+        let item2 = DesktopQueueItem {
+            seq: 0,
+            bot: "lead-main".to_owned(),
+            lane_key: "lead-main-solo".to_owned(),
+            guild: 3,
+            channel: 100,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 9002,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: true,
+            sender_actor: Some("alpha".to_owned()),
+            sender_label: "Alpha".to_owned(),
+            content: "replied task".to_owned(),
+            prompt: "replied task".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 9002,
+            hop: 1,
+            effective_max_hops: 10,
+            one_way_wakeup: true,
+            received_epoch: 100,
+            trace_channel: 100,
+            trace_card_id: None,
+            offline_notified: true,
+        };
+        let _ = hub
+            .enqueue_local_notify_traced(
+                item2,
+                api,
+                Some(transcript.clone()),
+                None,
+                Some("-# From Alpha".to_owned()),
+            )
+            .unwrap();
+        let got2 = hub
+            .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stopping)
+            .unwrap();
+        assert_eq!(got2["item"]["msg_id"], 9002);
+        thread::sleep(Duration::from_millis(120));
+        let mut f2 = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(
+            f2,
+            r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"read_file","args":{{"Path":"\"/tmp/b.rs\""}}}}]}}"#
+        )
+        .unwrap();
+        drop(f2);
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 {
+            if log
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "POST" && p.ends_with("/messages"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        // Contrast: mismatched channel leaves trace untouched; matched channel collapses via PATCH.
+        assert!(
+            hub.finish_active_trace_for_channel("lead-main", Id::new(200).unwrap(), true)
+                .is_none()
+        );
+        let folded = hub.finish_active_trace_for_channel("lead-main", Id::new(100).unwrap(), true);
+        assert!(
+            folded.is_some(),
+            "finish_active_trace_for_channel returned None; log={:?}",
+            log.lock().unwrap()
+        );
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "PATCH" && p.ends_with("/9500")),
+            "expected PATCH collapse when channel matches, folded={folded:?}, got: {:?}",
+            log.lock().unwrap()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

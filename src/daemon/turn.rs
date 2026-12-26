@@ -740,7 +740,7 @@ pub(crate) fn execute_local_notify_agy(
         acquire_queued_headless_slot(ctx, telemetry, queued_guard)?;
 
     let loc = ctx.daemon.default_locale;
-    let note = if from == "jobs-panel" {
+    let base_note = if from == "jobs-panel" {
         loc.pick(
             "-# 🔧 Dispatched from `/jobs` troubleshooting panel",
             "-# 🔧 来自 `/jobs` 一键排查派发",
@@ -752,12 +752,14 @@ pub(crate) fn execute_local_notify_agy(
             crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 后台哨兵唤醒"),
         }
     };
+    let subject = crate::live_trace::extract_task_subject(text, Some(cwd), 36);
+    let note = crate::live_trace::compose_header_note(&base_note, subject.as_deref());
     let progress = ProgressHandle::start_standalone_with_stop(
         Arc::clone(&ctx.api),
         channel,
         synth_id,
         Some(cwd.to_path_buf()),
-        Some(note),
+        Some(note.clone()),
         Some(ctx.route.spec.lane_key.clone()),
     );
     let prompt_hint = loc.pick(
@@ -782,16 +784,30 @@ pub(crate) fn execute_local_notify_agy(
             let _ = super::emit(json!({"local_notify_first_step": notify_id, "lane": lane_key}));
         },
     );
+    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
+        let t = out.text.trim();
+        t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
+    });
     let progress_card = progress.finish(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
-        let collapse_summary =
-            select_collapse_summary(summary, interrupted_by_restart, ctx.daemon.default_locale);
-        let _ = ctx
-            .api
-            .trace_collapse_v2(channel, synth_id, card, collapse_summary);
+        if is_silent_no_reply {
+            let _ = ctx
+                .api
+                .trace_delete_or_collapse_v2_by_id(channel, card, summary);
+        } else {
+            let collapse_summary = select_collapse_summary_with_context(
+                summary,
+                interrupted_by_restart,
+                Some(&note),
+                ctx.daemon.default_locale,
+            );
+            let _ = ctx
+                .api
+                .trace_collapse_v2(channel, synth_id, card, &collapse_summary);
+        }
     }
     let (out, render_engine) = run_result?;
     let trimmed = out.text.trim();
@@ -836,6 +852,22 @@ pub(crate) fn select_collapse_summary(
     }
 }
 
+pub(crate) fn select_collapse_summary_with_context(
+    summary: &str,
+    interrupted_by_restart: bool,
+    header_note: Option<&str>,
+    locale: crate::i18n::Locale,
+) -> String {
+    if interrupted_by_restart {
+        crate::live_trace::format_notice_with_context(
+            crate::i18n::restart_orphan_notice(locale),
+            header_note,
+        )
+    } else {
+        summary.to_owned()
+    }
+}
+
 /// Execute a local structured peer-bus turn on a headless solo lane, keeping
 /// 100% foreground transparency (`LiveTraceCard` + `⏹ 停止` + full reply) and
 /// returning `(reply_text, first_sent_msg_id)` for automatic `handback`/`escalate`.
@@ -847,6 +879,7 @@ pub(crate) fn execute_peer_bus_headless(
     msg_id: u64,
     from_label: &str,
     intent_label: &str,
+    subject: Option<&str>,
     thread_id: &str,
     hop: Option<(u32, u32)>,
     prompt: &str,
@@ -865,12 +898,13 @@ pub(crate) fn execute_peer_bus_headless(
         crate::i18n::Locale::En => format!("-# From {from_label} · {intent_label}"),
         crate::i18n::Locale::ZhCn => format!("-# 来自 {from_label} {intent_label}"),
     };
+    let trace_header_note = crate::live_trace::compose_header_note(&header_note, subject);
     let progress = ProgressHandle::start_standalone_with_stop(
         Arc::clone(&ctx.api),
         channel,
         synth_id,
         Some(cwd.to_path_buf()),
-        Some(header_note.clone()),
+        Some(trace_header_note.clone()),
         Some(ctx.route.spec.lane_key.clone()),
     );
     let lane_key = ctx.route.spec.lane_key.clone();
@@ -890,16 +924,30 @@ pub(crate) fn execute_peer_bus_headless(
             let _ = super::emit(json!({"peer_bus_first_step": msg_id, "lane": lane_key}));
         },
     );
+    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
+        let t = out.text.trim();
+        t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
+    });
     let progress_card = progress.finish(run_result.is_ok());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
-        let collapse_summary =
-            select_collapse_summary(summary, interrupted_by_restart, ctx.daemon.default_locale);
-        let _ = ctx
-            .api
-            .trace_collapse_v2(channel, synth_id, card, collapse_summary);
+        if is_silent_no_reply {
+            let _ = ctx
+                .api
+                .trace_delete_or_collapse_v2_by_id(channel, card, summary);
+        } else {
+            let collapse_summary = select_collapse_summary_with_context(
+                summary,
+                interrupted_by_restart,
+                Some(&trace_header_note),
+                ctx.daemon.default_locale,
+            );
+            let _ = ctx
+                .api
+                .trace_collapse_v2(channel, synth_id, card, &collapse_summary);
+        }
     }
     let (out, render_engine) = run_result?;
     let trimmed = out.text.trim();
@@ -3448,6 +3496,24 @@ for raw in sys.stdin:
             select_collapse_summary(orig, false, crate::i18n::Locale::En),
             orig
         );
+        assert!(
+            select_collapse_summary_with_context(
+                orig,
+                true,
+                Some("-# From Alpha · Sync v0.8.1"),
+                crate::i18n::Locale::En
+            )
+            .contains("From Alpha · Sync v0.8.1")
+        );
+        assert_eq!(
+            select_collapse_summary_with_context(
+                orig,
+                false,
+                Some("-# From Alpha · Sync v0.8.1"),
+                crate::i18n::Locale::En
+            ),
+            orig
+        );
     }
 
     #[test]
@@ -3562,6 +3628,7 @@ for raw in sys.stdin:
                 1234,
                 "Peer",
                 "dispatch",
+                Some("Sync v0.8.1"),
                 "t-1234",
                 Some((1, 10)),
                 "hello",

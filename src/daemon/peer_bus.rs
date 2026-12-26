@@ -283,12 +283,14 @@ fn emit_peer_bus_sent(
 fn format_foreground_header(
     from_label: &str,
     intent: PeerIntent,
+    subject: Option<&str>,
     locale: crate::i18n::Locale,
 ) -> String {
-    match locale {
+    let base = match locale {
         crate::i18n::Locale::En => format!("-# From {from_label} · {}", intent.label_in(locale)),
         crate::i18n::Locale::ZhCn => format!("-# 来自 {from_label} {}", intent.label_zh()),
-    }
+    };
+    crate::live_trace::compose_header_note(&base, subject)
 }
 
 fn notify_sender_dispatched(
@@ -750,7 +752,13 @@ pub(crate) fn dispatch_peer_send_inner(
             .cloned()
             .ok_or("clone_owner_offline")?;
         let target_tid = Id::new(target_clone.thread_id).ok_or("clone_thread_invalid")?;
-        let header_note = format_foreground_header(&from_label, intent, ctx.daemon.default_locale);
+        let subject = crate::live_trace::extract_task_subject(text, Some(&target_clone.cwd), 36);
+        let header_note = format_foreground_header(
+            &from_label,
+            intent,
+            subject.as_deref(),
+            ctx.daemon.default_locale,
+        );
         if let Some(ref desktop_actor) = target_clone.desktop_actor {
             let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
             let (_, transcript_path, ws_opt) =
@@ -1025,7 +1033,19 @@ pub(crate) fn dispatch_peer_send_inner(
 
     // Target class 2 & 3: Discord-backed bots (`desktop_pull` or headless engines).
     let route = resolve_desktop_target_route(&ctx.daemon, to, Some("solo"), None)?;
-    let header_note = format_foreground_header(&from_label, intent, ctx.daemon.default_locale);
+    let ws_for_subj = match &route.spec.runtime {
+        DaemonRuntimeSpec::DesktopPull { workspace_root, .. } => workspace_root.as_deref(),
+        DaemonRuntimeSpec::Agy { cwd, .. } | DaemonRuntimeSpec::Codex { cwd, .. } => {
+            Some(cwd.as_path())
+        }
+    };
+    let subject = crate::live_trace::extract_task_subject(text, ws_for_subj, 36);
+    let header_note = format_foreground_header(
+        &from_label,
+        intent,
+        subject.as_deref(),
+        ctx.daemon.default_locale,
+    );
     match &route.spec.runtime {
         DaemonRuntimeSpec::DesktopPull {
             transcript_path,
@@ -1104,6 +1124,7 @@ pub(crate) fn dispatch_peer_send_inner(
             let from_owned = from.to_owned();
             let to_owned = to.to_owned();
             let from_label_owned = from_label;
+            let subject_owned = subject;
             let thread_bg = thread_label.clone();
             let text_owned = headless_envelope;
             let guild = ctx.daemon.config.guild;
@@ -1121,6 +1142,7 @@ pub(crate) fn dispatch_peer_send_inner(
                         msg_id,
                         &from_label_owned,
                         intent.label_in(loc),
+                        subject_owned.as_deref(),
                         &thread_bg,
                         Some((hop, effective_max_hops)),
                         &text_owned,
@@ -2099,11 +2121,25 @@ mod tests {
             "unexpected CJK in En peer_bus envelope: {en}"
         );
         let hdr_en =
-            format_foreground_header("Alpha", PeerIntent::Dispatch, crate::i18n::Locale::En);
+            format_foreground_header("Alpha", PeerIntent::Dispatch, None, crate::i18n::Locale::En);
         assert_eq!(hdr_en, "-# From Alpha · dispatch");
         assert_eq!(
-            format_foreground_header("Alpha", PeerIntent::Dispatch, crate::i18n::Locale::ZhCn),
+            format_foreground_header(
+                "Alpha",
+                PeerIntent::Dispatch,
+                None,
+                crate::i18n::Locale::ZhCn
+            ),
             "-# 来自 Alpha 派单"
+        );
+        assert_eq!(
+            format_foreground_header(
+                "Alpha",
+                PeerIntent::Dispatch,
+                Some("Sync v0.8.1"),
+                crate::i18n::Locale::ZhCn
+            ),
+            "-# 来自 Alpha 派单 · Sync v0.8.1"
         );
     }
 }

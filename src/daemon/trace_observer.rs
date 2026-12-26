@@ -58,6 +58,8 @@ pub struct ActiveTraceEntry {
     pub started_epoch: i64,
     #[serde(default)]
     pub is_v2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_note: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -198,12 +200,11 @@ fn collapse_and_unregister_desktop(
     if let (Some(ch), Some(card)) = (Id::new(entry.channel_id), Id::new(entry.card_msg_id))
         && let Some(api) = resolve_desktop_client(daemon, clients, entry)
     {
-        let done_notice = crate::i18n::adopted_finished_notice(crate::i18n::process_locale());
-        if entry.is_v2 {
-            let _ = api.trace_collapse_v2_by_id(ch, card, done_notice);
-        } else {
-            let _ = api.trace_collapse_by_id(ch, card, done_notice);
-        }
+        let done_notice = crate::live_trace::format_notice_with_context(
+            crate::i18n::adopted_finished_notice(crate::i18n::process_locale()),
+            entry.header_note.as_deref(),
+        );
+        let _ = api.trace_delete_or_collapse_by_id(ch, card, entry.is_v2, &done_notice);
     }
     registry.unregister(entry.card_msg_id);
 }
@@ -251,11 +252,14 @@ pub(crate) fn reconcile_startup_traces(
                         .and_then(|r| clients.get(&r.bot.actor_key))
                 });
                 if let Some(api) = api {
-                    let notice = crate::i18n::restart_orphan_notice(crate::i18n::process_locale());
+                    let notice = crate::live_trace::format_notice_with_context(
+                        crate::i18n::restart_orphan_notice(crate::i18n::process_locale()),
+                        entry.header_note.as_deref(),
+                    );
                     if entry.is_v2 {
-                        let _ = api.trace_collapse_v2_by_id(ch, card, notice);
+                        let _ = api.trace_collapse_v2_by_id(ch, card, &notice);
                     } else {
-                        let _ = api.trace_collapse_by_id(ch, card, notice);
+                        let _ = api.trace_collapse_by_id(ch, card, &notice);
                     }
                 }
                 registry.unregister(entry.card_msg_id);
@@ -265,11 +269,14 @@ pub(crate) fn reconcile_startup_traces(
                     .get(&entry.actor_key)
                     .and_then(|c| clients.get(&c.owner_bot));
                 if let Some(api) = api {
-                    let notice = crate::i18n::restart_orphan_notice(crate::i18n::process_locale());
+                    let notice = crate::live_trace::format_notice_with_context(
+                        crate::i18n::restart_orphan_notice(crate::i18n::process_locale()),
+                        entry.header_note.as_deref(),
+                    );
                     if entry.is_v2 {
-                        let _ = api.trace_collapse_v2_by_id(ch, card, notice);
+                        let _ = api.trace_collapse_v2_by_id(ch, card, &notice);
                     } else {
-                        let _ = api.trace_collapse_by_id(ch, card, notice);
+                        let _ = api.trace_collapse_by_id(ch, card, &notice);
                     }
                 }
                 registry.unregister(entry.card_msg_id);
@@ -310,6 +317,7 @@ pub enum TurnOrigin {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObservedTranscriptEvent {
     pub origin_change: Option<TurnOrigin>,
+    pub trigger_kind: Option<crate::i18n::PassiveTriggerKind>,
     pub model: Option<String>,
     pub focus: Option<String>,
     pub steps: Option<Vec<PlanStep>>,
@@ -321,6 +329,58 @@ pub struct ObservedTranscriptEvent {
     pub has_schedule_wait: bool,
     pub has_non_self_run_command: bool,
     pub generic_background_running: bool,
+}
+
+/// Classify a `SYSTEM_MESSAGE` strictly by structural markers (never copies body text).
+pub fn classify_system_message_trigger(content: &str) -> crate::i18n::PassiveTriggerKind {
+    use crate::i18n::PassiveTriggerKind;
+    let lower = content.to_ascii_lowercase();
+    if content.contains("[PEER_BUS") || lower.contains("peer_bus") {
+        PassiveTriggerKind::PeerBus
+    } else if content.contains("[LOCAL_NOTIFY") || lower.contains("local_notify") {
+        PassiveTriggerKind::LocalNotify
+    } else if lower.contains("subagent")
+        || lower.contains("sender=")
+        || lower.contains("conversation://")
+    {
+        PassiveTriggerKind::SubagentCallback
+    } else if lower.contains("background task") || lower.contains("task id") {
+        PassiveTriggerKind::BackgroundTaskCallback
+    } else if lower.contains("cron") || lower.contains("timer") || lower.contains("schedule") {
+        PassiveTriggerKind::ScheduledTrigger
+    } else {
+        PassiveTriggerKind::GenericSystem
+    }
+}
+
+/// Snapshot of the current tail window used for safe hot-restart card adoption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitialTailSnapshot {
+    pub file_len: u64,
+    pub last_origin: TurnOrigin,
+    pub last_turn_finished: bool,
+    pub last_model: Option<String>,
+    pub trigger_kind: Option<crate::i18n::PassiveTriggerKind>,
+    pub current_focus: Option<String>,
+    pub current_steps: Option<Vec<PlanStep>>,
+    pub recent_tool_calls: Vec<(String, String)>,
+    pub current_turn_step_count: usize,
+}
+
+impl Default for InitialTailSnapshot {
+    fn default() -> Self {
+        Self {
+            file_len: 0,
+            last_origin: TurnOrigin::Unknown,
+            last_turn_finished: true,
+            last_model: None,
+            trigger_kind: None,
+            current_focus: None,
+            current_steps: None,
+            recent_tool_calls: Vec::new(),
+            current_turn_step_count: 0,
+        }
+    }
 }
 
 /// Pluggable parser interface so AGY `transcript.jsonl` and future Codex
@@ -349,6 +409,9 @@ impl TranscriptParser for AgyTranscriptParser {
             },
             Some("SYSTEM_MESSAGE") => ObservedTranscriptEvent {
                 origin_change: Some(TurnOrigin::SystemMessage),
+                trigger_kind: Some(classify_system_message_trigger(
+                    val["content"].as_str().unwrap_or(""),
+                )),
                 ..ObservedTranscriptEvent::default()
             },
             Some("ERROR_MESSAGE") => ObservedTranscriptEvent {
@@ -377,6 +440,7 @@ impl TranscriptParser for AgyTranscriptParser {
                     || (has_self_call && rec.tool_calls.is_empty() && !has_plan_meta);
                 ObservedTranscriptEvent {
                     origin_change: None,
+                    trigger_kind: None,
                     model: rec.model,
                     focus: rec.focus,
                     steps: rec.steps,
@@ -395,49 +459,76 @@ impl TranscriptParser for AgyTranscriptParser {
     }
 }
 
-/// Bounded 64 KiB tail scan returning `(file_len, last_origin, last_turn_finished, last_model)`.
+/// Bounded 64 KiB tail scan capturing turn state and safe progress metadata
+/// for the current unfinished turn so restart adoption never blanks live cards.
 pub fn scan_initial_transcript_tail(
     path: &Path,
     parser: &dyn TranscriptParser,
-) -> (u64, TurnOrigin, bool, Option<String>) {
+) -> InitialTailSnapshot {
     let Ok(mut file) = File::open(path) else {
-        return (0, TurnOrigin::Unknown, true, None);
+        return InitialTailSnapshot::default();
     };
     let Ok(meta) = file.metadata() else {
-        return (0, TurnOrigin::Unknown, true, None);
+        return InitialTailSnapshot::default();
     };
     let len = meta.len();
     let start = len.saturating_sub(INITIAL_TAIL_SCAN_BYTES);
     if file.seek(SeekFrom::Start(start)).is_err() {
-        return (len, TurnOrigin::Unknown, true, None);
+        return InitialTailSnapshot {
+            file_len: len,
+            ..InitialTailSnapshot::default()
+        };
     }
     let mut buf = Vec::new();
     let _ = file.take(INITIAL_TAIL_SCAN_BYTES).read_to_end(&mut buf);
     let text = String::from_utf8_lossy(&buf);
-    let mut origin = TurnOrigin::Unknown;
-    let mut finished = true;
-    let mut last_model = None;
-    let lines = text.lines();
-    for (idx, line) in lines.enumerate() {
+    let mut snap = InitialTailSnapshot {
+        file_len: len,
+        ..InitialTailSnapshot::default()
+    };
+    for (idx, line) in text.lines().enumerate() {
         if start > 0 && idx == 0 {
             continue; // skip potentially truncated first line
         }
         let ev = parser.parse_line(line);
         if let Some(o) = ev.origin_change {
-            origin = o;
-            finished = false;
+            snap.last_origin = o;
+            snap.last_turn_finished = false;
+            snap.trigger_kind = (o == TurnOrigin::SystemMessage)
+                .then_some(ev.trigger_kind)
+                .flatten();
+            snap.current_focus = None;
+            snap.current_steps = None;
+            snap.recent_tool_calls.clear();
+            snap.current_turn_step_count = 0;
         }
         if ev.model.is_some() {
-            last_model = ev.model;
+            snap.last_model = ev.model;
         }
-        if !ev.tool_calls.is_empty() || ev.focus.is_some() || ev.steps.is_some() {
-            finished = false;
+        if let Some(f) = ev.focus {
+            snap.current_focus = Some(f);
+            snap.last_turn_finished = false;
+        }
+        if let Some(s) = ev.steps {
+            snap.current_steps = Some(s);
+            snap.last_turn_finished = false;
+        }
+        if !ev.tool_calls.is_empty() {
+            snap.last_turn_finished = false;
+            for tc in ev.tool_calls {
+                snap.current_turn_step_count = snap.current_turn_step_count.saturating_add(1);
+                snap.recent_tool_calls.push(tc);
+                if snap.recent_tool_calls.len() > 3 {
+                    let drop_n = snap.recent_tool_calls.len() - 3;
+                    snap.recent_tool_calls.drain(..drop_n);
+                }
+            }
         }
         if ev.turn_finished {
-            finished = true;
+            snap.last_turn_finished = true;
         }
     }
-    (len, origin, finished, last_model)
+    snap
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -474,6 +565,7 @@ pub(crate) struct PassiveObserverState {
     trace: Option<LiveTraceCard>,
     active_card: Option<Id>,
     active_card_is_v2: bool,
+    adopted_awaiting_data: bool,
     last_rendered: Option<Value>,
     last_patch: Instant,
     step_seq: u64,
@@ -501,38 +593,73 @@ impl PassiveObserverState {
         initial_fold_gen: u64,
         now: Instant,
     ) -> Self {
-        let (tail_offset, origin, finished, last_model) =
-            scan_initial_transcript_tail(&transcript_path, parser.as_ref());
+        let snap = scan_initial_transcript_tail(&transcript_path, parser.as_ref());
         let file_age_secs = fs::metadata(&transcript_path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
             .map_or(u64::MAX, |d| d.as_secs());
 
+        let loc = crate::i18n::process_locale();
         let mut active_card = None;
         let mut active_card_is_v2 = false;
+        let mut adopted_awaiting_data = false;
         let mut trace = None;
-        let mut last_origin = origin;
+        let mut last_origin = snap.last_origin;
+        let mut step_seq = 0u64;
         if let Some(entry) = adopted
             && let (Some(ch), Some(card)) = (Id::new(entry.channel_id), Id::new(entry.card_msg_id))
         {
-            if finished || origin == TurnOrigin::User || file_age_secs > ADOPTED_FRESH_MAX_AGE_SECS
+            if snap.last_turn_finished
+                || snap.last_origin == TurnOrigin::User
+                || file_age_secs > ADOPTED_FRESH_MAX_AGE_SECS
             {
-                let done_notice =
-                    crate::i18n::adopted_finished_notice(crate::i18n::process_locale());
-                if entry.is_v2 {
-                    let _ = api.trace_collapse_v2_by_id(ch, card, done_notice);
-                } else {
-                    let _ = api.trace_collapse_by_id(ch, card, done_notice);
-                }
+                let done_notice = crate::live_trace::format_notice_with_context(
+                    crate::i18n::adopted_finished_notice(loc),
+                    entry.header_note.as_deref(),
+                );
+                let _ = api.trace_delete_or_collapse_by_id(ch, card, entry.is_v2, &done_notice);
                 registry.unregister(entry.card_msg_id);
             } else {
+                let restored_header = entry.header_note.clone().or_else(|| {
+                    snap.trigger_kind
+                        .map(|k| crate::i18n::passive_trigger_header(loc, k).to_owned())
+                });
+                let recent_count = snap.recent_tool_calls.len();
+                let prior = snap.current_turn_step_count.saturating_sub(recent_count);
                 let mut t =
                     LiveTraceCard::with_start(workspace_root.clone(), entry.started_epoch, now)
-                        .with_locale(crate::i18n::process_locale());
-                if let Some(ref m) = last_model {
+                        .with_locale(loc)
+                        .with_adopted(true)
+                        .with_header_note(restored_header)
+                        .with_prior_steps(prior);
+                if let Some(ref m) = snap.last_model {
                     t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
                 }
+                if let Some(ref f) = snap.current_focus {
+                    t.apply(LiveEvent::FocusUpdate { focus: f.clone() }, now);
+                }
+                if let Some(ref steps) = snap.current_steps {
+                    t.apply(
+                        LiveEvent::StepsUpdate {
+                            steps: steps.clone(),
+                        },
+                        now,
+                    );
+                }
+                for (idx, (kind, detail)) in snap.recent_tool_calls.iter().enumerate() {
+                    let sidx = (prior + idx + 1) as u64;
+                    t.apply(
+                        LiveEvent::StepStart {
+                            step_index: Some(sidx),
+                            kind: kind.clone(),
+                            detail: Some(detail.clone()),
+                        },
+                        now,
+                    );
+                }
+                adopted_awaiting_data = !t.has_meaningful_activity();
+                step_seq = snap.current_turn_step_count as u64;
                 active_card = Some(card);
                 active_card_is_v2 = entry.is_v2;
                 trace = Some(t);
@@ -545,16 +672,17 @@ impl PassiveObserverState {
             workspace_root,
             transcript_path,
             parser,
-            tail_offset,
+            tail_offset: snap.file_len,
             partial: String::new(),
             last_origin,
-            last_model,
+            last_model: snap.last_model,
             trace,
             active_card,
             active_card_is_v2,
+            adopted_awaiting_data,
             last_rendered: None,
             last_patch: now,
-            step_seq: 0,
+            step_seq,
             last_fold_gen: initial_fold_gen,
             task_state: if active_card.is_some() {
                 ObserverTaskState::Active
@@ -617,13 +745,22 @@ impl PassiveObserverState {
                     runtime_kind: TraceRuntimeKind::Desktop,
                     started_epoch: now_epoch_secs(),
                     is_v2: true,
+                    header_note: trace.header_note().map(str::to_owned),
                 });
                 self.active_card = Some(card_id);
                 self.active_card_is_v2 = true;
+                self.adopted_awaiting_data = false;
                 self.last_rendered = Some(v2);
                 self.last_patch = now;
             }
             return;
+        }
+        // Never overwrite an existing pre-restart Discord card with an empty placeholder.
+        if self.adopted_awaiting_data && !trace.has_meaningful_activity() {
+            return;
+        }
+        if trace.has_meaningful_activity() {
+            self.adopted_awaiting_data = false;
         }
         let Some(card_id) = self.active_card else {
             return;
@@ -667,6 +804,38 @@ impl PassiveObserverState {
             registry.unregister(card_id.get());
         }
         self.active_card_is_v2 = false;
+        self.adopted_awaiting_data = false;
+        self.trace = None;
+        self.last_rendered = None;
+        self.reset_wait_state();
+    }
+
+    fn delete_active(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        now: Instant,
+    ) {
+        if let Some(card_id) = self.active_card.take() {
+            let fallback = self
+                .trace
+                .as_ref()
+                .map(|t| t.render_final_summary(now_epoch_secs(), now, true))
+                .unwrap_or_else(|| {
+                    crate::i18n::process_locale()
+                        .pick("-# ✅ Completed", "-# ✅ 已完成")
+                        .to_owned()
+                });
+            let _ = api.trace_delete_or_collapse_by_id(
+                self.channel,
+                card_id,
+                self.active_card_is_v2,
+                &fallback,
+            );
+            registry.unregister(card_id.get());
+        }
+        self.active_card_is_v2 = false;
+        self.adopted_awaiting_data = false;
         self.trace = None;
         self.last_rendered = None;
         self.reset_wait_state();
@@ -700,6 +869,7 @@ impl PassiveObserverState {
             registry.unregister(card_id.get());
         }
         self.active_card_is_v2 = false;
+        self.adopted_awaiting_data = false;
         self.trace = None;
         self.last_rendered = None;
         self.reset_wait_state();
@@ -714,7 +884,7 @@ impl PassiveObserverState {
         fold_gen: u64,
         now: Instant,
     ) {
-        self.tick_with_progress(api, registry, explicit_active, fold_gen, None, now);
+        self.tick_with_progress(api, registry, explicit_active, (fold_gen, true), None, now);
     }
 
     pub(crate) fn tick_with_progress(
@@ -722,14 +892,19 @@ impl PassiveObserverState {
         api: &DiscordPreview,
         registry: &ActiveTraceRegistry,
         explicit_active: bool,
-        fold_gen: u64,
+        fold_state: (u64, bool),
         passive_progress: Option<(u64, String)>,
         now: Instant,
     ) {
+        let (fold_gen, replied_in_channel) = fold_state;
         if fold_gen != self.last_fold_gen {
             self.last_fold_gen = fold_gen;
             if self.active_card.is_some() {
-                self.collapse_active(api, registry, true, now);
+                if replied_in_channel {
+                    self.collapse_active(api, registry, true, now);
+                } else {
+                    self.delete_active(api, registry, now);
+                }
             } else {
                 self.trace = None;
                 self.reset_wait_state();
@@ -737,7 +912,7 @@ impl PassiveObserverState {
         }
 
         if explicit_active && self.active_card.is_some() {
-            self.collapse_active(api, registry, true, now);
+            self.delete_active(api, registry, now);
         }
 
         if let Some((prog_gen, text)) = passive_progress
@@ -795,18 +970,24 @@ impl PassiveObserverState {
                                 continue;
                             }
                             if self.active_card.is_some() {
-                                self.collapse_active(api, registry, true, now);
+                                self.delete_active(api, registry, now);
                             } else {
                                 self.reset_wait_state();
                             }
                             self.last_origin = new_origin;
                             self.step_seq = 0;
+                            self.adopted_awaiting_data = false;
                             self.last_activity_at = now;
+                            let loc = crate::i18n::process_locale();
                             self.trace = (new_origin == TurnOrigin::SystemMessage
                                 && !explicit_active)
                                 .then(|| {
+                                    let hdr = ev.trigger_kind.map(|k| {
+                                        crate::i18n::passive_trigger_header(loc, k).to_owned()
+                                    });
                                     let mut t = LiveTraceCard::new(self.workspace_root.clone())
-                                        .with_locale(crate::i18n::process_locale());
+                                        .with_locale(loc)
+                                        .with_header_note(hdr);
                                     if let Some(ref m) = self.last_model {
                                         t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
                                     }
@@ -899,7 +1080,7 @@ impl PassiveObserverState {
                                 self.last_activity_at = now;
                                 force_patch_wait = true;
                             } else if self.active_card.is_some() {
-                                self.collapse_active(api, registry, true, now);
+                                self.delete_active(api, registry, now);
                             } else {
                                 self.trace = None;
                                 self.reset_wait_state();
@@ -976,7 +1157,7 @@ pub(crate) fn spawn_passive_observers(
             .spawn(move || {
                 let init_fold = hub_bg
                     .as_deref()
-                    .map(|h| h.passive_fold_gen(&bot_key))
+                    .map(|h| h.passive_fold_state(&bot_key).0)
                     .unwrap_or(0);
                 let mut state = PassiveObserverState::new(
                     bot_key.clone(),
@@ -998,16 +1179,16 @@ pub(crate) fn spawn_passive_observers(
                     let explicit_active = hub_bg.as_deref().is_some_and(|h| {
                         h.has_active_trace(&bot_key) || h.in_flight(&bot_key).is_some()
                     });
-                    let fold_gen = hub_bg
+                    let fold_state = hub_bg
                         .as_deref()
-                        .map(|h| h.passive_fold_gen(&bot_key))
-                        .unwrap_or(0);
+                        .map(|h| h.passive_fold_state(&bot_key))
+                        .unwrap_or((0, true));
                     let passive_prog = hub_bg.as_deref().and_then(|h| h.passive_progress(&bot_key));
                     state.tick_with_progress(
                         &api,
                         &reg,
                         explicit_active,
-                        fold_gen,
+                        fold_state,
                         passive_prog,
                         Instant::now(),
                     );
@@ -1052,11 +1233,25 @@ mod tests {
             }
             let payload: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
             self.0.lock().unwrap().push((method.clone(), path, payload));
+            if method == "DELETE" {
+                return Ok(Response::builder()
+                    .status(204)
+                    .body(Body::builder().data(Vec::new()))?);
+            }
             let body = br#"{"id":"5001","channel_id":"100"}"#.to_vec();
             Ok(Response::builder()
                 .status(200)
                 .body(Body::builder().data(body))?)
         }
+    }
+
+    fn v2_container(payload: &Value) -> &Value {
+        payload["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == 17)
+            .expect("expected Components V2 container")
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -1146,26 +1341,20 @@ mod tests {
             );
             assert!(recorded[0].2.get("content").is_none());
             assert!(recorded[0].2.get("embeds").is_none());
-            assert_eq!(recorded[0].2["components"][0]["type"], 17);
-            assert_eq!(recorded[0].2["components"][0]["accent_color"], 0x3498DB);
+            assert_eq!(recorded[0].2["components"][0]["type"], 10);
+            assert_eq!(v2_container(&recorded[0].2)["accent_color"], 0x3498DB);
         }
         assert_eq!(reg.list().len(), 1);
         assert_eq!(reg.list()[0].card_msg_id, 5001);
         assert!(reg.list()[0].is_v2);
 
-        // Yielding to explicit session collapses passive V2 card to bare Text Display.
+        // Yielding to explicit session deletes the silent passive V2 card.
         obs.tick(&api, &reg, true, 0, t0 + Duration::from_secs(3));
         assert!(reg.list().is_empty());
         let recorded = calls.lock().unwrap();
         assert_eq!(recorded.len(), 2);
-        assert_eq!(recorded[1].0, "PATCH");
-        assert_eq!(
-            recorded[1].2["flags"],
-            crate::components_v2::FLAGS_V2_SILENT
-        );
-        assert!(recorded[1].2.get("embeds").is_none());
-        assert!(recorded[1].2.get("content").is_none());
-        assert_eq!(recorded[1].2["components"][0]["type"], 10);
+        assert_eq!(recorded[1].0, "DELETE");
+        assert!(recorded[1].1.ends_with("/5001"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1200,7 +1389,7 @@ mod tests {
         obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(1));
         assert_eq!(obs.active_card.map(Id::get), Some(5001));
 
-        // Final PLANNER_RESPONSE with empty tool_calls collapses the card.
+        // Final PLANNER_RESPONSE with empty tool_calls deletes the silent passive card (Plan A).
         append_line(
             &tp,
             r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
@@ -1209,12 +1398,8 @@ mod tests {
         assert!(obs.active_card.is_none());
         assert!(reg.list().is_empty());
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.last().unwrap().0, "PATCH");
-        assert_eq!(
-            recorded.last().unwrap().2["flags"],
-            crate::components_v2::FLAGS_V2_SILENT
-        );
-        assert_eq!(recorded.last().unwrap().2["components"][0]["type"], 10);
+        assert_eq!(recorded.last().unwrap().0, "DELETE");
+        assert!(recorded.last().unwrap().1.ends_with("/5001"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1229,6 +1414,7 @@ mod tests {
             runtime_kind: TraceRuntimeKind::Headless,
             started_epoch: now_epoch_secs(),
             is_v2: false,
+            header_note: Some("-# 📨 Build sync".to_owned()),
         });
         reg.register(ActiveTraceEntry {
             channel_id: 100,
@@ -1237,6 +1423,7 @@ mod tests {
             runtime_kind: TraceRuntimeKind::Desktop,
             started_epoch: now_epoch_secs(),
             is_v2: true,
+            header_note: None,
         });
 
         let doc = json!({
@@ -1280,23 +1467,24 @@ mod tests {
         let adopted = reconcile_startup_traces(&daemon, &clones, &clients, &reg);
         assert!(adopted.contains_key("lead-main"));
         assert_eq!(adopted["lead-main"].card_msg_id, 2002);
-        // Headless orphan collapsed immediately.
+        // Headless orphan collapsed immediately with preserved context.
         {
             let recorded = calls.lock().unwrap();
+            let expected = crate::live_trace::format_notice_with_context(
+                crate::i18n::restart_orphan_notice(crate::i18n::process_locale()),
+                Some("-# 📨 Build sync"),
+            );
             assert!(recorded.iter().any(|(m, p, b)| {
                 m == "PATCH"
                     && p.ends_with("/2001")
-                    && b["content"].as_str()
-                        == Some(crate::i18n::restart_orphan_notice(
-                            crate::i18n::process_locale(),
-                        ))
+                    && b["content"].as_str() == Some(expected.as_str())
                     && b["embeds"] == json!([])
             }));
         }
         assert_eq!(reg.list().len(), 1);
         assert_eq!(reg.list()[0].card_msg_id, 2002);
 
-        // Adopt in-flight Desktop card and verify it PATCHes the exact same card ID.
+        // Adopt in-flight Desktop card and verify silent completion deletes the exact same card ID.
         let tp = dir.join("desktop-transcript.jsonl");
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer_bus"}"#);
         append_line(
@@ -1329,6 +1517,13 @@ mod tests {
         );
         assert!(obs.active_card.is_none());
         assert!(reg.list().is_empty());
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "DELETE" && p.ends_with("/2002"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1392,7 +1587,7 @@ mod tests {
             let last = recorded.last().unwrap();
             assert_eq!(last.0, "PATCH");
             assert_eq!(
-                last.2["components"][0]["accent_color"],
+                v2_container(&last.2)["accent_color"],
                 crate::live_trace::TRACE_RETRY_EMBED_COLOR
             );
         }
@@ -1407,7 +1602,7 @@ mod tests {
             let last = recorded.last().unwrap();
             assert_eq!(last.0, "PATCH");
             assert_eq!(
-                last.2["components"][0]["accent_color"],
+                v2_container(&last.2)["accent_color"],
                 crate::live_trace::TRACE_EMBED_COLOR
             );
         }
@@ -1469,7 +1664,7 @@ mod tests {
         {
             let recorded = calls.lock().unwrap();
             let last = recorded.last().unwrap();
-            let body_txt = last.2["components"][0]["components"][0]["content"]
+            let body_txt = v2_container(&last.2)["components"][0]["content"]
                 .as_str()
                 .unwrap();
             assert!(
@@ -1510,7 +1705,7 @@ mod tests {
         {
             let recorded = calls.lock().unwrap();
             let last = recorded.last().unwrap();
-            let body_txt = last.2["components"][0]["components"][0]["content"]
+            let body_txt = v2_container(&last.2)["components"][0]["content"]
                 .as_str()
                 .unwrap();
             assert!(
@@ -1525,14 +1720,14 @@ mod tests {
             &api,
             &reg,
             false,
-            0,
+            (0, true),
             Some((7, "Stage 2/5 synced".to_owned())),
             t0 + Duration::from_secs(6),
         );
         {
             let recorded = calls.lock().unwrap();
             let last = recorded.last().unwrap();
-            let body_txt = last.2["components"][0]["components"][0]["content"]
+            let body_txt = v2_container(&last.2)["components"][0]["content"]
                 .as_str()
                 .unwrap();
             assert!(body_txt.contains("Stage 2/5 synced"), "got: {body_txt}");
@@ -1543,7 +1738,7 @@ mod tests {
             &api,
             &reg,
             false,
-            0,
+            (0, true),
             Some((7, "Stage 2/5 synced".to_owned())),
             t0 + Duration::from_secs(40),
         );
@@ -1667,7 +1862,7 @@ mod tests {
         {
             let recorded = calls.lock().unwrap();
             let last = recorded.last().unwrap();
-            let body_txt = last.2["components"][0]["components"][0]["content"]
+            let body_txt = v2_container(&last.2)["components"][0]["content"]
                 .as_str()
                 .unwrap();
             assert!(
@@ -1716,6 +1911,7 @@ mod tests {
             runtime_kind: TraceRuntimeKind::Desktop,
             started_epoch: now,
             is_v2: true,
+            header_note: None,
         });
         // Stale desktop entry (>6h old).
         reg.register(ActiveTraceEntry {
@@ -1725,6 +1921,7 @@ mod tests {
             runtime_kind: TraceRuntimeKind::Desktop,
             started_epoch: now - ADOPTED_STALE_CLEANUP_SECS - 10,
             is_v2: true,
+            header_note: None,
         });
         // Unadopted leftover entry drained by spawn_passive_observers.
         reg.register(ActiveTraceEntry {
@@ -1734,6 +1931,7 @@ mod tests {
             runtime_kind: TraceRuntimeKind::Desktop,
             started_epoch: now,
             is_v2: true,
+            header_note: None,
         });
 
         let doc = json!({
@@ -1774,8 +1972,8 @@ mod tests {
                 assert!(
                     recorded
                         .iter()
-                        .any(|(m, p, _)| m == "PATCH" && p.ends_with(id)),
-                    "expected PATCH collapse for {id}, got: {recorded:?}"
+                        .any(|(m, p, _)| m == "DELETE" && p.ends_with(id)),
+                    "expected DELETE for {id}, got: {recorded:?}"
                 );
             }
         }
@@ -1788,6 +1986,7 @@ mod tests {
             runtime_kind: TraceRuntimeKind::Desktop,
             started_epoch: now,
             is_v2: true,
+            header_note: None,
         });
         let mut leftover_map = BTreeMap::new();
         leftover_map.insert(
@@ -1799,6 +1998,7 @@ mod tests {
                 runtime_kind: TraceRuntimeKind::Desktop,
                 started_epoch: now,
                 is_v2: true,
+                header_note: None,
             },
         );
         let stopping = Arc::new(AtomicBool::new(true));
@@ -1818,8 +2018,255 @@ mod tests {
         assert!(
             recorded
                 .iter()
-                .any(|(m, p, _)| m == "PATCH" && p.ends_with("3004"))
+                .any(|(m, p, _)| m == "DELETE" && p.ends_with("3004"))
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adopted_card_restores_header_focus_steps_and_never_blank_overwrites() {
+        let dir = temp_dir("adopted-preserve");
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        // Case 1: Rich restoration of header_note, focus, steps, and prior step count.
+        let tp1 = dir.join("rich.jsonl");
+        fs::write(&tp1, "").unwrap();
+        append_line(
+            &tp1,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS | from=a]"}"#,
+        );
+        append_line(
+            &tp1,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"update_focus","args":{"focus":"\"Syncing release\""}},{"name":"read_file","args":{"Path":"\"/tmp/1.rs\""}},{"name":"read_file","args":{"Path":"\"/tmp/2.rs\""}},{"name":"read_file","args":{"Path":"\"/tmp/3.rs\""}},{"name":"read_file","args":{"Path":"\"/tmp/4.rs\""}}]}"#,
+        );
+        let mut obs_rich = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp1,
+            Arc::new(AgyTranscriptParser),
+            Some(ActiveTraceEntry {
+                channel_id: 100,
+                card_msg_id: 7001,
+                actor_key: "lead-main".to_owned(),
+                runtime_kind: TraceRuntimeKind::Desktop,
+                started_epoch: now_epoch_secs(),
+                is_v2: true,
+                header_note: Some("-# From Alpha · Sync v0.8.1".to_owned()),
+            }),
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        assert!(!obs_rich.adopted_awaiting_data);
+        obs_rich.tick(&api, &reg, false, 0, t0 + Duration::from_secs(5));
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            assert_eq!(last.0, "PATCH");
+            assert!(last.1.ends_with("/7001"));
+            assert_eq!(
+                last.2["components"][0]["content"],
+                "-# From Alpha · Sync v0.8.1"
+            );
+            let cont = v2_container(&last.2);
+            let body_txt = cont["components"][0]["content"].as_str().unwrap();
+            assert!(body_txt.contains("Syncing release"), "got: {body_txt}");
+            assert!(body_txt.contains("4.rs"), "got: {body_txt}");
+            assert!(
+                !body_txt.contains("1.rs"),
+                "only latest 3 tool calls should be replayed: {body_txt}"
+            );
+            let footer_txt = cont["components"][2]["content"].as_str().unwrap();
+            assert!(
+                footer_txt.contains("4 "),
+                "footer must preserve total count=4: {footer_txt}"
+            );
+        }
+
+        // Case 2: 0-step adopted card must NOT overwrite Discord with blank placeholder until real activity arrives.
+        calls.lock().unwrap().clear();
+        let tp2 = dir.join("empty.jsonl");
+        fs::write(&tp2, "").unwrap();
+        append_line(&tp2, r#"{"type":"SYSTEM_MESSAGE","content":"generic"}"#);
+        let mut obs_empty = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp2.clone(),
+            Arc::new(AgyTranscriptParser),
+            Some(ActiveTraceEntry {
+                channel_id: 100,
+                card_msg_id: 7002,
+                actor_key: "lead-main".to_owned(),
+                runtime_kind: TraceRuntimeKind::Desktop,
+                started_epoch: now_epoch_secs(),
+                is_v2: true,
+                header_note: Some("-# 📨 Keep me".to_owned()),
+            }),
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        assert!(obs_empty.adopted_awaiting_data);
+        obs_empty.tick(&api, &reg, false, 0, t0 + Duration::from_secs(5));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "adopted empty card must skip blank PATCH"
+        );
+        append_line(
+            &tp2,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/next.rs\""}}]}"#,
+        );
+        obs_empty.tick(&api, &reg, false, 0, t0 + Duration::from_secs(10));
+        assert!(!obs_empty.adopted_awaiting_data);
+        {
+            let recorded = calls.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, "PATCH");
+            assert!(recorded[0].1.ends_with("/7002"));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_observer_deletes_on_silent_fold_and_collapses_on_replied_fold() {
+        let dir = temp_dir("fold-modes");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs.tick_with_progress(&api, &reg, false, (0, false), None, t0);
+        assert!(obs.active_card.is_some());
+
+        // Silent fold (replied_in_channel = false) -> DELETE.
+        obs.tick_with_progress(
+            &api,
+            &reg,
+            false,
+            (1, false),
+            None,
+            t0 + Duration::from_secs(1),
+        );
+        assert!(obs.active_card.is_none());
+        assert_eq!(calls.lock().unwrap().last().unwrap().0, "DELETE");
+
+        // Second turn with replied fold (replied_in_channel = true) -> PATCH collapse.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer_bus"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/b.rs\""}}]}"#,
+        );
+        obs.tick_with_progress(
+            &api,
+            &reg,
+            false,
+            (1, false),
+            None,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(obs.active_card.is_some());
+        obs.tick_with_progress(
+            &api,
+            &reg,
+            false,
+            (2, true),
+            None,
+            t0 + Duration::from_secs(3),
+        );
+        assert!(obs.active_card.is_none());
+        assert_eq!(calls.lock().unwrap().last().unwrap().0, "PATCH");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_observer_classifies_system_message_triggers_without_leaking_body() {
+        use crate::i18n::PassiveTriggerKind;
+        assert_eq!(
+            classify_system_message_trigger("[PEER_BUS | from=a] secret token"),
+            PassiveTriggerKind::PeerBus
+        );
+        assert_eq!(
+            classify_system_message_trigger("[LOCAL_NOTIFY | from=s] private"),
+            PassiveTriggerKind::LocalNotify
+        );
+        assert_eq!(
+            classify_system_message_trigger("Message from subagent sender=abc"),
+            PassiveTriggerKind::SubagentCallback
+        );
+        assert_eq!(
+            classify_system_message_trigger("Tool is running as a background task with task id: 1"),
+            PassiveTriggerKind::BackgroundTaskCallback
+        );
+        assert_eq!(
+            classify_system_message_trigger("cron schedule fired"),
+            PassiveTriggerKind::ScheduledTrigger
+        );
+        assert_eq!(
+            classify_system_message_trigger("completely opaque secret text"),
+            PassiveTriggerKind::GenericSystem
+        );
+
+        let dir = temp_dir("classify-privacy");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] SUPER_SECRET_PAYLOAD_XYZ"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0);
+        let serialized = calls.lock().unwrap()[0].2.to_string();
+        assert!(!serialized.contains("SUPER_SECRET_PAYLOAD_XYZ"));
+        let expected_hdr = crate::i18n::passive_trigger_header(
+            crate::i18n::process_locale(),
+            PassiveTriggerKind::PeerBus,
+        );
+        assert!(serialized.contains(expected_hdr), "got: {serialized}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -477,6 +477,54 @@ pub fn semantic_tool_label(raw_tool: &str, locale: Locale) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassiveTriggerKind {
+    PeerBus,
+    LocalNotify,
+    SubagentCallback,
+    BackgroundTaskCallback,
+    ScheduledTrigger,
+    GenericSystem,
+}
+
+pub fn trace_initial_phase(locale: Locale, has_header: bool, adopted: bool) -> &'static str {
+    if adopted {
+        locale.pick(
+            "▸ Resumed progress tracking, awaiting next step…",
+            "▸ 已恢复进度追踪，等待下一步…",
+        )
+    } else if has_header {
+        locale.pick(
+            "▸ Reviewing dispatch and planning steps…",
+            "▸ 正在解析任务并规划步骤…",
+        )
+    } else {
+        locale.pick(
+            "▸ Understanding request and planning…",
+            "▸ 正在理解请求并规划步骤…",
+        )
+    }
+}
+
+pub fn passive_trigger_header(locale: Locale, kind: PassiveTriggerKind) -> &'static str {
+    match kind {
+        PassiveTriggerKind::PeerBus => locale.pick("-# 📨 Peer bus task", "-# 📨 总线协作任务"),
+        PassiveTriggerKind::LocalNotify => {
+            locale.pick("-# 🔔 Background notification", "-# 🔔 后台通知触发")
+        }
+        PassiveTriggerKind::SubagentCallback => {
+            locale.pick("-# 🔁 Subagent callback", "-# 🔁 子代理回传处理")
+        }
+        PassiveTriggerKind::BackgroundTaskCallback => {
+            locale.pick("-# ⚙️ Background task callback", "-# ⚙️ 后台任务回调")
+        }
+        PassiveTriggerKind::ScheduledTrigger => {
+            locale.pick("-# ⏱️ Scheduled task", "-# ⏱️ 定时任务触发")
+        }
+        PassiveTriggerKind::GenericSystem => locale.pick("-# ⚙️ Background task", "-# ⚙️ 后台任务"),
+    }
+}
+
 pub fn adopted_finished_notice(locale: Locale) -> &'static str {
     locale.pick(
         "-# ✅ Completed (finished during restart)",
@@ -855,5 +903,28 @@ mod tests {
         assert!(waiting_background_task(Locale::ZhCn).contains("后台任务"));
         assert!(stale_timeout_collapsed_notice(Locale::En).contains("timed out"));
         assert!(stale_timeout_collapsed_notice(Locale::ZhCn).contains("超时已收起"));
+        assert!(trace_initial_phase(Locale::En, false, true).contains("Resumed"));
+        assert!(trace_initial_phase(Locale::ZhCn, false, true).contains("恢复进度追踪"));
+        assert!(trace_initial_phase(Locale::En, true, false).contains("dispatch"));
+        assert!(trace_initial_phase(Locale::ZhCn, true, false).contains("解析任务"));
+        assert!(trace_initial_phase(Locale::En, false, false).contains("Understanding"));
+        assert!(trace_initial_phase(Locale::ZhCn, false, false).contains("理解请求"));
+        for kind in [
+            PassiveTriggerKind::PeerBus,
+            PassiveTriggerKind::LocalNotify,
+            PassiveTriggerKind::SubagentCallback,
+            PassiveTriggerKind::BackgroundTaskCallback,
+            PassiveTriggerKind::ScheduledTrigger,
+            PassiveTriggerKind::GenericSystem,
+        ] {
+            let en_h = passive_trigger_header(Locale::En, kind);
+            let zh_h = passive_trigger_header(Locale::ZhCn, kind);
+            assert!(en_h.starts_with("-# "));
+            assert!(zh_h.starts_with("-# "));
+            assert!(
+                !en_h.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "unexpected CJK in en passive trigger header: {en_h}"
+            );
+        }
     }
 }

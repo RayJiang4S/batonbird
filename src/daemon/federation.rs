@@ -1052,7 +1052,8 @@ fn deliver_inbound_message(
     let now_epoch = now_epoch_secs();
     let sender_label = format!("{from_node}:{from_actor}");
     let loc = ctx.daemon.default_locale;
-    let header_note = format_federated_header(
+    let subject = crate::live_trace::extract_task_subject(text, None, 36);
+    let base_header = format_federated_header(
         from_node,
         from_actor,
         if is_reply {
@@ -1062,6 +1063,7 @@ fn deliver_inbound_message(
         },
         loc,
     );
+    let header_note = crate::live_trace::compose_header_note(&base_header, subject.as_deref());
 
     let desktop_env = if is_reply {
         format_federated_reply_envelope(from_node, from_actor, thread_id, text, loc)
@@ -1183,6 +1185,7 @@ fn deliver_inbound_message(
             let from_node_bg = from_node.to_owned();
             let from_actor_bg = from_actor.to_owned();
             let to_actor_bg = to_actor.to_owned();
+            let subject_bg = subject;
             let thread_bg = thread_id.to_owned();
             let guild = ctx.daemon.config.guild;
             let target_ch = route.spec.channel;
@@ -1203,6 +1206,7 @@ fn deliver_inbound_message(
                         msg_id,
                         &sender_label,
                         intent_lbl,
+                        subject_bg.as_deref(),
                         &thread_bg,
                         Some((1, 1)),
                         &headless_env,

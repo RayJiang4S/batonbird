@@ -889,10 +889,165 @@ fn to_subtext(line: &str) -> String {
     }
 }
 
+fn strip_leading_mention(line: &str) -> &str {
+    let mut s = line.trim_start();
+    while s.starts_with("<@") {
+        let Some(end) = s.find('>') else {
+            break;
+        };
+        let inner = &s[2..end];
+        let digits = inner
+            .strip_prefix('!')
+            .or_else(|| inner.strip_prefix('&'))
+            .unwrap_or(inner);
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            s = s[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_list_or_heading_prefix(line: &str) -> &str {
+    let mut s = strip_leading_mention(line);
+    // Strip leading Markdown heading markers (`# `, `## `, ...).
+    let hashes = s.bytes().take_while(|b| *b == b'#').count();
+    if hashes > 0 {
+        let rest = &s[hashes..];
+        if rest.starts_with(' ') {
+            s = rest.trim_start();
+        }
+    }
+    // Strip leading quote marker (`> `).
+    while let Some(rest) = s.strip_prefix("> ").or_else(|| s.strip_prefix('>')) {
+        if rest.is_empty() {
+            break;
+        }
+        s = rest.trim_start();
+    }
+    // Strip bullet list prefixes.
+    for prefix in ["- ", "* ", "• ", "+ "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    // Strip simple numbered list prefix like `1. ` or `2) `.
+    let digit_len = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 && digit_len <= 3 {
+        let after_digits = &s[digit_len..];
+        if let Some(rest) = after_digits
+            .strip_prefix(". ")
+            .or_else(|| after_digits.strip_prefix(") "))
+            .or_else(|| after_digits.strip_prefix("、"))
+        {
+            s = rest.trim_start();
+        }
+    }
+    strip_leading_mention(s).trim()
+}
+
+fn unwrap_outer_wrappers(line: &str) -> &str {
+    let mut s = line.trim();
+    loop {
+        if let Some(inner) = s.strip_prefix("**").and_then(|r| r.strip_suffix("**")) {
+            s = inner.trim();
+        } else if let Some(inner) = s.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+            s = inner.trim();
+        } else if let Some(inner) = s.strip_prefix('【').and_then(|r| r.strip_suffix('】')) {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Extract a single-line, redacted, deterministic task subject from a prompt/dispatch body.
+/// Skips envelope headers, notice/delivery hints, code fences, and dividers.
+pub fn extract_task_subject(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    max_cols: usize,
+) -> Option<String> {
+    let mut in_fence = false;
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if trimmed.starts_with("<!--")
+            || trimmed.starts_with("[PEER_BUS")
+            || trimmed.starts_with("[LOCAL_NOTIFY")
+            || trimmed.starts_with("[引用消息")
+            || trimmed.starts_with("[用户附件]")
+            || trimmed.starts_with("[当前消息]")
+            || trimmed.starts_with("（提示：")
+            || trimmed.starts_with("（投递说明：")
+            || trimmed.starts_with("(Notice:")
+            || trimmed.starts_with("(Delivery:")
+        {
+            continue;
+        }
+        // Skip pure Markdown divider lines (`---`, `===`, `***`).
+        if trimmed.len() >= 3
+            && trimmed
+                .chars()
+                .all(|c| matches!(c, '-' | '=' | '*' | '_' | ' '))
+        {
+            continue;
+        }
+        let cleaned = unwrap_outer_wrappers(strip_list_or_heading_prefix(trimmed));
+        if cleaned.is_empty() {
+            continue;
+        }
+        let redacted = redact_and_clip(cleaned, workspace_root, 120);
+        let clipped = clip_by_display_width(redacted.trim(), max_cols);
+        if !clipped.trim().is_empty() {
+            return Some(clipped);
+        }
+    }
+    None
+}
+
+/// Compose a subtext provenance header line, optionally appending a concise task subject.
+pub fn compose_header_note(base: &str, subject: Option<&str>) -> String {
+    let base_sub = to_subtext(base.trim());
+    let Some(subj) = subject.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base_sub;
+    };
+    if base_sub.contains(subj) {
+        return base_sub;
+    }
+    format!("{base_sub} · {subj}")
+}
+
+/// Append cleaned provenance context (`header_note` without `-# `) to a collapse notice.
+pub fn format_notice_with_context(notice: &str, header_note: Option<&str>) -> String {
+    let Some(ctx) = header_note
+        .map(|h| h.trim().strip_prefix("-# ").unwrap_or(h.trim()).trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return notice.to_owned();
+    };
+    let clipped_ctx = clip_by_display_width(ctx, 56);
+    clip_utf16(format!("{notice} · {clipped_ctx}"), MAX_RENDER_UTF16)
+}
+
 /// Three-layer live trace state for a single turn.
 pub struct LiveTraceCard {
     workspace_root: Option<PathBuf>,
     header_note: Option<String>,
+    adopted: bool,
+    prior_steps_count: usize,
     #[allow(dead_code)]
     started_epoch: i64,
     started_at: Instant,
@@ -953,6 +1108,8 @@ impl LiveTraceCard {
         Self {
             workspace_root,
             header_note: None,
+            adopted: false,
+            prior_steps_count: 0,
             started_epoch,
             started_at,
             focus: None,
@@ -992,6 +1149,38 @@ impl LiveTraceCard {
         self.header_note = note.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         self.dirty = true;
         self
+    }
+
+    pub fn with_adopted(mut self, adopted: bool) -> Self {
+        self.adopted = adopted;
+        self.dirty = true;
+        self
+    }
+
+    pub fn with_prior_steps(mut self, count: usize) -> Self {
+        self.prior_steps_count = count;
+        self.dirty = true;
+        self
+    }
+
+    pub fn header_note(&self) -> Option<&str> {
+        self.header_note.as_deref()
+    }
+
+    fn summary_context(&self) -> Option<String> {
+        let raw = self
+            .header_note
+            .as_deref()
+            .map(|h| h.trim().strip_prefix("-# ").unwrap_or(h.trim()).trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.focus
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })?;
+        let clipped = clip_by_display_width(raw, 48);
+        (!clipped.trim().is_empty()).then_some(clipped)
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -1280,7 +1469,14 @@ impl LiveTraceCard {
             && self.active_retry.is_none()
             && self.ephemeral_status.is_none()
         {
-            desc_lines.push(self.locale.pick("▸ Preparing…", "▸ 准备中…").to_owned());
+            desc_lines.push(
+                crate::i18n::trace_initial_phase(
+                    self.locale,
+                    self.header_note.is_some(),
+                    self.adopted,
+                )
+                .to_owned(),
+            );
         }
 
         if let Some(ref eph) = self.ephemeral_status {
@@ -1305,7 +1501,7 @@ impl LiveTraceCard {
             }
         }
 
-        let count = self.steps.len();
+        let count = self.prior_steps_count.saturating_add(self.steps.len());
         let current_hb = if let Some((cmd, renewed)) = &self.active_subprocess {
             let short = clip_by_display_width(cmd, MAX_FOOTER_ITEM_COLS);
             if *renewed {
@@ -1503,7 +1699,14 @@ impl LiveTraceCard {
             (Locale::ZhCn, false) => "⚠️ 执行异常",
         };
         let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
-        let count = self.steps.len();
+        let count = self.prior_steps_count.saturating_add(self.steps.len());
+        let ctx_part = if !succeeded {
+            self.summary_context()
+                .map(|c| format!(" · {c}"))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         let progress_part = if !self.plan_steps.is_empty() {
             let done = plan_done_count(&self.plan_steps);
             format!(" {done}/{}", self.plan_steps.len())
@@ -1516,8 +1719,8 @@ impl LiveTraceCard {
             String::new()
         };
         let mut line = match self.locale {
-            Locale::En => format!("{status}{progress_part} · {dur}"),
-            Locale::ZhCn => format!("{status}{progress_part} · 耗时 {dur}"),
+            Locale::En => format!("{status}{ctx_part}{progress_part} · {dur}"),
+            Locale::ZhCn => format!("{status}{ctx_part}{progress_part} · 耗时 {dur}"),
         };
         if let Some(ref model) = self.model_name {
             line.push_str(&format!(" · {model}"));
@@ -1541,7 +1744,10 @@ impl LiveTraceCard {
     /// the stale timeout — never claims completion.
     pub fn render_stale_summary(&self, now: Instant) -> String {
         let mut line = crate::i18n::stale_timeout_collapsed_notice(self.locale).to_owned();
-        let count = self.steps.len();
+        if let Some(ctx) = self.summary_context() {
+            line.push_str(&format!(" · {ctx}"));
+        }
+        let count = self.prior_steps_count.saturating_add(self.steps.len());
         let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
         if count > 0 {
             match self.locale {
@@ -1746,7 +1952,7 @@ mod tests {
         assert_eq!(content, "-# 来自 👑 主控助理 派单");
         assert_eq!(embed["color"], TRACE_EMBED_COLOR);
         assert_eq!(embed["title"], "⚙️ 执行中");
-        assert_eq!(embed["description"], "▸ 准备中…");
+        assert_eq!(embed["description"], "▸ 正在解析任务并规划步骤…");
         assert_eq!(embed["footer"]["text"], "耗时 5s");
         let summary = card.render_final_summary(1_798_176_165, t0 + Duration::from_secs(10), true);
         assert_eq!(summary, "-# ✅ 已完成 · 耗时 10s");
@@ -2286,5 +2492,107 @@ mod tests {
             !en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
             "unexpected CJK in en render_running: {en}"
         );
+    }
+
+    #[test]
+    fn extract_task_subject_skips_envelopes_strips_markup_redacts_and_clips() {
+        let raw = "\
+[PEER_BUS | from=alpha | intent=dispatch]
+（提示：内部总线消息）
+（投递说明：自动回发）
+
+---
+```
+code header ignored
+```
+<!-- comment ignored -->
+### <@123456> 【双机同步 v0.8.1 与进度卡优化】 token=supersecret123
+second line";
+        let subj = extract_task_subject(raw, None, 36).unwrap();
+        assert!(!subj.contains("PEER_BUS"));
+        assert!(!subj.contains("supersecret123"));
+        assert!(!subj.contains("<@123456>"));
+        assert!(!subj.starts_with("###"));
+        assert!(subj.contains("双机同步"));
+        assert!(display_width(&subj) <= 36);
+
+        let en = extract_task_subject(
+            "[LOCAL_NOTIFY | from=watch]\n(Notice: handle directly)\n\n- **Deploy release check**",
+            None,
+            36,
+        )
+        .unwrap();
+        assert_eq!(en, "Deploy release check");
+
+        assert!(extract_task_subject("[PEER_BUS]\n(Delivery: auto)\n\n   ", None, 36).is_none());
+        assert_eq!(
+            compose_header_note("-# From Alpha · dispatch", Some("Sync v0.8.1")),
+            "-# From Alpha · dispatch · Sync v0.8.1"
+        );
+        assert_eq!(
+            compose_header_note("-# From Alpha · Sync v0.8.1", Some("Sync v0.8.1")),
+            "-# From Alpha · Sync v0.8.1"
+        );
+        assert_eq!(
+            format_notice_with_context("-# ⚠️ Interrupted", Some("-# From Alpha · Sync v0.8.1")),
+            "-# ⚠️ Interrupted · From Alpha · Sync v0.8.1"
+        );
+        assert_eq!(
+            format_notice_with_context("-# ⚠️ Interrupted", None),
+            "-# ⚠️ Interrupted"
+        );
+    }
+
+    #[test]
+    fn initial_phase_prior_steps_and_failure_stale_summaries_preserve_context() {
+        let t0 = Instant::now();
+        let blank = LiveTraceCard::with_start(None, 100, t0).with_locale(Locale::ZhCn);
+        let (_, blank_emb) = blank.render_running_embed(t0 + Duration::from_secs(1));
+        assert!(
+            blank_emb["description"]
+                .as_str()
+                .unwrap()
+                .contains("正在理解请求")
+        );
+
+        let dispatched = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::En)
+            .with_header_note(Some("-# From Alpha · Sync v0.8.1".to_owned()))
+            .with_prior_steps(4);
+        let (_, disp_emb) = dispatched.render_running_embed(t0 + Duration::from_secs(2));
+        assert!(
+            disp_emb["description"]
+                .as_str()
+                .unwrap()
+                .contains("Reviewing dispatch")
+        );
+        assert!(
+            disp_emb["footer"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("4 steps")
+        );
+
+        let adopted = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::ZhCn)
+            .with_adopted(true)
+            .with_header_note(Some("-# 📨 总线协作任务".to_owned()))
+            .with_prior_steps(2);
+        let (_, ad_emb) = adopted.render_running_embed(t0 + Duration::from_secs(2));
+        assert!(
+            ad_emb["description"]
+                .as_str()
+                .unwrap()
+                .contains("已恢复进度追踪")
+        );
+        assert!(ad_emb["footer"]["text"].as_str().unwrap().contains("2 步"));
+
+        let fail = dispatched.render_final_summary(110, t0 + Duration::from_secs(10), false);
+        assert!(fail.contains("From Alpha · Sync v0.8.1"), "got: {fail}");
+        assert!(fail.contains("4 steps"), "got: {fail}");
+
+        let stale = dispatched.render_stale_summary(t0 + Duration::from_secs(30));
+        assert!(stale.contains("From Alpha · Sync v0.8.1"), "got: {stale}");
+        assert!(stale.contains("4 steps"), "got: {stale}");
     }
 }

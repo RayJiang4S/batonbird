@@ -2219,6 +2219,7 @@ pub fn run_agy_turn_with_session_ext(
     answer.map(|text| (text, captured_conv))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reposition_trace_card_on_steer(
     api: &DiscordPreview,
     channel: Id,
@@ -2227,6 +2228,7 @@ fn reposition_trace_card_on_steer(
     v2: &Value,
     actor_key: &str,
     runtime_kind: crate::daemon::trace_observer::TraceRuntimeKind,
+    header_note: Option<&str>,
 ) -> Option<Id> {
     let deleted = api.delete_message(channel, old_card);
     match api.trace_repost_v2_silent(channel, original, v2) {
@@ -2240,6 +2242,7 @@ fn reposition_trace_card_on_steer(
                     runtime_kind,
                     started_epoch: now_epoch_secs(),
                     is_v2: true,
+                    header_note: header_note.map(str::to_owned),
                 },
             );
             Some(new_id)
@@ -2400,6 +2403,7 @@ impl ProgressHandle {
                         &v2,
                         &trace_actor_key,
                         runtime_kind,
+                        trace.header_note(),
                     );
                     if next_card != Some(old_id) {
                         card = next_card;
@@ -2425,6 +2429,7 @@ impl ProgressHandle {
                                 runtime_kind,
                                 started_epoch: now_epoch_secs(),
                                 is_v2: true,
+                                header_note: trace.header_note().map(str::to_owned),
                             },
                         );
                         card = Some(id);
@@ -3270,6 +3275,7 @@ let ignored = 1;
             &v2,
             "test-actor",
             crate::daemon::trace_observer::TraceRuntimeKind::Headless,
+            None,
         )
         .unwrap();
         assert_eq!(new_card.get(), 250);

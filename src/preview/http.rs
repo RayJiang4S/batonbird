@@ -1181,6 +1181,35 @@ impl DiscordPreview {
         }
         ok
     }
+
+    /// Delete a transient trace card cleanly; if DELETE fails, fall back to collapsing it.
+    pub fn trace_delete_or_collapse_by_id(
+        &self,
+        channel: NonZeroU64,
+        card: NonZeroU64,
+        is_v2: bool,
+        fallback_summary: &str,
+    ) -> bool {
+        if self.delete_message(channel, card) {
+            crate::daemon::trace_observer::unregister_global_trace(card.get());
+            return true;
+        }
+        if is_v2 {
+            self.trace_collapse_v2_by_id(channel, card, fallback_summary)
+        } else {
+            self.trace_collapse_by_id(channel, card, fallback_summary)
+        }
+    }
+
+    /// Delete a transient Components V2 trace card, falling back to a collapsed 1-line subtext.
+    pub fn trace_delete_or_collapse_v2_by_id(
+        &self,
+        channel: NonZeroU64,
+        card: NonZeroU64,
+        fallback_summary: &str,
+    ) -> bool {
+        self.trace_delete_or_collapse_by_id(channel, card, true, fallback_summary)
+    }
     pub fn trace_post_embed_with_components(
         &self,
         channel: NonZeroU64,
@@ -3807,5 +3836,89 @@ mod scope_tests {
         assert!(api.delete_message(ch, NonZeroU64::new(500).unwrap()));
         assert!(api.delete_message(ch, NonZeroU64::new(501).unwrap()));
         assert!(!api.delete_message(ch, NonZeroU64::new(10).unwrap()));
+    }
+
+    #[test]
+    fn trace_delete_or_collapse_prefers_delete_and_falls_back_to_patch() {
+        struct DelOrPatchMw(Arc<Mutex<Vec<(String, String)>>>);
+        impl Middleware for DelOrPatchMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                self.0.lock().unwrap().push((method.clone(), path.clone()));
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(r#"{"id":"11","bot":true}"#))
+                        .unwrap());
+                }
+                if method == "DELETE" && path == "/api/v10/channels/22/messages/600" {
+                    return Ok(Response::builder()
+                        .status(204)
+                        .body(Body::builder().data(""))
+                        .unwrap());
+                }
+                if method == "DELETE" && path == "/api/v10/channels/22/messages/601" {
+                    return Ok(Response::builder()
+                        .status(500)
+                        .body(Body::builder().data(""))
+                        .unwrap());
+                }
+                if method == "PATCH" && path == "/api/v10/channels/22/messages/601" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(r#"{"id":"601"}"#))
+                        .unwrap());
+                }
+                Ok(Response::builder()
+                    .status(400)
+                    .body(Body::builder().data(""))
+                    .unwrap())
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(DelOrPatchMw(Arc::clone(&log))),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let ch = NonZeroU64::new(22).unwrap();
+        assert!(api.trace_delete_or_collapse_v2_by_id(
+            ch,
+            NonZeroU64::new(600).unwrap(),
+            "-# ✅ Done"
+        ));
+        assert!(api.trace_delete_or_collapse_v2_by_id(
+            ch,
+            NonZeroU64::new(601).unwrap(),
+            "-# ✅ Done"
+        ));
+        let recorded = log.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|(m, p)| m == "DELETE" && p.ends_with("/600"))
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|(m, p)| m == "PATCH" && p.ends_with("/600"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(m, p)| m == "DELETE" && p.ends_with("/601"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(m, p)| m == "PATCH" && p.ends_with("/601"))
+        );
     }
 }

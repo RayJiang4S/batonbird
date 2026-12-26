@@ -357,6 +357,25 @@ window between checking `status --json` (`idle == true`) and running
    `HARD_STOP`.
 4. **Rollback / abort**: run `batonbird drain --cancel` to resume intake and
    deliver pending messages immediately.
+
+## Unified Trace Card Lifecycle (`v0.8.1`)
+
+- **Semantic headers & initial phases**: Dispatched/notified turns (`peer_bus`,
+  `local_notify`, `federation`) deterministically extract a single-line redacted
+  subject (clipped to ~36 display columns) onto the card header note; passive
+  `SYSTEM_MESSAGE` turns classify structural trigger types only (never copying
+  message body text). Empty initial cards show phase-aware status hints instead
+  of generic "Preparing…".
+- **Safe hot-restart adoption**: `active-traces.json` persists the redacted
+  `header_note`; startup tail scanning restores current-turn `focus`, plan
+  steps, and rolling last 3 tool calls while skipping blank placeholder PATCH
+  updates until new activity arrives. Failure, stale-wait, and restart-interrupt
+  notices always preserve task context.
+- **Transient delete-on-silent-success**: Turns that post a visible reply in
+  the trace channel collapse to a 1-line gray footer; silent successful turns
+  (`NO_REPLY` / `SILENT`, passive background callbacks finishing without
+  posting, or unreplied desktop wakeups) delete their transient progress card
+  (falling back to a collapsed 1-line summary if `DELETE` fails).
 - **Persistent runtime overrides (`<state_dir>/runtime-overrides.json`, `0600`)**:
   - Headless switches never mutate `daemon.json`. Shared-conversation sibling lanes (e.g. `solo` + `collab`) update together atomically.
   - AGY allowlist covers Gemini (orchestrators + direct models, `--effort`) and Claude 5.5 (`claude-opus-5-5-*`, `claude-sonnet-5-5-*`), always enforcing `useG1Credits: false` (`fast` is honestly reported as `N/A` and ignored).

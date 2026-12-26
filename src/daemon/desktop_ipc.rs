@@ -1008,17 +1008,24 @@ pub(crate) fn handle_desktop_send_ex(
     {
         let _ = ledger.record_outbound(ch.get(), first.get(), first.get(), 0, is_terminal);
     }
+    let replied_in_home = ctx
+        .daemon
+        .actor_solo_channel(bot)
+        .is_some_and(|home| home == ch);
     if let Some(item) = active_item.as_ref().filter(|i| i.one_way_wakeup) {
-        let _ = hub.complete_turn(bot, Some(item.msg_id), true);
-    } else if active_item.as_ref().is_some_and(|i| i.channel == ch.get()) || active_item.is_none() {
-        let _ = hub.finish_active_trace(bot, true);
+        let delete_card = item.trace_channel != ch.get();
+        let _ = hub.complete_turn_ex(bot, Some(item.msg_id), true, delete_card);
+    } else if active_item.as_ref().is_some_and(|i| i.channel == ch.get()) {
+        let _ = hub.finish_active_trace_ex(bot, true, false);
+    } else if active_item.is_none() {
+        let _ = hub.finish_active_trace_for_channel(bot, ch, true);
     }
     if let Some(ref rec) = clone_rec
         && let Some(last) = sent_ids.last()
     {
         ctx.clones.update_watermark(&rec.clone_id, last.get());
     }
-    hub.bump_passive_fold(bot);
+    hub.bump_passive_fold_with_reply(bot, replied_in_home);
     if target_msg_id.is_some() {
         Ok(json!({
             "ok": true,
@@ -1069,7 +1076,7 @@ fn handle_local_notify(
         } => {
             let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
             let api = ctx.clients.get(bot).cloned().ok_or("desktop_bot_unknown")?;
-            let header_note = if from == "jobs-panel" {
+            let base_header = if from == "jobs-panel" {
                 ctx.daemon
                     .default_locale
                     .pick(
@@ -1083,6 +1090,10 @@ fn handle_local_notify(
                     crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 唤醒"),
                 }
             };
+            let subject =
+                crate::live_trace::extract_task_subject(text, workspace_root.as_deref(), 36);
+            let header_note =
+                crate::live_trace::compose_header_note(&base_header, subject.as_deref());
             let item = DesktopQueueItem {
                 seq: 0,
                 bot: bot.to_owned(),

@@ -48,6 +48,7 @@ pub(crate) struct DesktopIpcContext {
     pub(crate) explicit_handbacks: Arc<super::peer_bus::ExplicitHandbackTracker>,
     pub(crate) ask_store: Arc<super::ask::AskStore>,
     pub(crate) session_pool: Arc<super::codex_app_server::EngineSessionPool>,
+    pub(crate) federation: Option<Arc<super::federation::FederationManager>>,
     pub(crate) live: Arc<AtomicBool>,
     pub(crate) stopping: Arc<AtomicBool>,
 }
@@ -105,6 +106,14 @@ pub(crate) fn resolve_desktop_target_route<'a>(
 
 pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRequest) -> Value {
     match req {
+        DesktopIpcRequest::FederationStatus => match ctx.federation.as_ref() {
+            Some(fed) => fed.status_snapshot(),
+            None => json!({
+                "ok": true,
+                "enabled": false,
+                "nodes": [],
+            }),
+        },
         DesktopIpcRequest::Status => {
             ctx.telemetry
                 .snapshot(&ctx.daemon, ctx.hub.as_deref(), &ctx.socket_path)

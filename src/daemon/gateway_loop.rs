@@ -304,6 +304,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     );
     let ask_store = Arc::new(super::ask::AskStore::new());
     let reaction_runner = Arc::new(super::reaction_hooks::ReactionHookRunner::new());
+    let federation = super::federation::FederationManager::open(&daemon)?;
     let ipc_ctx = Arc::new(super::desktop_ipc::DesktopIpcContext {
         daemon: Arc::clone(&daemon),
         hub: desktop_hub.clone(),
@@ -320,9 +321,19 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         explicit_handbacks: Arc::new(super::peer_bus::ExplicitHandbackTracker::default()),
         ask_store,
         session_pool: Arc::clone(&session_pool),
+        federation,
         live: Arc::clone(&live),
         stopping: Arc::clone(&ipc_stopping),
     });
+    let fed_server = super::federation::spawn_federation_server(
+        Arc::clone(&ipc_ctx),
+        Arc::clone(&ipc_stopping),
+    )?;
+    if let Some((fed_addr, _)) = &fed_server {
+        let _ = super::emit(json!({
+            "federation_listening": fed_addr.to_string(),
+        }));
+    }
     let reaper_handle = session_pool.start_reaper(
         Arc::clone(&ipc_stopping),
         super::codex_app_server::DEFAULT_IDLE_REAP_TTL,
@@ -444,6 +455,10 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     }
     wake_ipc_server(&sock_path);
     let _ = ipc_handle.join();
+    if let Some((fed_addr, fed_handle)) = fed_server {
+        super::federation::wake_federation_server(fed_addr);
+        let _ = fed_handle.join();
+    }
     if let Some(wh) = watchdog_handle {
         let _ = wh.join();
     }

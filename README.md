@@ -1,6 +1,6 @@
 # BatonBird · 接力鸟
 
-[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Daemon](docs/daemon.md) · [Collab](docs/collab.md) · [Shim](docs/shim.md) · [Skill](skills/batonbird/SKILL.md) · [MIT](LICENSE)
+[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Daemon](docs/daemon.md) · [Collab](docs/collab.md) · [Federation](docs/federation.md) · [Shim](docs/shim.md) · [Skill](skills/batonbird/SKILL.md) · [MIT](LICENSE)
 
 A compact, fail-closed single-process Rust router that turns Discord into a transparent control plane for local AI CLIs (**AGY**, **Codex**, **Grok Build**) and desktop AI sessions.
 
@@ -50,6 +50,7 @@ A compact, fail-closed single-process Rust router that turns Discord into a tran
 - **Clone (`分身`) Thread Lifecycle**: `spawn`, `adopt` (existing Threads, headless sessions with `--fork` on Codex/Grok, or desktop proxies), `switch`, `link` / `unlink`, `archive` (adds `✅ ` prefix, locks Thread, sends auto-handback summary), and lossless `revive` (restores clean title). Defaults to 7-day auto-archive (`10080` mins; configurable via `--auto-archive <60|1440|4320|10080>`). Bidirectional Discord `THREAD_UPDATE` sync treats `Close Thread` as cold standby (`Active`), `Lock Thread` as archive + owner handback, and `Unlock` as auto-revive. `batonbird ask`, `--mention owner`, errors, and escalations mention `<@owner>` inside Clone Threads so left threads pop back into Joined.
 - **Structured Local Peer Bus & Guardrail 2.0**: Fast Unix-socket inter-agent messaging (`dispatch` / `followup` / `handback` / `escalate` / `notify`) with `trust_domain` isolation, per-chain hop/turn limits (independent tasks never exhaust a global cap), 60s ping-pong breaker, repeated-output detection, explicit `handback` deduplication, and owner `🟥` brake.
 - **Mobile Zero-Typing Interactions (V2.3)**: Restrained one-tap `📦 Archive Clone` button on clone completion (`[完结]` / active `handback`), unified `batonbird ask` choice/approval cards (owner-only, one-shot anti-replay, TTL), `/status` native Spawn Clone Modal, and generic 0-token `reaction_hooks` (owner-only emoji → local script stdin JSON → `ack_emoji`, e.g., Apple Reminders / Notion / Todoist / Webhook).
+- **Zero-Trust Cross-Host Federation (`v0.6.0`, optional)**: Connect separate daemons over loopback, RFC1918 LAN, or Tailscale (`100.64/10`) with mutual HMAC-SHA256 authentication, nonce replay protection, directional actor allowlists, and one-shot `reply_token` reply-only leases (default disabled; see [`docs/federation.md`](docs/federation.md)).
 - **Zero-Certificate macOS TCC Helper**: Optional `batonbird-shim` parent shell preserves macOS Removable Volumes / Full Disk Access grants across hot rebuilds of `batonbird-daemon`.
 
 ## Getting Started (Pick One)
@@ -112,8 +113,9 @@ batonbird progress <actor> --for <msg_id> --text <str>
 # Interactive prompts & approvals
 batonbird ask <actor> --title "<title>" [--option "<o>" ... | --confirm [--danger]] [--body <text|->] [--timeout <secs>]
 
-# Structured local peer bus
-batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
+# Structured local peer bus & optional cross-host federation
+batonbird peer send --from <src> --to <dst|node:actor> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
+batonbird federation status [--json]
 
 # Clone (分身) Thread lifecycle
 batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--auto-archive <60|1440|4320|10080>] --brief <text|->

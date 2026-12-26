@@ -12,6 +12,7 @@ pub mod codex_app_server;
 pub mod context_tokens;
 pub mod desktop_ipc;
 pub mod engines;
+pub mod federation;
 pub mod gateway_loop;
 pub mod grok_pty;
 pub mod init;
@@ -196,6 +197,23 @@ fn start() -> Result<()> {
                 Err("permissions_failed")
             }
         }
+        "federation" => {
+            let (socket, as_json) = cli::parse_cli_federation_args(&args)?;
+            let resp = ipc_call(&socket, &DesktopIpcRequest::FederationStatus)?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_federation_status_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ipc_failed")
+            }
+        }
         "send" | "reply" | "progress" | "notify" | "peer" | "ask" => {
             let (socket, req) = cli::parse_cli_ipc_command(&args)?;
             let resp = ipc_call(&socket, &req)?;
@@ -226,8 +244,8 @@ mod tests {
 
     #[test]
     fn version_flag_and_line_match_cargo_pkg_version() {
-        assert_eq!(VERSION, "0.5.2");
-        assert_eq!(format_version_line(), "batonbird 0.5.2");
+        assert_eq!(VERSION, "0.6.0");
+        assert_eq!(format_version_line(), "batonbird 0.6.0");
         assert!(is_version_flag("--version"));
         assert!(is_version_flag("-V"));
         assert!(!is_version_flag("-v"));

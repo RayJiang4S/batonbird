@@ -84,6 +84,14 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         .iter()
         .filter(|r| matches!(r.spec.surface, RouteSurfaceSpec::SharedLocked { .. }))
         .count();
+    let federation_enabled = daemon.config.federation.as_ref().is_some_and(|f| f.enabled);
+    let federation_nodes = daemon
+        .config
+        .federation
+        .as_ref()
+        .filter(|f| f.enabled)
+        .map(|f| f.nodes.len())
+        .unwrap_or(0);
     json!({
         "bots": daemon.bots.len(),
         "enabled_bots": daemon.enabled_bots().len(),
@@ -92,6 +100,8 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "disabled_routes": disabled_routes,
         "collab_routes": collab_routes,
         "shared_locked_routes": shared_locked_routes,
+        "federation_enabled": federation_enabled,
+        "federation_nodes": federation_nodes,
         "legacy_guard": true,
         "external_volumes_checked": probes_checked,
         "external_volumes_ok": true,

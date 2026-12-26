@@ -953,6 +953,76 @@ pub(crate) fn format_clone_list_human(resp: &Value) -> String {
     lines.join("\n")
 }
 
+pub(crate) fn parse_cli_federation_args(args: &[String]) -> Result<(PathBuf, bool)> {
+    let sub = args.get(1).map(String::as_str).ok_or("usage")?;
+    if sub != "status" {
+        return Err("usage");
+    }
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((socket, as_json))
+}
+
+pub(crate) fn format_federation_status_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "federation: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    if resp["enabled"] != true {
+        return "federation: disabled".to_owned();
+    }
+    let node_id = resp["node_id"].as_str().unwrap_or("-");
+    let listen = resp["listen_addr"].as_str().unwrap_or("-");
+    let out_leases = resp["active_outbound_leases"].as_u64().unwrap_or(0);
+    let in_grants = resp["active_inbound_grants"].as_u64().unwrap_or(0);
+    let mut lines = vec![format!(
+        "federation [ENABLED] node={node_id} listen={listen} outbound_leases={out_leases} inbound_grants={in_grants}"
+    )];
+    if let Some(nodes) = resp["nodes"].as_array() {
+        if nodes.is_empty() {
+            lines.push("nodes: (none configured)".to_owned());
+        } else {
+            lines.push("nodes:".to_owned());
+            for n in nodes {
+                let id = n["node_id"].as_str().unwrap_or("-");
+                let url = n["base_url"].as_str().unwrap_or("-");
+                if n["reachable"] == true {
+                    let health = if n["healthy"] == true {
+                        "healthy"
+                    } else {
+                        "degraded"
+                    };
+                    let ver = n["version"].as_str().unwrap_or("-");
+                    let up = format_uptime(n["uptime_secs"].as_u64().unwrap_or(0));
+                    let online = n["bots_online"].as_u64().unwrap_or(0);
+                    let total = n["bots_total"].as_u64().unwrap_or(0);
+                    lines.push(format!(
+                        "  - {id} ({url}): reachable {health} v{ver} uptime={up} bots={online}/{total}"
+                    ));
+                } else {
+                    let err = n["error"].as_str().unwrap_or("unreachable");
+                    lines.push(format!("  - {id} ({url}): unreachable ({err})"));
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
 pub(crate) fn parse_cli_status_args(args: &[String]) -> Result<(PathBuf, bool, bool)> {
     let mut socket = default_desktop_socket_path();
     let mut as_json = false;
@@ -1900,5 +1970,48 @@ mod tests {
                 ..
             } if t == "persistent"
         ));
+    }
+
+    #[test]
+    fn federation_cli_parses_status_and_formats_output() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (sock, as_json) = parse_cli_federation_args(&args(&[
+            "federation",
+            "status",
+            "--json",
+            "--socket",
+            "/tmp/f.sock",
+        ]))
+        .unwrap();
+        assert_eq!(sock, PathBuf::from("/tmp/f.sock"));
+        assert!(as_json);
+        assert_eq!(
+            parse_cli_federation_args(&args(&["federation", "nope"])).unwrap_err(),
+            "usage"
+        );
+        let disabled = format_federation_status_human(&json!({"ok": true, "enabled": false}));
+        assert_eq!(disabled, "federation: disabled");
+        let active = format_federation_status_human(&json!({
+            "ok": true,
+            "enabled": true,
+            "node_id": "host-a",
+            "listen_addr": "127.0.0.1:18790",
+            "active_outbound_leases": 2,
+            "active_inbound_grants": 1,
+            "nodes": [{
+                "node_id": "host-b",
+                "base_url": "http://100.64.0.20:18790",
+                "reachable": true,
+                "healthy": true,
+                "version": "0.6.0",
+                "uptime_secs": 125,
+                "bots_online": 2,
+                "bots_total": 2
+            }]
+        }));
+        assert!(active.contains("node=host-a"));
+        assert!(active.contains("host-b"));
+        assert!(active.contains("v0.6.0"));
+        assert!(active.contains("bots=2/2"));
     }
 }

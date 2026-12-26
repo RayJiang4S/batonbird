@@ -1,6 +1,6 @@
 # BatonBird · 接力鸟
 
-[English](README.md) · [架构总览](docs/architecture.md) · [守护进程](docs/daemon.md) · [协作护栏](docs/collab.md) · [macOS Shim](docs/shim.md) · [AI 引导 Skill](skills/batonbird/SKILL.md) · [MIT](LICENSE)
+[English](README.md) · [架构总览](docs/architecture.md) · [守护进程](docs/daemon.md) · [协作护栏](docs/collab.md) · [跨机联邦](docs/federation.md) · [macOS Shim](docs/shim.md) · [AI 引导 Skill](skills/batonbird/SKILL.md) · [MIT](LICENSE)
 
 轻量化、默认闭锁（fail-closed）的单进程 Rust 路由器，将 Discord 变成连接本地 AI CLI（**AGY**、**Codex**、**Grok Build**）与桌面 AI 会话的透明控制面。
 
@@ -50,6 +50,7 @@
 - **完整分身（Clone）Thread 生命周期**：支持 `spawn`（孵化隔离分身）、`adopt`（无损纳管已有 Thread、Codex/Grok `--fork` 或桌面实时代理）、`switch`（三引擎热切保会话）、`link` / `unlink`（同安全域双向协作）、`archive`（标题自动加 `✅ ` 前缀、锁定并回传摘要）与无损 `revive`（还原干净标题）。默认 7 天自动隐藏（`10080` 分钟，支持 `--auto-archive <60|1440|4320|10080>`）。双向同步 Discord 原生 `THREAD_UPDATE`：`Close Thread` 视作冷备休眠保持 `Active`，`Lock Thread` 自动归档并回传本尊，`Unlock` 自动复活并恢复原会话。分身 Thread 内仅在 `batonbird ask`、`--mention owner`、失败告警与升级通知时 `@owner`，把收在 Active 托盘的线程弹回 Joined。
 - **统一本地结构化总线与护栏 2.0**：走本机 Unix Socket 直投 `dispatch` / `followup` / `handback` / `escalate` / `notify`，按 `trust_domain` 强隔离（永久锁死 `family_restricted` / `shared_room`）；按链核算 `max_hops` / `max_auto_turns`（无关新任务永不互相消耗全局额度），配套 60s 乒乓熔断、重复输出检测、显式回传去重与 `🟥` 急刹。
 - **手机端零打字交互闭环（V2.3）**：分身 `[完结]` 或 `handback` 时附克制的 `📦 软归档回收` 按钮；统一 `batonbird ask` 单选/高风险审批卡（仅主人、一次性防重放、TTL）；`/status` 内嵌原生弹窗新建分身；可选纯 0-Token 通用 `reaction_hooks`（主人贴 Emoji → 本地脚本 stdin JSON → `ack_emoji`，可接 Apple Reminders / Notion / Todoist / Webhook）。
+- **跨机零信任单向联邦（`v0.6.0`，默认关闭）**：通过回环、RFC1918 私网或 Tailscale（`100.64/10`）连接多台 `batonbird-daemon`，内置双向 HMAC-SHA256 验签、Nonce 防重放、有向角色白名单与仅存 SHA-256 的一次性 `reply_token` 仅可回复租约（详见 [`docs/federation.md`](docs/federation.md)）。
 - **零证书 macOS TCC 稳定启动壳**：可选的 `batonbird-shim` 父壳在热更新主程序时永不替换自身，保持外置盘 / 完全磁盘访问权限长期有效，无需手工建自签名证书。
 
 ## 快速上手（任选其一）
@@ -112,8 +113,9 @@ batonbird progress <actor> --for <msg_id> --text <str>
 # 交互式提问与高风险审批
 batonbird ask <actor> --title "<标题>" [--option "<选项>" ... | --confirm [--danger]] [--body <text|->] [--timeout <secs>]
 
-# 统一本地结构化总线
-batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
+# 统一本地结构化总线与可选跨机联邦
+batonbird peer send --from <src> --to <dst|node:actor> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
+batonbird federation status [--json]
 
 # 分身（Clone）Thread 生命周期
 batonbird clone spawn --owner <bot> --name "<标题>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--auto-archive <60|1440|4320|10080>] --brief <text|->

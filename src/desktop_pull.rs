@@ -1020,6 +1020,7 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
+    FederationStatus,
     Status,
 }
 
@@ -2083,6 +2084,7 @@ mod tests {
                 DesktopIpcRequest::CloneRename { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneTransport { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Ask { .. } => json!({"ok": true}),
+                DesktopIpcRequest::FederationStatus => json!({"ok": true, "enabled": false}),
                 DesktopIpcRequest::Status => {
                     json!({"ok": true, "desktop": hub_srv.bot_statuses()})
                 }

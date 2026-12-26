@@ -42,6 +42,9 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
 - **Structured local peer bus** (always use single-quoted heredoc `<<'EOF'` + `--stdin` when body contains backticks or `$VAR`):
   - `batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] --stdin`
   - `handback`, `notify`, and `escalate` close the chain and wake the initiator once.
+- **Zero-trust cross-host federation (`v0.6.0`, optional)**:
+  - `batonbird federation status [--json]` (sanitized node reachability/health summary, HMAC-signed)
+  - When `--to` is `<remote_node>:<remote_actor>`, `batonbird peer send` routes over the private-network HMAC federation API using directional allowlists and one-shot `reply_token` reply-only leases (`dispatch`/`followup` outbound, single `handback` back; unsolicited reverse calls are rejected `403`). See `docs/federation.md`.
 - **Interactive prompts & approvals (`batonbird ask`)**:
   - Choice: `batonbird ask <actor> --title "<title>" --option "<opt1>" --option "<opt2>" [...] [--timeout <secs>]` (2–5 buttons, 6–25 select dropdown)
   - High-risk approval: `batonbird ask <actor> --title "<title>" --confirm [--danger] [--body <text|->] [--timeout <secs>]` (owner-only, one-shot anti-replay, wakes `<actor>`)

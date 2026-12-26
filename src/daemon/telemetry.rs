@@ -126,6 +126,36 @@ impl DaemonTelemetry {
         }
     }
 
+    pub(crate) fn health_summary(&self, daemon: &ValidatedDaemon) -> (u64, bool, usize, usize) {
+        let legacy_guard_ok = daemon.check_daemon_legacy_guard().is_ok();
+        let mut bots_total = 0usize;
+        let mut bots_online = 0usize;
+        let mut all_live_bots_online = true;
+        for bot in daemon.enabled_bots() {
+            bots_total = bots_total.saturating_add(1);
+            let has_live_route = daemon
+                .routes
+                .iter()
+                .any(|r| r.spec.mode.is_live() && r.bot.actor_key == bot.actor_key);
+            let online = self
+                .bots
+                .get(&bot.actor_key)
+                .is_some_and(|b| b.online.load(Ordering::Acquire));
+            if online {
+                bots_online = bots_online.saturating_add(1);
+            }
+            if has_live_route && !online {
+                all_live_bots_online = false;
+            }
+        }
+        (
+            self.started_at.elapsed().as_secs(),
+            legacy_guard_ok && all_live_bots_online,
+            bots_online,
+            bots_total,
+        )
+    }
+
     pub(crate) fn snapshot(
         &self,
         daemon: &ValidatedDaemon,

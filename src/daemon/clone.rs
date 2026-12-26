@@ -3118,6 +3118,7 @@ mod tests {
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         });
@@ -3413,6 +3414,7 @@ mod tests {
             explicit_handbacks: Arc::clone(&ctx.explicit_handbacks),
             ask_store: Arc::clone(&ctx.ask_store),
             session_pool: Arc::clone(&ctx.session_pool),
+            federation: None,
             live: Arc::clone(&ctx.live),
             stopping: Arc::clone(&ctx.stopping),
         });

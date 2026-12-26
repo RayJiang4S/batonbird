@@ -269,6 +269,153 @@ fn default_reaction_hook_timeout_secs() -> u64 {
     15
 }
 
+fn default_federation_reply_ttl_secs() -> u64 {
+    1800
+}
+
+fn default_federation_clock_skew_secs() -> u64 {
+    60
+}
+
+fn default_federation_max_body_bytes() -> usize {
+    131_072
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationActorRule {
+    pub from_actor: String,
+    pub to_actor: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationNodeConfig {
+    pub node_id: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub keychain_account: Option<String>,
+    #[serde(default)]
+    pub secret_env: Option<String>,
+    #[serde(default)]
+    pub allow_outbound_to: Vec<FederationActorRule>,
+    #[serde(default)]
+    pub allow_inbound_from: Vec<FederationActorRule>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FederationConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub listen_addr: String,
+    #[serde(default)]
+    pub keychain_service: Option<String>,
+    #[serde(default = "default_federation_reply_ttl_secs")]
+    pub default_reply_ttl_secs: u64,
+    #[serde(default = "default_federation_clock_skew_secs")]
+    pub max_clock_skew_secs: u64,
+    #[serde(default = "default_federation_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default)]
+    pub nodes: Vec<FederationNodeConfig>,
+}
+
+impl Default for FederationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: String::new(),
+            listen_addr: String::new(),
+            keychain_service: None,
+            default_reply_ttl_secs: default_federation_reply_ttl_secs(),
+            max_clock_skew_secs: default_federation_clock_skew_secs(),
+            max_body_bytes: default_federation_max_body_bytes(),
+            nodes: Vec::new(),
+        }
+    }
+}
+
+pub fn is_valid_federation_node_id(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+pub fn is_valid_federation_actor_name(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && !raw.contains(':')
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+pub fn is_allowed_private_listen_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast() {
+                return false;
+            }
+            let octets = v4.octets();
+            let is_tailscale_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
+            v4.is_loopback() || v4.is_private() || is_tailscale_cgnat
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+pub fn validate_federation_listen_addr(raw: &str) -> Result<std::net::SocketAddr> {
+    let trimmed = raw.trim();
+    let addr: std::net::SocketAddr = trimmed
+        .parse()
+        .map_err(|_| "federation_listen_addr_invalid")?;
+    if !is_allowed_private_listen_ip(addr.ip()) {
+        return Err("federation_listen_addr_forbidden");
+    }
+    Ok(addr)
+}
+
+fn is_valid_secret_env_name(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn is_valid_federation_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    !host_port.is_empty() && !host_port.contains('@')
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReactionHookSpec {
@@ -302,6 +449,8 @@ pub struct DaemonConfig {
     pub local_peers: Vec<LocalPeerSpec>,
     #[serde(default)]
     pub reaction_hooks: Vec<ReactionHookSpec>,
+    #[serde(default)]
+    pub federation: Option<FederationConfig>,
     pub bots: Vec<BotSpec>,
     pub routes: Vec<RouteSpec>,
 }
@@ -404,6 +553,7 @@ impl LegacyCenterConfig {
             peer_bus: PeerBusConfig::default(),
             local_peers: Vec::new(),
             reaction_hooks: Vec::new(),
+            federation: None,
             bots: vec![BotSpec {
                 actor_key: self.actor_key,
                 bot: self.bot,
@@ -737,6 +887,95 @@ impl ValidatedDaemon {
                 bot: bot.clone(),
                 collab,
             });
+        }
+
+        // Validate optional zero-trust federation config only when enabled.
+        if let Some(ref fed) = cfg.federation
+            && fed.enabled
+        {
+            if !is_valid_federation_node_id(&fed.node_id) {
+                return Err("federation_node_id_invalid");
+            }
+            let _ = validate_federation_listen_addr(&fed.listen_addr)?;
+            if !(1..=86_400).contains(&fed.default_reply_ttl_secs)
+                || !(5..=600).contains(&fed.max_clock_skew_secs)
+                || !(1024..=1_048_576).contains(&fed.max_body_bytes)
+            {
+                return Err("daemon_federation_config");
+            }
+            if let Some(ref svc) = fed.keychain_service
+                && (svc.trim().is_empty() || svc.chars().any(char::is_control))
+            {
+                return Err("daemon_federation_config");
+            }
+            let mut seen_nodes = BTreeSet::new();
+            for node in &fed.nodes {
+                if !is_valid_federation_node_id(&node.node_id)
+                    || node.node_id == fed.node_id
+                    || !seen_nodes.insert(node.node_id.clone())
+                    || !is_valid_federation_base_url(&node.base_url)
+                {
+                    return Err("daemon_federation_config");
+                }
+                let has_keychain = node
+                    .keychain_account
+                    .as_deref()
+                    .is_some_and(|a| !a.trim().is_empty() && !a.chars().any(char::is_control))
+                    && fed
+                        .keychain_service
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                let has_env = node
+                    .secret_env
+                    .as_deref()
+                    .is_some_and(is_valid_secret_env_name);
+                if !has_keychain && !has_env {
+                    return Err("daemon_federation_config");
+                }
+                for rule in node
+                    .allow_outbound_to
+                    .iter()
+                    .chain(node.allow_inbound_from.iter())
+                {
+                    if !is_valid_federation_actor_name(&rule.from_actor)
+                        || !is_valid_federation_actor_name(&rule.to_actor)
+                    {
+                        return Err("daemon_federation_config");
+                    }
+                }
+                for rule in &node.allow_outbound_to {
+                    if let Some(dom) = local_peers
+                        .get(&rule.from_actor)
+                        .map(|lp| lp.trust_domain.as_str())
+                        .or_else(|| {
+                            routes
+                                .iter()
+                                .find(|r| {
+                                    r.spec.mode.is_live() && r.bot.actor_key == rule.from_actor
+                                })
+                                .map(|r| r.spec.trust_domain.as_str())
+                        })
+                        && is_restricted_shared_domain(dom)
+                    {
+                        return Err("restricted_federation_forbidden");
+                    }
+                }
+                for rule in &node.allow_inbound_from {
+                    if let Some(dom) = local_peers
+                        .get(&rule.to_actor)
+                        .map(|lp| lp.trust_domain.as_str())
+                        .or_else(|| {
+                            routes
+                                .iter()
+                                .find(|r| r.spec.mode.is_live() && r.bot.actor_key == rule.to_actor)
+                                .map(|r| r.spec.trust_domain.as_str())
+                        })
+                        && is_restricted_shared_domain(dom)
+                    {
+                        return Err("restricted_federation_forbidden");
+                    }
+                }
+            }
         }
 
         Ok(Self {

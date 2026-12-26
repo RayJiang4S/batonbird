@@ -511,6 +511,20 @@ pub(crate) fn dispatch_peer_send_inner(
         return Err("missing_text");
     }
     let intent = PeerIntent::parse(intent_raw).ok_or("bad_intent")?;
+    if to.contains(':') {
+        let (remote_node, remote_actor) = super::federation::parse_federated_target(to)?;
+        let fed = ctx.federation.as_ref().ok_or("federation_disabled")?;
+        return fed.handle_outbound_peer_send(
+            ctx,
+            from,
+            remote_node,
+            remote_actor,
+            intent,
+            thread_opt,
+            text,
+            silent,
+        );
+    }
     let src_dom = authorize_peer_bus_edge(ctx, from, to, is_auto_handback)?;
 
     let msg_id = next_local_msg_id();
@@ -1228,6 +1242,7 @@ mod tests {
             explicit_handbacks: Arc::new(ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         })
@@ -1546,6 +1561,7 @@ mod tests {
             explicit_handbacks: Arc::new(ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         });
@@ -1712,6 +1728,7 @@ mod tests {
             explicit_handbacks: Arc::clone(&base_ctx.explicit_handbacks),
             ask_store: Arc::clone(&base_ctx.ask_store),
             session_pool: Arc::clone(&base_ctx.session_pool),
+            federation: None,
             live: Arc::clone(&base_ctx.live),
             stopping: Arc::clone(&base_ctx.stopping),
         });

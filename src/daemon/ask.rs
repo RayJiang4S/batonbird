@@ -658,16 +658,15 @@ fn wake_actor_with_ask_decision(
         DaemonRuntimeSpec::Agy { .. } | DaemonRuntimeSpec::Codex { .. } => {
             if let Some(lane_ctx) = ctx.lane_contexts.get(&route.spec.lane_key).cloned() {
                 let tel = Arc::clone(&ctx.telemetry);
+                let queued_guard = tel.enter_queued(&route.spec.lane_key);
                 let _ = thread::Builder::new()
                     .name(format!("ask-wake-{actor}"))
                     .spawn(move || {
                         let lk = lane_ctx.route.spec.lane_key.clone();
-                        let _g = tel
-                            .lanes
-                            .get(&lk)
-                            .map(super::telemetry::LaneTelemetry::enter_in_flight);
                         let r = super::turn::execute_local_notify_agy(
                             &lane_ctx,
+                            &tel,
+                            Some(queued_guard),
                             msg_id,
                             "owner-ask",
                             &text,

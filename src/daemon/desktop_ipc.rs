@@ -118,12 +118,28 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
         },
         DesktopIpcRequest::Status => {
             let in_flight_clones = ctx.clones.in_flight_ids();
-            ctx.telemetry.snapshot_with_clones(
+            let mut snap = ctx.telemetry.snapshot_with_clones(
                 &ctx.daemon,
                 ctx.hub.as_deref(),
                 &in_flight_clones,
                 &ctx.socket_path,
-            )
+            );
+            let open_peer_chains = ctx
+                .collab_ledger
+                .as_ref()
+                .and_then(|m| m.lock().ok())
+                .map(|ledger| {
+                    ledger.open_chains(
+                        super::peer_bus::LOCAL_BUS_SURFACE_ID,
+                        crate::live_trace::now_epoch_secs(),
+                        24 * 3600,
+                    )
+                })
+                .unwrap_or_default();
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert("open_peer_chains".to_owned(), json!(open_peer_chains));
+            }
+            snap
         }
         DesktopIpcRequest::SessionRotate { target, engine } => {
             handle_session_rotate(ctx, &target, engine.as_deref())
@@ -136,13 +152,27 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             let Some(hub) = ctx.hub.as_ref() else {
                 return json!({"ok": false, "error": "desktop_hub_missing"});
             };
-            hub.wait_for_next(
+            match hub.wait_for_next(
                 &bot,
                 replace,
                 timeout_secs.map(Duration::from_secs),
                 &ctx.stopping,
-            )
-            .unwrap_or_else(|e| json!({"ok": false, "error": e}))
+            ) {
+                Ok(resp) => {
+                    if resp["ok"] == true
+                        && let Some(item) = resp.get("item").filter(|v| v.is_object())
+                    {
+                        let _ = super::emit(json!({
+                            "desktop_claimed": item["msg_id"],
+                            "bot": bot,
+                            "from": item["sender_actor"],
+                            "one_way_wakeup": item["one_way_wakeup"],
+                        }));
+                    }
+                    resp
+                }
+                Err(e) => json!({"ok": false, "error": e}),
+            }
         }
         DesktopIpcRequest::Progress { bot, for_msg, text } => {
             let Some(hub) = ctx.hub.as_ref() else {
@@ -1097,6 +1127,7 @@ fn handle_local_notify(
                 .cloned()
                 .ok_or("lane_context_missing")?;
             let tel = Arc::clone(&ctx.telemetry);
+            let queued_guard = tel.enter_queued(&route.spec.lane_key);
             let from_owned = from.to_owned();
             let text_owned = text.to_owned();
             let bot_owned = bot.to_owned();
@@ -1104,12 +1135,10 @@ fn handle_local_notify(
                 .name(format!("local-notify-{bot}"))
                 .spawn(move || {
                     let lane_key = lane_ctx.route.spec.lane_key.clone();
-                    let _guard = tel
-                        .lanes
-                        .get(&lane_key)
-                        .map(super::telemetry::LaneTelemetry::enter_in_flight);
                     let res = super::turn::execute_local_notify_agy(
                         &lane_ctx,
+                        &tel,
+                        Some(queued_guard),
                         synthetic_id,
                         &from_owned,
                         &text_owned,
@@ -2029,6 +2058,57 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_reports_open_peer_chains_without_affecting_idle() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-status-open-chains-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger_dir = dir.join("ledger");
+        let mut ledger = CollabLedger::open(&ledger_dir).unwrap();
+        let surf = crate::collab::CollabSurface::PrivateCollab {
+            guild: 3,
+            channel: super::super::peer_bus::LOCAL_BUS_SURFACE_ID,
+            owner: 1,
+            allowed_bots: std::collections::BTreeSet::from([10, 20]),
+            trust_domain: "personal".to_owned(),
+        };
+        let _ = ledger
+            .admit_peer_turn(crate::collab::PeerAdmitRequest {
+                surface: &surf,
+                msg_id: 7777,
+                reply_to: None,
+                is_notify: false,
+                limits: crate::collab::CollabLimits {
+                    max_hops: 5,
+                    max_auto_turns: 5,
+                },
+                sender_actor: Some("bot-a"),
+                receiver_actor: Some("bot-b"),
+                normalized_content_hash: None,
+                now_epoch: crate::live_trace::now_epoch_secs(),
+                per_chain_auto_turns: true,
+            })
+            .unwrap()
+            .unwrap();
+        let mut ctx_val = make_ctx(&dir);
+        let ctx = Arc::get_mut(&mut ctx_val).unwrap();
+        ctx.collab_ledger = Some(Arc::new(Mutex::new(ledger)));
+
+        let snap = handle_desktop_ipc(&ctx_val, DesktopIpcRequest::Status);
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["idle"], true);
+        let chains = snap["open_peer_chains"].as_array().unwrap();
+        assert_eq!(chains.len(), 1);
+        assert_eq!(chains[0]["chain_root"], 7777);
+        assert_eq!(chains[0]["thread"], "t-7777");
+        assert_eq!(chains[0]["from"], "bot-a");
+        assert_eq!(chains[0]["to"], "bot-b");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

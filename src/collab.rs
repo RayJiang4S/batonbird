@@ -794,6 +794,19 @@ struct ActorLoopState {
     consecutive_errors: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct OpenChainSummary {
+    pub chain_root: u64,
+    pub thread: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub hop: u32,
+    pub auto_turns: u32,
+    pub created_epoch: i64,
+    pub last_activity_epoch: i64,
+    pub age_secs: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct ChainRecord {
     max_hop: u32,
@@ -810,6 +823,14 @@ struct ChainRecord {
     escalation_notified: bool,
     #[serde(default)]
     actor_outcomes: BTreeMap<String, ActorLoopState>,
+    #[serde(default)]
+    created_epoch: i64,
+    #[serde(default)]
+    last_activity_epoch: i64,
+    #[serde(default)]
+    last_from: Option<String>,
+    #[serde(default)]
+    last_to: Option<String>,
 }
 
 impl ChainRecord {
@@ -1456,6 +1477,18 @@ impl CollabLedger {
         if chain_root == req.msg_id {
             chain.set_status(ChainStatus::Active);
         }
+        if chain.created_epoch == 0 && req.now_epoch > 0 {
+            chain.created_epoch = req.now_epoch;
+        }
+        if req.now_epoch > 0 {
+            chain.last_activity_epoch = req.now_epoch;
+        }
+        if let Some(s) = req.sender_actor.filter(|s| !s.is_empty()) {
+            chain.last_from = Some(s.to_owned());
+        }
+        if let Some(r) = req.receiver_actor.filter(|r| !r.is_empty()) {
+            chain.last_to = Some(r.to_owned());
+        }
         chain.max_hop = chain.max_hop.max(next_hop);
         if let Some(sender) = req.sender_actor.filter(|s| !s.is_empty())
             && let Some(hash) = req.normalized_content_hash.filter(|h| !h.is_empty())
@@ -1483,6 +1516,51 @@ impl CollabLedger {
             remaining_budget,
             can_handoff_to_bot: remaining_budget > 0,
         }))
+    }
+
+    /// Return active peer-bus chains observed within `max_age_secs` (newest first, capped at 16).
+    /// Legacy chains without `last_activity_epoch` are ignored so upgraded ledgers stay clean.
+    pub fn open_chains(
+        &self,
+        surface_id: u64,
+        now_epoch: i64,
+        max_age_secs: i64,
+    ) -> Vec<OpenChainSummary> {
+        let Some(state) = self.data.surfaces.get(&surface_id) else {
+            return Vec::new();
+        };
+        let mut items: Vec<OpenChainSummary> = state
+            .chains
+            .iter()
+            .filter_map(|(&chain_root, chain)| {
+                if chain.effective_status() != ChainStatus::Active || chain.last_activity_epoch <= 0
+                {
+                    return None;
+                }
+                let age_secs = now_epoch.saturating_sub(chain.last_activity_epoch).max(0);
+                if age_secs > max_age_secs {
+                    return None;
+                }
+                Some(OpenChainSummary {
+                    chain_root,
+                    thread: format!("t-{chain_root}"),
+                    from: chain.last_from.clone(),
+                    to: chain.last_to.clone(),
+                    hop: chain.max_hop,
+                    auto_turns: chain.auto_turns,
+                    created_epoch: chain.created_epoch,
+                    last_activity_epoch: chain.last_activity_epoch,
+                    age_secs,
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.last_activity_epoch
+                .cmp(&a.last_activity_epoch)
+                .then_with(|| b.chain_root.cmp(&a.chain_root))
+        });
+        items.truncate(16);
+        items
     }
 
     /// Record an outbound execution outcome (error or normalized output hash)
@@ -2490,6 +2568,97 @@ mod tests {
                 .unwrap(),
             Err(AdmitError::BrakeActive)
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_chains_tracks_active_metadata_ignores_legacy_and_aged_and_clears_on_notify() {
+        let dir = temp_dir("open-chains");
+        let mut ledger = CollabLedger::open(&dir).unwrap();
+        let surf = CollabSurface::PrivateCollab {
+            guild: 3,
+            channel: 500,
+            owner: 1,
+            allowed_bots: BTreeSet::from([10, 20]),
+            trust_domain: "personal".to_owned(),
+        };
+        let limits = CollabLimits {
+            max_hops: 5,
+            max_auto_turns: 5,
+        };
+        // Active recent chain (msg 1000).
+        let _ = ledger
+            .admit_peer_turn(PeerAdmitRequest {
+                surface: &surf,
+                msg_id: 1000,
+                reply_to: None,
+                is_notify: false,
+                limits,
+                sender_actor: Some("bot-a"),
+                receiver_actor: Some("bot-b"),
+                normalized_content_hash: None,
+                now_epoch: 5_000,
+                per_chain_auto_turns: true,
+            })
+            .unwrap()
+            .unwrap();
+        // Aged-out chain (msg 900).
+        let _ = ledger
+            .admit_peer_turn(PeerAdmitRequest {
+                surface: &surf,
+                msg_id: 900,
+                reply_to: None,
+                is_notify: false,
+                limits,
+                sender_actor: Some("bot-a"),
+                receiver_actor: Some("bot-c"),
+                normalized_content_hash: None,
+                now_epoch: 100,
+                per_chain_auto_turns: true,
+            })
+            .unwrap()
+            .unwrap();
+        // Legacy chain without last_activity_epoch (now_epoch = 0).
+        let _ = ledger
+            .admit_peer_turn(PeerAdmitRequest {
+                surface: &surf,
+                msg_id: 800,
+                reply_to: None,
+                is_notify: false,
+                limits,
+                sender_actor: None,
+                receiver_actor: None,
+                normalized_content_hash: None,
+                now_epoch: 0,
+                per_chain_auto_turns: true,
+            })
+            .unwrap()
+            .unwrap();
+
+        let open = ledger.open_chains(500, 5_120, 3_600);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].chain_root, 1000);
+        assert_eq!(open[0].thread, "t-1000");
+        assert_eq!(open[0].from.as_deref(), Some("bot-a"));
+        assert_eq!(open[0].to.as_deref(), Some("bot-b"));
+        assert_eq!(open[0].age_secs, 120);
+
+        // Closing via terminal notify clears it from open_chains.
+        let _ = ledger
+            .admit_peer_turn(PeerAdmitRequest {
+                surface: &surf,
+                msg_id: 1001,
+                reply_to: Some(1000),
+                is_notify: true,
+                limits,
+                sender_actor: Some("bot-b"),
+                receiver_actor: Some("bot-a"),
+                normalized_content_hash: None,
+                now_epoch: 5_125,
+                per_chain_auto_turns: true,
+            })
+            .unwrap();
+        assert!(ledger.open_chains(500, 5_130, 3_600).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

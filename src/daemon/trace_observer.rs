@@ -10,7 +10,9 @@
 use super::clone::CloneRegistry;
 use crate::{
     daemon_config::{DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
-    desktop_pull::{DesktopHub, is_self_relay_command_str, parse_transcript_record},
+    desktop_pull::{
+        DesktopHub, is_generic_background_task, is_self_relay_command_str, parse_transcript_record,
+    },
     lane_runtime::{PROGRESS_PATCH_INTERVAL, Result, ensure_private_dir},
     live_trace::{LiveEvent, LiveTraceCard, PlanStep, now_epoch_secs},
     preview::DiscordPreview,
@@ -18,7 +20,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     num::NonZeroU64 as Id,
@@ -36,6 +38,7 @@ const ACTIVE_TRACES_FILE: &str = "active-traces.json";
 const OBSERVER_STAT_INTERVAL: Duration = Duration::from_secs(1);
 const INITIAL_TAIL_SCAN_BYTES: u64 = 64 * 1024;
 const ADOPTED_FRESH_MAX_AGE_SECS: u64 = 60;
+const ADOPTED_STALE_CLEANUP_SECS: i64 = 6 * 3600;
 pub(crate) const STALE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,15 +175,66 @@ pub fn unregister_global_trace(card_msg_id: u64) {
     }
 }
 
+fn resolve_desktop_client<'a>(
+    daemon: &ValidatedDaemon,
+    clients: &'a BTreeMap<String, Arc<DiscordPreview>>,
+    entry: &ActiveTraceEntry,
+) -> Option<&'a Arc<DiscordPreview>> {
+    clients.get(&entry.actor_key).or_else(|| {
+        daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.channel.get() == entry.channel_id)
+            .and_then(|r| clients.get(&r.bot.actor_key))
+    })
+}
+
+fn collapse_and_unregister_desktop(
+    daemon: &ValidatedDaemon,
+    clients: &BTreeMap<String, Arc<DiscordPreview>>,
+    registry: &ActiveTraceRegistry,
+    entry: &ActiveTraceEntry,
+) {
+    if let (Some(ch), Some(card)) = (Id::new(entry.channel_id), Id::new(entry.card_msg_id))
+        && let Some(api) = resolve_desktop_client(daemon, clients, entry)
+    {
+        let done_notice = crate::i18n::adopted_finished_notice(crate::i18n::process_locale());
+        if entry.is_v2 {
+            let _ = api.trace_collapse_v2_by_id(ch, card, done_notice);
+        } else {
+            let _ = api.trace_collapse_by_id(ch, card, done_notice);
+        }
+    }
+    registry.unregister(entry.card_msg_id);
+}
+
 /// Reconcile any leftover trace cards recorded before a daemon restart.
 /// - `Headless` and `Clone` orphans collapse immediately to `i18n::restart_orphan_notice`.
-/// - `Desktop` entries return keyed by `actor_key` so passive observers adopt the latest card.
+/// - `Desktop` entries eligible for passive adoption return keyed by `actor_key`;
+///   ineligible (e.g. legacy channel-ID keys) or >6h stale entries collapse immediately.
 pub(crate) fn reconcile_startup_traces(
     daemon: &ValidatedDaemon,
     clones: &CloneRegistry,
     clients: &BTreeMap<String, Arc<DiscordPreview>>,
     registry: &ActiveTraceRegistry,
 ) -> BTreeMap<String, ActiveTraceEntry> {
+    let eligible_desktop_actors: BTreeSet<String> = daemon
+        .routes
+        .iter()
+        .filter(|r| {
+            r.spec.mode.is_live()
+                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                && matches!(
+                    r.spec.runtime,
+                    DaemonRuntimeSpec::DesktopPull {
+                        transcript_path: Some(_),
+                        ..
+                    }
+                )
+        })
+        .map(|r| r.bot.actor_key.clone())
+        .collect();
+    let now_epoch = now_epoch_secs();
     let mut adopted_desktop: BTreeMap<String, ActiveTraceEntry> = BTreeMap::new();
     for entry in registry.list() {
         let (Some(ch), Some(card)) = (Id::new(entry.channel_id), Id::new(entry.card_msg_id)) else {
@@ -221,32 +275,19 @@ pub(crate) fn reconcile_startup_traces(
                 registry.unregister(entry.card_msg_id);
             }
             TraceRuntimeKind::Desktop => {
-                let done_notice =
-                    crate::i18n::adopted_finished_notice(crate::i18n::process_locale());
+                if !eligible_desktop_actors.contains(&entry.actor_key)
+                    || now_epoch.saturating_sub(entry.started_epoch) > ADOPTED_STALE_CLEANUP_SECS
+                {
+                    collapse_and_unregister_desktop(daemon, clients, registry, &entry);
+                    continue;
+                }
                 // Keep only the newest card per desktop bot; collapse any older duplicate.
                 if let Some(prev) = adopted_desktop.insert(entry.actor_key.clone(), entry.clone()) {
                     if prev.started_epoch > entry.started_epoch {
-                        if let Some(api) = clients.get(&entry.actor_key) {
-                            if entry.is_v2 {
-                                let _ = api.trace_collapse_v2_by_id(ch, card, done_notice);
-                            } else {
-                                let _ = api.trace_collapse_by_id(ch, card, done_notice);
-                            }
-                        }
-                        registry.unregister(entry.card_msg_id);
+                        collapse_and_unregister_desktop(daemon, clients, registry, &entry);
                         adopted_desktop.insert(prev.actor_key.clone(), prev);
                     } else {
-                        if let (Some(pch), Some(pcard)) =
-                            (Id::new(prev.channel_id), Id::new(prev.card_msg_id))
-                            && let Some(api) = clients.get(&prev.actor_key)
-                        {
-                            if prev.is_v2 {
-                                let _ = api.trace_collapse_v2_by_id(pch, pcard, done_notice);
-                            } else {
-                                let _ = api.trace_collapse_by_id(pch, pcard, done_notice);
-                            }
-                        }
-                        registry.unregister(prev.card_msg_id);
+                        collapse_and_unregister_desktop(daemon, clients, registry, &prev);
                     }
                 }
             }
@@ -317,7 +358,7 @@ impl TranscriptParser for AgyTranscriptParser {
                 ..ObservedTranscriptEvent::default()
             },
             Some("GENERIC") => ObservedTranscriptEvent {
-                generic_background_running: val["status"].as_str() == Some("RUNNING"),
+                generic_background_running: is_generic_background_task(&val),
                 ..ObservedTranscriptEvent::default()
             },
             Some("PLANNER_RESPONSE") => {
@@ -976,6 +1017,9 @@ pub(crate) fn spawn_passive_observers(
             handles.push(handle);
         }
     }
+    for (_, leftover) in adopted {
+        collapse_and_unregister_desktop(daemon, clients, &registry, &leftover);
+    }
     handles
 }
 
@@ -1210,7 +1254,7 @@ mod tests {
                     "channel": 100,
                     "bot_actor": "lead-main",
                     "surface": {"kind": "private_solo"},
-                    "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-lead-main"), "conversation": "11111111-2222-3333-4444-555555555555"}
+                    "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-lead-main"), "conversation": "11111111-2222-3333-4444-555555555555", "transcript_path": dir.join("desktop-transcript.jsonl")}
                 },
                 {
                     "lane_key": "batonbird-solo",
@@ -1559,6 +1603,223 @@ mod tests {
             let txt = last.2["components"][0]["content"].as_str().unwrap();
             assert!(txt.contains("✅"), "fold_gen must mark completed: {txt}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn generic_done_background_task_enters_waiting_and_skips_self_relay() {
+        let dir = temp_dir("generic-done-bg");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_stale_timeout(Duration::from_secs(30));
+
+        // 1. Self-relay `batonbird wait` with GENERIC DONE + marker must NOT enter Waiting.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"timer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"python3 -c 'print(1)'"}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-26\nTool is running as a background task with task id: c/task-1\nTask Description: batonbird wait lead-main --replace\n"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(1));
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+
+        // 2. Non-self run_command + GENERIC DONE with marker enters Waiting, reuses card on callback, then finishes.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"dispatch"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"python3 upload.py","toolSummary":"Upload images"}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-26\nTool is running as a background task with task id: c/task-2\nTask Description: python3 upload.py\n"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(2));
+        assert_eq!(obs.active_card.map(Id::get), Some(5001));
+        assert!(matches!(obs.task_state, ObserverTaskState::Waiting { .. }));
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            let body_txt = last.2["components"][0]["components"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                body_txt.contains("⏳"),
+                "expected Waiting banner, got: {body_txt}"
+            );
+        }
+
+        let posts_before = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "POST")
+            .count();
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"Task id c/task-2 finished"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(4));
+        let posts_after = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "POST")
+            .count();
+        assert_eq!(posts_before, posts_after, "must reuse card 5001");
+        assert!(obs.active_card.is_none());
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_collapses_legacy_channel_id_and_stale_desktop_entries_and_leftovers() {
+        let dir = temp_dir("reconcile-stale");
+        let reg = Arc::new(ActiveTraceRegistry::open(&dir.join("state")).unwrap());
+        let now = now_epoch_secs();
+        // Legacy desktop entry whose actor_key was recorded as channel_id "100".
+        reg.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 3001,
+            actor_key: "100".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: now,
+            is_v2: true,
+        });
+        // Stale desktop entry (>6h old).
+        reg.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 3002,
+            actor_key: "lead-main".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: now - ADOPTED_STALE_CLEANUP_SECS - 10,
+            is_v2: true,
+        });
+        // Unadopted leftover entry drained by spawn_passive_observers.
+        reg.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 3003,
+            actor_key: "ghost".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: now,
+            is_v2: true,
+        });
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "lead-main", "bot": 40, "keychain_service": "s", "keychain_account": "a"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-main-solo",
+                    "channel": 100,
+                    "bot_actor": "lead-main",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-lead"), "conversation": "11111111-2222-3333-4444-555555555555", "transcript_path": dir.join("t.jsonl")}
+                }
+            ]
+        });
+        let daemon = crate::daemon_config::ValidatedDaemon::compile(
+            crate::daemon_config::DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut clients = BTreeMap::new();
+        clients.insert("lead-main".to_owned(), Arc::clone(&api));
+
+        let adopted = reconcile_startup_traces(&daemon, &clones, &clients, &reg);
+        assert!(adopted.is_empty());
+        assert!(reg.list().is_empty());
+        {
+            let recorded = calls.lock().unwrap();
+            for id in ["3001", "3002", "3003"] {
+                assert!(
+                    recorded
+                        .iter()
+                        .any(|(m, p, _)| m == "PATCH" && p.ends_with(id)),
+                    "expected PATCH collapse for {id}, got: {recorded:?}"
+                );
+            }
+        }
+
+        // Also test explicit leftover drain in spawn_passive_observers.
+        reg.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 3004,
+            actor_key: "orphan".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: now,
+            is_v2: true,
+        });
+        let mut leftover_map = BTreeMap::new();
+        leftover_map.insert(
+            "orphan".to_owned(),
+            ActiveTraceEntry {
+                channel_id: 100,
+                card_msg_id: 3004,
+                actor_key: "orphan".to_owned(),
+                runtime_kind: TraceRuntimeKind::Desktop,
+                started_epoch: now,
+                is_v2: true,
+            },
+        );
+        let stopping = Arc::new(AtomicBool::new(true));
+        let handles = spawn_passive_observers(
+            &daemon,
+            &clients,
+            None,
+            Arc::clone(&reg),
+            leftover_map,
+            stopping,
+        );
+        for h in handles {
+            let _ = h.join();
+        }
+        assert!(reg.list().is_empty());
+        let recorded = calls.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|(m, p, _)| m == "PATCH" && p.ends_with("3004"))
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

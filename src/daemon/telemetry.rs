@@ -8,7 +8,10 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     path::Path,
-    sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
+    },
     time::Instant,
 };
 
@@ -111,6 +114,14 @@ impl DaemonTelemetry {
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                     Some(n.saturating_sub(1))
                 });
+        }
+    }
+
+    pub(crate) fn enter_queued(self: &Arc<Self>, lane_key: &str) -> LaneQueuedGuard {
+        self.inc_lane_queued(lane_key);
+        LaneQueuedGuard {
+            telemetry: Arc::clone(self),
+            lane_key: lane_key.to_owned(),
         }
     }
 
@@ -272,6 +283,17 @@ impl DaemonTelemetry {
             "lanes": lanes_json,
             "desktop": desktop,
         })
+    }
+}
+
+pub(crate) struct LaneQueuedGuard {
+    telemetry: Arc<DaemonTelemetry>,
+    lane_key: String,
+}
+
+impl Drop for LaneQueuedGuard {
+    fn drop(&mut self) {
+        self.telemetry.dec_lane_queued(&self.lane_key);
     }
 }
 

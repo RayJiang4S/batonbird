@@ -415,6 +415,7 @@ fn extract_headless_common(
 #[allow(clippy::too_many_arguments)]
 fn run_headless_engine_turn(
     ctx: &LaneContext,
+    _bot_guard: &ConversationLockGuard,
     msg_id: Id,
     channel: Id,
     prompt: &str,
@@ -433,8 +434,6 @@ fn run_headless_engine_turn(
             RouteSurfaceSpec::SharedLocked { .. }
         );
 
-    // Serialize all turns for this bot across sibling lanes and cross-engine switches.
-    let _bot_guard = ctx.conv_locks.lock("bot", &ctx.route.bot.actor_key);
     let ov = ctx.overrides.get(&ctx.route.spec.lane_key);
     let active_engine = effective_engine_for_route(&ctx.route, ov.as_ref());
     let siblings = sibling_lane_keys(&ctx.daemon, &ctx.route);
@@ -696,11 +695,38 @@ fn run_headless_engine_turn(
     Ok((out, active_engine.render_engine()))
 }
 
+/// Acquire the per-bot serialization lock BEFORE clearing `active_cancelled`,
+/// switching telemetry from `queued` to `in_flight`, or posting any trace card.
+fn acquire_queued_headless_slot<'a>(
+    ctx: &'a LaneContext,
+    telemetry: &'a super::telemetry::DaemonTelemetry,
+    queued_guard: Option<super::telemetry::LaneQueuedGuard>,
+) -> Result<(
+    ConversationLockGuard,
+    Option<super::telemetry::LaneInFlightGuard<'a>>,
+    ActiveResetGuard<'a>,
+)> {
+    let bot_guard = ctx.conv_locks.lock("bot", &ctx.route.bot.actor_key);
+    let in_flight_guard = telemetry
+        .lanes
+        .get(&ctx.route.spec.lane_key)
+        .map(super::telemetry::LaneTelemetry::enter_in_flight);
+    drop(queued_guard);
+    if !ctx.live.load(Ordering::Acquire) || super::STOPPING.load(Ordering::Acquire) {
+        return Err("restarting");
+    }
+    ctx.active_cancelled.store(false, Ordering::Release);
+    let reset = ActiveResetGuard(&ctx.active_cancelled);
+    Ok((bot_guard, in_flight_guard, reset))
+}
+
 /// Execute a local sentinel wakeup turn on a headless solo lane (AGY / Codex / Grok).
-/// Serializes on `conv_locks` so it never races with live Discord traffic,
+/// Serializes on `conv_locks` before touching cancel flags or posting trace cards,
 /// and posts the formatted reply to the bot's solo channel unless empty/silent.
 pub(crate) fn execute_local_notify_agy(
     ctx: &LaneContext,
+    telemetry: &super::telemetry::DaemonTelemetry,
+    queued_guard: Option<super::telemetry::LaneQueuedGuard>,
     notify_id: u64,
     from: &str,
     text: &str,
@@ -710,8 +736,8 @@ pub(crate) fn execute_local_notify_agy(
     let channel = ctx.route.spec.channel;
     let synth_id = Id::new(notify_id.max(1)).ok_or("notify_id")?;
 
-    ctx.active_cancelled.store(false, Ordering::Release);
-    let _reset = ActiveResetGuard(&ctx.active_cancelled);
+    let (bot_guard, _in_flight_guard, _reset) =
+        acquire_queued_headless_slot(ctx, telemetry, queued_guard)?;
 
     let loc = ctx.daemon.default_locale;
     let note = if from == "jobs-panel" {
@@ -742,6 +768,7 @@ pub(crate) fn execute_local_notify_agy(
     let lane_key = ctx.route.spec.lane_key.clone();
     let run_result = run_headless_engine_turn(
         ctx,
+        &bot_guard,
         synth_id,
         channel,
         &prompt,
@@ -815,6 +842,8 @@ pub(crate) fn select_collapse_summary(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_peer_bus_headless(
     ctx: &LaneContext,
+    telemetry: &super::telemetry::DaemonTelemetry,
+    queued_guard: Option<super::telemetry::LaneQueuedGuard>,
     msg_id: u64,
     from_label: &str,
     intent_label: &str,
@@ -827,8 +856,8 @@ pub(crate) fn execute_peer_bus_headless(
     let channel = ctx.route.spec.channel;
     let synth_id = Id::new(msg_id.max(1)).ok_or("peer_bus_msg_id")?;
 
-    ctx.active_cancelled.store(false, Ordering::Release);
-    let _reset = ActiveResetGuard(&ctx.active_cancelled);
+    let (bot_guard, _in_flight_guard, _reset) =
+        acquire_queued_headless_slot(ctx, telemetry, queued_guard)?;
 
     let _ = thread_id;
     let _ = hop;
@@ -847,6 +876,7 @@ pub(crate) fn execute_peer_bus_headless(
     let lane_key = ctx.route.spec.lane_key.clone();
     let run_result = run_headless_engine_turn(
         ctx,
+        &bot_guard,
         synth_id,
         channel,
         prompt,
@@ -1107,6 +1137,10 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         _ => base_prompt,
     };
 
+    let bot_guard = ctx.conv_locks.lock("bot", &ctx.route.bot.actor_key);
+    if !active() {
+        return Err("restarting");
+    }
     ctx.active_cancelled.store(false, Ordering::Release);
     let _reset = ActiveResetGuard(&ctx.active_cancelled);
     let bridge_url = discord_jump_url(guild, msg.channel, msg.id);
@@ -1145,6 +1179,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     let lane_key = ctx.route.spec.lane_key.clone();
     let engine_res = run_headless_engine_turn(
         ctx,
+        &bot_guard,
         msg.id,
         msg.channel,
         &prompt,
@@ -3310,8 +3345,10 @@ for raw in sys.stdin:
         };
 
         // Turn 1 with empty configured conversation calls session/new (never Err("policy")).
+        let bot_guard = ctx.conv_locks.lock("bot", &ctx.route.bot.actor_key);
         let (out1, _) = run_headless_engine_turn(
             &ctx,
+            &bot_guard,
             Id::new(1).unwrap(),
             Id::new(100).unwrap(),
             "hello",
@@ -3338,6 +3375,7 @@ for raw in sys.stdin:
         // Turn 2 resumes the minted session.
         let (out2, _) = run_headless_engine_turn(
             &ctx,
+            &bot_guard,
             Id::new(2).unwrap(),
             Id::new(100).unwrap(),
             "second",
@@ -3358,6 +3396,7 @@ for raw in sys.stdin:
             .unwrap();
         let (out3, _) = run_headless_engine_turn(
             &ctx,
+            &bot_guard,
             Id::new(3).unwrap(),
             Id::new(100).unwrap(),
             "after-rotate",
@@ -3408,5 +3447,152 @@ for raw in sys.stdin:
             select_collapse_summary(orig, false, crate::i18n::Locale::En),
             orig
         );
+    }
+
+    #[test]
+    fn queued_peer_bus_turn_waits_for_conv_lock_before_clearing_cancel_or_posting_card() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-queued-slot-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": state_dir,
+            "bots": [{"actor_key": "bot-a", "bot": 10, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "bot-a-solo",
+                "channel": 100,
+                "bot_actor": "bot-a",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "agy",
+                    "cwd": dir,
+                    "executable": "/usr/bin/true",
+                    "conversation": "11111111-2222-3333-4444-555555555555",
+                    "profile": 7,
+                    "worker": 6,
+                    "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"]
+                }
+            }]
+        });
+        let daemon = Arc::new(
+            crate::daemon_config::ValidatedDaemon::compile(
+                crate::daemon_config::DaemonConfig::from_json_bytes(
+                    &serde_json::to_vec(&doc).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let http_posts = Arc::new(Mutex::new(0usize));
+        let http_posts_mw = Arc::clone(&http_posts);
+        struct CountPosts(Arc<Mutex<usize>>);
+        impl ureq::middleware::Middleware for CountPosts {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                if req.uri().path() != "/api/v10/users/@me" {
+                    *self.0.lock().unwrap() += 1;
+                }
+                let body = if req.uri().path() == "/api/v10/users/@me" {
+                    br#"{"id":"10","bot":true}"#.to_vec()
+                } else {
+                    br#"{"id":"999"}"#.to_vec()
+                };
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(body))?)
+            }
+        }
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(CountPosts(http_posts_mw)),
+                Id::new(10).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let conv_locks = Arc::new(ConversationLocks::default());
+        let active_cancelled = Arc::new(AtomicBool::new(true));
+        let live = Arc::new(AtomicBool::new(true));
+        let ctx = Arc::new(LaneContext {
+            route: daemon.routes[0].clone(),
+            daemon: Arc::clone(&daemon),
+            api,
+            state_dir: state_dir.clone(),
+            watermark: Arc::new(AtomicU64::new(0)),
+            home: None,
+            collab_ledger: None,
+            desktop_hub: None,
+            conv_locks: Arc::clone(&conv_locks),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &state_dir,
+            )),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            active_cancelled: Arc::clone(&active_cancelled),
+            live: Arc::clone(&live),
+        });
+        let telemetry = Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon));
+
+        // Simulate Turn 1 holding the bot lock with active_cancelled = true.
+        let held = conv_locks.lock("bot", "bot-a");
+        let queued_guard = telemetry.enter_queued("bot-a-solo");
+        let ctx_bg = Arc::clone(&ctx);
+        let tel_bg = Arc::clone(&telemetry);
+        let handle = std::thread::spawn(move || {
+            execute_peer_bus_headless(
+                &ctx_bg,
+                &tel_bg,
+                Some(queued_guard),
+                1234,
+                "Peer",
+                "dispatch",
+                "t-1234",
+                Some((1, 10)),
+                "hello",
+                false,
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(80));
+        let snap = telemetry.snapshot(&daemon, None, Path::new("/tmp/x.sock"));
+        assert_eq!(snap["lanes"][0]["queued"], 1);
+        assert_eq!(snap["lanes"][0]["in_flight"], false);
+        assert!(
+            active_cancelled.load(Ordering::Acquire),
+            "queued peer_bus turn must not clear active_cancelled while waiting for lock"
+        );
+        assert_eq!(
+            *http_posts.lock().unwrap(),
+            0,
+            "queued peer_bus turn must not post Discord trace card while waiting for lock"
+        );
+
+        // Shut down before lock release -> clean Err("restarting"), zero posts, guards dropped.
+        live.store(false, Ordering::Release);
+        drop(held);
+        let res = handle.join().unwrap();
+        assert_eq!(res.unwrap_err(), "restarting");
+        let snap_after = telemetry.snapshot(&daemon, None, Path::new("/tmp/x.sock"));
+        assert_eq!(snap_after["lanes"][0]["queued"], 0);
+        assert_eq!(snap_after["lanes"][0]["in_flight"], false);
+        assert_eq!(*http_posts.lock().unwrap(), 0);
+        assert!(active_cancelled.load(Ordering::Acquire));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

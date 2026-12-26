@@ -397,6 +397,25 @@ fn format_schedule_detail(args: &Value) -> String {
     "schedule".to_owned()
 }
 
+const BACKGROUND_TASK_MARKER: &str = "Tool is running as a background task with task id:";
+
+pub(crate) fn is_generic_background_task(val: &Value) -> bool {
+    let status_running = val["status"].as_str() == Some("RUNNING");
+    let content = val["content"].as_str().unwrap_or("");
+    let has_bg_marker = content.contains(BACKGROUND_TASK_MARKER);
+    if !status_running && !has_bg_marker {
+        return false;
+    }
+    if let Some(desc_line) = content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Task Description:"))
+        && is_self_relay_command_str(desc_line.trim())
+    {
+        return false;
+    }
+    true
+}
+
 /// Parse `model`, native `update_focus`/`update_steps`, and safe `tool_calls`
 /// summaries from a `PLANNER_RESPONSE` line.
 pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
@@ -415,7 +434,7 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         };
     }
     if val["type"].as_str() == Some("GENERIC") {
-        let running = val["status"].as_str() == Some("RUNNING");
+        let running = is_generic_background_task(&val);
         return TranscriptRecord {
             generic_background_running: running,
             ..TranscriptRecord::default()
@@ -2902,6 +2921,20 @@ mod tests {
 
         let gen_run = parse_transcript_record(r#"{"type":"GENERIC","status":"RUNNING"}"#);
         assert!(gen_run.generic_background_running);
+
+        let gen_done_bg = parse_transcript_record(
+            r#"{"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-26\nTool is running as a background task with task id: abc/task-1\nTask Description: python3 upload.py\n"}"#,
+        );
+        assert!(gen_done_bg.generic_background_running);
+
+        let gen_done_self = parse_transcript_record(
+            r#"{"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-26\nTool is running as a background task with task id: abc/task-2\nTask Description: batonbird wait lead-main --replace\n"}"#,
+        );
+        assert!(!gen_done_self.generic_background_running);
+
+        let gen_done_plain =
+            parse_transcript_record(r#"{"type":"GENERIC","status":"DONE","content":"ok"}"#);
+        assert!(!gen_done_plain.generic_background_running);
     }
 
     #[test]

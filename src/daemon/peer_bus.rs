@@ -257,6 +257,29 @@ pub fn format_local_bus_envelope(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_peer_bus_sent(
+    msg_id: u64,
+    from: &str,
+    to: &str,
+    intent: PeerIntent,
+    thread_label: &str,
+    mode: &str,
+    delivered_now: bool,
+    hop: u32,
+) {
+    let _ = super::emit(json!({
+        "peer_bus_sent": msg_id,
+        "from": from,
+        "to": to,
+        "intent": intent.as_str(),
+        "thread": thread_label,
+        "mode": mode,
+        "delivered_now": delivered_now,
+        "hop": hop,
+    }));
+}
+
 fn format_foreground_header(
     from_label: &str,
     intent: PeerIntent,
@@ -770,6 +793,16 @@ pub(crate) fn dispatch_peer_send_inner(
                 Some(header_note),
             )?;
             notify_sender_dispatched(ctx, from, to, intent, silent);
+            emit_peer_bus_sent(
+                msg_id,
+                from,
+                to,
+                intent,
+                &thread_label,
+                "clone_desktop_proxy",
+                delivered_now,
+                hop,
+            );
             return Ok(json!({
                 "ok": true,
                 "mode": "clone_desktop_proxy",
@@ -904,6 +937,16 @@ pub(crate) fn dispatch_peer_send_inner(
             })
             .map_err(|_| "peer_bus_spawn_failed")?;
         notify_sender_dispatched(ctx, from, to, intent, silent);
+        emit_peer_bus_sent(
+            msg_id,
+            from,
+            to,
+            intent,
+            &thread_label,
+            "clone_thread",
+            true,
+            hop,
+        );
         return Ok(json!({
             "ok": true,
             "mode": "clone_thread",
@@ -953,6 +996,16 @@ pub(crate) fn dispatch_peer_send_inner(
         };
         let delivered_now = hub.enqueue_local_notify(item)?;
         notify_sender_dispatched(ctx, from, to, intent, silent);
+        emit_peer_bus_sent(
+            msg_id,
+            from,
+            to,
+            intent,
+            &thread_label,
+            "local_peer",
+            delivered_now,
+            hop,
+        );
         return Ok(json!({
             "ok": true,
             "mode": "local_peer",
@@ -1012,6 +1065,16 @@ pub(crate) fn dispatch_peer_send_inner(
                 Some(header_note),
             )?;
             notify_sender_dispatched(ctx, from, to, intent, silent);
+            emit_peer_bus_sent(
+                msg_id,
+                from,
+                to,
+                intent,
+                &thread_label,
+                "desktop_pull",
+                delivered_now,
+                hop,
+            );
             Ok(json!({
                 "ok": true,
                 "mode": "desktop_pull",
@@ -1039,18 +1102,16 @@ pub(crate) fn dispatch_peer_send_inner(
             let text_owned = headless_envelope;
             let guild = ctx.daemon.config.guild;
             let target_ch = route.spec.channel;
+            let queued_guard = ctx.telemetry.enter_queued(&route.spec.lane_key);
             let _ = thread::Builder::new()
                 .name(format!("peer-bus-{to}"))
                 .spawn(move || {
                     let lane_key = lane_ctx.route.spec.lane_key.clone();
-                    let _guard = ctx_bg
-                        .telemetry
-                        .lanes
-                        .get(&lane_key)
-                        .map(super::telemetry::LaneTelemetry::enter_in_flight);
                     let loc = ctx_bg.daemon.default_locale;
                     let res = super::turn::execute_peer_bus_headless(
                         &lane_ctx,
+                        &ctx_bg.telemetry,
+                        Some(queued_guard),
                         msg_id,
                         &from_label_owned,
                         intent.label_in(loc),
@@ -1185,6 +1246,16 @@ pub(crate) fn dispatch_peer_send_inner(
                 })
                 .map_err(|_| "peer_bus_spawn_failed")?;
             notify_sender_dispatched(ctx, from, to, intent, silent);
+            emit_peer_bus_sent(
+                msg_id,
+                from,
+                to,
+                intent,
+                &thread_label,
+                "headless",
+                true,
+                hop,
+            );
             Ok(json!({
                 "ok": true,
                 "mode": "headless",

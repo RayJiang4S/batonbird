@@ -1187,17 +1187,15 @@ fn deliver_inbound_message(
             } else {
                 intent.label_in(loc)
             };
+            let queued_guard = ctx.telemetry.enter_queued(&route.spec.lane_key);
             let _ = thread::Builder::new()
                 .name(format!("fed-turn-{to_actor}"))
                 .spawn(move || {
                     let lane_key = lane_ctx.route.spec.lane_key.clone();
-                    let _guard = ctx_bg
-                        .telemetry
-                        .lanes
-                        .get(&lane_key)
-                        .map(super::telemetry::LaneTelemetry::enter_in_flight);
                     let res = super::turn::execute_peer_bus_headless(
                         &lane_ctx,
+                        &ctx_bg.telemetry,
+                        Some(queued_guard),
                         msg_id,
                         &sender_label,
                         intent_lbl,

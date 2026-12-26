@@ -3,6 +3,7 @@
 //! Splits validation, telemetry, per-conversation locking & turn execution,
 //! desktop-pull IPC, multi-bot Gateway supervision, and CLI parsing into
 //! focused submodules while keeping `src/bin/batonbird-daemon.rs` minimal.
+pub mod ask;
 pub mod check;
 pub mod cli;
 pub mod clone;
@@ -15,6 +16,7 @@ pub mod jobs;
 pub mod model_catalog;
 pub mod pagination;
 pub mod peer_bus;
+pub mod reaction_hooks;
 pub mod slash;
 pub mod telemetry;
 pub mod trace_observer;
@@ -152,7 +154,7 @@ fn start() -> Result<()> {
                 Err("ipc_failed")
             }
         }
-        "send" | "reply" | "progress" | "notify" | "peer" => {
+        "send" | "reply" | "progress" | "notify" | "peer" | "ask" => {
             let (socket, req) = cli::parse_cli_ipc_command(&args)?;
             let resp = ipc_call(&socket, &req)?;
             emit(resp.clone())?;

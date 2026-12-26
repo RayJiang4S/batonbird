@@ -856,6 +856,22 @@ pub enum DesktopIpcRequest {
         clone_id: String,
         name: String,
     },
+    Ask {
+        actor: String,
+        title: String,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        options: Vec<String>,
+        #[serde(default)]
+        confirm: bool,
+        #[serde(default)]
+        danger: bool,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
     Status,
 }
 
@@ -1890,6 +1906,7 @@ mod tests {
                 DesktopIpcRequest::CloneAdopt { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneSwitch { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneRename { .. } => json!({"ok": true}),
+                DesktopIpcRequest::Ask { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Status => {
                     json!({"ok": true, "desktop": hub_srv.bot_statuses()})
                 }

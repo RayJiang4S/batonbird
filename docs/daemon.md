@@ -331,6 +331,7 @@ old context-menu apps) in a single atomic request.
   - `bots[].display_name` — real display name used in reply quote headers (`format_quote_block_named`) and `/status`.
   - `bots[].slash_commands` — subset of `["status", "model", "quota", "stop"]` (defaults to all 4; `[]` clears all commands for a bot).
   - `quota` — optional `{ agy_executable, grok_cache_path, codex_cache_path, cache_ttl_secs }` (default TTL `60`, paths validated absolute with no `..`).
+  - `reaction_hooks` — optional array of generic 0-token owner-only emoji reaction hooks (`{ emoji, command: ["/abs/script", ...], ack_emoji, timeout_sec }`, `timeout_sec` in `1..=120`). On `MESSAGE_REACTION_ADD` from `owner`, BatonBird feeds message metadata (`event`, `emoji`, `content`, `jump_url`, `bot_actor`, `clone_id`, `trust_domain`, etc.) as JSON on `stdin` with `env_clear()`, posts `ack_emoji` on exit code `0`, and logs failures only to `stderr` (never touches AI engines). Example uses: Apple Reminders, Notion, Todoist, or custom webhooks.
 - **Persistent runtime overrides (`<state_dir>/runtime-overrides.json`, `0600`)**:
   - Headless switches never mutate `daemon.json`. Shared-conversation sibling lanes (e.g. `solo` + `collab`) update together atomically.
   - AGY allowlist covers Gemini (orchestrators + direct models, `--effort`) and Claude 5.5 (`claude-opus-5-5-*`, `claude-sonnet-5-5-*`), always enforcing `useG1Credits: false` (`fast` is honestly reported as `N/A` and ignored).

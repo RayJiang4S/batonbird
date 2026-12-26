@@ -353,6 +353,45 @@ pub fn pagination_expired_notice(locale: Locale) -> &'static str {
     )
 }
 
+pub fn archive_clone_button_label(locale: Locale) -> &'static str {
+    locale.pick("📦 Archive Clone", "📦 软归档回收")
+}
+
+pub fn archived_clone_button_label(locale: Locale) -> &'static str {
+    locale.pick("📦 Archived", "📦 已软归档")
+}
+
+pub fn spawn_clone_button_label(locale: Locale) -> &'static str {
+    locale.pick("🧬 Spawn Clone", "🧬 新建分身")
+}
+
+pub fn approve_button_label(locale: Locale) -> &'static str {
+    locale.pick("✅ Approve", "✅ 批准")
+}
+
+pub fn reject_button_label(locale: Locale) -> &'static str {
+    locale.pick("❌ Reject", "❌ 拒绝")
+}
+
+pub fn ask_select_placeholder(locale: Locale) -> &'static str {
+    locale.pick("Choose an option…", "请选择一个方案…")
+}
+
+pub fn ask_expired_notice(locale: Locale) -> &'static str {
+    locale.pick("⏳ This prompt has expired.", "⏳ 此交互请求已过期失效。")
+}
+
+pub fn ask_already_resolved_notice(locale: Locale, choice: &str) -> String {
+    match locale {
+        Locale::En => format!("ℹ️ Already answered: {choice}"),
+        Locale::ZhCn => format!("ℹ️ 此请求已处理：{choice}"),
+    }
+}
+
+pub fn owner_only_notice(locale: Locale) -> &'static str {
+    locale.pick("Owner only.", "仅限主人操作。")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +458,14 @@ mod tests {
         );
         assert!(pagination_expired_notice(Locale::En).contains("expired"));
         assert!(pagination_expired_notice(Locale::ZhCn).contains("过期"));
+        assert_eq!(archive_clone_button_label(Locale::En), "📦 Archive Clone");
+        assert_eq!(archive_clone_button_label(Locale::ZhCn), "📦 软归档回收");
+        assert_eq!(archived_clone_button_label(Locale::En), "📦 Archived");
+        assert_eq!(spawn_clone_button_label(Locale::En), "🧬 Spawn Clone");
+        assert_eq!(approve_button_label(Locale::ZhCn), "✅ 批准");
+        assert_eq!(reject_button_label(Locale::En), "❌ Reject");
+        assert!(ask_already_resolved_notice(Locale::En, "A").contains("Already answered: A"));
+        assert!(ask_already_resolved_notice(Locale::ZhCn, "A").contains("已处理：A"));
     }
 
     #[test]

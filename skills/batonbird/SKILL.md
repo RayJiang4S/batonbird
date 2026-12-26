@@ -34,6 +34,9 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
 - **Structured local peer bus** (always use single-quoted heredoc `<<'EOF'` + `--stdin` when body contains backticks or `$VAR`):
   - `batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] --stdin`
   - `handback`, `notify`, and `escalate` close the chain and wake the initiator once.
+- **Interactive prompts & approvals (`batonbird ask`)**:
+  - Choice: `batonbird ask <actor> --title "<title>" --option "<opt1>" --option "<opt2>" [...] [--timeout <secs>]` (2–5 buttons, 6–25 select dropdown)
+  - High-risk approval: `batonbird ask <actor> --title "<title>" --confirm [--danger] [--body <text|->] [--timeout <secs>]` (owner-only, one-shot anti-replay, wakes `<actor>`)
 - **Clone (`分身`) Thread lifecycle**:
   - Spawn fresh: `batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] --brief -`
   - Rename active clone (syncs Discord Thread title & `clones.json`): `batonbird clone rename <clone_id> --name "<new_title>"`

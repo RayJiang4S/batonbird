@@ -1163,6 +1163,18 @@ pub(crate) fn execute_clone_turn(
     if let Some(last) = sent_ids.last() {
         clones.update_watermark(clone_id, last.get());
     }
+    // Restrained quick-archive card (#4): only when a clone reply explicitly ends with `[完结]`.
+    if crate::lane_runtime::leading_terminal_prefix(trimmed) == Some("[完结]") {
+        let loc = daemon.default_locale;
+        let line = match loc {
+            crate::i18n::Locale::En => format!("-# 🧬 **{}** marked complete", rec.name),
+            crate::i18n::Locale::ZhCn => format!("-# 🧬 **{}** 已标注 `[完结]`", rec.name),
+        };
+        let card = crate::lane_runtime::build_clone_archive_v2_card(clone_id, &line, false, loc);
+        if let Some(cid) = api.send_standalone_v2(thread_ch, &card, true) {
+            clones.update_watermark(clone_id, cid.get());
+        }
+    }
     Ok((trimmed.to_owned(), first_sent_id))
 }
 
@@ -2422,6 +2434,7 @@ mod tests {
             overrides,
             model_catalog,
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         });
@@ -2652,6 +2665,7 @@ mod tests {
             overrides: Arc::clone(&ctx.overrides),
             model_catalog: Arc::clone(&ctx.model_catalog),
             explicit_handbacks: Arc::clone(&ctx.explicit_handbacks),
+            ask_store: Arc::clone(&ctx.ask_store),
             live: Arc::clone(&ctx.live),
             stopping: Arc::clone(&ctx.stopping),
         });

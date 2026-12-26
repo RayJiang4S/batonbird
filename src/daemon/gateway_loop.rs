@@ -17,7 +17,8 @@ use crate::{
     discord::Reader,
     lane_runtime::{
         ButtonAction, CollabRoute, EXTERNAL_VOLUME_PROBE_TIMEOUT, InboundMessage, Result,
-        ensure_private_dir, load_keychain_token, load_watermark, parse_button_interaction,
+        build_clone_archive_v2_card, build_spawn_clone_modal, ensure_private_dir,
+        load_keychain_token, load_watermark, parse_button_interaction, parse_modal_interaction,
         parse_owner_brake_reaction, probe_external_volume_dir, save_watermark,
         select_collab_inbound, select_shared_inbound, select_solo_inbound,
     },
@@ -55,6 +56,8 @@ struct BotGatewaySpec {
     pagination: Arc<super::pagination::PaginationStore>,
     clones: Arc<super::clone::CloneRegistry>,
     conv_locks: Arc<super::turn::ConversationLocks>,
+    ipc_ctx: Arc<super::desktop_ipc::DesktopIpcContext>,
+    reaction_runner: Arc<super::reaction_hooks::ReactionHookRunner>,
     live: Arc<AtomicBool>,
     socket_path: PathBuf,
 }
@@ -254,6 +257,8 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         adopted_desktop,
         Arc::clone(&ipc_stopping),
     );
+    let ask_store = Arc::new(super::ask::AskStore::new());
+    let reaction_runner = Arc::new(super::reaction_hooks::ReactionHookRunner::new());
     let ipc_ctx = Arc::new(super::desktop_ipc::DesktopIpcContext {
         daemon: Arc::clone(&daemon),
         hub: desktop_hub.clone(),
@@ -268,13 +273,15 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         overrides: Arc::clone(&overrides),
         model_catalog: Arc::clone(&model_catalog),
         explicit_handbacks: Arc::new(super::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store,
         live: Arc::clone(&live),
         stopping: Arc::clone(&ipc_stopping),
     });
+    let ipc_ctx_for_srv = Arc::clone(&ipc_ctx);
     let ipc_handle = spawn_ipc_server(
         sock_path.clone(),
         Arc::clone(&ipc_stopping),
-        Arc::new(move |req| super::desktop_ipc::handle_desktop_ipc(&ipc_ctx, req)),
+        Arc::new(move |req| super::desktop_ipc::handle_desktop_ipc(&ipc_ctx_for_srv, req)),
     )?;
     let watchdog_handle = super::watchdog::spawn_watchdog(super::watchdog::WatchdogContext {
         daemon: Arc::clone(&daemon),
@@ -348,6 +355,8 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             pagination: Arc::clone(&pagination),
             clones: Arc::clone(&clones),
             conv_locks: Arc::clone(&conv_locks),
+            ipc_ctx: Arc::clone(&ipc_ctx),
+            reaction_runner: Arc::clone(&reaction_runner),
             live: Arc::clone(&live),
             socket_path: sock_path.clone(),
         };
@@ -463,6 +472,96 @@ fn run_bot_gateway(
             "routes": spec.live_routes.len(),
         }));
         let dispatch = |frame: &Value| {
+            if let Some(parsed) =
+                parse_modal_interaction(frame, daemon.config.guild, daemon.config.owner)
+            {
+                let locale = daemon
+                    .locale_setting
+                    .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
+                if !parsed.is_owner {
+                    let _ = spec.api.respond_interaction_ephemeral(
+                        &parsed.interaction_id,
+                        &parsed.token,
+                        crate::i18n::owner_only_notice(locale),
+                    );
+                    return;
+                }
+                if let Some(owner_bot) = parsed.custom_id.strip_prefix("bb:clone_submit:") {
+                    let name = parsed
+                        .fields
+                        .get("name")
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default();
+                    let engine = parsed
+                        .fields
+                        .get("engine")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "agy".to_owned());
+                    let brief = parsed
+                        .fields
+                        .get("brief")
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default();
+                    if !spec.api.respond_interaction_deferred_ephemeral(
+                        &parsed.interaction_id,
+                        &parsed.token,
+                    ) {
+                        return;
+                    }
+                    let ipc_bg = Arc::clone(&spec.ipc_ctx);
+                    let api_bg = Arc::clone(&spec.api);
+                    let owner_owned = owner_bot.to_owned();
+                    let app_id = parsed.application_id;
+                    let tok = parsed.token;
+                    let _ = thread::Builder::new()
+                        .name("modal-clone-spawn".to_owned())
+                        .spawn(move || {
+                            let res = super::clone::handle_clone_spawn(
+                                &ipc_bg,
+                                &owner_owned,
+                                &name,
+                                &engine,
+                                None,
+                                None,
+                                &brief,
+                            );
+                            let card = if res["ok"] == true {
+                                let tid = res["clone"]["thread_id"].as_u64().unwrap_or(0);
+                                let cid = res["clone"]["clone_id"].as_str().unwrap_or("-");
+                                let url = res["thread_url"].as_str().unwrap_or("");
+                                let body = match locale {
+                                    crate::i18n::Locale::En => format!(
+                                        "Created **{name}** (`{cid}`) using `{engine}`.\nThread: <#{tid}> · [Open Thread]({url})"
+                                    ),
+                                    crate::i18n::Locale::ZhCn => format!(
+                                        "已创建分身 **{name}**（`{cid}`，引擎 `{engine}`）。\n线程：<#{tid}> · [直达分身]({url})"
+                                    ),
+                                };
+                                crate::components_v2::status_notice_card(
+                                    0x2ECC71,
+                                    locale.pick("🧬 Clone Created", "🧬 分身已创建"),
+                                    &body,
+                                    locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+                                )
+                            } else {
+                                let err = res["error"].as_str().unwrap_or("unknown");
+                                let body = match locale {
+                                    crate::i18n::Locale::En => format!("Failed to spawn clone: `{err}`"),
+                                    crate::i18n::Locale::ZhCn => format!("创建分身失败：`{err}`"),
+                                };
+                                crate::components_v2::status_notice_card(
+                                    0xE74C3C,
+                                    locale.pick("⚠️ Spawn Failed", "⚠️ 创建失败"),
+                                    &body,
+                                    locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+                                )
+                            };
+                            let _ = api_bg.patch_interaction_original_v2(&app_id, &tok, &card);
+                        });
+                }
+                return;
+            }
             if let Some(parsed) =
                 parse_slash_interaction(frame, daemon.config.guild, daemon.config.owner)
             {
@@ -621,6 +720,62 @@ fn run_bot_gateway(
                             "bot": spec.bot.actor_key,
                         }));
                     }
+                    ButtonAction::CloneArchive { clone_id } => {
+                        let res =
+                            super::clone::handle_clone_archive(&spec.ipc_ctx, &clone_id, None);
+                        if res["ok"] == true {
+                            let label = match locale {
+                                crate::i18n::Locale::En => {
+                                    format!("-# 📦 Archived `{clone_id}`")
+                                }
+                                crate::i18n::Locale::ZhCn => {
+                                    format!("-# 📦 已软归档 `{clone_id}`")
+                                }
+                            };
+                            let card = build_clone_archive_v2_card(&clone_id, &label, true, locale);
+                            let _ = spec.api.respond_interaction_update_v2(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                                &card,
+                            );
+                        } else {
+                            let err = res["error"].as_str().unwrap_or("unknown");
+                            let card = crate::components_v2::status_notice_card(
+                                0xE74C3C,
+                                locale.pick("⚠️ Archive Failed", "⚠️ 归档失败"),
+                                &format!("`{err}`"),
+                                locale
+                                    .pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+                            );
+                            let _ = spec.api.respond_interaction_ephemeral_v2(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                &card,
+                            );
+                        }
+                    }
+                    ButtonAction::OpenCloneModal { owner_bot } => {
+                        let modal = build_spawn_clone_modal(&owner_bot, locale);
+                        let _ = spec.api.respond_interaction_modal(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                            &modal,
+                        );
+                    }
+                    ButtonAction::AskAnswer {
+                        ref token,
+                        ref value,
+                    } => {
+                        super::ask::handle_ask_interaction(
+                            &spec.ipc_ctx,
+                            &spec.api,
+                            &parsed,
+                            token,
+                            value,
+                            locale,
+                        );
+                    }
                     ButtonAction::QuotaView { .. }
                     | ButtonAction::QuotaRefresh { .. }
                     | ButtonAction::ModelSelect { .. }
@@ -679,6 +834,57 @@ fn run_bot_gateway(
                     }));
                 }
                 return;
+            }
+            if let Some((ch, msg_id, hook)) = super::reaction_hooks::parse_owner_reaction_hook(
+                frame,
+                daemon.config.guild,
+                daemon.config.owner,
+                &daemon.config.reaction_hooks,
+            ) {
+                let target_meta = spec
+                    .live_routes
+                    .iter()
+                    .find(|r| r.spec.channel == ch)
+                    .map(|r| {
+                        (
+                            false,
+                            r.bot.actor_key.clone(),
+                            None,
+                            None,
+                            r.spec.trust_domain.clone(),
+                        )
+                    })
+                    .or_else(|| {
+                        spec.clones
+                            .find_by_thread_id(ch.get())
+                            .filter(|c| c.owner_bot == spec.bot.actor_key)
+                            .map(|c| {
+                                (
+                                    true,
+                                    c.owner_bot,
+                                    Some(c.clone_id),
+                                    Some(c.name),
+                                    c.trust_domain,
+                                )
+                            })
+                    });
+                if let Some((is_thread, bot_actor, clone_id, clone_name, trust_domain)) =
+                    target_meta
+                {
+                    spec.reaction_runner.spawn_hook_execution(
+                        Arc::clone(&spec.api),
+                        daemon.config.guild,
+                        ch,
+                        msg_id,
+                        is_thread,
+                        bot_actor,
+                        clone_id,
+                        clone_name,
+                        trust_domain,
+                        hook,
+                        daemon.config.state_dir.clone(),
+                    );
+                }
             }
             for r in &spec.live_routes {
                 let floor = spec.watermarks[&r.spec.lane_key]

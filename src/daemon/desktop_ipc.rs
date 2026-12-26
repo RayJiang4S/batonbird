@@ -46,6 +46,7 @@ pub(crate) struct DesktopIpcContext {
     pub(crate) overrides: Arc<super::slash::RuntimeOverridesStore>,
     pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
     pub(crate) explicit_handbacks: Arc<super::peer_bus::ExplicitHandbackTracker>,
+    pub(crate) ask_store: Arc<super::ask::AskStore>,
     pub(crate) live: Arc<AtomicBool>,
     pub(crate) stopping: Arc<AtomicBool>,
 }
@@ -228,6 +229,26 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
         DesktopIpcRequest::CloneRename { clone_id, name } => {
             super::clone::handle_clone_rename(ctx, &clone_id, &name)
         }
+        DesktopIpcRequest::Ask {
+            actor,
+            title,
+            body,
+            channel,
+            options,
+            confirm,
+            danger,
+            timeout_secs,
+        } => super::ask::handle_ask(
+            ctx,
+            &actor,
+            &title,
+            body.as_deref(),
+            channel.as_deref(),
+            &options,
+            confirm,
+            danger,
+            timeout_secs,
+        ),
         DesktopIpcRequest::Send {
             bot,
             channel,

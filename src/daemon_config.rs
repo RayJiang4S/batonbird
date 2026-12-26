@@ -231,6 +231,21 @@ fn default_locale() -> String {
     "auto".to_owned()
 }
 
+fn default_reaction_hook_timeout_secs() -> u64 {
+    15
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactionHookSpec {
+    pub emoji: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub ack_emoji: Option<String>,
+    #[serde(default = "default_reaction_hook_timeout_secs")]
+    pub timeout_sec: u64,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
@@ -251,6 +266,8 @@ pub struct DaemonConfig {
     pub peer_bus: PeerBusConfig,
     #[serde(default)]
     pub local_peers: Vec<LocalPeerSpec>,
+    #[serde(default)]
+    pub reaction_hooks: Vec<ReactionHookSpec>,
     pub bots: Vec<BotSpec>,
     pub routes: Vec<RouteSpec>,
 }
@@ -351,6 +368,7 @@ impl LegacyCenterConfig {
             quota: QuotaConfig::default(),
             peer_bus: PeerBusConfig::default(),
             local_peers: Vec::new(),
+            reaction_hooks: Vec::new(),
             bots: vec![BotSpec {
                 actor_key: self.actor_key,
                 bot: self.bot,
@@ -486,6 +504,42 @@ impl ValidatedDaemon {
             && !valid_abs_no_parent(sock)
         {
             return Err("daemon_socket_invalid");
+        }
+        let mut seen_hook_emojis = BTreeSet::new();
+        for hook in &cfg.reaction_hooks {
+            let emoji = hook.emoji.trim();
+            if emoji.is_empty()
+                || emoji.len() > 64
+                || emoji.chars().any(|c| c.is_control() || c.is_whitespace())
+                || !seen_hook_emojis.insert(emoji.to_owned())
+            {
+                return Err("daemon_reaction_hook_config");
+            }
+            let Some(exe) = hook.command.first() else {
+                return Err("daemon_reaction_hook_config");
+            };
+            if !valid_abs_no_parent(Path::new(exe))
+                || hook
+                    .command
+                    .iter()
+                    .any(|a| a.contains('\0') || a.chars().any(char::is_control))
+            {
+                return Err("daemon_reaction_hook_config");
+            }
+            if let Some(ref ack) = hook.ack_emoji {
+                let a = ack.trim();
+                if a.is_empty()
+                    || a.len() > 64
+                    || a.chars().any(|c| {
+                        c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#')
+                    })
+                {
+                    return Err("daemon_reaction_hook_config");
+                }
+            }
+            if !(1..=120).contains(&hook.timeout_sec) {
+                return Err("daemon_reaction_hook_config");
+            }
         }
         let mut seen_lanes = BTreeSet::new();
         let mut seen_bot_channel = BTreeSet::new();
@@ -1691,6 +1745,71 @@ mod tests {
             )
             .unwrap_err(),
             "config_locale_invalid"
+        );
+    }
+
+    #[test]
+    fn daemon_config_validates_reaction_hooks_fail_closed() {
+        let base = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": "/tmp/bb-rh-state",
+            "bots": [{"actor_key": "assistant", "bot": 20, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "assistant-solo",
+                "channel": 200,
+                "bot_actor": "assistant",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": "/tmp/bb-rh-q", "conversation": "11111111-2222-3333-4444-555555555555"}
+            }]
+        });
+
+        let mut ok_doc = base.clone();
+        ok_doc["reaction_hooks"] = json!([{
+            "emoji": "📌",
+            "command": ["/usr/bin/true"],
+            "ack_emoji": "✅",
+            "timeout_sec": 15
+        }]);
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&ok_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled.config.reaction_hooks.len(), 1);
+
+        let mut rel_doc = base.clone();
+        rel_doc["reaction_hooks"] = json!([{"emoji": "📌", "command": ["scripts/hook.sh"]}]);
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&rel_doc).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_reaction_hook_config"
+        );
+
+        let mut dup_doc = base.clone();
+        dup_doc["reaction_hooks"] = json!([
+            {"emoji": "📌", "command": ["/usr/bin/true"]},
+            {"emoji": "📌", "command": ["/usr/bin/true"]}
+        ]);
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&dup_doc).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_reaction_hook_config"
+        );
+
+        let mut bad_to = base;
+        bad_to["reaction_hooks"] =
+            json!([{"emoji": "📌", "command": ["/usr/bin/true"], "timeout_sec": 999}]);
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_to).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_reaction_hook_config"
         );
     }
 }

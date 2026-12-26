@@ -1611,6 +1611,68 @@ impl DiscordPreview {
         status == 204 || status == 200
     }
 
+    /// Post a standalone Components V2 message (for interactive prompts,
+    /// approvals, or restrained clone-archive cards). Never includes `content`
+    /// or `embeds`.
+    pub fn send_standalone_v2(
+        &self,
+        channel: NonZeroU64,
+        components: &Value,
+        silent: bool,
+    ) -> Option<NonZeroU64> {
+        if components.as_array().is_none_or(Vec::is_empty) {
+            return None;
+        }
+        let flags = crate::components_v2::FLAG_IS_COMPONENTS_V2
+            | if silent {
+                crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS
+            } else {
+                0
+            };
+        let path = format!("/channels/{channel}/messages");
+        let body = json!({
+            "flags": flags,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        });
+        let bytes = serde_json::to_vec(&body).ok()?;
+        let resp = self.guarded(|| self.http.send_post(&path, bytes));
+        let status = resp["status"].as_u64()?;
+        if !matches!(status, 200 | 201) {
+            return None;
+        }
+        let raw = resp["body"].as_str()?;
+        let parsed = crate::turn_stream::decode_json(raw.as_bytes()).ok()?;
+        parsed["id"]
+            .as_str()?
+            .parse::<NonZeroU64>()
+            .ok()
+            .filter(|id| *id > channel)
+    }
+
+    /// Respond to a Discord component interaction with a native Modal (`type: 9`).
+    /// Never sets `IS_COMPONENTS_V2`.
+    pub fn respond_interaction_modal(
+        &self,
+        interaction_id: &str,
+        token: &str,
+        modal_data: &Value,
+    ) -> bool {
+        if !valid_interaction_params(interaction_id, token) || !modal_data.is_object() {
+            return false;
+        }
+        let body = json!({
+            "type": 9,
+            "data": modal_data
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return false;
+        };
+        let path = format!("/interactions/{interaction_id}/{token}/callback");
+        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
+        status == 204 || status == 200
+    }
+
     /// Edit the original deferred interaction response with Components V2 (`PATCH @original`).
     /// Strictly omits `content` and `embeds`.
     pub fn patch_interaction_original_v2(
@@ -3423,9 +3485,20 @@ mod scope_tests {
         assert!(api.rename_thread(NonZeroU64::new(7777).unwrap(), "New Title"));
         assert!(!api.rename_thread(NonZeroU64::new(7777).unwrap(), "   "));
         assert!(!api.rename_thread(NonZeroU64::new(7777).unwrap(), "bad\ntitle"));
+        assert_eq!(
+            api.send_standalone_v2(ch, &card, false)
+                .map(NonZeroU64::get),
+            Some(5001)
+        );
+        assert_eq!(
+            api.send_standalone_v2(ch, &card, true).map(NonZeroU64::get),
+            Some(5001)
+        );
+        let modal = json!({"custom_id": "bb:clone_submit:lead-main", "title": "Spawn Clone", "components": []});
+        assert!(api.respond_interaction_modal("1234", "tok", &modal));
 
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 7);
+        assert_eq!(recorded.len(), 10);
         // Trace POST
         assert_eq!(
             recorded[0].2["flags"],
@@ -3473,5 +3546,25 @@ mod scope_tests {
         assert_eq!(recorded[6].0, "PATCH");
         assert_eq!(recorded[6].1, "/api/v10/channels/7777");
         assert_eq!(recorded[6].2, json!({"name": "New Title"}));
+        // Standalone V2 (notify vs silent)
+        assert_eq!(
+            recorded[7].2["flags"],
+            crate::components_v2::FLAG_IS_COMPONENTS_V2
+        );
+        assert!(recorded[7].2.get("content").is_none());
+        assert!(recorded[7].2.get("embeds").is_none());
+        assert_eq!(
+            recorded[8].2["flags"],
+            crate::components_v2::FLAGS_V2_SILENT
+        );
+        assert!(recorded[8].2.get("content").is_none());
+        assert!(recorded[8].2.get("embeds").is_none());
+        // Modal callback (type 9, no V2 flag)
+        assert_eq!(recorded[9].2["type"], 9);
+        assert_eq!(
+            recorded[9].2["data"]["custom_id"],
+            "bb:clone_submit:lead-main"
+        );
+        assert!(recorded[9].2["data"].get("flags").is_none());
     }
 }

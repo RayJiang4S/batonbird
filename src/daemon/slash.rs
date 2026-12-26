@@ -2609,6 +2609,39 @@ fn effective_lane_model_and_pool(
     }
 }
 
+pub(crate) fn status_action_rows_in(
+    daemon: &ValidatedDaemon,
+    live_routes: &[CompiledRoute],
+    clones: Option<&Arc<super::clone::CloneRegistry>>,
+    channel_id: u64,
+    scope: &str,
+    locale: Locale,
+) -> Value {
+    if scope != "current" {
+        return json!([]);
+    }
+    if clones.is_some_and(|reg| reg.find_by_thread_id(channel_id).is_some()) {
+        return json!([]);
+    }
+    let Some(route) = find_target_route(daemon, live_routes, channel_id) else {
+        return json!([]);
+    };
+    if !matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
+        || is_restricted_shared_domain(&route.spec.trust_domain)
+    {
+        return json!([]);
+    }
+    json!([{
+        "type": 1,
+        "components": [{
+            "type": 2,
+            "style": 2,
+            "label": crate::i18n::spawn_clone_button_label(locale),
+            "custom_id": format!("bb:clone_modal:{}", route.bot.actor_key)
+        }]
+    }])
+}
+
 #[cfg(test)]
 pub(crate) fn build_status_embed_at(
     ctx: &SlashContext<'_>,
@@ -3850,6 +3883,14 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .get("scope")
                 .map(String::as_str)
                 .unwrap_or("current");
+            let status_rows = status_action_rows_in(
+                ctx.daemon,
+                ctx.live_routes,
+                ctx.clones,
+                parsed.channel_id,
+                scope,
+                locale,
+            );
             match ctx.quota_store.cached_latest() {
                 Some((snap, true)) => {
                     let embed = build_status_embed_with_quota_in(
@@ -3867,7 +3908,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         now_epoch_secs(),
                         locale,
                     );
-                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &json!([]));
+                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &status_rows);
                     let _ = ctx.api.respond_interaction_ephemeral_v2(
                         &parsed.interaction_id,
                         &parsed.token,
@@ -3890,7 +3931,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         now_epoch_secs(),
                         locale,
                     );
-                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &json!([]));
+                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &status_rows);
                     if !ctx.api.respond_interaction_ephemeral_v2(
                         &parsed.interaction_id,
                         &parsed.token,
@@ -3933,7 +3974,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                             );
                             let fresh_v2 = crate::components_v2::embed_to_v2_components(
                                 &fresh_embed,
-                                &json!([]),
+                                &status_rows,
                             );
                             let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
                         });
@@ -3980,7 +4021,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                             );
                             let fresh_v2 = crate::components_v2::embed_to_v2_components(
                                 &fresh_embed,
-                                &json!([]),
+                                &status_rows,
                             );
                             let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
                         });
@@ -5767,6 +5808,42 @@ mod tests {
         let cancel_flag = clones.canceller_for("clone-lead-main-deadbeef");
         assert!(clones.cancel("clone-lead-main-deadbeef"));
         assert!(cancel_flag.load(Ordering::Acquire));
+
+        // /status embeds [🧬 Spawn Clone] only on main solo channel (not `all`, not clone thread).
+        let main_rows = status_action_rows_in(
+            &daemon,
+            &daemon.routes,
+            Some(&clones),
+            200,
+            "current",
+            Locale::En,
+        );
+        assert_eq!(
+            main_rows[0]["components"][0]["custom_id"],
+            "bb:clone_modal:lead-main"
+        );
+        assert_eq!(
+            status_action_rows_in(
+                &daemon,
+                &daemon.routes,
+                Some(&clones),
+                200,
+                "all",
+                Locale::En
+            ),
+            json!([])
+        );
+        assert_eq!(
+            status_action_rows_in(
+                &daemon,
+                &daemon.routes,
+                Some(&clones),
+                9999,
+                "current",
+                Locale::En
+            ),
+            json!([])
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

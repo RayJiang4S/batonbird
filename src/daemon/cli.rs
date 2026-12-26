@@ -14,6 +14,9 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
     if sub == "peer" {
         return parse_cli_peer_command(args);
     }
+    if sub == "ask" {
+        return parse_cli_ask_command(args);
+    }
     if sub == "clone" {
         return parse_cli_clone_command(args).map(|(sock, req, _)| (sock, req));
     }
@@ -220,6 +223,94 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
         }
         _ => Err("usage"),
     }
+}
+
+fn parse_cli_ask_command(args: &[String]) -> Result<(PathBuf, DesktopIpcRequest)> {
+    let actor = args.get(1).ok_or("missing_actor")?.clone();
+    let mut socket = default_desktop_socket_path();
+    let mut title = None;
+    let mut body = None;
+    let mut read_stdin = false;
+    let mut channel = None;
+    let mut options = Vec::new();
+    let mut confirm = false;
+    let mut danger = false;
+    let mut timeout_secs = None;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--title" => {
+                i += 1;
+                title = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--body" | "--text" => {
+                i += 1;
+                let val = args.get(i).ok_or("bad_arg")?;
+                if val == "-" {
+                    read_stdin = true;
+                } else {
+                    body = Some(val.clone());
+                }
+            }
+            "--stdin" => read_stdin = true,
+            "--channel" => {
+                i += 1;
+                channel = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--option" => {
+                i += 1;
+                options.push(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--confirm" => confirm = true,
+            "--danger" => danger = true,
+            "--timeout" => {
+                i += 1;
+                timeout_secs = Some(
+                    args.get(i)
+                        .ok_or("bad_arg")?
+                        .parse::<u64>()
+                        .map_err(|_| "bad_arg")?,
+                );
+            }
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    if read_stdin {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|_| "stdin_read")?;
+        if !buf.trim().is_empty() {
+            body = Some(buf);
+        }
+    }
+    let title = title
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("missing_title")?;
+    if confirm && !options.is_empty() {
+        return Err("ask_mode_conflict");
+    }
+    if !confirm && !(2..=25).contains(&options.len()) {
+        return Err("ask_options_range");
+    }
+    Ok((
+        socket,
+        DesktopIpcRequest::Ask {
+            actor,
+            title,
+            body,
+            channel,
+            options,
+            confirm,
+            danger,
+            timeout_secs,
+        },
+    ))
 }
 
 fn parse_cli_peer_command(args: &[String]) -> Result<(PathBuf, DesktopIpcRequest)> {
@@ -1424,6 +1515,81 @@ mod tests {
             ]))
             .unwrap_err(),
             "missing_name"
+        );
+    }
+
+    #[test]
+    fn ask_cli_parses_choice_and_confirm_modes_and_rejects_conflicts() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, req_c) = parse_cli_ipc_command(&args(&[
+            "ask",
+            "lead-main",
+            "--title",
+            "Deploy prod?",
+            "--confirm",
+            "--danger",
+            "--timeout",
+            "300",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_c,
+            DesktopIpcRequest::Ask {
+                ref actor,
+                ref title,
+                confirm: true,
+                danger: true,
+                timeout_secs: Some(300),
+                ..
+            } if actor == "lead-main" && title == "Deploy prod?"
+        ));
+
+        let (_, req_o) = parse_cli_ipc_command(&args(&[
+            "ask",
+            "lead-main",
+            "--title",
+            "Pick option",
+            "--option",
+            "A",
+            "--option",
+            "B",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_o,
+            DesktopIpcRequest::Ask {
+                confirm: false,
+                ref options,
+                ..
+            } if options == &vec!["A".to_owned(), "B".to_owned()]
+        ));
+
+        assert_eq!(
+            parse_cli_ipc_command(&args(&[
+                "ask",
+                "lead-main",
+                "--title",
+                "x",
+                "--confirm",
+                "--option",
+                "A",
+                "--option",
+                "B"
+            ]))
+            .unwrap_err(),
+            "ask_mode_conflict"
+        );
+        assert_eq!(
+            parse_cli_ipc_command(&args(&[
+                "ask",
+                "lead-main",
+                "--title",
+                "x",
+                "--option",
+                "only-one"
+            ]))
+            .unwrap_err(),
+            "ask_options_range"
         );
     }
 }

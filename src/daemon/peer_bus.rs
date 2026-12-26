@@ -573,6 +573,35 @@ pub(crate) fn dispatch_peer_send_inner(
     if !is_auto_handback && intent == PeerIntent::Handback {
         ctx.explicit_handbacks.record(from, to, msg_id);
     }
+    // Restrained quick-archive card (#4): emit ONLY when an active clone sends
+    // a `handback` directly to its own `owner_bot`.
+    if !is_auto_handback
+        && intent == PeerIntent::Handback
+        && let Some(src_clone) = ctx.clones.get(from)
+        && src_clone.status == super::clone::CloneStatus::Active
+        && src_clone.owner_bot == to
+        && let Some(owner_ch) = ctx.daemon.actor_solo_channel(&src_clone.owner_bot)
+        && let Some(owner_api) = ctx.clients.get(&src_clone.owner_bot)
+    {
+        let loc = ctx.daemon.default_locale;
+        let line = match loc {
+            crate::i18n::Locale::En => format!(
+                "-# 🧬 **{}** handed back results · <#{}>",
+                src_clone.name, src_clone.thread_id
+            ),
+            crate::i18n::Locale::ZhCn => format!(
+                "-# 🧬 **{}** 已回传结论 · <#{}>",
+                src_clone.name, src_clone.thread_id
+            ),
+        };
+        let card = crate::lane_runtime::build_clone_archive_v2_card(
+            &src_clone.clone_id,
+            &line,
+            false,
+            loc,
+        );
+        let _ = owner_api.send_standalone_v2(owner_ch, &card, true);
+    }
     let budget_warning = (!intent.is_terminal())
         .then(|| format_budget_warning(remaining_budget))
         .flatten();
@@ -1132,6 +1161,7 @@ mod tests {
             overrides,
             model_catalog,
             explicit_handbacks: Arc::new(ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         })
@@ -1437,6 +1467,7 @@ mod tests {
             overrides,
             model_catalog,
             explicit_handbacks: Arc::new(ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
         });
@@ -1543,6 +1574,7 @@ mod tests {
             overrides: Arc::clone(&base_ctx.overrides),
             model_catalog: Arc::clone(&base_ctx.model_catalog),
             explicit_handbacks: Arc::clone(&base_ctx.explicit_handbacks),
+            ask_store: Arc::clone(&base_ctx.ask_store),
             live: Arc::clone(&base_ctx.live),
             stopping: Arc::clone(&base_ctx.stopping),
         });

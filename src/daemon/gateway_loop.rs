@@ -62,6 +62,48 @@ struct BotGatewaySpec {
     socket_path: PathBuf,
 }
 
+fn compose_solo_steer_prompt<FRef, FAtt>(
+    event: &InboundMessage,
+    authoritative: &Value,
+    owner: Id,
+    bot_id: Id,
+    bot_label: Option<&str>,
+    fetch_ref: FRef,
+    download_atts: FAtt,
+) -> String
+where
+    FRef: FnOnce(Id) -> Option<Value>,
+    FAtt: FnOnce(
+        &[crate::lane_runtime::AttachmentMeta],
+    ) -> Vec<(
+        crate::lane_runtime::AttachmentMeta,
+        std::result::Result<PathBuf, &'static str>,
+    )>,
+{
+    let quote_block = event.reference_id.and_then(|ref_id| {
+        let ref_id_s = ref_id.to_string();
+        let ch_s = event.channel.to_string();
+        let inline = authoritative
+            .get("referenced_message")
+            .filter(|v| {
+                v.is_object()
+                    && v["id"].as_str() == Some(ref_id_s.as_str())
+                    && v["channel_id"].as_str() == Some(ch_s.as_str())
+            })
+            .cloned();
+        let quote = inline.or_else(|| fetch_ref(ref_id))?;
+        Some(crate::lane_runtime::format_quote_block_named(
+            &quote, owner, bot_id, bot_label,
+        ))
+    });
+    let saved = if event.attachments.is_empty() {
+        Vec::new()
+    } else {
+        download_atts(&event.attachments)
+    };
+    crate::lane_runtime::build_prompt(&event.content, quote_block.as_deref(), &saved)
+}
+
 pub(crate) fn serve(config_path: &Path) -> Result<()> {
     super::install_signal_handlers();
     let daemon = Arc::new(super::check::load_and_compile(config_path)?);
@@ -980,33 +1022,58 @@ fn run_bot_gateway(
                             let wm_bg = Arc::clone(&spec.watermarks[&r.spec.lane_key]);
                             let tel_bg = Arc::clone(&telemetry);
                             let actor_bg = spec.bot.actor_key.clone();
+                            let bot_id_bg = spec.bot.bot;
+                            let bot_label_bg = spec
+                                .bot
+                                .display_name
+                                .clone()
+                                .unwrap_or_else(|| spec.bot.actor_key.clone());
                             let lane_key_bg = r.spec.lane_key.clone();
                             let lane_dir_bg = spec
                                 .ipc_ctx
                                 .lane_contexts
                                 .get(&r.spec.lane_key)
                                 .map(|c| c.state_dir.clone());
+                            let attach_dir_bg = lane_dir_bg.clone().unwrap_or_else(|| {
+                                d_bg.config.state_dir.join("lanes").join(&lane_key_bg)
+                            });
                             let guild_bg = daemon.config.guild;
                             let owner_bg = daemon.config.owner;
                             let _ = thread::Builder::new()
                                 .name(format!("steer-solo-{actor_bg}"))
                                 .spawn(move || {
-                                    let verified = api_bg
-                                        .fetch_verified_message(
-                                            guild_bg,
-                                            event.channel,
-                                            owner_bg,
-                                            event.id,
-                                        )
-                                        .is_some_and(|a| {
-                                            crate::lane_runtime::verify_authoritative_matches(
-                                                &a, &event,
-                                            )
-                                        });
-                                    if !verified {
+                                    let Some(authoritative) = api_bg.fetch_verified_message(
+                                        guild_bg,
+                                        event.channel,
+                                        owner_bg,
+                                        event.id,
+                                    ) else {
+                                        return;
+                                    };
+                                    if !crate::lane_runtime::verify_authoritative_matches(
+                                        &authoritative,
+                                        &event,
+                                    ) {
                                         return;
                                     }
-                                    let text = event.content.trim();
+                                    let prompt = compose_solo_steer_prompt(
+                                        &event,
+                                        &authoritative,
+                                        owner_bg,
+                                        bot_id_bg,
+                                        Some(bot_label_bg.as_str()),
+                                        |ref_id| {
+                                            api_bg.fetch_message_optional(event.channel, ref_id)
+                                        },
+                                        |atts| {
+                                            crate::lane_runtime::download_attachments(
+                                                &attach_dir_bg,
+                                                event.id,
+                                                atts,
+                                            )
+                                        },
+                                    );
+                                    let text = prompt.trim();
                                     if !text.is_empty()
                                         && sp_bg.try_steer(&actor_bg, text, d_bg.default_locale)
                                             == super::codex_app_server::SteerOutcome::Steered
@@ -1326,5 +1393,119 @@ mod tests {
         let res = super::super::check::offline_check(&p).unwrap();
         assert_eq!(res["daemon_offline_check"], true);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn solo_steer_prompt_preserves_attachments_and_quotes() {
+        let owner = Id::new(1).unwrap();
+        let bot = Id::new(2).unwrap();
+        let ch = Id::new(100).unwrap();
+        let ref_id = Id::new(90).unwrap();
+        let att_meta = crate::lane_runtime::AttachmentMeta {
+            id: Id::new(500).unwrap(),
+            filename: "shot.png".to_owned(),
+            content_type: Some("image/png".to_owned()),
+            size: 1234,
+            url: "https://cdn.discordapp.com/attachments/1/2/shot.png".to_owned(),
+        };
+
+        // 1. Attachment-only message (empty text) yields non-empty steer prompt.
+        let att_event = InboundMessage {
+            channel: ch,
+            id: Id::new(101).unwrap(),
+            content: String::new(),
+            msg_type: 0,
+            reference_id: None,
+            attachments: vec![att_meta.clone()],
+            origin: crate::lane_runtime::InboundOrigin::SoloOwner,
+        };
+        let prompt_att = compose_solo_steer_prompt(
+            &att_event,
+            &json!({}),
+            owner,
+            bot,
+            Some("Helper"),
+            |_| panic!("unexpected ref fetch"),
+            |atts| {
+                assert_eq!(atts.len(), 1);
+                vec![(atts[0].clone(), Ok(PathBuf::from("/tmp/mock-shot.png")))]
+            },
+        );
+        assert!(prompt_att.contains("[用户附件]"));
+        assert!(prompt_att.contains("/tmp/mock-shot.png"));
+
+        // 2. Inline referenced_message quote is preserved without extra fetch.
+        let inline_event = InboundMessage {
+            channel: ch,
+            id: Id::new(102).unwrap(),
+            content: "check this".to_owned(),
+            msg_type: 19,
+            reference_id: Some(ref_id),
+            attachments: Vec::new(),
+            origin: crate::lane_runtime::InboundOrigin::SoloOwner,
+        };
+        let auth_inline = json!({
+            "referenced_message": {
+                "id": "90",
+                "channel_id": "100",
+                "content": "previous bot note",
+                "author": {"id": "2", "bot": true, "username": "Helper"}
+            }
+        });
+        let prompt_inline = compose_solo_steer_prompt(
+            &inline_event,
+            &auth_inline,
+            owner,
+            bot,
+            Some("Helper"),
+            |_| panic!("inline quote should not trigger fetch"),
+            |_| Vec::new(),
+        );
+        assert!(prompt_inline.contains("[引用消息 |"));
+        assert!(prompt_inline.contains("previous bot note"));
+        assert!(prompt_inline.contains("check this"));
+
+        // 3. Fallback fetch_ref is used when authoritative payload has no inline quote.
+        let prompt_fetched = compose_solo_steer_prompt(
+            &inline_event,
+            &json!({}),
+            owner,
+            bot,
+            Some("Helper"),
+            |id| {
+                assert_eq!(id, ref_id);
+                Some(json!({
+                    "id": "90",
+                    "channel_id": "100",
+                    "content": "fetched owner line",
+                    "author": {"id": "1", "bot": false}
+                }))
+            },
+            |_| Vec::new(),
+        );
+        assert!(prompt_fetched.contains("[引用消息 |"));
+        assert!(prompt_fetched.contains("fetched owner line"));
+        assert!(prompt_fetched.contains("check this"));
+
+        // 4. Empty text with no quote and no attachments remains empty.
+        let empty_event = InboundMessage {
+            channel: ch,
+            id: Id::new(103).unwrap(),
+            content: String::new(),
+            msg_type: 0,
+            reference_id: None,
+            attachments: Vec::new(),
+            origin: crate::lane_runtime::InboundOrigin::SoloOwner,
+        };
+        let prompt_empty = compose_solo_steer_prompt(
+            &empty_event,
+            &json!({}),
+            owner,
+            bot,
+            Some("Helper"),
+            |_| None,
+            |_| Vec::new(),
+        );
+        assert!(prompt_empty.trim().is_empty());
     }
 }

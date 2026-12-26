@@ -766,23 +766,25 @@ impl EngineSessionPool {
         } else {
             "danger-full-access"
         };
-        let service_tier = (spec.fast && !spec.restricted).then_some("fast");
+        let service_tier = if spec.fast && !spec.restricted {
+            "fast"
+        } else {
+            "default"
+        };
         let existing_sid = spec.session_id.map(str::trim).filter(|s| !s.is_empty());
         let loaded = handle.loaded_thread_id.lock().ok().and_then(|g| g.clone());
 
         let thread_id = if spec.fork_session
             && let Some(sid) = existing_sid
         {
-            let mut params = json!({
+            let params = json!({
                 "threadId": sid,
                 "cwd": spec.cwd.to_string_lossy(),
                 "sandbox": sandbox_mode,
                 "approvalPolicy": "never",
                 "model": spec.model.trim(),
+                "serviceTier": service_tier,
             });
-            if let Some(st) = service_tier {
-                params["serviceTier"] = json!(st);
-            }
             let res = handle.rpc_call("thread/fork", params, RPC_HANDSHAKE_TIMEOUT);
             match res {
                 Ok(v) => v["thread"]["id"]
@@ -798,16 +800,14 @@ impl EngineSessionPool {
             if loaded.as_deref() == Some(sid) {
                 sid.to_owned()
             } else {
-                let mut params = json!({
+                let params = json!({
                     "threadId": sid,
                     "cwd": spec.cwd.to_string_lossy(),
                     "sandbox": sandbox_mode,
                     "approvalPolicy": "never",
                     "model": spec.model.trim(),
+                    "serviceTier": service_tier,
                 });
-                if let Some(st) = service_tier {
-                    params["serviceTier"] = json!(st);
-                }
                 let res = handle.rpc_call("thread/resume", params, RPC_HANDSHAKE_TIMEOUT);
                 match res {
                     Ok(v) => v["thread"]["id"]
@@ -826,10 +826,8 @@ impl EngineSessionPool {
                 "sandbox": sandbox_mode,
                 "approvalPolicy": "never",
                 "model": spec.model.trim(),
+                "serviceTier": service_tier,
             });
-            if let Some(st) = service_tier {
-                params["serviceTier"] = json!(st);
-            }
             if let Some(dev) = developer_instructions
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -868,13 +866,11 @@ impl EngineSessionPool {
             "input": [{"type": "text", "text": prompt}],
             "model": spec.model.trim(),
             "approvalPolicy": "never",
+            "serviceTier": service_tier,
+            "serviceTierForTurn": service_tier,
         });
         if !spec.effort.trim().is_empty() {
             start_params["effort"] = json!(spec.effort.trim());
-        }
-        if let Some(st) = service_tier {
-            start_params["serviceTier"] = json!(st);
-            start_params["serviceTierForTurn"] = json!(st);
         }
         let start_res = match handle.rpc_call("turn/start", start_params, RPC_HANDSHAKE_TIMEOUT) {
             Ok(v) => v,
@@ -984,12 +980,18 @@ impl EngineSessionPool {
                     handle.touch();
                     match method.as_str() {
                         "item/started" => {
+                            let item = &params["item"];
+                            let raw_type = item["type"].as_str().unwrap_or("item");
+                            if matches!(raw_type, "userMessage" | "user_message") {
+                                continue;
+                            }
                             if !first_fired {
                                 first_fired = true;
                                 on_first_step();
                             }
-                            let item = &params["item"];
-                            let raw_type = item["type"].as_str().unwrap_or("item");
+                            if matches!(raw_type, "reasoning" | "agentMessage" | "agent_message") {
+                                continue;
+                            }
                             let item_id = item["id"].as_str().unwrap_or("");
                             let idx = if !item_id.is_empty() {
                                 *step_map.entry(item_id.to_owned()).or_insert_with(|| {
@@ -1002,15 +1004,13 @@ impl EngineSessionPool {
                                 next_step += 1;
                                 id
                             };
-                            if raw_type != "agentMessage" && raw_type != "agent_message" {
-                                let (kind, detail) = item_summary(item);
-                                if let Some(ref tx) = progress_tx {
-                                    let _ = tx.try_send(LiveEvent::StepStart {
-                                        step_index: Some(idx),
-                                        kind,
-                                        detail,
-                                    });
-                                }
+                            let (kind, detail) = item_summary(item);
+                            if let Some(ref tx) = progress_tx {
+                                let _ = tx.try_send(LiveEvent::StepStart {
+                                    step_index: Some(idx),
+                                    kind,
+                                    detail,
+                                });
                             }
                         }
                         "item/commandExecution/outputDelta" => {
@@ -1140,6 +1140,13 @@ def run_turn(tid, turn_id, prompt):
         send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":1,"item":{{"id":"cmd1","type":"commandExecution","command":"sleep 10"}}}}}})
         time.sleep(30)
         return
+    if MODE == "trace_filter":
+        send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":1,"item":{{"id":"u1","type":"userMessage"}}}}}})
+        send({{"method":"item/completed","params":{{"threadId":tid,"turnId":turn_id,"completedAtMs":2,"item":{{"id":"u1","type":"userMessage","status":"completed"}}}}}})
+        send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":3,"item":{{"id":"u2","type":"user_message"}}}}}})
+        send({{"method":"item/completed","params":{{"threadId":tid,"turnId":turn_id,"completedAtMs":4,"item":{{"id":"u2","type":"user_message","status":"completed"}}}}}})
+        send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":5,"item":{{"id":"r1","type":"reasoning"}}}}}})
+        send({{"method":"item/completed","params":{{"threadId":tid,"turnId":turn_id,"completedAtMs":6,"item":{{"id":"r1","type":"reasoning","status":"completed"}}}}}})
     send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":1,"item":{{"id":"cmd1","type":"commandExecution","command":"echo hi"}}}}}})
     send({{"method":"item/commandExecution/outputDelta","params":{{"threadId":tid,"turnId":turn_id,"itemId":"cmd1","delta":"hi\n"}}}})
     send({{"method":"thread/tokenUsage/updated","params":{{"threadId":tid,"turnId":turn_id,"tokenUsage":{{"last":{{"inputTokens":1,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":2}},"total":{{"inputTokens":1,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":2}}}}}}}})
@@ -1537,6 +1544,135 @@ for raw in sys.stdin:
             !alive,
             "grandchild pid {child_pid} should be reaped with -pgid"
         );
+
+        pool.shutdown_all();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_internal_trace_items_and_passes_explicit_service_tier() {
+        let dir = base_dir("trace-tier");
+        let exe = write_mock_codex(&dir, "trace_filter");
+        let log_file = dir.join("mock-codex-trace_filter.log");
+        let pool = EngineSessionPool::new();
+        let (tx, rx) = mpsc::sync_channel(64);
+        let first_step_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first_step_bg = Arc::clone(&first_step_calls);
+
+        // Turn 1: fast=true, restricted=false -> serviceTier="fast"
+        let fast_spec = CodexTurnSpec {
+            executable: &exe,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            codex_home: None,
+            model: "gpt-6.3-astra",
+            effort: "high",
+            fast: true,
+            sandbox: false,
+            restricted: false,
+            session_id: None,
+            fork_session: false,
+        };
+        let out1 = pool
+            .run_codex_turn(
+                "tier-1",
+                &fast_spec,
+                "first",
+                None,
+                Some(tx),
+                &|| true,
+                || {
+                    first_step_bg.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+        assert_eq!(out1.session_id.as_deref(), Some("thr-fresh-1"));
+        assert_eq!(first_step_calls.load(Ordering::Relaxed), 1);
+
+        let mut step_starts = Vec::new();
+        let mut step_dones = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                LiveEvent::StepStart {
+                    step_index,
+                    kind,
+                    detail,
+                } => step_starts.push((step_index, kind, detail)),
+                LiveEvent::StepDone { step_index, ok } => step_dones.push((step_index, ok)),
+                _ => {}
+            }
+        }
+        assert_eq!(step_starts.len(), 1);
+        assert_eq!(step_starts[0].0, Some(1));
+        assert!(
+            step_starts[0]
+                .2
+                .as_deref()
+                .is_some_and(|d| d.contains("echo hi"))
+        );
+        assert_eq!(step_dones, vec![(Some(1), true)]);
+
+        // Turn 2: fast=false, restricted=false -> explicitly passes serviceTier="default"
+        let default_spec = CodexTurnSpec {
+            fast: false,
+            session_id: Some("thr-fresh-1"),
+            ..fast_spec
+        };
+        pool.run_codex_turn(
+            "tier-1",
+            &default_spec,
+            "second",
+            None,
+            None,
+            &|| true,
+            || {},
+        )
+        .unwrap();
+
+        // Turn 3: fast=true, restricted=true -> still forced to serviceTier="default"
+        let restricted_spec = CodexTurnSpec {
+            fast: true,
+            restricted: true,
+            session_id: None,
+            ..fast_spec
+        };
+        pool.run_codex_turn(
+            "tier-restricted",
+            &restricted_spec,
+            "third",
+            None,
+            None,
+            &|| true,
+            || {},
+        )
+        .unwrap();
+
+        let entries: Vec<Value> = fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let thread_starts: Vec<&Value> = entries
+            .iter()
+            .filter(|v| v["method"].as_str() == Some("thread/start"))
+            .collect();
+        let turn_starts: Vec<&Value> = entries
+            .iter()
+            .filter(|v| v["method"].as_str() == Some("turn/start"))
+            .collect();
+
+        assert_eq!(thread_starts.len(), 2);
+        assert_eq!(thread_starts[0]["params"]["serviceTier"], "fast");
+        assert_eq!(thread_starts[1]["params"]["serviceTier"], "default");
+
+        assert_eq!(turn_starts.len(), 3);
+        assert_eq!(turn_starts[0]["params"]["serviceTier"], "fast");
+        assert_eq!(turn_starts[0]["params"]["serviceTierForTurn"], "fast");
+        assert_eq!(turn_starts[1]["params"]["serviceTier"], "default");
+        assert_eq!(turn_starts[1]["params"]["serviceTierForTurn"], "default");
+        assert_eq!(turn_starts[2]["params"]["serviceTier"], "default");
+        assert_eq!(turn_starts[2]["params"]["serviceTierForTurn"], "default");
 
         pool.shutdown_all();
         let _ = fs::remove_dir_all(&dir);

@@ -1098,9 +1098,28 @@ pub(crate) fn format_federation_status_human(resp: &Value) -> String {
     let listen = resp["listen_addr"].as_str().unwrap_or("-");
     let out_leases = resp["active_outbound_leases"].as_u64().unwrap_or(0);
     let in_grants = resp["active_inbound_grants"].as_u64().unwrap_or(0);
-    let mut lines = vec![format!(
+    let mut header = format!(
         "federation [ENABLED] node={node_id} listen={listen} outbound_leases={out_leases} inbound_grants={in_grants}"
-    )];
+    );
+    match resp["listener_bound"].as_bool() {
+        Some(true) => {
+            header.push_str(" listener=bound");
+            let rebinds = resp["rebind_count"].as_u64().unwrap_or(0);
+            if rebinds > 0 {
+                header.push_str(&format!(" rebinds={rebinds}"));
+            }
+        }
+        Some(false) => {
+            let err = resp["last_bind_error"].as_str().unwrap_or("unknown");
+            header.push_str(&format!(" listener=UNBOUND (error={err})"));
+            let attempts = resp["bind_attempts"].as_u64().unwrap_or(0);
+            if attempts > 0 {
+                header.push_str(&format!(" attempts={attempts}"));
+            }
+        }
+        None => {}
+    }
+    let mut lines = vec![header];
     if let Some(nodes) = resp["nodes"].as_array() {
         if nodes.is_empty() {
             lines.push("nodes: (none configured)".to_owned());
@@ -1266,6 +1285,28 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
         ),
         format!("socket: {}", resp["socket"].as_str().unwrap_or("-")),
     ];
+    if let Some(fed) = resp.get("federation")
+        && fed["enabled"] == true
+    {
+        let node_id = fed["node_id"].as_str().unwrap_or("-");
+        let listen = fed["listen_addr"].as_str().unwrap_or("-");
+        if fed["listener_bound"] == true {
+            let rebinds = fed["rebind_count"].as_u64().unwrap_or(0);
+            if rebinds > 0 {
+                lines.push(format!(
+                    "federation: {node_id} listening on {listen} (rebinds={rebinds})"
+                ));
+            } else {
+                lines.push(format!("federation: {node_id} listening on {listen}"));
+            }
+        } else {
+            let err = fed["last_bind_error"].as_str().unwrap_or("unknown");
+            let attempts = fed["bind_attempts"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "federation: {node_id} UNBOUND on {listen} (error={err}, attempts={attempts})"
+            ));
+        }
+    }
     if let Some(bots) = resp["bots"].as_array() {
         lines.push("bots:".to_owned());
         for b in bots {
@@ -2318,6 +2359,77 @@ mod tests {
         assert!(active.contains("desktop=1/2"));
         assert!(active.contains("offline=[lead]"));
         assert!(active.contains("degraded_lanes=[worker-solo]"));
+    }
+
+    #[test]
+    fn federation_listener_state_formats_in_federation_and_status_views() {
+        let bound = format_federation_status_human(&json!({
+            "ok": true,
+            "enabled": true,
+            "node_id": "host-a",
+            "listen_addr": "127.0.0.1:18790",
+            "listener_bound": true,
+            "rebind_count": 2,
+            "active_outbound_leases": 0,
+            "active_inbound_grants": 0,
+            "nodes": []
+        }));
+        assert!(bound.contains("listener=bound rebinds=2"));
+
+        let unbound = format_federation_status_human(&json!({
+            "ok": true,
+            "enabled": true,
+            "node_id": "host-a",
+            "listen_addr": "100.64.0.10:18790",
+            "listener_bound": false,
+            "last_bind_error": "AddrNotAvailable: cannot assign requested address",
+            "bind_attempts": 3,
+            "active_outbound_leases": 0,
+            "active_inbound_grants": 0,
+            "nodes": []
+        }));
+        assert!(unbound.contains(
+            "listener=UNBOUND (error=AddrNotAvailable: cannot assign requested address) attempts=3"
+        ));
+
+        let status_bound = format_status_human(&json!({
+            "healthy": true,
+            "idle": true,
+            "legacy_guard_ok": true,
+            "pid": 1,
+            "uptime_secs": 10,
+            "socket": "/tmp/d.sock",
+            "federation": {
+                "enabled": true,
+                "node_id": "host-a",
+                "listen_addr": "127.0.0.1:18790",
+                "listener_bound": true,
+                "rebind_count": 1
+            }
+        }));
+        assert!(
+            status_bound.contains("federation: host-a listening on 127.0.0.1:18790 (rebinds=1)")
+        );
+
+        let status_unbound = format_status_human(&json!({
+            "healthy": true,
+            "idle": true,
+            "legacy_guard_ok": true,
+            "pid": 1,
+            "uptime_secs": 10,
+            "socket": "/tmp/d.sock",
+            "federation": {
+                "enabled": true,
+                "node_id": "host-a",
+                "listen_addr": "100.64.0.10:18790",
+                "listener_bound": false,
+                "last_bind_error": "AddrNotAvailable: cannot assign requested address",
+                "bind_attempts": 4
+            }
+        }));
+        assert!(status_unbound.contains(
+            "federation: host-a UNBOUND on 100.64.0.10:18790 (error=AddrNotAvailable: cannot assign requested address, attempts=4)"
+        ));
     }
 
     #[test]

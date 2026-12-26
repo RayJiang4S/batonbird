@@ -142,6 +142,9 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 .unwrap_or_default();
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("open_peer_chains".to_owned(), json!(open_peer_chains));
+                if let Some(fed) = ctx.federation.as_ref() {
+                    obj.insert("federation".to_owned(), fed.listener_status_json());
+                }
             }
             snap
         }

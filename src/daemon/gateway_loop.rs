@@ -368,11 +368,6 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         Arc::clone(&ipc_ctx),
         Arc::clone(&ipc_stopping),
     )?;
-    if let Some((fed_addr, _)) = &fed_server {
-        let _ = super::emit(json!({
-            "federation_listening": fed_addr.to_string(),
-        }));
-    }
     let reaper_handle = session_pool.start_reaper(
         Arc::clone(&ipc_stopping),
         super::persistent_watchdog::DEFAULT_IDLE_REAP_TTL,
@@ -508,9 +503,8 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     }
     wake_ipc_server(&sock_path);
     let _ = ipc_handle.join();
-    if let Some((fed_addr, fed_handle)) = fed_server {
-        super::federation::wake_federation_server(fed_addr);
-        let _ = fed_handle.join();
+    if let Some(fed_srv) = fed_server {
+        fed_srv.wake_and_join();
     }
     if let Some(wh) = watchdog_handle {
         let _ = wh.join();

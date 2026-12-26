@@ -14,6 +14,13 @@ and single-host behavior is completely unchanged.
    (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), or Tailscale CGNAT
    (`100.64.0.0/10`) address. Wildcard binds (`0.0.0.0`, `[::]`) and public IPs
    are rejected at config validation (`--offline-check` and startup).
+   When a valid private/Tailscale `listen_addr` is not yet assigned at cold boot
+   or temporarily drops during network churn, `batonbird-daemon` keeps Discord
+   and local IPC running and retries binding in the background with exponential
+   backoff (`2s → 5s → 15s → 30s` cap). Both `batonbird status --json` and
+   `batonbird federation status --json` expose `listener_bound`,
+   `last_bind_error`, `bind_attempts`, and `rebind_count` (and
+   `GET /v1/federation/health` includes `rebind_count`).
 2. **Mutual HMAC-SHA256 Authentication & Anti-Replay**:
    Every request (`POST /v1/federation/dispatch`, `POST /v1/federation/reply`,
    `GET /v1/federation/health`) carries:

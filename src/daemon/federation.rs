@@ -37,11 +37,11 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ureq::{Agent, http::Request};
 
@@ -64,6 +64,24 @@ const CLIENT_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESPONSE_BODY_BYTES: u64 = 64 * 1024;
 const MIN_SECRET_BYTES: usize = 16;
+const MAX_BIND_ERROR_CHARS: usize = 160;
+const MAX_CONSECUTIVE_ACCEPT_ERRORS: u32 = 3;
+pub(crate) const FEDERATION_BIND_BACKOFF_SECS: &[u64] = &[2, 5, 15, 30];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FederationListenerState {
+    pub(crate) bound: bool,
+    pub(crate) bound_addr: Option<SocketAddr>,
+    pub(crate) last_bind_error: Option<String>,
+    pub(crate) bind_attempts: u64,
+    pub(crate) rebind_count: u64,
+    pub(crate) last_bound_epoch: Option<i64>,
+}
+
+fn format_bind_error(err: &std::io::Error) -> String {
+    let raw = format!("{:?}: {err}", err.kind());
+    raw.chars().take(MAX_BIND_ERROR_CHARS).collect()
+}
 
 // ---------------------------------------------------------------------------
 // Crypto & canonical HMAC-SHA256 signing
@@ -602,6 +620,8 @@ pub(crate) struct FederationManager {
     http_agent: Agent,
     health_agent: Agent,
     secret_overrides: BTreeMap<String, Vec<u8>>,
+    listener_state: Mutex<FederationListenerState>,
+    listener_wake: Condvar,
 }
 
 impl FederationManager {
@@ -658,7 +678,105 @@ impl FederationManager {
             http_agent,
             health_agent,
             secret_overrides,
+            listener_state: Mutex::new(FederationListenerState::default()),
+            listener_wake: Condvar::new(),
         })
+    }
+
+    pub(crate) fn listener_snapshot(&self) -> FederationListenerState {
+        self.listener_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn listener_status_json(&self) -> Value {
+        let st = self.listener_snapshot();
+        json!({
+            "enabled": true,
+            "node_id": self.config.node_id,
+            "listen_addr": self.config.listen_addr,
+            "listener_bound": st.bound,
+            "bound_addr": st.bound_addr.map(|a| a.to_string()),
+            "last_bind_error": st.last_bind_error,
+            "bind_attempts": st.bind_attempts,
+            "rebind_count": st.rebind_count,
+            "last_bound_epoch": st.last_bound_epoch,
+        })
+    }
+
+    fn record_bind_success(&self, addr: SocketAddr, is_rebind: bool) -> u64 {
+        let mut st = self
+            .listener_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.bound = true;
+        st.bound_addr = Some(addr);
+        st.last_bind_error = None;
+        st.bind_attempts = st.bind_attempts.saturating_add(1);
+        if is_rebind {
+            st.rebind_count = st.rebind_count.saturating_add(1);
+        }
+        st.last_bound_epoch = Some(now_epoch_secs());
+        st.rebind_count
+    }
+
+    fn record_bind_failure(&self, err_msg: String) -> u64 {
+        let mut st = self
+            .listener_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.bound = false;
+        st.bound_addr = None;
+        st.last_bind_error = Some(err_msg);
+        st.bind_attempts = st.bind_attempts.saturating_add(1);
+        st.bind_attempts
+    }
+
+    fn record_listener_lost(&self, err_msg: String) {
+        let mut st = self
+            .listener_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.bound = false;
+        st.bound_addr = None;
+        st.last_bind_error = Some(err_msg);
+    }
+
+    pub(crate) fn wake_listener(&self) {
+        let addr = {
+            let st = self
+                .listener_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let addr = st.bound_addr;
+            self.listener_wake.notify_all();
+            addr
+        };
+        if let Some(addr) = addr {
+            wake_federation_server(addr);
+        }
+    }
+
+    fn wait_backoff_or_stop(&self, stopping: &AtomicBool, dur: Duration) -> bool {
+        let deadline = Instant::now() + dur;
+        let mut guard = self
+            .listener_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while !stopping.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            let (g, _) = self
+                .listener_wake
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|p| p.into_inner());
+            guard = g;
+        }
+        true
     }
 
     pub(crate) fn node_config(&self, node_id: &str) -> Option<&FederationNodeConfig> {
@@ -953,6 +1071,7 @@ impl FederationManager {
                 "offline_waiters": val["offline_waiters"].as_array().cloned().unwrap_or_default(),
                 "degraded_lanes": val["degraded_lanes"].as_array().cloned().unwrap_or_default(),
                 "draining": val["draining"].as_bool().unwrap_or(false),
+                "rebind_count": val["rebind_count"].as_u64().unwrap_or(0),
             }),
             Ok((status, val)) => json!({
                 "node_id": node.node_id,
@@ -983,12 +1102,18 @@ impl FederationManager {
 
     pub(crate) fn status_snapshot(&self) -> Value {
         let now_epoch = now_epoch_secs();
+        let st = self.listener_snapshot();
         let probed = self.probe_all_nodes_health();
         json!({
             "ok": true,
             "enabled": true,
             "node_id": self.config.node_id,
             "listen_addr": self.config.listen_addr,
+            "listener_bound": st.bound,
+            "last_bind_error": st.last_bind_error,
+            "bind_attempts": st.bind_attempts,
+            "rebind_count": st.rebind_count,
+            "last_bound_epoch": st.last_bound_epoch,
             "active_outbound_leases": self.leases.active_count(now_epoch),
             "active_inbound_grants": self.inbound_replies.active_count(now_epoch),
             "nodes": probed,
@@ -1510,6 +1635,7 @@ fn handle_connection(
                     "offline_waiters": ops.offline_waiters,
                     "degraded_lanes": ops.degraded_lanes,
                     "draining": ctx.telemetry.is_draining(),
+                    "rebind_count": fed.listener_snapshot().rebind_count,
                 }),
             );
         }
@@ -1716,50 +1842,199 @@ fn handle_connection(
     }
 }
 
+pub(crate) struct FederationServerHandle {
+    fed: Arc<FederationManager>,
+    #[cfg(test)]
+    pub(crate) local_addr: Option<SocketAddr>,
+    handle: JoinHandle<()>,
+}
+
+impl FederationServerHandle {
+    pub(crate) fn wake_and_join(self) {
+        self.fed.wake_listener();
+        let _ = self.handle.join();
+    }
+}
+
 pub(crate) fn spawn_federation_server(
     ctx: Arc<DesktopIpcContext>,
     stopping: Arc<AtomicBool>,
-) -> Result<Option<(SocketAddr, JoinHandle<()>)>> {
+) -> Result<Option<FederationServerHandle>> {
+    let schedule: Vec<Duration> = FEDERATION_BIND_BACKOFF_SECS
+        .iter()
+        .map(|&s| Duration::from_secs(s))
+        .collect();
+    spawn_federation_server_with_backoff(ctx, stopping, schedule)
+}
+
+pub(crate) fn spawn_federation_server_with_backoff(
+    ctx: Arc<DesktopIpcContext>,
+    stopping: Arc<AtomicBool>,
+    backoff_schedule: Vec<Duration>,
+) -> Result<Option<FederationServerHandle>> {
     let Some(fed) = ctx.federation.clone() else {
         return Ok(None);
     };
     let bind_addr = validate_federation_listen_addr(&fed.config.listen_addr)?;
-    let listener = TcpListener::bind(bind_addr).map_err(|_| "federation_bind_failed")?;
-    let local_addr = listener.local_addr().map_err(|_| "federation_local_addr")?;
+    let schedule = if backoff_schedule.is_empty() {
+        vec![Duration::from_secs(2)]
+    } else {
+        backoff_schedule
+    };
+    #[cfg_attr(not(test), allow(unused_variables))]
+    let (initial_listener, local_addr) = match TcpListener::bind(bind_addr) {
+        Ok(listener) => match listener.local_addr() {
+            Ok(addr) => {
+                fed.record_bind_success(addr, false);
+                let _ = super::emit(json!({
+                    "federation_listening": addr.to_string(),
+                }));
+                (Some(listener), Some(addr))
+            }
+            Err(err) => {
+                let msg = format_bind_error(&err);
+                fed.record_bind_failure(msg.clone());
+                let _ = super::emit(json!({
+                    "federation_bind_deferred": bind_addr.to_string(),
+                    "error": msg,
+                    "retry_in_ms": schedule[0].as_millis() as u64,
+                }));
+                (None, None)
+            }
+        },
+        Err(err) => {
+            let msg = format_bind_error(&err);
+            fed.record_bind_failure(msg.clone());
+            let _ = super::emit(json!({
+                "federation_bind_deferred": bind_addr.to_string(),
+                "error": msg,
+                "retry_in_ms": schedule[0].as_millis() as u64,
+            }));
+            (None, None)
+        }
+    };
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let fed_for_handle = Arc::clone(&fed);
     let handle = thread::Builder::new()
         .name("federation-http".to_owned())
         .spawn(move || {
-            for incoming in listener.incoming() {
-                if stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(mut stream) = incoming else {
-                    continue;
+            let mut current = initial_listener;
+            let mut backoff_idx = 0usize;
+            while !stopping.load(Ordering::Acquire) {
+                let listener = match current.take() {
+                    Some(l) => l,
+                    None => {
+                        let delay = schedule[backoff_idx];
+                        if fed.wait_backoff_or_stop(&stopping, delay) {
+                            break;
+                        }
+                        match TcpListener::bind(bind_addr) {
+                            Ok(l) => match l.local_addr() {
+                                Ok(addr) => {
+                                    let rebind_count = fed.record_bind_success(addr, true);
+                                    backoff_idx = 0;
+                                    let _ = super::emit(json!({
+                                        "federation_listening": addr.to_string(),
+                                        "rebound": true,
+                                        "rebind_count": rebind_count,
+                                    }));
+                                    l
+                                }
+                                Err(err) => {
+                                    let msg = format_bind_error(&err);
+                                    let attempts = fed.record_bind_failure(msg.clone());
+                                    if backoff_idx + 1 < schedule.len() {
+                                        backoff_idx += 1;
+                                    }
+                                    let _ = super::emit(json!({
+                                        "federation_bind_retry_failed": bind_addr.to_string(),
+                                        "error": msg,
+                                        "attempts": attempts,
+                                        "next_retry_ms": schedule[backoff_idx].as_millis() as u64,
+                                    }));
+                                    continue;
+                                }
+                            },
+                            Err(err) => {
+                                let msg = format_bind_error(&err);
+                                let attempts = fed.record_bind_failure(msg.clone());
+                                if backoff_idx + 1 < schedule.len() {
+                                    backoff_idx += 1;
+                                }
+                                let _ = super::emit(json!({
+                                    "federation_bind_retry_failed": bind_addr.to_string(),
+                                    "error": msg,
+                                    "attempts": attempts,
+                                    "next_retry_ms": schedule[backoff_idx].as_millis() as u64,
+                                }));
+                                continue;
+                            }
+                        }
+                    }
                 };
-                if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNS {
-                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                    write_http_json(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        &json!({"ok": false, "error": "federation_busy"}),
-                    );
-                    continue;
+                let mut consecutive_accept_errs: u32 = 0;
+                loop {
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            consecutive_accept_errs = 0;
+                            if stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNS {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                write_http_json(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    &json!({"ok": false, "error": "federation_busy"}),
+                                );
+                                continue;
+                            }
+                            let guard = ActiveConnGuard(Arc::clone(&active_conns));
+                            let ctx_c = Arc::clone(&ctx);
+                            let fed_c = Arc::clone(&fed);
+                            let _ = thread::Builder::new().name("fed-conn".to_owned()).spawn(
+                                move || {
+                                    let _g = guard;
+                                    handle_connection(stream, ctx_c, fed_c);
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            if stopping.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            consecutive_accept_errs = consecutive_accept_errs.saturating_add(1);
+                            if consecutive_accept_errs >= MAX_CONSECUTIVE_ACCEPT_ERRORS {
+                                let msg = format!("accept: {}", format_bind_error(&err));
+                                fed.record_listener_lost(msg.clone());
+                                let _ = super::emit(json!({
+                                    "federation_listener_lost": bind_addr.to_string(),
+                                    "error": msg,
+                                }));
+                                break;
+                            }
+                            if fed.wait_backoff_or_stop(&stopping, Duration::from_millis(50)) {
+                                break;
+                            }
+                        }
+                    }
                 }
-                let guard = ActiveConnGuard(Arc::clone(&active_conns));
-                let ctx_c = Arc::clone(&ctx);
-                let fed_c = Arc::clone(&fed);
-                let _ = thread::Builder::new()
-                    .name("fed-conn".to_owned())
-                    .spawn(move || {
-                        let _g = guard;
-                        handle_connection(stream, ctx_c, fed_c);
-                    });
             }
         })
         .map_err(|_| "federation_thread_failed")?;
-    Ok(Some((local_addr, handle)))
+    Ok(Some(FederationServerHandle {
+        fed: fed_for_handle,
+        #[cfg(test)]
+        local_addr,
+        handle,
+    }))
 }
 
 pub(crate) fn wake_federation_server(addr: SocketAddr) {
@@ -1795,6 +2070,7 @@ mod tests {
     impl Drop for TestNode {
         fn drop(&mut self) {
             self.stopping.store(true, Ordering::Release);
+            self.fed.wake_listener();
             wake_federation_server(self.addr);
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
@@ -1937,9 +2213,11 @@ mod tests {
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::clone(&stopping),
         });
-        let (addr, handle) = spawn_federation_server(Arc::clone(&ctx), Arc::clone(&stopping))
+        let srv = spawn_federation_server(Arc::clone(&ctx), Arc::clone(&stopping))
             .unwrap()
             .unwrap();
+        let addr = srv.local_addr.unwrap();
+        let handle = srv.handle;
         TestNode {
             dir,
             addr,
@@ -2647,5 +2925,209 @@ mod tests {
             crate::i18n::Locale::En,
         );
         assert!(!env.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+    }
+
+    fn build_deferred_test_context(
+        tag: &str,
+        listen_addr: SocketAddr,
+        secret: &[u8],
+    ) -> (PathBuf, Arc<DesktopIpcContext>, Arc<FederationManager>) {
+        let dir = temp_dir(tag);
+        let state_dir = dir.join("state");
+        let queue_dir = dir.join("q-main");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&queue_dir).unwrap();
+        let cfg = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": state_dir,
+            "bots": [{
+                "actor_key": "bot-main",
+                "bot": 10,
+                "keychain_service": "s",
+                "keychain_account": "a"
+            }],
+            "routes": [{
+                "lane_key": "bot-main-solo",
+                "channel": 100,
+                "bot_actor": "bot-main",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": queue_dir,
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            }]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&cfg).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let fed_cfg = FederationConfig {
+            enabled: true,
+            node_id: "host-a".to_owned(),
+            listen_addr: listen_addr.to_string(),
+            keychain_service: None,
+            default_reply_ttl_secs: 1800,
+            max_clock_skew_secs: 60,
+            max_body_bytes: 131_072,
+            nodes: vec![FederationNodeConfig {
+                node_id: "host-b".to_owned(),
+                base_url: "http://127.0.0.1:9".to_owned(),
+                keychain_account: None,
+                secret_env: None,
+                allow_outbound_to: Vec::new(),
+                allow_inbound_from: Vec::new(),
+            }],
+        };
+        let mut overrides = BTreeMap::new();
+        overrides.insert("host-b".to_owned(), secret.to_vec());
+        let fed =
+            Arc::new(FederationManager::open_with_config(fed_cfg, &state_dir, overrides).unwrap());
+        let q = DesktopQueue::open(&queue_dir).unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert("bot-main".to_owned(), q);
+        let hub = Arc::new(DesktopHub::new(queues));
+        let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+        let model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+            &daemon,
+        ));
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        let stopping = Arc::new(AtomicBool::new(false));
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon,
+            hub: Some(hub),
+            telemetry,
+            socket_path: dir.join("desktop.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones,
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &state_dir,
+            )),
+            model_catalog,
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            federation: Some(Arc::clone(&fed)),
+            live: Arc::new(AtomicBool::new(true)),
+            stopping,
+        });
+        (dir, ctx, fed)
+    }
+
+    #[test]
+    fn federation_bind_backoff_schedule_matches_spec() {
+        assert_eq!(FEDERATION_BIND_BACKOFF_SECS, &[2, 5, 15, 30]);
+    }
+
+    #[test]
+    fn federation_deferred_bind_does_not_block_and_auto_rebinds_when_port_frees() {
+        let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_addr = blocker.local_addr().unwrap();
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let (dir, ctx, fed) = build_deferred_test_context("deferred-rebind", busy_addr, &secret);
+        let stopping = Arc::clone(&ctx.stopping);
+        let srv = spawn_federation_server_with_backoff(
+            Arc::clone(&ctx),
+            Arc::clone(&stopping),
+            vec![Duration::from_millis(20), Duration::from_millis(40)],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(srv.local_addr.is_none());
+
+        let fed_snap = fed.status_snapshot();
+        assert_eq!(fed_snap["listener_bound"], false);
+        assert!(
+            fed_snap["last_bind_error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+        assert!(fed_snap["bind_attempts"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(fed_snap["rebind_count"], 0);
+
+        let ipc_status = super::super::desktop_ipc::handle_desktop_ipc(
+            &ctx,
+            crate::desktop_pull::DesktopIpcRequest::Status,
+        );
+        assert_eq!(ipc_status["federation"]["listener_bound"], false);
+        assert!(ipc_status["federation"]["last_bind_error"].is_string());
+
+        drop(blocker);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !fed.listener_snapshot().bound {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            fed.listener_snapshot().bound,
+            "federation listener did not auto-rebind within 2s"
+        );
+
+        let fed_snap_after = fed.status_snapshot();
+        assert_eq!(fed_snap_after["listener_bound"], true);
+        assert!(fed_snap_after["last_bind_error"].is_null());
+        assert_eq!(fed_snap_after["rebind_count"], 1);
+
+        let ipc_status_after = super::super::desktop_ipc::handle_desktop_ipc(
+            &ctx,
+            crate::desktop_pull::DesktopIpcRequest::Status,
+        );
+        assert_eq!(ipc_status_after["federation"]["listener_bound"], true);
+        assert_eq!(ipc_status_after["federation"]["rebind_count"], 1);
+
+        let (code, body) = raw_signed_request(
+            busy_addr,
+            &secret,
+            "host-b",
+            "GET",
+            PATH_HEALTH,
+            now_epoch_secs(),
+            "00112233445566778899aabbccddeeff",
+            b"",
+            None,
+        );
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["rebind_count"], 1);
+
+        stopping.store(true, Ordering::Release);
+        srv.wake_and_join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn federation_unbound_backoff_wakes_immediately_on_stop() {
+        let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_addr = blocker.local_addr().unwrap();
+        let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+        let (dir, ctx, fed) = build_deferred_test_context("unbound-wake", busy_addr, &secret);
+        let stopping = Arc::clone(&ctx.stopping);
+        let srv = spawn_federation_server_with_backoff(
+            Arc::clone(&ctx),
+            Arc::clone(&stopping),
+            vec![Duration::from_secs(30)],
+        )
+        .unwrap()
+        .unwrap();
+        assert!(srv.local_addr.is_none());
+        assert!(!fed.listener_snapshot().bound);
+
+        let start = Instant::now();
+        stopping.store(true, Ordering::Release);
+        srv.wake_and_join();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "shutdown waited too long during backoff: {:?}",
+            start.elapsed()
+        );
+        drop(blocker);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

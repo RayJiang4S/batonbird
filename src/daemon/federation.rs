@@ -933,6 +933,10 @@ impl FederationManager {
         }
     }
 
+    pub(crate) fn has_nodes(&self) -> bool {
+        !self.nodes.is_empty()
+    }
+
     pub(crate) fn probe_node_health(&self, node: &FederationNodeConfig) -> Value {
         match self.send_signed_json(&self.health_agent, node, "GET", PATH_HEALTH, Vec::new()) {
             Ok((200, val)) if val["ok"] == true => json!({
@@ -944,6 +948,10 @@ impl FederationManager {
                 "uptime_secs": val["uptime_secs"].as_u64().unwrap_or(0),
                 "bots_online": val["bots_online"].as_u64().unwrap_or(0),
                 "bots_total": val["bots_total"].as_u64().unwrap_or(0),
+                "desktop_waiters_online": val["desktop_waiters_online"].as_u64().unwrap_or(0),
+                "desktop_waiters_total": val["desktop_waiters_total"].as_u64().unwrap_or(0),
+                "offline_waiters": val["offline_waiters"].as_array().cloned().unwrap_or_default(),
+                "degraded_lanes": val["degraded_lanes"].as_array().cloned().unwrap_or_default(),
             }),
             Ok((status, val)) => json!({
                 "node_id": node.node_id,
@@ -961,16 +969,20 @@ impl FederationManager {
         }
     }
 
-    pub(crate) fn status_snapshot(&self) -> Value {
-        let now_epoch = now_epoch_secs();
+    pub(crate) fn probe_all_nodes_health(&self) -> Vec<Value> {
         let node_list: Vec<&FederationNodeConfig> = self.nodes.values().collect();
-        let probed: Vec<Value> = thread::scope(|s| {
+        thread::scope(|s| {
             let handles: Vec<_> = node_list
                 .into_iter()
                 .map(|n| s.spawn(move || self.probe_node_health(n)))
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
+        })
+    }
+
+    pub(crate) fn status_snapshot(&self) -> Value {
+        let now_epoch = now_epoch_secs();
+        let probed = self.probe_all_nodes_health();
         json!({
             "ok": true,
             "enabled": true,
@@ -1470,6 +1482,11 @@ fn handle_connection(
         ("GET", PATH_HEALTH) => {
             let (uptime_secs, healthy, bots_online, bots_total) =
                 ctx.telemetry.health_summary(&ctx.daemon);
+            let ops = super::watchdog::collect_operational_health(
+                &ctx.daemon,
+                ctx.hub.as_deref(),
+                &ctx.telemetry,
+            );
             write_http_json(
                 &mut stream,
                 200,
@@ -1482,6 +1499,10 @@ fn handle_connection(
                     "healthy": healthy,
                     "bots_online": bots_online,
                     "bots_total": bots_total,
+                    "desktop_waiters_online": ops.desktop_waiters_online,
+                    "desktop_waiters_total": ops.desktop_waiters_total,
+                    "offline_waiters": ops.offline_waiters,
+                    "degraded_lanes": ops.degraded_lanes,
                 }),
             );
         }
@@ -2443,7 +2464,7 @@ mod tests {
         assert_eq!(tamper_json["error"], "bad_signature");
 
         let replay_nonce = random_hex(16).unwrap();
-        let (ok_h, _) = raw_signed_request(
+        let (ok_h, ok_health) = raw_signed_request(
             b.addr,
             &secret,
             "host-a",
@@ -2455,6 +2476,10 @@ mod tests {
             None,
         );
         assert_eq!(ok_h, 200);
+        assert!(ok_health["desktop_waiters_online"].is_u64());
+        assert!(ok_health["desktop_waiters_total"].is_u64());
+        assert!(ok_health["offline_waiters"].is_array());
+        assert!(ok_health["degraded_lanes"].is_array());
         let (dup_n, dup_json) = raw_signed_request(
             b.addr,
             &secret,

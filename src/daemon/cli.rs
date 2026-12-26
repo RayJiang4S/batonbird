@@ -1019,8 +1019,30 @@ pub(crate) fn format_federation_status_human(resp: &Value) -> String {
                     let up = format_uptime(n["uptime_secs"].as_u64().unwrap_or(0));
                     let online = n["bots_online"].as_u64().unwrap_or(0);
                     let total = n["bots_total"].as_u64().unwrap_or(0);
+                    let mut extra = String::new();
+                    let dw_total = n["desktop_waiters_total"].as_u64().unwrap_or(0);
+                    if dw_total > 0 {
+                        let dw_online = n["desktop_waiters_online"].as_u64().unwrap_or(0);
+                        extra.push_str(&format!(" desktop={dw_online}/{dw_total}"));
+                    }
+                    if let Some(off) = n["offline_waiters"].as_array()
+                        && !off.is_empty()
+                    {
+                        let list: Vec<&str> = off.iter().filter_map(Value::as_str).collect();
+                        if !list.is_empty() {
+                            extra.push_str(&format!(" offline=[{}]", list.join(",")));
+                        }
+                    }
+                    if let Some(deg) = n["degraded_lanes"].as_array()
+                        && !deg.is_empty()
+                    {
+                        let list: Vec<&str> = deg.iter().filter_map(Value::as_str).collect();
+                        if !list.is_empty() {
+                            extra.push_str(&format!(" degraded_lanes=[{}]", list.join(",")));
+                        }
+                    }
                     lines.push(format!(
-                        "  - {id} ({url}): reachable {health} v{ver} uptime={up} bots={online}/{total}"
+                        "  - {id} ({url}): reachable {health} v{ver} uptime={up} bots={online}/{total}{extra}"
                     ));
                 } else {
                     let err = n["error"].as_str().unwrap_or("unreachable");
@@ -2142,13 +2164,20 @@ mod tests {
                 "version": "0.6.0",
                 "uptime_secs": 125,
                 "bots_online": 2,
-                "bots_total": 2
+                "bots_total": 2,
+                "desktop_waiters_online": 1,
+                "desktop_waiters_total": 2,
+                "offline_waiters": ["lead"],
+                "degraded_lanes": ["worker-solo"]
             }]
         }));
         assert!(active.contains("node=host-a"));
         assert!(active.contains("host-b"));
         assert!(active.contains("v0.6.0"));
         assert!(active.contains("bots=2/2"));
+        assert!(active.contains("desktop=1/2"));
+        assert!(active.contains("offline=[lead]"));
+        assert!(active.contains("degraded_lanes=[worker-solo]"));
     }
 
     #[test]

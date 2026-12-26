@@ -428,6 +428,27 @@ pub struct ReactionHookSpec {
     pub timeout_sec: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WatchdogConfig {
+    #[serde(default = "default_true")]
+    pub notify_discord: bool,
+    #[serde(default)]
+    pub infra_actor: Option<String>,
+    #[serde(default)]
+    pub strategy_actor: Option<String>,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            notify_discord: true,
+            infra_actor: None,
+            strategy_actor: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
@@ -448,6 +469,8 @@ pub struct DaemonConfig {
     pub desktop_socket: Option<PathBuf>,
     #[serde(default)]
     pub quota: QuotaConfig,
+    #[serde(default)]
+    pub watchdog: WatchdogConfig,
     #[serde(default)]
     pub peer_bus: PeerBusConfig,
     #[serde(default)]
@@ -563,6 +586,7 @@ impl LegacyCenterConfig {
             probe_external_volumes: self.probe_external_volumes,
             desktop_socket: None,
             quota: QuotaConfig::default(),
+            watchdog: WatchdogConfig::default(),
             peer_bus: PeerBusConfig::default(),
             local_peers: Vec::new(),
             reaction_hooks: Vec::new(),
@@ -905,6 +929,20 @@ impl ValidatedDaemon {
                 bot: bot.clone(),
                 collab,
             });
+        }
+
+        // Validate optional watchdog routing overrides against configured bot actor keys.
+        for raw in [
+            cfg.watchdog.infra_actor.as_deref(),
+            cfg.watchdog.strategy_actor.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let key = raw.trim();
+            if key.is_empty() || !bots.contains_key(key) {
+                return Err("daemon_watchdog_config");
+            }
         }
 
         // Validate optional zero-trust federation config only when enabled.
@@ -2245,5 +2283,65 @@ mod tests {
         )
         .unwrap();
         assert!(!compiled_no_ping.config.notify_replied_user);
+    }
+
+    #[test]
+    fn watchdog_config_defaults_and_validates_actor_keys() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-watchdog-cfg-{}", std::process::id()));
+        let base = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "ops", "bot": 20, "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "lead", "bot": 21, "keychain_service": "s", "keychain_account": "b"}
+            ],
+            "routes": [{
+                "lane_key": "lead-solo",
+                "channel": 200,
+                "bot_actor": "lead",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            }]
+        });
+
+        // Omitted -> default notify_discord=true, no overrides.
+        let def = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(def.config.watchdog, WatchdogConfig::default());
+
+        // Valid explicit config (edge host silence + central routing).
+        let mut custom = base.clone();
+        custom["watchdog"] = json!({
+            "notify_discord": false,
+            "infra_actor": "ops",
+            "strategy_actor": "lead"
+        });
+        let comp = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&custom).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(!comp.config.watchdog.notify_discord);
+        assert_eq!(comp.config.watchdog.infra_actor.as_deref(), Some("ops"));
+        assert_eq!(comp.config.watchdog.strategy_actor.as_deref(), Some("lead"));
+
+        // Unknown actor key fails closed.
+        let mut bad = base;
+        bad["watchdog"] = json!({"infra_actor": "missing"});
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_watchdog_config"
+        );
     }
 }

@@ -349,6 +349,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         hub: desktop_hub.clone(),
         telemetry: Arc::clone(&telemetry),
         quota_store: Arc::clone(&quota_store),
+        federation: ipc_ctx.federation.clone(),
         clients: watchdog_clients,
         stopping: Arc::clone(&ipc_stopping),
     });

@@ -338,6 +338,76 @@ pub fn watchdog_quota_recovered(locale: Locale, pool_name: &str, pct: u8) -> Str
     }
 }
 
+pub fn watchdog_remote_node_down(locale: Locale, node_id: &str, detail: &str, mins: i64) -> String {
+    match locale {
+        Locale::En => format!(
+            "🚨 **Remote node alert**: `{node_id}` has been unreachable/degraded for ~{mins}m ({detail}). Run `batonbird federation status` to inspect."
+        ),
+        Locale::ZhCn => format!(
+            "🚨 **远端节点异常**：`{node_id}` 已失联或降级约 {mins} 分钟（{detail}），请运行 `batonbird federation status` 排查。"
+        ),
+    }
+}
+
+pub fn watchdog_remote_node_recovered(locale: Locale, node_id: &str) -> String {
+    match locale {
+        Locale::En => {
+            format!("✅ **Remote node recovered**: `{node_id}` is reachable and healthy.")
+        }
+        Locale::ZhCn => format!("✅ **远端节点已恢复**：`{node_id}` 已重新连通并健康运行。"),
+    }
+}
+
+pub fn watchdog_remote_desktop_offline(
+    locale: Locale,
+    node_id: &str,
+    actors: &str,
+    mins: i64,
+) -> String {
+    match locale {
+        Locale::En => format!(
+            "⚠️ **Remote desktop listener offline**: `{node_id}` waiter(s) `{actors}` offline for ~{mins}m."
+        ),
+        Locale::ZhCn => format!(
+            "⚠️ **远端桌面监听掉线**：`{node_id}` 的 `{actors}` 已离线约 {mins} 分钟，请检查对应桌面监听挂载。"
+        ),
+    }
+}
+
+pub fn watchdog_remote_desktop_recovered(locale: Locale, node_id: &str) -> String {
+    match locale {
+        Locale::En => format!(
+            "✅ **Remote desktop listener recovered**: all waiters on `{node_id}` are back online."
+        ),
+        Locale::ZhCn => format!("✅ **远端桌面监听已恢复**：`{node_id}` 全部桌面监听已恢复在线。"),
+    }
+}
+
+pub fn watchdog_remote_lanes_degraded(
+    locale: Locale,
+    node_id: &str,
+    lanes: &str,
+    mins: i64,
+) -> String {
+    match locale {
+        Locale::En => format!(
+            "🚨 **Remote lanes degraded**: `{node_id}` lane(s) `{lanes}` failing repeatedly for ~{mins}m."
+        ),
+        Locale::ZhCn => format!(
+            "🚨 **远端车道连续失败**：`{node_id}` 的 `{lanes}` 已持续异常约 {mins} 分钟，请排查。"
+        ),
+    }
+}
+
+pub fn watchdog_remote_lanes_recovered(locale: Locale, node_id: &str) -> String {
+    match locale {
+        Locale::En => {
+            format!("✅ **Remote lanes recovered**: `{node_id}` lanes are healthy again.")
+        }
+        Locale::ZhCn => format!("✅ **远端车道已恢复**：`{node_id}` 全部车道已恢复正常。"),
+    }
+}
+
 /// Leading semantic emoji icon for known cross-engine tools; returns `None`
 /// for empty or unknown future tool names.
 pub fn semantic_tool_icon(raw_tool: &str) -> Option<&'static str> {
@@ -721,6 +791,33 @@ mod tests {
         assert!(watchdog_desktop_offline(Locale::ZhCn, "Bot", "b", 5).contains("5 分钟"));
         assert!(watchdog_quota_redline(Locale::En, "Codex", 10).contains("10%"));
         assert!(watchdog_quota_redline(Locale::ZhCn, "Codex", 10).contains("额度红线"));
+        for en_msg in [
+            watchdog_remote_node_down(Locale::En, "host-b", "timeout", 3),
+            watchdog_remote_node_recovered(Locale::En, "host-b"),
+            watchdog_remote_desktop_offline(Locale::En, "host-b", "lead", 4),
+            watchdog_remote_desktop_recovered(Locale::En, "host-b"),
+            watchdog_remote_lanes_degraded(Locale::En, "host-b", "worker-solo", 3),
+            watchdog_remote_lanes_recovered(Locale::En, "host-b"),
+        ] {
+            assert!(
+                !en_msg
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "unexpected CJK in en remote watchdog msg: {en_msg}"
+            );
+        }
+        assert!(
+            watchdog_remote_node_down(Locale::ZhCn, "host-b", "timeout", 3)
+                .contains("远端节点异常")
+        );
+        assert!(
+            watchdog_remote_desktop_offline(Locale::ZhCn, "host-b", "lead", 4)
+                .contains("远端桌面监听掉线")
+        );
+        assert!(
+            watchdog_remote_lanes_degraded(Locale::ZhCn, "host-b", "w-solo", 3)
+                .contains("远端车道连续失败")
+        );
         assert!(
             clone_native_lock_handback(Locale::En, "API", "clone-1").contains("native Discord")
         );

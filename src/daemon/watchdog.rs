@@ -34,6 +34,7 @@ const TMP_CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
 const TMP_STALE_AGE: Duration = Duration::from_secs(600);
 const STARTUP_GRACE_SECS: u64 = 90;
 const DESKTOP_OFFLINE_ALERT_SECS: i64 = 180;
+const REMOTE_ALERT_SECS: i64 = 180;
 const DESKTOP_TRANSCRIPT_ACTIVE_WINDOW: Duration = Duration::from_secs(240);
 const HEADLESS_CONSECUTIVE_FAIL_THRESHOLD: u64 = 2;
 const QUOTA_REDLINE_PCT: u8 = 15;
@@ -44,8 +45,188 @@ pub(crate) struct WatchdogContext {
     pub(crate) hub: Option<Arc<DesktopHub>>,
     pub(crate) telemetry: Arc<DaemonTelemetry>,
     pub(crate) quota_store: Arc<QuotaStore>,
+    pub(crate) federation: Option<Arc<super::federation::FederationManager>>,
     pub(crate) clients: BTreeMap<String, Arc<DiscordPreview>>,
     pub(crate) stopping: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OperationalHealthMetrics {
+    pub(crate) desktop_waiters_online: usize,
+    pub(crate) desktop_waiters_total: usize,
+    pub(crate) offline_waiters: Vec<String>,
+    pub(crate) degraded_lanes: Vec<String>,
+}
+
+pub(crate) fn collect_operational_health(
+    daemon: &ValidatedDaemon,
+    hub: Option<&DesktopHub>,
+    telemetry: &DaemonTelemetry,
+) -> OperationalHealthMetrics {
+    let mut out = OperationalHealthMetrics::default();
+    if let Some(hub) = hub {
+        for st in hub.bot_statuses() {
+            let Some(bot) = st["bot"].as_str() else {
+                continue;
+            };
+            if !daemon.bots.contains_key(bot) {
+                continue;
+            }
+            out.desktop_waiters_total = out.desktop_waiters_total.saturating_add(1);
+            let online = st["waiter_online"].as_bool().unwrap_or(false);
+            let has_in_flight = !st["in_flight"].is_null();
+            let active_trace = st["active_trace"].as_bool().unwrap_or(false);
+            let transcript = resolve_bot_transcript_path(daemon, bot);
+            if is_desktop_bot_effectively_active(
+                online,
+                has_in_flight,
+                active_trace,
+                transcript,
+                DESKTOP_TRANSCRIPT_ACTIVE_WINDOW,
+            ) {
+                out.desktop_waiters_online = out.desktop_waiters_online.saturating_add(1);
+            } else {
+                out.offline_waiters.push(bot.to_owned());
+            }
+        }
+    }
+    for (lane_key, lt) in &telemetry.lanes {
+        if lt.consecutive_errors() >= HEADLESS_CONSECUTIVE_FAIL_THRESHOLD {
+            out.degraded_lanes.push(lane_key.clone());
+        }
+    }
+    out
+}
+
+type AlertTarget<'a> = (&'a Arc<DiscordPreview>, Id);
+
+pub(crate) fn resolve_alert_targets<'a>(
+    daemon: &ValidatedDaemon,
+    clients: &'a BTreeMap<String, Arc<DiscordPreview>>,
+) -> (Option<AlertTarget<'a>>, Option<AlertTarget<'a>>) {
+    if !daemon.config.watchdog.notify_discord {
+        return (None, None);
+    }
+    let infra_target = if let Some(ref actor) = daemon.config.watchdog.infra_actor {
+        find_solo_target(daemon, clients, actor.trim())
+    } else {
+        find_solo_target(daemon, clients, "batonbird")
+            .or_else(|| first_live_solo_target(daemon, clients, false))
+    };
+    let strategy_target = if let Some(ref actor) = daemon.config.watchdog.strategy_actor {
+        find_solo_target(daemon, clients, actor.trim())
+    } else {
+        first_live_solo_target(daemon, clients, true).or(infra_target)
+    };
+    (infra_target, strategy_target)
+}
+
+#[derive(Default)]
+struct RemoteHealthTracker {
+    down_since: BTreeMap<String, i64>,
+    alerted_down: BTreeSet<String>,
+    waiter_offline_since: BTreeMap<String, i64>,
+    alerted_waiter_offline: BTreeSet<String>,
+    degraded_since: BTreeMap<String, i64>,
+    alerted_degraded: BTreeSet<String>,
+}
+
+impl RemoteHealthTracker {
+    fn evaluate(
+        &mut self,
+        probed: &[serde_json::Value],
+        now: i64,
+        locale: i18n::Locale,
+    ) -> Vec<String> {
+        let mut alerts = Vec::new();
+        for node in probed {
+            let Some(node_id) = node["node_id"].as_str() else {
+                continue;
+            };
+            let reachable = node["reachable"] == true;
+            let healthy = node["healthy"] == true;
+            if !reachable || !healthy {
+                self.waiter_offline_since.remove(node_id);
+                self.alerted_waiter_offline.remove(node_id);
+                self.degraded_since.remove(node_id);
+                self.alerted_degraded.remove(node_id);
+                let first_seen = *self.down_since.entry(node_id.to_owned()).or_insert(now);
+                if now - first_seen >= REMOTE_ALERT_SECS && !self.alerted_down.contains(node_id) {
+                    self.alerted_down.insert(node_id.to_owned());
+                    let mins = ((now - first_seen) / 60).max(1);
+                    let detail = if !reachable {
+                        node["error"].as_str().unwrap_or("unreachable").to_owned()
+                    } else {
+                        let online = node["bots_online"].as_u64().unwrap_or(0);
+                        let total = node["bots_total"].as_u64().unwrap_or(0);
+                        format!("bots={online}/{total}")
+                    };
+                    alerts.push(i18n::watchdog_remote_node_down(
+                        locale, node_id, &detail, mins,
+                    ));
+                }
+                continue;
+            }
+
+            self.down_since.remove(node_id);
+            if self.alerted_down.remove(node_id) {
+                alerts.push(i18n::watchdog_remote_node_recovered(locale, node_id));
+            }
+
+            let offline_waiters: Vec<&str> = node["offline_waiters"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            if offline_waiters.is_empty() {
+                self.waiter_offline_since.remove(node_id);
+                if self.alerted_waiter_offline.remove(node_id) {
+                    alerts.push(i18n::watchdog_remote_desktop_recovered(locale, node_id));
+                }
+            } else {
+                let first_seen = *self
+                    .waiter_offline_since
+                    .entry(node_id.to_owned())
+                    .or_insert(now);
+                if now - first_seen >= REMOTE_ALERT_SECS
+                    && !self.alerted_waiter_offline.contains(node_id)
+                {
+                    self.alerted_waiter_offline.insert(node_id.to_owned());
+                    let mins = ((now - first_seen) / 60).max(1);
+                    alerts.push(i18n::watchdog_remote_desktop_offline(
+                        locale,
+                        node_id,
+                        &offline_waiters.join(", "),
+                        mins,
+                    ));
+                }
+            }
+
+            let degraded_lanes: Vec<&str> = node["degraded_lanes"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            if degraded_lanes.is_empty() {
+                self.degraded_since.remove(node_id);
+                if self.alerted_degraded.remove(node_id) {
+                    alerts.push(i18n::watchdog_remote_lanes_recovered(locale, node_id));
+                }
+            } else {
+                let first_seen = *self.degraded_since.entry(node_id.to_owned()).or_insert(now);
+                if now - first_seen >= REMOTE_ALERT_SECS && !self.alerted_degraded.contains(node_id)
+                {
+                    self.alerted_degraded.insert(node_id.to_owned());
+                    let mins = ((now - first_seen) / 60).max(1);
+                    alerts.push(i18n::watchdog_remote_lanes_degraded(
+                        locale,
+                        node_id,
+                        &degraded_lanes.join(", "),
+                        mins,
+                    ));
+                }
+            }
+        }
+        alerts
+    }
 }
 
 fn first_live_solo_target<'a>(
@@ -215,6 +396,7 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
     let mut alerted_offline: BTreeSet<String> = BTreeSet::new();
     let mut alerted_fail_lanes: BTreeSet<String> = BTreeSet::new();
     let mut redline_pools: BTreeSet<&'static str> = BTreeSet::new();
+    let mut remote_tracker = RemoteHealthTracker::default();
     let mut last_quota_keepalive: Option<Instant> = None;
     let _ = cleanup_daemon_tmpdirs(&ctx.daemon.config.state_dir);
     let mut last_tmp_cleanup = Instant::now();
@@ -236,10 +418,7 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
             let _ = cleanup_daemon_tmpdirs(&ctx.daemon.config.state_dir);
             last_tmp_cleanup = Instant::now();
         }
-        let infra_target = find_solo_target(&ctx.daemon, &ctx.clients, "batonbird")
-            .or_else(|| first_live_solo_target(&ctx.daemon, &ctx.clients, false));
-        let strategy_target =
-            first_live_solo_target(&ctx.daemon, &ctx.clients, true).or(infra_target);
+        let (infra_target, strategy_target) = resolve_alert_targets(&ctx.daemon, &ctx.clients);
 
         // 1. Desktop waiter offline check -> `#🐦·接力鸟`
         if let Some(hub) = ctx.hub.as_deref() {
@@ -370,6 +549,16 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
                 }
             }
         }
+
+        // 4. Pull federated remote node health -> centralized `infra_target`
+        if let (Some(fed), Some((api, ch))) = (ctx.federation.as_deref(), infra_target)
+            && fed.has_nodes()
+        {
+            let probed = fed.probe_all_nodes_health();
+            for msg in remote_tracker.evaluate(&probed, now, ctx.daemon.default_locale) {
+                send_silent_alert(api, ch, &msg);
+            }
+        }
     }
 }
 
@@ -475,5 +664,219 @@ mod tests {
         assert!(link_tmp.symlink_metadata().is_ok());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_alert_targets_honors_notify_discord_and_explicit_actors() {
+        use crate::daemon_config::DaemonConfig;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("batonbird-wd-targets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let make_daemon = |watchdog_val: serde_json::Value| {
+            let doc = json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "state_dir": dir.join("state"),
+                "watchdog": watchdog_val,
+                "bots": [
+                    {"actor_key": "ops", "bot": 20, "keychain_service": "s", "keychain_account": "a"},
+                    {"actor_key": "lead", "bot": 21, "keychain_service": "s", "keychain_account": "b"}
+                ],
+                "routes": [
+                    {
+                        "lane_key": "ops-solo",
+                        "channel": 200,
+                        "bot_actor": "ops",
+                        "surface": {"kind": "private_solo"},
+                        "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q1"), "conversation": "11111111-2222-3333-4444-555555555555"}
+                    },
+                    {
+                        "lane_key": "lead-solo",
+                        "channel": 201,
+                        "bot_actor": "lead",
+                        "surface": {"kind": "private_solo"},
+                        "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q2"), "conversation": "22222222-2222-3333-4444-555555555555"}
+                    }
+                ]
+            });
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap()
+        };
+        struct DummyDiscord(u64);
+        impl ureq::middleware::Middleware for DummyDiscord {
+            fn handle(
+                &self,
+                _: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let body = format!(r#"{{"id":"{}","bot":true}}"#, self.0);
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(body.into_bytes()))?)
+            }
+        }
+        let mut clients = BTreeMap::new();
+        for (k, id) in [("ops", 20u64), ("lead", 21u64)] {
+            clients.insert(
+                k.to_owned(),
+                Arc::new(
+                    DiscordPreview::connect(
+                        crate::preview::PreviewHttp::fixture(DummyDiscord(id)),
+                        Id::new(id).unwrap(),
+                        |_| false,
+                    )
+                    .unwrap(),
+                ),
+            );
+        }
+
+        // Edge host: notify_discord=false suppresses both targets.
+        let edge = make_daemon(json!({"notify_discord": false}));
+        let (ei, es) = resolve_alert_targets(&edge, &clients);
+        assert!(ei.is_none() && es.is_none());
+
+        // Central host: explicit infra_actor & strategy_actor route precisely.
+        let central = make_daemon(json!({
+            "notify_discord": true,
+            "infra_actor": "ops",
+            "strategy_actor": "lead"
+        }));
+        let (ci, cs) = resolve_alert_targets(&central, &clients);
+        assert_eq!(ci.unwrap().1.get(), 200);
+        assert_eq!(cs.unwrap().1.get(), 201);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_operational_health_reports_waiters_and_degraded_lanes() {
+        use crate::daemon_config::DaemonConfig;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!("batonbird-wd-ops-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fresh_tr = dir.join("fresh.jsonl");
+        fs::write(&fresh_tr, "{}\n").unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "busy", "bot": 20, "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "down", "bot": 21, "keychain_service": "s", "keychain_account": "b"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "busy-solo",
+                    "channel": 200,
+                    "bot_actor": "busy",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q1"),
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "transcript_path": fresh_tr
+                    }
+                },
+                {
+                    "lane_key": "down-solo",
+                    "channel": 201,
+                    "bot_actor": "down",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q2"),
+                        "conversation": "22222222-2222-3333-4444-555555555555"
+                    }
+                }
+            ]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "busy".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q1")).unwrap(),
+        );
+        queues.insert(
+            "down".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q2")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        let tel = DaemonTelemetry::new(&daemon);
+        tel.record_turn_result("down-solo", false);
+        tel.record_turn_result("down-solo", false);
+
+        let metrics = collect_operational_health(&daemon, Some(&hub), &tel);
+        assert_eq!(metrics.desktop_waiters_total, 2);
+        assert_eq!(metrics.desktop_waiters_online, 1);
+        assert_eq!(metrics.offline_waiters, vec!["down"]);
+        assert_eq!(metrics.degraded_lanes, vec!["down-solo"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_health_tracker_handles_hysteresis_dedupe_and_recovery() {
+        use serde_json::json;
+
+        let mut tracker = RemoteHealthTracker::default();
+        let down = [json!({"node_id": "host-b", "reachable": false, "error": "timeout"})];
+        // Under 180s hysteresis -> silent.
+        assert!(tracker.evaluate(&down, 100, i18n::Locale::En).is_empty());
+        assert!(tracker.evaluate(&down, 279, i18n::Locale::En).is_empty());
+        // At 180s -> one alert, deduped on next tick.
+        let a1 = tracker.evaluate(&down, 280, i18n::Locale::En);
+        assert_eq!(a1.len(), 1);
+        assert!(a1[0].contains("host-b") && a1[0].contains("timeout"));
+        assert!(tracker.evaluate(&down, 340, i18n::Locale::En).is_empty());
+
+        // Recovery clears down alert.
+        let ok = [json!({
+            "node_id": "host-b",
+            "reachable": true,
+            "healthy": true,
+            "offline_waiters": [],
+            "degraded_lanes": []
+        })];
+        let rec1 = tracker.evaluate(&ok, 400, i18n::Locale::En);
+        assert_eq!(rec1.len(), 1);
+        assert!(rec1[0].contains("recovered"));
+
+        // Healthy node with offline_waiters & degraded_lanes alerts after 180s and recovers cleanly.
+        let sub_bad = [json!({
+            "node_id": "host-b",
+            "reachable": true,
+            "healthy": true,
+            "offline_waiters": ["lead"],
+            "degraded_lanes": ["worker-solo"]
+        })];
+        assert!(
+            tracker
+                .evaluate(&sub_bad, 500, i18n::Locale::ZhCn)
+                .is_empty()
+        );
+        let sub_alerts = tracker.evaluate(&sub_bad, 680, i18n::Locale::ZhCn);
+        assert_eq!(sub_alerts.len(), 2);
+        assert!(sub_alerts.iter().any(|m| m.contains("远端桌面监听掉线")));
+        assert!(sub_alerts.iter().any(|m| m.contains("远端车道连续失败")));
+        assert!(
+            tracker
+                .evaluate(&sub_bad, 740, i18n::Locale::ZhCn)
+                .is_empty()
+        );
+        let sub_rec = tracker.evaluate(&ok, 800, i18n::Locale::ZhCn);
+        assert_eq!(sub_rec.len(), 2);
+        assert!(sub_rec.iter().any(|m| m.contains("远端桌面监听已恢复")));
+        assert!(sub_rec.iter().any(|m| m.contains("远端车道已恢复")));
     }
 }

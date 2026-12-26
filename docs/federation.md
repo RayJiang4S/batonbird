@@ -38,14 +38,38 @@ and single-host behavior is completely unchanged.
    {
      "ok": true,
      "node_id": "host-b",
-     "version": "0.6.0",
+     "version": "0.7.2",
      "uptime_secs": 3600,
      "healthy": true,
      "bots_online": 2,
-     "bots_total": 2
+     "bots_total": 2,
+     "desktop_waiters_online": 1,
+     "desktop_waiters_total": 1,
+     "offline_waiters": [],
+     "degraded_lanes": []
    }
    ```
    No conversations, messages, file paths, or business payloads are ever exposed.
+   `offline_waiters` reuses the daemon's active-trace/transcript check to avoid
+   false alarms during busy turns.
+
+   **Centralized Ops Alerting (Pull Model)**:
+   Edge hosts can silence local technical alerts in business channels while
+   still running tmp cleanup and quota keepalive:
+   ```json
+   "watchdog": {
+     "notify_discord": false
+   }
+   ```
+   The central ops host routes local and federated node health alerts (including
+   dead-man unreachable detection after 3 minutes of hysteresis) to a single
+   channel:
+   ```json
+   "watchdog": {
+     "notify_discord": true,
+     "infra_actor": "ops-bot"
+   }
+   ```
 6. **Authority Boundary**:
    Federated messages never substitute for local Owner approval of high-risk actions (production deploys, destructive writes, spending, public posts).
 

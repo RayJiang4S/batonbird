@@ -322,7 +322,7 @@ fn post_foreground_escalation(
             }
         }
     }
-    let (api, ch, target_is_clone) = target?;
+    let (api, ch, _target_is_clone) = target?;
     let mut notice = crate::lane_runtime::format_escalation_notice_in(
         None,
         reason,
@@ -331,10 +331,8 @@ fn post_foreground_escalation(
         last_progress,
         ctx.daemon.default_locale,
     );
-    let mention_owner = target_is_clone.then_some(ctx.daemon.config.owner.get());
-    if mention_owner.is_some() {
-        notice = crate::lane_runtime::ensure_mention_prefix(&notice, mention_owner);
-    }
+    let mention_owner = Some(ctx.daemon.config.owner.get());
+    notice = crate::lane_runtime::append_owner_subtext_mention(&notice, mention_owner);
     let flags = if suppress_embeds_for_text(&notice) {
         FLAG_SUPPRESS_EMBEDS
     } else {
@@ -782,6 +780,7 @@ pub(crate) fn dispatch_peer_send_inner(
                     &text_owned,
                     Some(header_note),
                     silent,
+                    None,
                 );
                 match res {
                     Ok((reply_text, first_sent_id)) => {

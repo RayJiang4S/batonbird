@@ -2149,7 +2149,7 @@ mod tests {
         let st = a.fed.status_snapshot();
         assert_eq!(st["ok"], true);
         assert_eq!(st["nodes"][0]["reachable"], true);
-        assert_eq!(st["nodes"][0]["version"], "0.6.0");
+        assert_eq!(st["nodes"][0]["version"], env!("CARGO_PKG_VERSION"));
         assert!(st["nodes"][0].get("lanes").is_none());
         assert!(st["nodes"][0].get("bots").is_none());
 

@@ -7,12 +7,14 @@ use crate::{
     discord::{ReservedFollowup, ReservedHomeSegment, ReservedReply},
     discord_projection::{
         FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, post_collab_with_flags,
-        post_followup_with_flags, post_with_flags, split_reply_owned,
+        post_collab_with_options, post_followup_with_flags, post_with_options, split_reply_owned,
+        split_reply_owned_with_first_limit,
     },
     lane_runtime::{
-        Result, discord_jump_url, ensure_mention_prefix, extract_deterministic_summary,
+        Result, append_owner_subtext_mention, append_owner_subtext_to_first_segment,
+        discord_jump_url, ensure_mention_prefix, extract_deterministic_summary,
         format_bridge_receipt, format_home_collab_header, leading_terminal_prefix,
-        parse_collab_handoff, strip_peer_bot_mentions, wire_text,
+        owner_subtext_mention, parse_collab_handoff, strip_peer_bot_mentions, wire_text,
     },
     presentation::{
         CodeAttachment, RenderContext, RenderEngine, render_for_discord_delivery,
@@ -142,7 +144,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 return json!({"ok": false, "error": "desktop_hub_missing"});
             };
             hub.push_progress(&bot, for_msg, &text)
-                .map(|_| json!({"ok": true}))
+                .map(|target| json!({"ok": true, "target": target}))
                 .unwrap_or_else(|e| json!({"ok": false, "error": e}))
         }
         DesktopIpcRequest::Notify {
@@ -282,6 +284,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             react,
             mention_bot,
             mention_owner,
+            badge_only,
             silent,
             plain,
             is_reply,
@@ -289,12 +292,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             let Some(hub) = ctx.hub.as_ref() else {
                 return json!({"ok": false, "error": "desktop_hub_missing"});
             };
-            let effective_mention = if mention_owner {
-                Some(ctx.daemon.config.owner.get())
-            } else {
-                mention_bot
-            };
-            handle_desktop_send(
+            handle_desktop_send_ex(
                 ctx,
                 hub,
                 &bot,
@@ -302,7 +300,9 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 reply_to,
                 text.as_deref(),
                 react.as_deref(),
-                effective_mention,
+                mention_bot,
+                mention_owner,
+                badge_only,
                 silent,
                 plain,
                 is_reply,
@@ -355,6 +355,7 @@ fn resolve_desktop_clone_target<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn handle_desktop_send(
     ctx: &DesktopIpcContext,
     hub: &DesktopHub,
@@ -364,6 +365,41 @@ pub(crate) fn handle_desktop_send(
     text_opt: Option<&str>,
     react_opt: Option<&str>,
     mention_opt: Option<u64>,
+    silent_opt: bool,
+    plain: bool,
+    is_reply: bool,
+) -> Result<Value> {
+    let owner_uid = ctx.daemon.config.owner.get();
+    let is_owner = mention_opt == Some(owner_uid);
+    handle_desktop_send_ex(
+        ctx,
+        hub,
+        bot,
+        channel_arg,
+        reply_to_arg,
+        text_opt,
+        react_opt,
+        if is_owner { None } else { mention_opt },
+        is_owner,
+        false,
+        silent_opt,
+        plain,
+        is_reply,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_desktop_send_ex(
+    ctx: &DesktopIpcContext,
+    hub: &DesktopHub,
+    bot: &str,
+    channel_arg: Option<&str>,
+    reply_to_arg: Option<u64>,
+    text_opt: Option<&str>,
+    react_opt: Option<&str>,
+    mention_bot_opt: Option<u64>,
+    mention_owner_opt: bool,
+    badge_only: bool,
     silent_opt: bool,
     plain: bool,
     is_reply: bool,
@@ -452,8 +488,14 @@ pub(crate) fn handle_desktop_send(
         (plan.inline.text, plan.inline.attachments, plan.overflow)
     };
 
-    // Enforce whitelist on explicit mention_bot for collab routes.
-    let mut allowed_mention = mention_opt.filter(|id| *id != 0);
+    // Enforce whitelist on explicit mention_bot for collab routes and strict L3 silence.
+    let owner_uid = ctx.daemon.config.owner.get();
+    let strict_silent = silent_opt && !badge_only;
+    let want_owner_badge = (mention_owner_opt || badge_only) && !strict_silent;
+    let mut allowed_mention = mention_bot_opt.filter(|id| *id != 0);
+    if strict_silent && allowed_mention == Some(owner_uid) {
+        allowed_mention = None;
+    }
     let is_collab = route.collab.is_some();
     if let Some(cr) = &route.collab
         && let Some(mid) = allowed_mention
@@ -463,7 +505,7 @@ pub(crate) fn handle_desktop_send(
     }
     let terminal_prefix = leading_terminal_prefix(&formatted);
     let is_terminal = terminal_prefix.is_some();
-    let base_flags = if silent_opt {
+    let base_flags = if silent_opt || badge_only {
         FLAG_SUPPRESS_NOTIFICATIONS
     } else {
         0
@@ -617,45 +659,93 @@ pub(crate) fn handle_desktop_send(
     }
 
     // Standard reply (with strict receipt) or proactive standalone send.
-    let prepared_text = ensure_mention_prefix(&formatted, allowed_mention);
-    let mut overflow_fallback_text: Option<String> = None;
-    let (parts, reply_attachments) = if let Some(ref pkg) = overflow_pkg {
-        let sum_with_mention = ensure_mention_prefix(&pkg.summary_text, allowed_mention);
-        if sum_with_mention.encode_utf16().count() <= 2000 {
-            overflow_fallback_text = Some(prepared_text.clone());
-            (vec![sum_with_mention], vec![pkg.attachment.clone()])
-        } else {
-            (
-                split_reply_owned(wire_text(&prepared_text)).map_err(|_| "oversize")?,
-                attachments.clone(),
-            )
-        }
-    } else {
-        (
-            split_reply_owned(wire_text(&prepared_text)).map_err(|_| "oversize")?,
-            attachments.clone(),
-        )
-    };
     if let Some(item) = matching_item
         && let Some(orig) = Id::new(item.msg_id)
         && let Some(sender_id) = Id::new(item.sender_id)
     {
-        let out_mention = if is_collab {
+        // L1 human reply uses native `replied_user: true` with zero `@owner` text clutter.
+        // L2 `--badge-only` reply sets `flags |= 4096`, `replied_user: false`, and bottom `-# <@owner>`.
+        // L3 `--silent` reply sets `flags |= 4096`, `replied_user: false`, zero owner mention.
+        let use_l2_owner_reply = badge_only && !item.sender_is_bot;
+        let use_l1_replied_user = ctx.daemon.config.notify_replied_user
+            && !item.sender_is_bot
+            && !silent_opt
+            && !badge_only;
+        let reply_bot_mention = if is_collab {
             if terminal_prefix == Some("[完结]") && item.sender_is_bot {
                 Some(item.sender_id)
             } else {
                 allowed_mention
             }
+        } else if use_l2_owner_reply {
+            Some(owner_uid)
         } else {
             allowed_mention
         };
+        let suffix_utf16 = if use_l2_owner_reply {
+            owner_subtext_mention(owner_uid).encode_utf16().count() + 1
+        } else {
+            0
+        };
+        let prepared_text = if use_l2_owner_reply || use_l1_replied_user {
+            formatted.clone()
+        } else {
+            ensure_mention_prefix(&formatted, allowed_mention)
+        };
+        let mut overflow_fallback_text: Option<String> = None;
+        let (parts, reply_attachments) = if let Some(ref pkg) = overflow_pkg {
+            let sum_text = if use_l2_owner_reply {
+                append_owner_subtext_mention(&pkg.summary_text, Some(owner_uid))
+            } else if use_l1_replied_user {
+                pkg.summary_text.clone()
+            } else {
+                ensure_mention_prefix(&pkg.summary_text, allowed_mention)
+            };
+            if sum_text.encode_utf16().count() <= 2000 {
+                overflow_fallback_text = Some(prepared_text.clone());
+                (vec![sum_text], vec![pkg.attachment.clone()])
+            } else {
+                let raw_parts = split_reply_owned_with_first_limit(
+                    wire_text(&prepared_text),
+                    2000usize.saturating_sub(suffix_utf16),
+                )
+                .map_err(|_| "oversize")?;
+                let segs = if use_l2_owner_reply {
+                    append_owner_subtext_to_first_segment(raw_parts, Some(owner_uid))
+                } else {
+                    raw_parts
+                };
+                (segs, attachments.clone())
+            }
+        } else {
+            let raw_parts = split_reply_owned_with_first_limit(
+                wire_text(&prepared_text),
+                2000usize.saturating_sub(suffix_utf16),
+            )
+            .map_err(|_| "oversize")?;
+            let segs = if use_l2_owner_reply {
+                append_owner_subtext_to_first_segment(raw_parts, Some(owner_uid))
+            } else {
+                raw_parts
+            };
+            (segs, attachments.clone())
+        };
+
         let mut prev: Option<Id> = None;
         for (idx, part) in parts.iter().enumerate() {
             let seg_flags = super::turn::segment_flags(base_flags, idx, part);
+            let seg_ping =
+                idx == 0 && use_l1_replied_user && (seg_flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
             let receipt_res = if idx == 0 {
-                if is_collab || out_mention.is_some() {
-                    let req =
-                        post_collab_with_flags(ch.get(), orig.get(), part, seg_flags, out_mention);
+                if is_collab || reply_bot_mention.is_some() {
+                    let req = post_collab_with_options(
+                        ch.get(),
+                        orig.get(),
+                        part,
+                        seg_flags,
+                        reply_bot_mention,
+                        seg_ping,
+                    );
                     ReservedReply {
                         bot: route.bot.bot,
                         guild: ctx.daemon.config.guild,
@@ -665,17 +755,18 @@ pub(crate) fn handle_desktop_send(
                         question: &item.content,
                         answer: part,
                     }
-                    .deliver_collab_with_options(
+                    .deliver_collab_with_ping(
                         api,
                         &json!({"bot": route.bot.bot.get(), "request": req}),
                         item.sender_is_bot,
                         seg_flags,
-                        out_mention,
+                        reply_bot_mention,
+                        seg_ping,
                         &reply_attachments,
                         || super::check::check_route_scope(&ctx.daemon, api, scope_route),
                     )
                 } else {
-                    let req = post_with_flags(ch.get(), orig.get(), part, seg_flags);
+                    let req = post_with_options(ch.get(), orig.get(), part, seg_flags, seg_ping);
                     ReservedReply {
                         bot: route.bot.bot,
                         guild: ctx.daemon.config.guild,
@@ -685,10 +776,11 @@ pub(crate) fn handle_desktop_send(
                         question: &item.content,
                         answer: part,
                     }
-                    .deliver_rich_with_options(
+                    .deliver_rich_with_ping(
                         api,
                         &json!({"bot": route.bot.bot.get(), "request": req}),
                         seg_flags,
+                        seg_ping,
                         &reply_attachments,
                         || super::check::check_route_scope(&ctx.daemon, api, scope_route),
                     )
@@ -722,12 +814,21 @@ pub(crate) fn handle_desktop_send(
                         && matches!(reason, "receipt_no_pair" | "preflight")
                         && let Some(fb_text) = overflow_fallback_text.take()
                     {
-                        let fb_parts =
-                            split_reply_owned(wire_text(&fb_text)).map_err(|_| "oversize")?;
+                        let raw_fb = split_reply_owned_with_first_limit(
+                            wire_text(&fb_text),
+                            2000usize.saturating_sub(suffix_utf16),
+                        )
+                        .map_err(|_| "oversize")?;
+                        let fb_parts = if use_l2_owner_reply {
+                            append_owner_subtext_to_first_segment(raw_fb, Some(owner_uid))
+                        } else {
+                            raw_fb
+                        };
                         for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
                             let fb_flags = super::turn::segment_flags(base_flags, fb_idx, fb_part);
+                            let fb_mention = if fb_idx == 0 { reply_bot_mention } else { None };
                             let mid = api
-                                .send_standalone_segment(ch, fb_part, fb_flags, out_mention, &[])
+                                .send_standalone_segment(ch, fb_part, fb_flags, fb_mention, &[])
                                 .ok_or("discord_send_failed")?;
                             sent_ids.push(mid);
                         }
@@ -786,9 +887,18 @@ pub(crate) fn handle_desktop_send(
     }
 
     // Proactive send (no active in-flight turn for this message).
+    // L1 (`--mention owner`) & L2 (`--badge-only`) append bottom `-# <@owner_id>` on segment 0.
+    // Peer bot `--mention-bot <uid>` keeps leading `<@bot_id> ` prefix unchanged.
+    let proactive_owner_mention = want_owner_badge.then_some(owner_uid);
+    let proactive_bot_mention = if proactive_owner_mention.is_some() {
+        None
+    } else {
+        allowed_mention
+    };
+    let prepared_text = ensure_mention_prefix(&formatted, proactive_bot_mention);
     let proactive_plan = crate::presentation::DeliveryPlan {
         overflow: overflow_pkg.map(|mut pkg| {
-            pkg.summary_text = ensure_mention_prefix(&pkg.summary_text, allowed_mention);
+            pkg.summary_text = ensure_mention_prefix(&pkg.summary_text, proactive_bot_mention);
             pkg
         }),
         inline: crate::presentation::RenderedMessage {
@@ -796,12 +906,14 @@ pub(crate) fn handle_desktop_send(
             attachments,
         },
     };
-    sent_ids.extend(super::turn::send_standalone_with_overflow_fallback(
+    sent_ids.extend(super::turn::send_standalone_with_options(
         api,
         ch,
         &proactive_plan,
         base_flags,
-        allowed_mention,
+        proactive_bot_mention,
+        proactive_owner_mention,
+        None,
     )?);
     if is_collab
         && let Some(ledger_m) = &ctx.collab_ledger
@@ -812,7 +924,7 @@ pub(crate) fn handle_desktop_send(
     }
     if let Some(item) = active_item.as_ref().filter(|i| i.one_way_wakeup) {
         let _ = hub.complete_turn(bot, Some(item.msg_id), true);
-    } else if active_item.is_none() {
+    } else if active_item.as_ref().is_some_and(|i| i.channel == ch.get()) || active_item.is_none() {
         let _ = hub.finish_active_trace(bot, true);
     }
     if let Some(ref rec) = clone_rec
@@ -1292,6 +1404,242 @@ mod tests {
                 .fresh_engines
                 .contains("agy")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_send_enforces_l1_l2_l3_and_closes_active_explicit_trace() {
+        use std::io::Read as _;
+        use std::sync::atomic::Ordering;
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+        let dir = std::env::temp_dir().join(format!("batonbird-ipc-badge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let posts = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(600));
+        struct MockBadgeDiscord(
+            Arc<std::sync::Mutex<Vec<Value>>>,
+            Arc<std::sync::atomic::AtomicU64>,
+        );
+        impl Middleware for MockBadgeDiscord {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                let body = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/v10/users/@me") => json!({"id":"20","bot":true}),
+                    ("GET", "/api/v10/guilds/3") => {
+                        json!({"id":"3","owner_id":"1","roles":[{"id":"3","permissions":"0"}]})
+                    }
+                    ("GET", "/api/v10/guilds/3/members/20") => {
+                        json!({"user":{"id":"20","bot":true},"roles":[]})
+                    }
+                    ("GET", "/api/v10/channels/200") => json!({
+                        "id":"200","guild_id":"3","type":0,
+                        "permission_overwrites":[
+                            {"id":"3","type":0,"deny":"1024","allow":"0"},
+                            {"id":"1","type":1,"allow":"1024","deny":"0"},
+                            {"id":"20","type":1,"allow":"68608","deny":"0"}
+                        ]
+                    }),
+                    ("GET", "/api/v10/channels/200/messages/500") => json!({
+                        "channel_id":"200","id":"500","content":"hi","author":{"id":"1"},"type":0,
+                        "timestamp":"now","tts":false,"mention_everyone":false,
+                        "attachments":[],"embeds":[],"edited_timestamp":null,"flags":0
+                    }),
+                    ("POST", "/api/v10/channels/200/messages") => {
+                        let mut buf = Vec::new();
+                        let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                        let payload: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                        self.0.lock().unwrap().push(payload.clone());
+                        let id = self.1.fetch_add(1, Ordering::AcqRel);
+                        json!({
+                            "channel_id":"200","id":id.to_string(),"author":{"id":"20","bot":true},
+                            "content":payload["content"],"type": if payload.get("message_reference").is_some() { 19 } else { 0 },
+                            "flags":payload["flags"],"timestamp":"now","tts":false,"mention_everyone":false,
+                            "attachments":[],"embeds":[],"edited_timestamp":null,
+                            "nonce":payload["nonce"],"message_reference":payload["message_reference"]
+                        })
+                    }
+                    ("POST", "/api/v10/channels/200/typing") => {
+                        return Ok(Response::builder()
+                            .status(204)
+                            .body(Body::builder().data(Vec::new()))?);
+                    }
+                    _ => json!({"id":"900","channel_id":"200"}),
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(body.to_string().into_bytes()))?)
+            }
+        }
+
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(MockBadgeDiscord(Arc::clone(&posts), seq)),
+                Id::new(20).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let template = make_ctx(&dir);
+        let mut clients = BTreeMap::new();
+        clients.insert("bot-d".to_owned(), Arc::clone(&api));
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "bot-d".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-d")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        let base = DesktopIpcContext {
+            daemon: Arc::clone(&template.daemon),
+            hub: Some(Arc::clone(&hub)),
+            telemetry: Arc::clone(&template.telemetry),
+            socket_path: template.socket_path.clone(),
+            clients,
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&template.clones),
+            conv_locks: Arc::clone(&template.conv_locks),
+            overrides: Arc::clone(&template.overrides),
+            model_catalog: Arc::clone(&template.model_catalog),
+            explicit_handbacks: Arc::clone(&template.explicit_handbacks),
+            ask_store: Arc::clone(&template.ask_store),
+            session_pool: Arc::clone(&template.session_pool),
+            federation: None,
+            live: Arc::clone(&template.live),
+            stopping: Arc::clone(&template.stopping),
+        };
+
+        // 1. L3 --silent strips owner mention and sets flags=4096 + replied_user=false.
+        let r_l3 = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            None,
+            Some("quiet note"),
+            None,
+            None,
+            true,
+            false,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_l3["ok"], true);
+        {
+            let p = posts.lock().unwrap();
+            assert_eq!(p[0]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert_eq!(
+                p[0]["allowed_mentions"],
+                json!({"parse":[], "replied_user":false})
+            );
+            assert_eq!(p[0]["content"], "quiet note");
+        }
+        posts.lock().unwrap().clear();
+
+        // 2. L2 --badge-only sets flags=4096 + users:["1"] + bottom `-# <@1>`.
+        let r_l2 = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            None,
+            Some("digest"),
+            None,
+            None,
+            false,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_l2["ok"], true);
+        {
+            let p = posts.lock().unwrap();
+            assert_eq!(p[0]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert_eq!(
+                p[0]["allowed_mentions"],
+                json!({"parse":[], "users":["1"], "replied_user":false})
+            );
+            assert_eq!(p[0]["content"], "digest\n-# <@1>");
+        }
+        posts.lock().unwrap().clear();
+
+        // 3. Proactive `send` closes an active explicit trace card on the same channel!
+        let item = DesktopQueueItem {
+            seq: 1,
+            bot: "bot-d".to_owned(),
+            lane_key: "bot-d-solo".to_owned(),
+            guild: 3,
+            channel: 200,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 500,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "hi".to_owned(),
+            prompt: "hi".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 500,
+            hop: 0,
+            effective_max_hops: 0,
+            one_way_wakeup: false,
+            received_epoch: 100,
+            trace_channel: 200,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_inbound(
+            item,
+            Arc::clone(&api),
+            None,
+            None,
+            None,
+            Duration::from_secs(60),
+        );
+        // Claim via wait so explicit trace starts.
+        let _ = hub.wait_for_next("bot-d", true, Some(Duration::from_secs(1)), &base.stopping);
+        assert!(hub.has_active_trace("bot-d"));
+        let r_send = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            None,
+            Some("proactive status"),
+            None,
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_send["ok"], true);
+        assert!(!hub.has_active_trace("bot-d"));
+        {
+            let p = posts.lock().unwrap();
+            assert_eq!(p[0]["content"], "proactive status\n-# <@1>");
+            assert_eq!(p[0]["allowed_mentions"]["users"], json!(["1"]));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

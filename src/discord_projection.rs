@@ -135,11 +135,24 @@ pub fn post(channel: u64, anchor: u64, text: &str, quiet: bool) -> Value {
 
 /// Compose a reply with explicit Discord message `flags` (e.g. `4`, `4096`, `4100`).
 pub fn post_with_flags(channel: u64, anchor: u64, text: &str, flags: u64) -> Value {
+    post_with_options(channel, anchor, text, flags, false)
+}
+
+/// Compose a reply with explicit Discord message `flags` and controlled
+/// `allowed_mentions.replied_user` (forced `false` when `SUPPRESS_NOTIFICATIONS` is set).
+pub fn post_with_options(
+    channel: u64,
+    anchor: u64,
+    text: &str,
+    flags: u64,
+    notify_replied_user: bool,
+) -> Value {
+    let replied_user = notify_replied_user && (flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
     json!({
         "method":"POST", "path":format!("/channels/{channel}/messages"),
         "body":{
             "content":text, "flags":flags,
-            "allowed_mentions":{"parse":[],"replied_user":false},
+            "allowed_mentions":{"parse":[],"replied_user":replied_user},
             "message_reference":{"channel_id":channel.to_string(),"message_id":anchor.to_string(),"fail_if_not_exists":true}
         }
     })
@@ -175,9 +188,24 @@ pub fn post_collab_with_flags(
     flags: u64,
     mention_bot: Option<u64>,
 ) -> Value {
+    post_collab_with_options(channel, anchor, text, flags, mention_bot, false)
+}
+
+/// Compose a controlled collaboration reply with explicit Discord message `flags`,
+/// optional single peer mention, and controlled `allowed_mentions.replied_user`
+/// (forced `false` when `SUPPRESS_NOTIFICATIONS` is set).
+pub fn post_collab_with_options(
+    channel: u64,
+    anchor: u64,
+    text: &str,
+    flags: u64,
+    mention_bot: Option<u64>,
+    notify_replied_user: bool,
+) -> Value {
+    let replied_user = notify_replied_user && (flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
     let allowed_mentions = match mention_bot.filter(|id| *id != 0) {
-        Some(bot) => json!({"parse":[], "users":[bot.to_string()], "replied_user":false}),
-        None => json!({"parse":[], "replied_user":false}),
+        Some(bot) => json!({"parse":[], "users":[bot.to_string()], "replied_user":replied_user}),
+        None => json!({"parse":[], "replied_user":replied_user}),
     };
     json!({
         "method":"POST", "path":format!("/channels/{channel}/messages"),
@@ -352,6 +380,16 @@ fn split_fence_close(line: &str, ch: char, min_len: usize) -> bool {
 /// when splitting inside an open fenced code block and reopening the fence with
 /// its original language tag at the start of the next segment.
 pub fn split_reply_owned(text: &str) -> io::Result<Vec<String>> {
+    split_reply_owned_with_first_limit(text, 2000)
+}
+
+/// Same as `split_reply_owned`, allowing segment 0 to reserve trailing UTF-16
+/// headroom (e.g. for a bottom `-# <@owner_id>` subtext mention).
+pub fn split_reply_owned_with_first_limit(
+    text: &str,
+    first_max_utf16: usize,
+) -> io::Result<Vec<String>> {
+    let first_limit = first_max_utf16.clamp(1, 2000);
     let text = text.trim();
     if text.len() > MAX_REPLY_BYTES || text.is_empty() || text.contains('\0') || text == "NO_REPLY"
     {
@@ -363,7 +401,8 @@ pub fn split_reply_owned(text: &str) -> io::Result<Vec<String>> {
         if parts.len() == MAX_REPLY_PARTS || rest.trim().is_empty() {
             return Err(invalid());
         }
-        if rest.encode_utf16().count() <= 2000 {
+        let seg_limit = if parts.is_empty() { first_limit } else { 2000 };
+        if rest.encode_utf16().count() <= seg_limit {
             parts.push(rest.trim().to_owned());
             return Ok(parts);
         }
@@ -375,6 +414,7 @@ pub fn split_reply_owned(text: &str) -> io::Result<Vec<String>> {
         let mut best_cut: Option<SplitCand> = None;
         let mut best_line: Option<SplitCand> = None;
         let mut best_fence_line: Option<SplitCand> = None;
+        let soft_line_min = seg_limit.saturating_sub(300);
 
         for (i, c) in rest.char_indices() {
             if let Some(left) = previous
@@ -406,9 +446,9 @@ pub fn split_reply_owned(text: &str) -> io::Result<Vec<String>> {
                                 .as_ref()
                                 .map(|(_, flen, _)| 1 + flen)
                                 .unwrap_or(0);
-                            if units + close_overhead <= 2000 {
+                            if units + close_overhead <= seg_limit {
                                 best_cut = Some((i, next_fence.clone()));
-                                if units >= 1700 {
+                                if units >= soft_line_min {
                                     best_line = Some((i, next_fence.clone()));
                                 }
                                 if next_fence.is_some() {
@@ -430,7 +470,7 @@ pub fn split_reply_owned(text: &str) -> io::Result<Vec<String>> {
                         if !on_fence_marker {
                             let close_overhead =
                                 cur_fence.as_ref().map(|(_, flen, _)| 1 + flen).unwrap_or(0);
-                            if units + close_overhead <= 2000 {
+                            if units + close_overhead <= seg_limit {
                                 best_cut = Some((i, cur_fence.clone()));
                             }
                         }
@@ -450,7 +490,7 @@ pub fn split_reply_owned(text: &str) -> io::Result<Vec<String>> {
                 }
             }
             units += c.len_utf16();
-            if units > 2000 {
+            if units > seg_limit {
                 break;
             }
             previous = Some(c);
@@ -977,5 +1017,36 @@ mod tests {
             followup_id_with_options(fu_ack, &root, 25, "home file", 0, &["snippet-1.rs"]),
             None
         );
+    }
+
+    #[test]
+    fn post_with_options_and_collab_enforce_replied_user_and_first_limit() {
+        let l1 = post_with_options(11, 21, "hi", 0, true);
+        assert_eq!(
+            l1["body"]["allowed_mentions"],
+            json!({"parse": [], "replied_user": true})
+        );
+        // SUPPRESS_NOTIFICATIONS forces replied_user=false so L3 never leaks a badge.
+        let l3 = post_with_options(11, 21, "quiet", FLAG_SUPPRESS_NOTIFICATIONS, true);
+        assert_eq!(
+            l3["body"]["allowed_mentions"],
+            json!({"parse": [], "replied_user": false})
+        );
+        let collab_human = post_collab_with_options(11, 21, "ok", 0, Some(77), true);
+        assert_eq!(
+            collab_human["body"]["allowed_mentions"],
+            json!({"parse": [], "users": ["77"], "replied_user": true})
+        );
+        let collab_silent =
+            post_collab_with_options(11, 21, "ok", FLAG_SUPPRESS_NOTIFICATIONS, Some(77), true);
+        assert_eq!(
+            collab_silent["body"]["allowed_mentions"],
+            json!({"parse": [], "users": ["77"], "replied_user": false})
+        );
+
+        let long = "a".repeat(1995);
+        let parts = split_reply_owned_with_first_limit(&long, 1980).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert!(parts[0].encode_utf16().count() <= 1980);
     }
 }

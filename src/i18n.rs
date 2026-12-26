@@ -414,6 +414,34 @@ pub fn adopted_finished_notice(locale: Locale) -> &'static str {
     )
 }
 
+pub fn waiting_subagent_single(locale: Locale, label: Option<&str>) -> String {
+    let clean = label.map(str::trim).filter(|s| !s.is_empty());
+    match (locale, clean) {
+        (Locale::En, Some(lbl)) => format!("⏳ Waiting for subagent ({lbl})…"),
+        (Locale::En, None) => "⏳ Waiting for subagent…".to_owned(),
+        (Locale::ZhCn, Some(lbl)) => format!("⏳ 等待子代理（{lbl}）返回…"),
+        (Locale::ZhCn, None) => "⏳ 等待子代理返回…".to_owned(),
+    }
+}
+
+pub fn waiting_subagent_multi(locale: Locale, count: usize) -> String {
+    match locale {
+        Locale::En => format!("⏳ Waiting for {count} subagents…"),
+        Locale::ZhCn => format!("⏳ 等待 {count} 个子代理返回…"),
+    }
+}
+
+pub fn waiting_background_task(locale: Locale) -> &'static str {
+    locale.pick("⏳ Waiting for background task…", "⏳ 等待后台任务返回…")
+}
+
+pub fn stale_timeout_collapsed_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "-# ⏸️ Background wait timed out (collapsed)",
+        "-# ⏸️ 后台等待超时已收起",
+    )
+}
+
 pub fn overflow_attached_notice(locale: Locale, char_count: usize) -> String {
     match locale {
         Locale::En => format!("-# 📎 Full output attached ({char_count} chars)"),
@@ -706,5 +734,29 @@ mod tests {
         assert!(
             clone_native_unlock_notice(Locale::ZhCn, "API", "clone-1").contains("自动复活分身")
         );
+        assert_eq!(
+            waiting_subagent_single(Locale::En, Some("Browser")),
+            "⏳ Waiting for subagent (Browser)…"
+        );
+        assert_eq!(
+            waiting_subagent_single(Locale::ZhCn, Some("Browser")),
+            "⏳ 等待子代理（Browser）返回…"
+        );
+        assert_eq!(
+            waiting_subagent_single(Locale::ZhCn, None),
+            "⏳ 等待子代理返回…"
+        );
+        assert_eq!(
+            waiting_subagent_multi(Locale::En, 3),
+            "⏳ Waiting for 3 subagents…"
+        );
+        assert_eq!(
+            waiting_subagent_multi(Locale::ZhCn, 3),
+            "⏳ 等待 3 个子代理返回…"
+        );
+        assert!(waiting_background_task(Locale::En).contains("background"));
+        assert!(waiting_background_task(Locale::ZhCn).contains("后台任务"));
+        assert!(stale_timeout_collapsed_notice(Locale::En).contains("timed out"));
+        assert!(stale_timeout_collapsed_notice(Locale::ZhCn).contains("超时已收起"));
     }
 }

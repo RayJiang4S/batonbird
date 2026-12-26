@@ -337,21 +337,18 @@ pub fn build_ask_v2_card(prompt: &AskPrompt, resolved: Option<&AskResolution>) -
         }
     };
 
-    let header_note = if resolved.is_none() {
-        prompt.mention_owner.map(|uid| format!("<@{uid}>"))
-    } else {
-        None
-    };
     let title = crate::live_trace::shorten_long_paths_in_text(&prompt.title);
     let body = crate::live_trace::shorten_long_paths_in_text(prompt.body.as_deref().unwrap_or(""));
-    components_v2::card_container(
-        color,
-        header_note.as_deref(),
-        &title,
-        &body,
-        Some(&footer),
-        &[row],
-    )
+    let mut card = components_v2::card_container(color, None, &title, &body, Some(&footer), &[row]);
+    if resolved.is_none()
+        && let Some(uid) = prompt.mention_owner
+        && let Some(arr) = card.as_array_mut()
+    {
+        arr.push(components_v2::text_display(
+            crate::lane_runtime::owner_subtext_mention(uid),
+        ));
+    }
+    card
 }
 
 pub fn format_ask_wakeup_prompt(prompt: &AskPrompt, res: &AskResolution) -> String {
@@ -447,7 +444,12 @@ pub(crate) fn handle_ask(
                     channel_arg.or(Some("solo")),
                     None,
                 )?;
-                (api, route.spec.channel, route, None)
+                (
+                    api,
+                    route.spec.channel,
+                    route,
+                    Some(ctx.daemon.config.owner.get()),
+                )
             };
         if !super::check::check_route_scope(&ctx.daemon, api, scope_route) {
             return Err("scope");
@@ -565,6 +567,7 @@ fn wake_actor_with_ask_decision(
                         &text,
                         None,
                         false,
+                        None,
                     );
                 });
         }
@@ -842,7 +845,7 @@ mod tests {
         );
         assert!(store.is_empty() || store.prompts.lock().unwrap().get(&tok_6).is_none());
 
-        // 4. Clone Thread mention_owner renders top `<@owner>` subtext when unresolved and omits when resolved.
+        // 4. mention_owner renders bottom `-# <@owner>` subtext when unresolved and omits when resolved.
         let tok_m = store.register(
             AskPrompt::new(
                 String::new(),
@@ -861,9 +864,9 @@ mod tests {
         let p_m = store.prompts.lock().unwrap().get(&tok_m).cloned().unwrap();
         let open_m = build_ask_v2_card(&p_m, None);
         assert_eq!(open_m.as_array().unwrap().len(), 2);
-        assert_eq!(open_m[0]["type"], 10);
-        assert!(open_m[0]["content"].as_str().unwrap().contains("<@4242>"));
-        assert_eq!(open_m[1]["type"], 17);
+        assert_eq!(open_m[0]["type"], 17);
+        assert_eq!(open_m[1]["type"], 10);
+        assert_eq!(open_m[1]["content"].as_str().unwrap(), "-# <@4242>");
 
         let (_, res_m) = store
             .resolve(&tok_m, "approve", t0 + Duration::from_secs(2))

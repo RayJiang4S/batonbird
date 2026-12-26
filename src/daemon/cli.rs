@@ -66,6 +66,7 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
             let mut react = None;
             let mut mention_bot = None;
             let mut mention_owner = false;
+            let mut badge_only = false;
             let mut silent = false;
             let mut plain = false;
             let mut read_stdin = false;
@@ -111,6 +112,7 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
                             mention_bot = Some(uid);
                         }
                     }
+                    "--badge-only" => badge_only = true,
                     "--silent" => silent = true,
                     "--plain" => plain = true,
                     "--stdin" => read_stdin = true,
@@ -131,6 +133,9 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
                 }
                 i += 1;
             }
+            if badge_only && (silent || mention_bot.is_some()) {
+                return Err("bad_arg");
+            }
             if read_stdin {
                 let mut buf = String::new();
                 io::stdin()
@@ -148,6 +153,7 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
                     react,
                     mention_bot,
                     mention_owner,
+                    badge_only,
                     silent,
                     plain,
                     is_reply: sub == "reply",
@@ -184,7 +190,7 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
                 socket,
                 DesktopIpcRequest::Progress {
                     bot,
-                    for_msg: for_msg.ok_or("missing_for")?,
+                    for_msg,
                     text: text.ok_or("missing_text")?,
                 },
             ))
@@ -1374,10 +1380,73 @@ mod tests {
             req_prog,
             DesktopIpcRequest::Progress {
                 ref bot,
-                for_msg: 999,
+                for_msg: Some(999),
                 ..
             } if bot == "lead-main"
         ));
+
+        let args_prog_no_for: Vec<String> = ["progress", "lead-main", "--text", "阶段 2/5"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let (_, req_prog_no_for) = parse_cli_ipc_command(&args_prog_no_for).unwrap();
+        assert!(matches!(
+            req_prog_no_for,
+            DesktopIpcRequest::Progress {
+                ref bot,
+                for_msg: None,
+                ref text,
+            } if bot == "lead-main" && text == "阶段 2/5"
+        ));
+
+        let args_badge: Vec<String> = ["send", "lead-main", "--badge-only", "--text", "日报"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let (_, req_badge) = parse_cli_ipc_command(&args_badge).unwrap();
+        assert!(matches!(
+            req_badge,
+            DesktopIpcRequest::Send {
+                badge_only: true,
+                silent: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            parse_cli_ipc_command(
+                &[
+                    "send",
+                    "lead-main",
+                    "--badge-only",
+                    "--silent",
+                    "--text",
+                    "x"
+                ]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+            )
+            .unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_ipc_command(
+                &[
+                    "send",
+                    "lead-main",
+                    "--badge-only",
+                    "--mention-bot",
+                    "2",
+                    "--text",
+                    "x"
+                ]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<Vec<_>>()
+            )
+            .unwrap_err(),
+            "bad_arg"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

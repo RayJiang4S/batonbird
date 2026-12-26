@@ -331,6 +331,10 @@ pub struct TranscriptRecord {
     pub tool_calls: Vec<(String, String)>,
     pub api_retry: Option<(Option<u32>, String)>,
     pub has_progress: bool,
+    pub subagent_waits: Vec<Option<String>>,
+    pub has_schedule_wait: bool,
+    pub has_non_self_run_command: bool,
+    pub generic_background_running: bool,
 }
 
 fn parse_steps_arg(val: &Value) -> Option<Vec<PlanStep>> {
@@ -410,6 +414,13 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
             ..TranscriptRecord::default()
         };
     }
+    if val["type"].as_str() == Some("GENERIC") {
+        let running = val["status"].as_str() == Some("RUNNING");
+        return TranscriptRecord {
+            generic_background_running: running,
+            ..TranscriptRecord::default()
+        };
+    }
     if val["type"].as_str() != Some("PLANNER_RESPONSE") {
         return TranscriptRecord::default();
     }
@@ -420,6 +431,9 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
     let mut focus = None;
     let mut steps = None;
     let mut tool_calls = Vec::new();
+    let mut subagent_waits = Vec::new();
+    let mut has_schedule_wait = false;
+    let mut has_non_self_run_command = false;
     if let Some(calls) = val["tool_calls"].as_array() {
         for call in calls {
             let Some(name) = call["name"].as_str().filter(|s| !s.is_empty()) else {
@@ -442,7 +456,40 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
                 }
                 continue;
             }
+            if name == "invoke_subagent" {
+                // Strictly extract safe metadata (`Role`/`TypeName`) — never read `Prompt`.
+                let label = args["Role"]
+                    .as_str()
+                    .or_else(|| args["TypeName"].as_str())
+                    .map(unquote_json_string)
+                    .filter(|s| !s.is_empty());
+                let detail = label.clone().unwrap_or_else(|| "subagent".to_owned());
+                tool_calls.push((name.to_owned(), detail));
+                subagent_waits.push(label);
+                continue;
+            }
+            if name == "send_message" {
+                // Strictly extract safe `Recipient` prefix — never read `Message`.
+                let short_id = args["Recipient"]
+                    .as_str()
+                    .map(unquote_json_string)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(8).collect::<String>())
+                    .unwrap_or_else(|| "subagent".to_owned());
+                tool_calls.push((name.to_owned(), short_id));
+                subagent_waits.push(None);
+                continue;
+            }
             if name == "schedule" {
+                let has_dur = args["DurationSeconds"].as_u64().is_some()
+                    || args["DurationSeconds"]
+                        .as_str()
+                        .and_then(|s| unquote_json_string(s).parse::<u64>().ok())
+                        .is_some();
+                let is_daemon = args["IsDaemon"].as_bool() == Some(true);
+                if has_dur && !is_daemon {
+                    has_schedule_wait = true;
+                }
                 tool_calls.push((name.to_owned(), format_schedule_detail(args)));
                 continue;
             }
@@ -464,6 +511,9 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
             if is_self_relay_call(name, &effective_detail, &cmdline) {
                 continue;
             }
+            if name == "run_command" {
+                has_non_self_run_command = true;
+            }
             tool_calls.push((name.to_owned(), effective_detail));
         }
     }
@@ -474,6 +524,10 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         tool_calls,
         api_retry: None,
         has_progress: true,
+        subagent_waits,
+        has_schedule_wait,
+        has_non_self_run_command,
+        generic_background_running: false,
     }
 }
 
@@ -727,6 +781,9 @@ impl DesktopTraceSession {
             let mut last_rendered: Option<Value> = None;
             let mut last_patch = Instant::now();
             let mut step_seq = 0u64;
+            let mut pending_subagents: Vec<Option<String>> = Vec::new();
+            let mut pending_background_task = false;
+            let mut last_had_non_self_cmd = false;
 
             // If the transcript already exists at turn start, seek to EOF so prior turns never replay.
             let mut tail_offset = transcript_path
@@ -771,6 +828,12 @@ impl DesktopTraceSession {
                             while let Some(nl) = partial.find('\n') {
                                 let line: String = partial.drain(..=nl).collect();
                                 let rec = parse_transcript_record(&line);
+                                if rec.generic_background_running {
+                                    if last_had_non_self_cmd {
+                                        pending_background_task = true;
+                                    }
+                                    continue;
+                                }
                                 if let Some((attempt, reason)) = rec.api_retry {
                                     trace.apply(
                                         LiveEvent::UpstreamRetry { attempt, reason },
@@ -779,7 +842,14 @@ impl DesktopTraceSession {
                                     continue;
                                 }
                                 if rec.has_progress {
+                                    last_had_non_self_cmd = rec.has_non_self_run_command;
                                     trace.apply(LiveEvent::UpstreamRecovered, Instant::now());
+                                }
+                                if !rec.subagent_waits.is_empty() {
+                                    pending_subagents.extend(rec.subagent_waits);
+                                }
+                                if rec.has_schedule_wait {
+                                    pending_background_task = true;
                                 }
                                 if let Some(model) = rec.model {
                                     trace.apply(LiveEvent::ModelInfo { model }, Instant::now());
@@ -790,6 +860,7 @@ impl DesktopTraceSession {
                                 if let Some(steps) = rec.steps {
                                     trace.apply(LiveEvent::StepsUpdate { steps }, Instant::now());
                                 }
+                                let saw_tools = !rec.tool_calls.is_empty();
                                 for (name, detail) in rec.tool_calls {
                                     step_seq = step_seq.saturating_add(1);
                                     trace.apply(
@@ -797,6 +868,24 @@ impl DesktopTraceSession {
                                             step_index: Some(step_seq),
                                             kind: name,
                                             detail: Some(detail),
+                                        },
+                                        Instant::now(),
+                                    );
+                                }
+                                if rec.has_progress
+                                    && !saw_tools
+                                    && (!pending_subagents.is_empty() || pending_background_task)
+                                {
+                                    let loc = crate::i18n::process_locale();
+                                    let wait_label =
+                                        crate::daemon::trace_observer::format_waiting_label(
+                                            loc,
+                                            &pending_subagents,
+                                            pending_background_task,
+                                        );
+                                    trace.apply(
+                                        LiveEvent::EphemeralStatus {
+                                            text: Some(wait_label),
                                         },
                                         Instant::now(),
                                     );
@@ -876,10 +965,8 @@ impl DesktopTraceSession {
     }
 
     pub fn push_progress(&self, text: &str) {
-        let _ = self.tx.try_send(LiveEvent::StepStart {
-            step_index: None,
-            kind: "progress".to_owned(),
-            detail: Some(text.to_owned()),
+        let _ = self.tx.try_send(LiveEvent::EphemeralStatus {
+            text: Some(text.to_owned()),
         });
     }
 
@@ -916,6 +1003,8 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         mention_owner: bool,
         #[serde(default)]
+        badge_only: bool,
+        #[serde(default)]
         silent: bool,
         #[serde(default)]
         plain: bool,
@@ -924,7 +1013,8 @@ pub enum DesktopIpcRequest {
     },
     Progress {
         bot: String,
-        for_msg: u64,
+        #[serde(default)]
+        for_msg: Option<u64>,
         text: String,
     },
     Notify {
@@ -1210,6 +1300,7 @@ struct HubInner {
     trace_meta: BTreeMap<String, ActiveTraceMeta>,
     trace_configs: BTreeMap<String, TraceConfig>,
     passive_fold_gen: BTreeMap<String, u64>,
+    passive_progress: BTreeMap<String, (u64, String)>,
     next_gen: u64,
 }
 
@@ -1229,6 +1320,7 @@ impl DesktopHub {
                 trace_meta: BTreeMap::new(),
                 trace_configs: BTreeMap::new(),
                 passive_fold_gen: BTreeMap::new(),
+                passive_progress: BTreeMap::new(),
                 next_gen: 1,
             }),
         }
@@ -1247,6 +1339,13 @@ impl DesktopHub {
             .ok()
             .and_then(|inner| inner.passive_fold_gen.get(bot).copied())
             .unwrap_or(0)
+    }
+
+    pub fn passive_progress(&self, bot: &str) -> Option<(u64, String)> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.passive_progress.get(bot).cloned())
     }
 
     pub fn enqueue_inbound(
@@ -1299,7 +1398,7 @@ impl DesktopHub {
                     ) {
                         if let Some(orig) = orig_id {
                             let lazy = claimed.one_way_wakeup;
-                            let sess = DesktopTraceSession::start_ex(
+                            let sess = DesktopTraceSession::start_with_actor(
                                 Arc::clone(&api),
                                 trace_ch,
                                 orig,
@@ -1311,6 +1410,7 @@ impl DesktopHub {
                                     .flatten(),
                                 transcript_path.clone(),
                                 lazy,
+                                bot_key.clone(),
                             );
                             inner.traces.insert(bot_key.clone(), sess);
                             inner
@@ -1663,14 +1763,31 @@ impl DesktopHub {
             .collect()
     }
 
-    pub fn push_progress(&self, bot: &str, for_msg: u64, text: &str) -> Result<()> {
-        let inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
-        if let Some(sess) = inner.traces.get(bot) {
-            sess.push_progress(text);
-            return Ok(());
+    pub fn push_progress(
+        &self,
+        bot: &str,
+        for_msg: Option<u64>,
+        text: &str,
+    ) -> Result<&'static str> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("missing_text");
+        }
+        let mut inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
+        if !inner.queues.contains_key(bot) {
+            return Err("desktop_bot_unknown");
         }
         let _ = for_msg;
-        Err("no_active_trace")
+        if let Some(sess) = inner.traces.get(bot) {
+            sess.push_progress(trimmed);
+            return Ok("explicit");
+        }
+        let prog_gen = inner.next_gen;
+        inner.next_gen = inner.next_gen.saturating_add(1);
+        inner
+            .passive_progress
+            .insert(bot.to_owned(), (prog_gen, trimmed.to_owned()));
+        Ok("passive")
     }
 
     fn take_in_flight_locked(
@@ -2094,7 +2211,7 @@ mod tests {
                     .unwrap_or_else(|e| json!({"ok": false, "error": e})),
                 DesktopIpcRequest::Progress { bot, for_msg, text } => hub_srv
                     .push_progress(&bot, for_msg, &text)
-                    .map(|_| json!({"ok": true}))
+                    .map(|target| json!({"ok": true, "target": target}))
                     .unwrap_or_else(|e| json!({"ok": false, "error": e})),
                 DesktopIpcRequest::Send { bot, .. } => json!({"ok": true, "bot": bot}),
                 DesktopIpcRequest::Notify { bot, .. } => json!({"ok": true, "bot": bot}),
@@ -2189,6 +2306,7 @@ mod tests {
                 react: None,
                 mention_bot: None,
                 mention_owner: false,
+                badge_only: false,
                 silent: false,
                 plain: false,
                 is_reply: true,
@@ -2719,5 +2837,126 @@ mod tests {
         );
         assert!(prog_rec.api_retry.is_none());
         assert!(prog_rec.has_progress);
+    }
+
+    #[test]
+    fn parse_transcript_record_extracts_safe_delegation_metadata_only() {
+        let inv = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Browser\"","Prompt":"\"TOP_SECRET\""}}]}"#,
+        );
+        assert_eq!(inv.subagent_waits, vec![Some("Browser".to_owned())]);
+        assert_eq!(
+            inv.tool_calls,
+            vec![("invoke_subagent".to_owned(), "Browser".to_owned())]
+        );
+
+        let msg = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"send_message","args":{"Recipient":"\"6cba8659-c65a-49ee\"","Message":"\"SECRET_BODY\""}}]}"#,
+        );
+        assert_eq!(msg.subagent_waits, vec![None]);
+        assert_eq!(
+            msg.tool_calls,
+            vec![("send_message".to_owned(), "6cba8659".to_owned())]
+        );
+
+        let sched = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":120}}]}"#,
+        );
+        assert!(sched.has_schedule_wait);
+
+        let daemon_sched = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"CronExpression":"\"0 9 * * *\"","IsDaemon":true}}]}"#,
+        );
+        assert!(!daemon_sched.has_schedule_wait);
+
+        let gen_run = parse_transcript_record(r#"{"type":"GENERIC","status":"RUNNING"}"#);
+        assert!(gen_run.generic_background_running);
+    }
+
+    #[test]
+    fn desktop_hub_passive_progress_and_actor_key_registration() {
+        let dir = temp_dir("hub-progress");
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "lead-main".to_owned(),
+            DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+
+        assert_eq!(
+            hub.push_progress("lead-main", None, "2/5 done").unwrap(),
+            "passive"
+        );
+        let (gen1, txt1) = hub.passive_progress("lead-main").unwrap();
+        assert_eq!(txt1, "2/5 done");
+        assert_eq!(
+            hub.push_progress("lead-main", Some(42), "3/5 done")
+                .unwrap(),
+            "passive"
+        );
+        let (gen2, txt2) = hub.passive_progress("lead-main").unwrap();
+        assert!(gen2 > gen1);
+        assert_eq!(txt2, "3/5 done");
+        assert_eq!(
+            hub.push_progress("unknown-bot", None, "x").unwrap_err(),
+            "desktop_bot_unknown"
+        );
+        assert_eq!(
+            hub.push_progress("lead-main", None, "   ").unwrap_err(),
+            "missing_text"
+        );
+
+        // Verify start_trace_locked / enqueue_inbound uses bot_key (never channel ID) as actor_key.
+        struct NoopDiscord;
+        impl ureq::middleware::Middleware for NoopDiscord {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                if path == "/api/v10/users/@me" {
+                    return Ok(ureq::http::Response::builder().status(200).body(
+                        ureq::Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()),
+                    )?);
+                }
+                Ok(ureq::http::Response::builder().status(200).body(
+                    ureq::Body::builder().data(br#"{"id":"9001","channel_id":"100"}"#.to_vec()),
+                )?)
+            }
+        }
+        let reg = Arc::new(
+            crate::daemon::trace_observer::ActiveTraceRegistry::open(&dir.join("traces")).unwrap(),
+        );
+        crate::daemon::trace_observer::install_global_registry(Arc::clone(&reg));
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(NoopDiscord),
+                Id::new(40).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let sess = DesktopTraceSession::start_with_actor(
+            api,
+            Id::new(100).unwrap(),
+            Id::new(200).unwrap(),
+            None,
+            None,
+            false,
+            None,
+            None,
+            true,
+            "lead-main".to_owned(),
+        );
+        sess.push_progress("waiting");
+        thread::sleep(Duration::from_millis(120));
+        let _ = sess.finish(true);
+        let entries = reg.list();
+        assert!(
+            entries.iter().all(|e| e.actor_key == "lead-main"),
+            "actor_key must be bot_key, got: {entries:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

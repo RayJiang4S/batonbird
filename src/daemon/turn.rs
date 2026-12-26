@@ -17,7 +17,8 @@ use crate::{
     discord::{ReservedFollowup, ReservedHomeSegment, ReservedReply},
     discord_projection::{
         FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, post_collab_with_flags,
-        post_followup_with_flags, post_with_flags, split_reply_owned,
+        post_collab_with_options, post_followup_with_flags, post_with_options, split_reply_owned,
+        split_reply_owned_with_first_limit,
     },
     lane_runtime::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, TURN_MARKER_MAX_KEEP,
@@ -175,37 +176,121 @@ pub(crate) fn send_standalone_with_overflow_fallback(
     base_flags: u64,
     mention_bot: Option<u64>,
 ) -> Result<Vec<Id>> {
+    send_standalone_with_options(api, channel, plan, base_flags, mention_bot, None, None)
+}
+
+/// Send a standalone or reply-anchored final message using `DeliveryPlan`:
+/// - When `reply_anchor = Some((anchor, notify_replied_user))`, segment 0 uses
+///   `send_reply_segment` (zero `@owner` text clutter + native app badge when
+///   `notify_replied_user && (flags & 4096) == 0`); continuations stay L3 silent.
+/// - When `mention_owner = Some(uid)` (L1 proactive `--mention owner` / failure
+///   or L2 `--badge-only`), reserves UTF-16 budget on segment 0 and appends a
+///   single bottom `-# <@uid>` subtext line with `allowed_mentions.users: [uid]`.
+/// - `mention_bot` keeps peer bot mention semantics on segment 0 only.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_standalone_with_options(
+    api: &DiscordPreview,
+    channel: Id,
+    plan: &DeliveryPlan,
+    base_flags: u64,
+    mention_bot: Option<u64>,
+    mention_owner: Option<u64>,
+    reply_anchor: Option<(Id, bool)>,
+) -> Result<Vec<Id>> {
+    let eff_owner = mention_owner.filter(|id| *id != 0);
+    let eff_mention = if reply_anchor.is_some() {
+        None
+    } else {
+        eff_owner.or(mention_bot.filter(|id| *id != 0))
+    };
+    let suffix_utf16 = eff_owner
+        .filter(|_| reply_anchor.is_none())
+        .map(|uid| {
+            crate::lane_runtime::owner_subtext_mention(uid)
+                .encode_utf16()
+                .count()
+                + 1
+        })
+        .unwrap_or(0);
+
     if let Some(ref pkg) = plan.overflow {
-        let seg_flags = segment_flags(base_flags, 0, &pkg.summary_text);
-        if let Some(sent) = api.send_standalone_segment(
-            channel,
-            &pkg.summary_text,
-            seg_flags,
-            mention_bot,
-            std::slice::from_ref(&pkg.attachment),
-        ) {
-            return Ok(vec![sent]);
+        let sum_text = if reply_anchor.is_none() {
+            crate::lane_runtime::append_owner_subtext_mention(&pkg.summary_text, eff_owner)
+        } else {
+            pkg.summary_text.clone()
+        };
+        if sum_text.encode_utf16().count() <= 2000 {
+            let seg_flags = segment_flags(base_flags, 0, &sum_text);
+            let sent = if let Some((anchor, ping)) = reply_anchor {
+                api.send_reply_segment(
+                    channel,
+                    anchor,
+                    &sum_text,
+                    seg_flags,
+                    ping,
+                    std::slice::from_ref(&pkg.attachment),
+                )
+                .or_else(|| {
+                    api.send_standalone_segment(
+                        channel,
+                        &sum_text,
+                        seg_flags,
+                        None,
+                        std::slice::from_ref(&pkg.attachment),
+                    )
+                })
+            } else {
+                api.send_standalone_segment(
+                    channel,
+                    &sum_text,
+                    seg_flags,
+                    eff_mention,
+                    std::slice::from_ref(&pkg.attachment),
+                )
+            };
+            if let Some(sent_id) = sent {
+                return Ok(vec![sent_id]);
+            }
         }
     }
-    let parts =
-        split_reply_owned(wire_text(&plan.inline.text)).map_err(|_| "split_reply_failed")?;
+    let raw_parts = split_reply_owned_with_first_limit(
+        wire_text(&plan.inline.text),
+        2000usize.saturating_sub(suffix_utf16),
+    )
+    .map_err(|_| "split_reply_failed")?;
+    let parts = if reply_anchor.is_none() {
+        crate::lane_runtime::append_owner_subtext_to_first_segment(raw_parts, eff_owner)
+    } else {
+        raw_parts
+    };
     let mut sent_ids = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
         let seg_flags = segment_flags(base_flags, idx, part);
-        let seg_mention = if idx == 0 { mention_bot } else { None };
+        let seg_mention = if idx == 0 { eff_mention } else { None };
         let seg_att: &[CodeAttachment] = if idx == 0 && plan.overflow.is_none() {
             &plan.inline.attachments
         } else {
             &[]
         };
-        let sent = api
-            .send_standalone_segment(channel, part, seg_flags, seg_mention, seg_att)
-            .or_else(|| {
-                (!seg_att.is_empty()).then(|| {
-                    api.send_standalone_segment(channel, part, seg_flags, seg_mention, &[])
-                })?
-            })
-            .ok_or("discord_send_failed")?;
+        let sent = if idx == 0
+            && let Some((anchor, ping)) = reply_anchor
+        {
+            api.send_reply_segment(channel, anchor, part, seg_flags, ping, seg_att)
+                .or_else(|| {
+                    (!seg_att.is_empty()).then(|| {
+                        api.send_reply_segment(channel, anchor, part, seg_flags, ping, &[])
+                    })?
+                })
+                .or_else(|| api.send_standalone_segment(channel, part, seg_flags, None, &[]))
+        } else {
+            api.send_standalone_segment(channel, part, seg_flags, seg_mention, seg_att)
+                .or_else(|| {
+                    (!seg_att.is_empty()).then(|| {
+                        api.send_standalone_segment(channel, part, seg_flags, seg_mention, &[])
+                    })?
+                })
+        }
+        .ok_or("discord_send_failed")?;
         sent_ids.push(sent);
     }
     Ok(sent_ids)
@@ -230,7 +315,30 @@ pub(crate) fn notify_collab_held_failure(
         return false;
     }
     let Some(peer_bot) = initiator_bot else {
-        return false;
+        // Owner-initiated collab failure: L1 bottom subtext mention so owner gets red badge.
+        if !matches!(
+            reserve_turn_phase(&ctx.state_dir, msg.id, "held-wakeup-sent"),
+            Ok(true)
+        ) {
+            return false;
+        }
+        let owner_uid = ctx.daemon.config.owner.get();
+        let home_ch = ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel);
+        let base_text = format_failure_wakeup_notice(None, reason, home_ch, jump_url, false);
+        let text = crate::lane_runtime::append_owner_subtext_mention(&base_text, Some(owner_uid));
+        let flags = if suppress_embeds_for_text(&text) {
+            FLAG_SUPPRESS_EMBEDS
+        } else {
+            0
+        };
+        let Some(rid) =
+            ctx.api
+                .send_standalone_segment(msg.channel, &text, flags, Some(owner_uid), &[])
+        else {
+            return false;
+        };
+        bump_watermark(&ctx.watermark, &ctx.state_dir, rid);
+        return true;
     };
     if !matches!(
         reserve_turn_phase(&ctx.state_dir, msg.id, "held-wakeup-sent"),
@@ -1941,12 +2049,16 @@ fn deliver_collab_to_home(
             )
             .ok_or("unconfirmed")?
     } else {
-        let bridge_req = post_collab_with_flags(
+        let bridge_ping = ctx.daemon.config.notify_replied_user
+            && !sender_is_bot
+            && (bridge_flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
+        let bridge_req = post_collab_with_options(
             msg.channel.get(),
             msg.id.get(),
             &bridge_text,
             bridge_flags,
             bridge_mention_bot,
+            bridge_ping,
         );
         let bridge_receipt = ReservedReply {
             bot: bot_id,
@@ -1957,12 +2069,13 @@ fn deliver_collab_to_home(
             question: &msg.content,
             answer: &bridge_text,
         }
-        .deliver_collab_with_options(
+        .deliver_collab_with_ping(
             &ctx.api,
             &json!({"bot": bot_id.get(), "request": bridge_req}),
             sender_is_bot,
             bridge_flags,
             bridge_mention_bot,
+            bridge_ping,
             &[],
             || {
                 active()
@@ -2208,13 +2321,17 @@ fn deliver_inline_turn(
             if !mark("posting")? {
                 return Err("inactive");
             }
+            let seg_ping = ctx.daemon.config.notify_replied_user
+                && !sender_is_bot
+                && (seg_flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
             if is_collab {
-                let req = post_collab_with_flags(
+                let req = post_collab_with_options(
                     msg.channel.get(),
                     msg.id.get(),
                     part_text,
                     seg_flags,
                     out_mention_bot,
+                    seg_ping,
                 );
                 ReservedReply {
                     bot: bot_id,
@@ -2225,12 +2342,13 @@ fn deliver_inline_turn(
                     question: &msg.content,
                     answer: part_text,
                 }
-                .deliver_collab_with_options(
+                .deliver_collab_with_ping(
                     &ctx.api,
                     &json!({"bot": bot_id.get(), "request": req}),
                     sender_is_bot,
                     seg_flags,
                     out_mention_bot,
+                    seg_ping,
                     &deliver_attachments,
                     || {
                         active()
@@ -2239,7 +2357,13 @@ fn deliver_inline_turn(
                     },
                 )
             } else {
-                let req = post_with_flags(msg.channel.get(), msg.id.get(), part_text, seg_flags);
+                let req = post_with_options(
+                    msg.channel.get(),
+                    msg.id.get(),
+                    part_text,
+                    seg_flags,
+                    seg_ping,
+                );
                 ReservedReply {
                     bot: bot_id,
                     guild,
@@ -2249,10 +2373,11 @@ fn deliver_inline_turn(
                     question: &msg.content,
                     answer: part_text,
                 }
-                .deliver_rich_with_options(
+                .deliver_rich_with_ping(
                     &ctx.api,
                     &json!({"bot": bot_id.get(), "request": req}),
                     seg_flags,
+                    seg_ping,
                     &deliver_attachments,
                     || {
                         active()
@@ -2817,6 +2942,131 @@ mod tests {
             segment_flags(FLAG_SUPPRESS_NOTIFICATIONS, 0, "silent"),
             FLAG_SUPPRESS_NOTIFICATIONS
         );
+    }
+
+    #[test]
+    fn send_standalone_with_options_enforces_l1_l2_l3_and_reply_anchor() {
+        use std::io::Read as _;
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seq = Arc::new(AtomicU64::new(600));
+        struct CaptureDiscord(Arc<Mutex<Vec<Value>>>, Arc<AtomicU64>);
+        impl Middleware for CaptureDiscord {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()))?);
+                }
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                let body: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                self.0.lock().unwrap().push(body);
+                let id = self.1.fetch_add(1, Ordering::AcqRel);
+                let resp = json!({"id": id.to_string(), "channel_id": "500"}).to_string();
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(resp.into_bytes()))?)
+            }
+        }
+        let api = DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(CaptureDiscord(Arc::clone(&captured), seq)),
+            Id::new(40).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+
+        let make_plan = |txt: &str| crate::presentation::DeliveryPlan {
+            overflow: None,
+            inline: crate::presentation::RenderedMessage {
+                text: txt.to_owned(),
+                attachments: Vec::new(),
+            },
+        };
+
+        // L1 proactive owner mention near 2000-char limit reserves bottom `-# <@999>`.
+        let near_max = "x".repeat(1995);
+        send_standalone_with_options(
+            &api,
+            Id::new(500).unwrap(),
+            &make_plan(&near_max),
+            0,
+            None,
+            Some(999),
+            None,
+        )
+        .unwrap();
+        {
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            let s0 = sent[0]["content"].as_str().unwrap();
+            assert!(s0.encode_utf16().count() <= 2000);
+            assert!(
+                s0.ends_with("\n-# <@999>"),
+                "got tail: {}",
+                &s0[s0.len() - 20..]
+            );
+            assert_eq!(sent[0]["allowed_mentions"]["users"], json!(["999"]));
+            assert_eq!(sent[0]["flags"], 0);
+            assert_eq!(sent[1]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert!(sent[1]["allowed_mentions"].get("users").is_none());
+            assert!(!sent[1]["content"].as_str().unwrap().contains("<@999>"));
+        }
+        captured.lock().unwrap().clear();
+
+        // L2 --badge-only sets flags=4096 + users:[999] + replied_user:false + bottom `-# <@999>`.
+        send_standalone_with_options(
+            &api,
+            Id::new(500).unwrap(),
+            &make_plan("daily report"),
+            FLAG_SUPPRESS_NOTIFICATIONS,
+            None,
+            Some(999),
+            None,
+        )
+        .unwrap();
+        {
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert_eq!(
+                sent[0]["allowed_mentions"],
+                json!({"parse": [], "users": ["999"], "replied_user": false})
+            );
+            assert_eq!(sent[0]["content"], "daily report\n-# <@999>");
+        }
+        captured.lock().unwrap().clear();
+
+        // Reply anchor (Clone Thread owner reply) uses replied_user:true with zero `@owner` text.
+        send_standalone_with_options(
+            &api,
+            Id::new(500).unwrap(),
+            &make_plan("done"),
+            0,
+            None,
+            Some(999),
+            Some((Id::new(550).unwrap(), true)),
+        )
+        .unwrap();
+        {
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["content"], "done");
+            assert_eq!(
+                sent[0]["allowed_mentions"],
+                json!({"parse": [], "replied_user": true})
+            );
+            assert_eq!(sent[0]["message_reference"]["message_id"], "550");
+        }
     }
 
     #[test]

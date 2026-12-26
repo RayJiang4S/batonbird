@@ -438,6 +438,8 @@ pub struct DaemonConfig {
     pub owner: Id,
     #[serde(default)]
     pub guild_owner: Option<Id>,
+    #[serde(default = "default_true")]
+    pub notify_replied_user: bool,
     pub state_dir: PathBuf,
     pub legacy_config: Option<PathBuf>,
     #[serde(default)]
@@ -555,6 +557,7 @@ impl LegacyCenterConfig {
             guild: self.guild,
             owner: self.owner,
             guild_owner: None,
+            notify_replied_user: true,
             state_dir: self.state_dir,
             legacy_config: self.legacy_config,
             probe_external_volumes: self.probe_external_volumes,
@@ -2226,11 +2229,21 @@ mod tests {
         );
 
         // Zero ID rejected during schema parse.
-        let mut zero_go = base;
+        let mut zero_go = base.clone();
         zero_go["guild_owner"] = json!(0);
         assert_eq!(
             DaemonConfig::from_json_bytes(&serde_json::to_vec(&zero_go).unwrap()).unwrap_err(),
             "config_schema"
         );
+
+        // notify_replied_user defaults to true and honors explicit false.
+        assert!(compiled_default.config.notify_replied_user);
+        let mut no_ping = base;
+        no_ping["notify_replied_user"] = json!(false);
+        let compiled_no_ping = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&no_ping).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(!compiled_no_ping.config.notify_replied_user);
     }
 }

@@ -116,8 +116,8 @@ mod tests {
 
 use crate::{
     discord_projection::{
-        FLAG_SUPPRESS_NOTIFICATIONS, followup_id_with_options, post, post_collab_with_flags,
-        post_followup_with_flags, post_with_flags, reply_id_with_options,
+        FLAG_SUPPRESS_NOTIFICATIONS, followup_id_with_options, post, post_collab_with_options,
+        post_followup_with_flags, post_with_options, reply_id_with_options,
     },
     presentation::CodeAttachment,
     preview::DiscordPreview,
@@ -183,9 +183,26 @@ impl ReservedReply<'_> {
         attachments: &[CodeAttachment],
         authorized: impl Fn() -> bool,
     ) -> Result<Value, &'static str> {
+        self.deliver_rich_with_ping(api, frame, flags, false, attachments, authorized)
+    }
+
+    /// Deliver the first reply with explicit Discord `flags`, optional
+    /// `replied_user` mention ping (forced `false` under `SUPPRESS_NOTIFICATIONS`),
+    /// and optional text attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_rich_with_ping(
+        self,
+        api: &DiscordPreview,
+        frame: &Value,
+        flags: u64,
+        notify_replied_user: bool,
+        attachments: &[CodeAttachment],
+        authorized: impl Fn() -> bool,
+    ) -> Result<Value, &'static str> {
         let ch = self.channel.get();
         let id = self.original.get();
-        let mut request = post_with_flags(ch, id, self.answer, flags);
+        let effective_ping = notify_replied_user && (flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
+        let mut request = post_with_options(ch, id, self.answer, flags, effective_ping);
         if id <= ch
             || !api.matches(&json!({"bot":self.bot.to_string()}))
             || frame != &json!({"bot":self.bot.get(),"request":request})
@@ -197,7 +214,7 @@ impl ReservedReply<'_> {
         request["body"]["nonce"] = json!(format!("bb:r:{id}"));
         request["body"]["enforce_nonce"] = json!(true);
         let expected_names: Vec<&str> = attachments.iter().map(|a| a.filename.as_str()).collect();
-        let raw = api.final_reply_with_options(ch, id, flags, attachments, &request);
+        let raw = api.final_reply_with_ping(ch, id, flags, effective_ping, attachments, &request);
         if let Some(ack) = raw
             .as_deref()
             .and_then(|data| self.project_mode(data, true, false, flags, &expected_names))
@@ -258,9 +275,40 @@ impl ReservedReply<'_> {
         attachments: &[CodeAttachment],
         authorized: impl Fn() -> bool,
     ) -> Result<Value, &'static str> {
+        self.deliver_collab_with_ping(
+            api,
+            frame,
+            sender_is_bot,
+            flags,
+            mention_bot,
+            false,
+            attachments,
+            authorized,
+        )
+    }
+
+    /// Deliver the first reply inside a `PrivateCollab` surface with explicit
+    /// Discord `flags`, optional single peer mention, optional `replied_user`
+    /// ping (only for non-bot human senders without `SUPPRESS_NOTIFICATIONS`),
+    /// and optional text attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_collab_with_ping(
+        self,
+        api: &DiscordPreview,
+        frame: &Value,
+        sender_is_bot: bool,
+        flags: u64,
+        mention_bot: Option<u64>,
+        notify_replied_user: bool,
+        attachments: &[CodeAttachment],
+        authorized: impl Fn() -> bool,
+    ) -> Result<Value, &'static str> {
         let ch = self.channel.get();
         let id = self.original.get();
-        let mut request = post_collab_with_flags(ch, id, self.answer, flags, mention_bot);
+        let effective_ping =
+            notify_replied_user && !sender_is_bot && (flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
+        let mut request =
+            post_collab_with_options(ch, id, self.answer, flags, mention_bot, effective_ping);
         if id <= ch
             || !api.matches(&json!({"bot":self.bot.to_string()}))
             || frame != &json!({"bot":self.bot.get(),"request":request})
@@ -272,8 +320,15 @@ impl ReservedReply<'_> {
         request["body"]["nonce"] = json!(format!("bb:r:{id}"));
         request["body"]["enforce_nonce"] = json!(true);
         let expected_names: Vec<&str> = attachments.iter().map(|a| a.filename.as_str()).collect();
-        let raw =
-            api.final_collab_reply_with_options(ch, id, flags, mention_bot, attachments, &request);
+        let raw = api.final_collab_reply_with_ping(
+            ch,
+            id,
+            flags,
+            mention_bot,
+            effective_ping,
+            attachments,
+            &request,
+        );
         if let Some(ack) = raw
             .as_deref()
             .and_then(|data| self.project_mode(data, true, sender_is_bot, flags, &expected_names))
@@ -1955,7 +2010,7 @@ mod receipts {
             question: "q",
             answer: "with attach",
         };
-        let frame = json!({"bot":7,"request":post_with_flags(11, 21, "with attach", 4)});
+        let frame = json!({"bot":7,"request":crate::discord_projection::post_with_flags(11, 21, "with attach", 4)});
         let ack = target
             .deliver_rich_with_options(&api, &frame, 4, std::slice::from_ref(&file), || true)
             .unwrap();
@@ -2091,5 +2146,125 @@ mod receipts {
             .deliver_with_flags(&api, &frame, false, 4100, || true)
             .unwrap();
         assert_eq!(ack["receipt"]["id"], "25");
+    }
+
+    #[test]
+    fn deliver_rich_and_collab_with_ping_enforce_replied_user_invariants() {
+        let num = |v| NonZeroU64::new(v).unwrap();
+        struct CapturePing {
+            seen: Arc<Mutex<Vec<Value>>>,
+            reply_id: Arc<std::sync::atomic::AtomicU64>,
+        }
+        impl Middleware for CapturePing {
+            fn handle(
+                &self,
+                request: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_string();
+                let is_bot_orig = path.ends_with("/messages/22");
+                let orig = json!({
+                    "channel_id":"11",
+                    "id": if is_bot_orig { "22" } else { "21" },
+                    "content":"q",
+                    "author":{"id": if is_bot_orig { "77" } else { "9" }, "bot": is_bot_orig},
+                    "type":0,
+                    "timestamp":"now","tts":false,"mention_everyone":false,
+                    "attachments":[],"embeds":[],"edited_timestamp":null,"flags":0
+                });
+                let reply = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/v10/users/@me") => json!({"id":"7","bot":true}),
+                    ("GET", "/api/v10/channels/11/messages/21")
+                    | ("GET", "/api/v10/channels/11/messages/22") => orig,
+                    ("POST", "/api/v10/channels/11/messages") => {
+                        let mut bytes = vec![];
+                        request.into_body().into_reader().read_to_end(&mut bytes)?;
+                        let body = decode_json(&bytes).unwrap();
+                        self.seen.lock().unwrap().push(body.clone());
+                        let next_id = self
+                            .reply_id
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        json!({
+                            "channel_id":"11","guild_id":"8","id":next_id.to_string(),"author":{"id":"7","bot":true},
+                            "content":body["content"],"type":19,"flags":body["flags"],
+                            "timestamp":"now","tts":false,"mention_everyone":false,
+                            "attachments":[],"embeds":[],"edited_timestamp":null,
+                            "nonce":body["nonce"],
+                            "message_reference":{"channel_id":"11","message_id":body["message_reference"]["message_id"]}
+                        })
+                    }
+                    _ => panic!("unexpected {method} {path}"),
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(reply.to_string().into_bytes()))?)
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(CapturePing {
+                seen: Arc::clone(&seen),
+                reply_id: Arc::new(std::sync::atomic::AtomicU64::new(30)),
+            }),
+            num(7),
+            |_| false,
+        )
+        .unwrap();
+
+        // L1 human reply sets replied_user=true.
+        let r1 = ReservedReply {
+            bot: num(7),
+            guild: num(8),
+            channel: num(11),
+            sender: num(9),
+            original: num(21),
+            question: "q",
+            answer: "hello",
+        };
+        let f1 = json!({"bot":7,"request":post_with_options(11, 21, "hello", 0, true)});
+        r1.deliver_rich_with_ping(&api, &f1, 0, true, &[], || true)
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap()[0]["allowed_mentions"],
+            json!({"parse":[], "replied_user":true})
+        );
+
+        // Bot-to-bot collab reply forces replied_user=false even if caller passes true.
+        let r2 = ReservedReply {
+            bot: num(7),
+            guild: num(8),
+            channel: num(11),
+            sender: num(77),
+            original: num(22),
+            question: "q",
+            answer: "ack",
+        };
+        let f2 =
+            json!({"bot":7,"request":post_collab_with_options(11, 22, "ack", 0, Some(77), false)});
+        r2.deliver_collab_with_ping(&api, &f2, true, 0, Some(77), true, &[], || true)
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap()[1]["allowed_mentions"],
+            json!({"parse":[], "users":["77"], "replied_user":false})
+        );
+
+        // L3 silent human reply forces replied_user=false even if caller passes true.
+        let r3 = ReservedReply {
+            bot: num(7),
+            guild: num(8),
+            channel: num(11),
+            sender: num(9),
+            original: num(21),
+            question: "q",
+            answer: "quiet",
+        };
+        let f3 = json!({"bot":7,"request":post_with_options(11, 21, "quiet", 4096, false)});
+        r3.deliver_rich_with_ping(&api, &f3, 4096, true, &[], || true)
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap()[2]["allowed_mentions"],
+            json!({"parse":[], "replied_user":false})
+        );
     }
 }

@@ -69,6 +69,9 @@ pub enum LiveEvent {
         reason: String,
     },
     UpstreamRecovered,
+    EphemeralStatus {
+        text: Option<String>,
+    },
 }
 
 fn parse_leading_u32(s: &str) -> Option<u32> {
@@ -898,6 +901,7 @@ pub struct LiveTraceCard {
     steer_events: Vec<String>,
     active_retry: Option<(u32, String)>,
     retry_count: u32,
+    ephemeral_status: Option<String>,
     steps: Vec<TraceStep>,
     active_subprocess: Option<(String, bool)>,
     renew_count: u32,
@@ -956,6 +960,7 @@ impl LiveTraceCard {
             steer_events: Vec::new(),
             active_retry: None,
             retry_count: 0,
+            ephemeral_status: None,
             steps: Vec::new(),
             active_subprocess: None,
             renew_count: 0,
@@ -972,12 +977,13 @@ impl LiveTraceCard {
         self
     }
 
-    /// True once at least one real tool call, focus line, or plan step arrived.
+    /// True once at least one real tool call, focus line, plan step, or ephemeral status arrived.
     pub fn has_meaningful_activity(&self) -> bool {
         !self.steps.is_empty()
             || self.focus.is_some()
             || !self.plan_steps.is_empty()
             || !self.steer_events.is_empty()
+            || self.ephemeral_status.is_some()
     }
 
     /// Attach an optional first-line provenance header (e.g. home-channel
@@ -1008,6 +1014,7 @@ impl LiveTraceCard {
                 detail,
             } => {
                 let is_response = kind == "agent_response";
+                self.ephemeral_status = None;
                 if self.active_retry.take().is_some() {
                     self.dirty = true;
                 }
@@ -1083,6 +1090,7 @@ impl LiveTraceCard {
                 self.dirty = true;
             }
             LiveEvent::StreamPreview { text } => {
+                self.ephemeral_status = None;
                 if self.active_retry.take().is_some() {
                     self.dirty = true;
                 }
@@ -1096,6 +1104,7 @@ impl LiveTraceCard {
                 }
             }
             LiveEvent::FocusUpdate { focus } => {
+                self.ephemeral_status = None;
                 if self.active_retry.take().is_some() {
                     self.dirty = true;
                 }
@@ -1107,6 +1116,7 @@ impl LiveTraceCard {
                 }
             }
             LiveEvent::StepsUpdate { steps } => {
+                self.ephemeral_status = None;
                 if self.active_retry.take().is_some() {
                     self.dirty = true;
                 }
@@ -1148,6 +1158,7 @@ impl LiveTraceCard {
                 self.dirty = true;
             }
             LiveEvent::UpstreamRetry { attempt, reason } => {
+                self.ephemeral_status = None;
                 let (parsed_attempt, cleaned_reason) = parse_upstream_retry_error(&reason);
                 self.retry_count = self.retry_count.saturating_add(1);
                 let num = attempt
@@ -1159,6 +1170,16 @@ impl LiveTraceCard {
             }
             LiveEvent::UpstreamRecovered => {
                 if self.active_retry.take().is_some() {
+                    self.dirty = true;
+                }
+            }
+            LiveEvent::EphemeralStatus { text } => {
+                let next = text
+                    .as_deref()
+                    .map(|t| redact_and_clip(t, self.workspace_root.as_deref(), MAX_FOCUS_CHARS))
+                    .filter(|s| !s.is_empty());
+                if self.ephemeral_status != next {
+                    self.ephemeral_status = next;
                     self.dirty = true;
                 }
             }
@@ -1255,8 +1276,15 @@ impl LiveTraceCard {
                     desc_lines.push(format!("{sym} {label} ({dur})"));
                 }
             }
-        } else if self.steer_events.is_empty() && self.active_retry.is_none() {
+        } else if self.steer_events.is_empty()
+            && self.active_retry.is_none()
+            && self.ephemeral_status.is_none()
+        {
             desc_lines.push(self.locale.pick("▸ Preparing…", "▸ 准备中…").to_owned());
+        }
+
+        if let Some(ref eph) = self.ephemeral_status {
+            desc_lines.push(clip_by_display_width(eph, 72));
         }
 
         if let Some((attempt, ref reason)) = self.active_retry {
@@ -1422,6 +1450,10 @@ impl LiveTraceCard {
             }
         }
 
+        if let Some(ref eph) = self.ephemeral_status {
+            lines.push(clip_by_display_width(eph, 72));
+        }
+
         if let Some((attempt, ref reason)) = self.active_retry {
             lines.push(crate::i18n::upstream_retry_banner(
                 self.locale,
@@ -1490,6 +1522,21 @@ impl LiveTraceCard {
             ));
         }
         clip_utf16(to_subtext(&line), MAX_RENDER_UTF16)
+    }
+
+    /// Render an honest collapsed subtext line when a background wait exceeds
+    /// the stale timeout — never claims completion.
+    pub fn render_stale_summary(&self, now: Instant) -> String {
+        let mut line = crate::i18n::stale_timeout_collapsed_notice(self.locale).to_owned();
+        let count = self.steps.len();
+        let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
+        if count > 0 {
+            match self.locale {
+                Locale::En => line.push_str(&format!(" · {count} steps · {dur}")),
+                Locale::ZhCn => line.push_str(&format!(" · {count} 步 · 耗时 {dur}")),
+            }
+        }
+        clip_utf16(line, MAX_RENDER_UTF16)
     }
 }
 

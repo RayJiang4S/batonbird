@@ -573,6 +573,40 @@ pub fn ensure_mention_prefix(text: &str, mention_bot: Option<u64>) -> String {
     }
 }
 
+/// Low-key gray subtext line mentioning the owner (`-# <@owner_id>`).
+pub fn owner_subtext_mention(owner_id: u64) -> String {
+    format!("-# <@{owner_id}>")
+}
+
+/// Append a bottom `-# <@owner_id>` subtext mention unless `<@owner_id>` is already present.
+pub fn append_owner_subtext_mention(text: &str, owner_id: Option<u64>) -> String {
+    let Some(uid) = owner_id.filter(|id| *id != 0) else {
+        return text.to_owned();
+    };
+    let tag = format!("<@{uid}>");
+    if text.contains(&tag) {
+        return text.to_owned();
+    }
+    let sub = owner_subtext_mention(uid);
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        sub
+    } else {
+        format!("{trimmed}\n{sub}")
+    }
+}
+
+/// Append `-# <@owner_id>` to segment 0 only (callers reserve UTF-16 budget on segment 0).
+pub fn append_owner_subtext_to_first_segment(
+    mut parts: Vec<String>,
+    owner_id: Option<u64>,
+) -> Vec<String> {
+    if let Some(first) = parts.first_mut() {
+        *first = append_owner_subtext_mention(first, owner_id);
+    }
+    parts
+}
+
 /// Discord ActionRow with a single red stop button for headless running trace cards.
 pub fn build_stop_button_components(lane_key: &str, msg_id: u64) -> Value {
     build_stop_button_components_in(lane_key, msg_id, crate::i18n::process_locale())

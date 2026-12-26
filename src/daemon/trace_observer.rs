@@ -36,6 +36,7 @@ const ACTIVE_TRACES_FILE: &str = "active-traces.json";
 const OBSERVER_STAT_INTERVAL: Duration = Duration::from_secs(1);
 const INITIAL_TAIL_SCAN_BYTES: u64 = 64 * 1024;
 const ADOPTED_FRESH_MAX_AGE_SECS: u64 = 60;
+pub(crate) const STALE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub const RESTART_INTERRUPTED_NOTICE: &str = "-# ⚠️ 后台服务热重启，本轮任务已中断";
 pub const ADOPTED_FINISHED_NOTICE: &str = "-# ✅ 已完成（重启期间已收尾）";
 
@@ -277,6 +278,10 @@ pub struct ObservedTranscriptEvent {
     pub api_retry: Option<(Option<u32>, String)>,
     pub recovered: bool,
     pub turn_finished: bool,
+    pub subagent_waits: Vec<Option<String>>,
+    pub has_schedule_wait: bool,
+    pub has_non_self_run_command: bool,
+    pub generic_background_running: bool,
 }
 
 /// Pluggable parser interface so AGY `transcript.jsonl` and future Codex
@@ -313,6 +318,10 @@ impl TranscriptParser for AgyTranscriptParser {
                 )),
                 ..ObservedTranscriptEvent::default()
             },
+            Some("GENERIC") => ObservedTranscriptEvent {
+                generic_background_running: val["status"].as_str() == Some("RUNNING"),
+                ..ObservedTranscriptEvent::default()
+            },
             Some("PLANNER_RESPONSE") => {
                 let rec = parse_transcript_record(trimmed);
                 let raw_calls = val["tool_calls"].as_array();
@@ -336,6 +345,10 @@ impl TranscriptParser for AgyTranscriptParser {
                     api_retry: None,
                     recovered: true,
                     turn_finished,
+                    subagent_waits: rec.subagent_waits,
+                    has_schedule_wait: rec.has_schedule_wait,
+                    has_non_self_run_command: rec.has_non_self_run_command,
+                    generic_background_running: false,
                 }
             }
             _ => ObservedTranscriptEvent::default(),
@@ -388,6 +401,27 @@ pub fn scan_initial_transcript_tail(
     (len, origin, finished, last_model)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ObserverTaskState {
+    Idle,
+    Active,
+    Waiting { since: Instant },
+}
+
+pub(crate) fn format_waiting_label(
+    locale: crate::i18n::Locale,
+    pending_subagents: &[Option<String>],
+    _pending_background_task: bool,
+) -> String {
+    if pending_subagents.len() > 1 {
+        crate::i18n::waiting_subagent_multi(locale, pending_subagents.len())
+    } else if let Some(first) = pending_subagents.first() {
+        crate::i18n::waiting_subagent_single(locale, first.as_deref())
+    } else {
+        crate::i18n::waiting_background_task(locale).to_owned()
+    }
+}
+
 pub(crate) struct PassiveObserverState {
     bot_key: String,
     channel: Id,
@@ -405,6 +439,13 @@ pub(crate) struct PassiveObserverState {
     last_patch: Instant,
     step_seq: u64,
     last_fold_gen: u64,
+    task_state: ObserverTaskState,
+    last_activity_at: Instant,
+    pending_subagents: Vec<Option<String>>,
+    pending_background_task: bool,
+    last_had_non_self_cmd: bool,
+    last_progress_gen: u64,
+    stale_wait_timeout: Duration,
 }
 
 impl PassiveObserverState {
@@ -476,7 +517,120 @@ impl PassiveObserverState {
             last_patch: now,
             step_seq: 0,
             last_fold_gen: initial_fold_gen,
+            task_state: if active_card.is_some() {
+                ObserverTaskState::Active
+            } else {
+                ObserverTaskState::Idle
+            },
+            last_activity_at: now,
+            pending_subagents: Vec::new(),
+            pending_background_task: false,
+            last_had_non_self_cmd: false,
+            last_progress_gen: 0,
+            stale_wait_timeout: STALE_WAIT_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_stale_timeout(mut self, timeout: Duration) -> Self {
+        self.stale_wait_timeout = timeout;
+        self
+    }
+
+    fn reset_wait_state(&mut self) {
+        self.task_state = ObserverTaskState::Idle;
+        self.pending_subagents.clear();
+        self.pending_background_task = false;
+        self.last_had_non_self_cmd = false;
+    }
+
+    fn ensure_trace(&mut self, now: Instant) -> &mut LiveTraceCard {
+        let ws = self.workspace_root.clone();
+        let model = self.last_model.clone();
+        self.trace.get_or_insert_with(|| {
+            let mut t = LiveTraceCard::new(ws).with_locale(crate::i18n::process_locale());
+            if let Some(ref m) = model {
+                t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
+            }
+            t
+        })
+    }
+
+    fn post_or_patch_now(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        now: Instant,
+    ) {
+        let Some(trace) = self.trace.as_ref() else {
+            return;
+        };
+        if self.active_card.is_none() {
+            if !trace.has_meaningful_activity() {
+                return;
+            }
+            let v2 = trace.render_running_v2(now, &[]);
+            if let Some(card_id) = api.trace_post_standalone_v2_unanchored(self.channel, &v2) {
+                registry.register(ActiveTraceEntry {
+                    channel_id: self.channel.get(),
+                    card_msg_id: card_id.get(),
+                    actor_key: self.bot_key.clone(),
+                    runtime_kind: TraceRuntimeKind::Desktop,
+                    started_epoch: now_epoch_secs(),
+                    is_v2: true,
+                });
+                self.active_card = Some(card_id);
+                self.active_card_is_v2 = true;
+                self.last_rendered = Some(v2);
+                self.last_patch = now;
+            }
+            return;
+        }
+        let Some(card_id) = self.active_card else {
+            return;
+        };
+        if self.active_card_is_v2 {
+            let v2 = trace.render_running_v2(now, &[]);
+            let changed = self.last_rendered.as_ref().is_none_or(|prev| prev != &v2);
+            if changed && api.trace_patch_v2_by_id(self.channel, card_id, &v2) {
+                self.last_rendered = Some(v2);
+                self.last_patch = now;
+            }
+        } else {
+            let (content, embed) = trace.render_running_embed(now);
+            if api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
+                self.last_rendered = Some(embed);
+                self.last_patch = now;
+            }
+        }
+    }
+
+    fn collapse_stale(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        now: Instant,
+    ) {
+        if let Some(card_id) = self.active_card.take() {
+            let summary = self
+                .trace
+                .as_ref()
+                .map(|t| t.render_stale_summary(now))
+                .unwrap_or_else(|| {
+                    crate::i18n::stale_timeout_collapsed_notice(crate::i18n::process_locale())
+                        .to_owned()
+                });
+            if self.active_card_is_v2 {
+                let _ = api.trace_collapse_v2_by_id(self.channel, card_id, &summary);
+            } else {
+                let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
+            }
+            registry.unregister(card_id.get());
+        }
+        self.active_card_is_v2 = false;
+        self.trace = None;
+        self.last_rendered = None;
+        self.reset_wait_state();
     }
 
     fn collapse_active(
@@ -509,8 +663,10 @@ impl PassiveObserverState {
         self.active_card_is_v2 = false;
         self.trace = None;
         self.last_rendered = None;
+        self.reset_wait_state();
     }
 
+    #[cfg(test)]
     pub(crate) fn tick(
         &mut self,
         api: &DiscordPreview,
@@ -519,12 +675,25 @@ impl PassiveObserverState {
         fold_gen: u64,
         now: Instant,
     ) {
+        self.tick_with_progress(api, registry, explicit_active, fold_gen, None, now);
+    }
+
+    pub(crate) fn tick_with_progress(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        explicit_active: bool,
+        fold_gen: u64,
+        passive_progress: Option<(u64, String)>,
+        now: Instant,
+    ) {
         if fold_gen != self.last_fold_gen {
             self.last_fold_gen = fold_gen;
             if self.active_card.is_some() {
                 self.collapse_active(api, registry, true, now);
             } else {
                 self.trace = None;
+                self.reset_wait_state();
             }
         }
 
@@ -532,160 +701,195 @@ impl PassiveObserverState {
             self.collapse_active(api, registry, true, now);
         }
 
-        let Ok(meta) = fs::metadata(&self.transcript_path) else {
-            return;
-        };
-        let len = meta.len();
-        if len < self.tail_offset {
-            self.tail_offset = 0;
-            self.partial.clear();
+        if let Some((prog_gen, text)) = passive_progress
+            && prog_gen != self.last_progress_gen
+        {
+            self.last_progress_gen = prog_gen;
+            if !explicit_active && self.last_origin != TurnOrigin::User {
+                self.last_activity_at = now;
+                let trace = self.ensure_trace(now);
+                trace.apply(LiveEvent::EphemeralStatus { text: Some(text) }, now);
+                if matches!(self.task_state, ObserverTaskState::Idle) {
+                    self.task_state = ObserverTaskState::Active;
+                }
+                self.post_or_patch_now(api, registry, now);
+            }
         }
-        if len == self.tail_offset {
-            // Still allow throttled elapsed-time refresh while a card is open.
-            if !explicit_active
-                && let (Some(card_id), Some(trace)) = (self.active_card, self.trace.as_ref())
-                && now.duration_since(self.last_patch) >= PROGRESS_PATCH_INTERVAL
+
+        let mut force_patch_wait = false;
+        if let Ok(meta) = fs::metadata(&self.transcript_path) {
+            let len = meta.len();
+            if len < self.tail_offset {
+                self.tail_offset = 0;
+                self.partial.clear();
+            }
+            if len > self.tail_offset
+                && let Ok(mut file) = File::open(&self.transcript_path)
+                && file.seek(SeekFrom::Start(self.tail_offset)).is_ok()
             {
-                if self.active_card_is_v2 {
-                    let v2 = trace.render_running_v2(now, &[]);
-                    let changed = self.last_rendered.as_ref().is_none_or(|prev| prev != &v2);
-                    if changed && api.trace_patch_v2_by_id(self.channel, card_id, &v2) {
-                        self.last_rendered = Some(v2);
-                        self.last_patch = now;
-                    }
-                } else {
-                    let (content, embed) = trace.render_running_embed(now);
-                    if api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
-                        self.last_rendered = Some(embed);
-                        self.last_patch = now;
-                    }
-                }
-            }
-            return;
-        }
+                let mut buf = Vec::new();
+                if let Ok(read_n) = file.read_to_end(&mut buf)
+                    && read_n > 0
+                {
+                    self.tail_offset = self.tail_offset.saturating_add(read_n as u64);
+                    self.partial.push_str(&String::from_utf8_lossy(&buf));
 
-        let Ok(mut file) = File::open(&self.transcript_path) else {
-            return;
-        };
-        if file.seek(SeekFrom::Start(self.tail_offset)).is_err() {
-            return;
-        }
-        let mut buf = Vec::new();
-        let Ok(read_n) = file.read_to_end(&mut buf) else {
-            return;
-        };
-        if read_n == 0 {
-            return;
-        }
-        self.tail_offset = self.tail_offset.saturating_add(read_n as u64);
-        self.partial.push_str(&String::from_utf8_lossy(&buf));
-
-        while let Some(nl) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=nl).collect();
-            let ev = self.parser.parse_line(&line);
-            if let Some(m) = ev.model.clone() {
-                self.last_model = Some(m);
-            }
-            if let Some(new_origin) = ev.origin_change {
-                if self.active_card.is_some() {
-                    self.collapse_active(api, registry, true, now);
-                }
-                self.last_origin = new_origin;
-                self.step_seq = 0;
-                self.trace =
-                    (new_origin == TurnOrigin::SystemMessage && !explicit_active).then(|| {
-                        let mut t = LiveTraceCard::new(self.workspace_root.clone())
-                            .with_locale(crate::i18n::process_locale());
-                        if let Some(ref m) = self.last_model {
-                            t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
+                    while let Some(nl) = self.partial.find('\n') {
+                        let line: String = self.partial.drain(..=nl).collect();
+                        let ev = self.parser.parse_line(&line);
+                        if let Some(m) = ev.model.clone() {
+                            self.last_model = Some(m);
                         }
-                        t
-                    });
-                continue;
-            }
-            // Strict privacy isolation: never push Discord updates on direct desktop USER turns
-            // or while an explicit `DesktopTraceSession` already owns this bot.
-            if explicit_active || self.last_origin != TurnOrigin::SystemMessage {
-                continue;
-            }
-            let trace = self.trace.get_or_insert_with(|| {
-                let mut t = LiveTraceCard::new(self.workspace_root.clone())
-                    .with_locale(crate::i18n::process_locale());
-                if let Some(ref m) = self.last_model {
-                    t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
+                        if let Some(new_origin) = ev.origin_change {
+                            if new_origin == TurnOrigin::SystemMessage
+                                && matches!(self.task_state, ObserverTaskState::Waiting { .. })
+                                && self.active_card.is_some()
+                                && !explicit_active
+                            {
+                                // Single-card continuity: keep current card alive across subagent callbacks.
+                                self.last_origin = TurnOrigin::SystemMessage;
+                                self.task_state = ObserverTaskState::Active;
+                                self.last_activity_at = now;
+                                self.pending_subagents.clear();
+                                self.pending_background_task = false;
+                                self.last_had_non_self_cmd = false;
+                                continue;
+                            }
+                            if self.active_card.is_some() {
+                                self.collapse_active(api, registry, true, now);
+                            } else {
+                                self.reset_wait_state();
+                            }
+                            self.last_origin = new_origin;
+                            self.step_seq = 0;
+                            self.last_activity_at = now;
+                            self.trace = (new_origin == TurnOrigin::SystemMessage
+                                && !explicit_active)
+                                .then(|| {
+                                    let mut t = LiveTraceCard::new(self.workspace_root.clone())
+                                        .with_locale(crate::i18n::process_locale());
+                                    if let Some(ref m) = self.last_model {
+                                        t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
+                                    }
+                                    t
+                                });
+                            continue;
+                        }
+                        // Strict privacy isolation: never push Discord updates on direct desktop USER turns
+                        // or while an explicit `DesktopTraceSession` already owns this bot.
+                        if explicit_active || self.last_origin != TurnOrigin::SystemMessage {
+                            continue;
+                        }
+                        if ev.generic_background_running {
+                            if self.last_had_non_self_cmd {
+                                self.pending_background_task = true;
+                                self.last_activity_at = now;
+                            }
+                            continue;
+                        }
+                        let saw_planner_progress = ev.recovered;
+                        let saw_tools = !ev.tool_calls.is_empty();
+                        if saw_planner_progress {
+                            self.last_had_non_self_cmd = ev.has_non_self_run_command;
+                            self.last_activity_at = now;
+                        }
+                        if !ev.subagent_waits.is_empty() {
+                            self.pending_subagents.extend(ev.subagent_waits);
+                            self.last_activity_at = now;
+                        }
+                        if ev.has_schedule_wait {
+                            self.pending_background_task = true;
+                            self.last_activity_at = now;
+                        }
+                        let next_step_base = self.step_seq;
+                        let mut added_steps = 0u64;
+                        let has_meaningful = {
+                            let trace = self.ensure_trace(now);
+                            if let Some(m) = ev.model {
+                                trace.apply(LiveEvent::ModelInfo { model: m }, now);
+                            }
+                            if ev.recovered {
+                                trace.apply(LiveEvent::UpstreamRecovered, now);
+                            }
+                            if let Some((attempt, reason)) = ev.api_retry {
+                                trace.apply(LiveEvent::UpstreamRetry { attempt, reason }, now);
+                            }
+                            if let Some(focus) = ev.focus {
+                                trace.apply(LiveEvent::FocusUpdate { focus }, now);
+                            }
+                            if let Some(steps) = ev.steps {
+                                trace.apply(LiveEvent::StepsUpdate { steps }, now);
+                            }
+                            for (name, detail) in ev.tool_calls {
+                                added_steps = added_steps.saturating_add(1);
+                                trace.apply(
+                                    LiveEvent::StepStart {
+                                        step_index: Some(
+                                            next_step_base.saturating_add(added_steps),
+                                        ),
+                                        kind: name,
+                                        detail: Some(detail),
+                                    },
+                                    now,
+                                );
+                            }
+                            trace.has_meaningful_activity()
+                        };
+                        self.step_seq = next_step_base.saturating_add(added_steps);
+                        if saw_tools && matches!(self.task_state, ObserverTaskState::Idle) {
+                            self.task_state = ObserverTaskState::Active;
+                        }
+                        if self.active_card.is_none() && has_meaningful {
+                            self.post_or_patch_now(api, registry, now);
+                        }
+                        if ev.turn_finished {
+                            if !self.pending_subagents.is_empty() || self.pending_background_task {
+                                let wait_label = format_waiting_label(
+                                    crate::i18n::process_locale(),
+                                    &self.pending_subagents,
+                                    self.pending_background_task,
+                                );
+                                let trace = self.ensure_trace(now);
+                                trace.apply(
+                                    LiveEvent::EphemeralStatus {
+                                        text: Some(wait_label),
+                                    },
+                                    now,
+                                );
+                                self.task_state = ObserverTaskState::Waiting { since: now };
+                                self.last_activity_at = now;
+                                force_patch_wait = true;
+                            } else if self.active_card.is_some() {
+                                self.collapse_active(api, registry, true, now);
+                            } else {
+                                self.trace = None;
+                                self.reset_wait_state();
+                            }
+                        }
+                    }
                 }
-                t
-            });
-            if let Some(m) = ev.model {
-                trace.apply(LiveEvent::ModelInfo { model: m }, now);
             }
-            if ev.recovered {
-                trace.apply(LiveEvent::UpstreamRecovered, now);
-            }
-            if let Some((attempt, reason)) = ev.api_retry {
-                trace.apply(LiveEvent::UpstreamRetry { attempt, reason }, now);
-            }
-            if let Some(focus) = ev.focus {
-                trace.apply(LiveEvent::FocusUpdate { focus }, now);
-            }
-            if let Some(steps) = ev.steps {
-                trace.apply(LiveEvent::StepsUpdate { steps }, now);
-            }
-            for (name, detail) in ev.tool_calls {
-                self.step_seq = self.step_seq.saturating_add(1);
-                trace.apply(
-                    LiveEvent::StepStart {
-                        step_index: Some(self.step_seq),
-                        kind: name,
-                        detail: Some(detail),
-                    },
-                    now,
-                );
-            }
-            if self.active_card.is_none() && trace.has_meaningful_activity() {
-                let v2 = trace.render_running_v2(now, &[]);
-                if let Some(card_id) = api.trace_post_standalone_v2_unanchored(self.channel, &v2) {
-                    registry.register(ActiveTraceEntry {
-                        channel_id: self.channel.get(),
-                        card_msg_id: card_id.get(),
-                        actor_key: self.bot_key.clone(),
-                        runtime_kind: TraceRuntimeKind::Desktop,
-                        started_epoch: now_epoch_secs(),
-                        is_v2: true,
-                    });
-                    self.active_card = Some(card_id);
-                    self.active_card_is_v2 = true;
-                    self.last_rendered = Some(v2);
-                    self.last_patch = now;
-                }
-            }
-            if ev.turn_finished {
-                if self.active_card.is_some() {
-                    self.collapse_active(api, registry, true, now);
-                } else {
-                    self.trace = None;
-                }
-            }
+        }
+
+        if let ObserverTaskState::Waiting { since } = self.task_state
+            && !explicit_active
+            && now.saturating_duration_since(since.max(self.last_activity_at))
+                >= self.stale_wait_timeout
+        {
+            self.collapse_stale(api, registry, now);
+            return;
+        }
+
+        if force_patch_wait && !explicit_active {
+            self.post_or_patch_now(api, registry, now);
+            return;
         }
 
         if !explicit_active
-            && let (Some(card_id), Some(trace)) = (self.active_card, self.trace.as_ref())
+            && self.active_card.is_some()
             && now.duration_since(self.last_patch) >= PROGRESS_PATCH_INTERVAL
         {
-            if self.active_card_is_v2 {
-                let v2 = trace.render_running_v2(now, &[]);
-                let changed = self.last_rendered.as_ref().is_none_or(|prev| prev != &v2);
-                if changed && api.trace_patch_v2_by_id(self.channel, card_id, &v2) {
-                    self.last_rendered = Some(v2);
-                    self.last_patch = now;
-                }
-            } else {
-                let (content, embed) = trace.render_running_embed(now);
-                if api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
-                    self.last_rendered = Some(embed);
-                    self.last_patch = now;
-                }
-            }
+            self.post_or_patch_now(api, registry, now);
         }
     }
 }
@@ -759,7 +963,15 @@ pub(crate) fn spawn_passive_observers(
                         .as_deref()
                         .map(|h| h.passive_fold_gen(&bot_key))
                         .unwrap_or(0);
-                    state.tick(&api, &reg, explicit_active, fold_gen, Instant::now());
+                    let passive_prog = hub_bg.as_deref().and_then(|h| h.passive_progress(&bot_key));
+                    state.tick_with_progress(
+                        &api,
+                        &reg,
+                        explicit_active,
+                        fold_gen,
+                        passive_prog,
+                        Instant::now(),
+                    );
                 }
             })
         {
@@ -1156,6 +1368,198 @@ mod tests {
                 last.2["components"][0]["accent_color"],
                 crate::live_trace::TRACE_EMBED_COLOR
             );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_state_machine_waiting_continuity_privacy_stale_and_passive_progress() {
+        let dir = temp_dir("state-machine");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_stale_timeout(Duration::from_secs(30));
+
+        // 1. Self-relay `batonbird wait --replace` + GENERIC RUNNING must NOT trigger Waiting.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"timer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird wait lead-main --replace"}}]}"#,
+        );
+        append_line(&tp, r#"{"type":"GENERIC","status":"RUNNING"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(1));
+        assert!(obs.active_card.is_none());
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+
+        // 2. Single subagent invocation -> enters Waiting state instead of falsely completing.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Browser\"","Prompt":"\"secret\""}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(2));
+        assert_eq!(obs.active_card.map(Id::get), Some(5001));
+        assert!(matches!(obs.task_state, ObserverTaskState::Waiting { .. }));
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            let body_txt = last.2["components"][0]["components"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                body_txt.contains("Browser") && body_txt.contains("⏳"),
+                "expected waiting banner, got: {body_txt}"
+            );
+            assert!(!body_txt.contains("secret"));
+        }
+
+        // 3. Single-card continuity: subagent callback SYSTEM_MESSAGE reuses card 5001!
+        let posts_before = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "POST")
+            .count();
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"subagent done"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"send_message","args":{"Recipient":"\"11111111-2222\"","Message":"\"private\""}},{"name":"send_message","args":{"Recipient":"\"33333333-4444\"","Message":"\"private2\""}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(4));
+        let posts_after = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "POST")
+            .count();
+        assert_eq!(posts_before, posts_after, "must reuse existing card");
+        assert!(matches!(obs.task_state, ObserverTaskState::Waiting { .. }));
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            let body_txt = last.2["components"][0]["components"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                body_txt.contains("2 "),
+                "expected multi-subagent count, got: {body_txt}"
+            );
+            assert!(!body_txt.contains("private"));
+        }
+
+        // 4. `batonbird progress` updates passive card ephemeral line without opening a new card.
+        obs.tick_with_progress(
+            &api,
+            &reg,
+            false,
+            0,
+            Some((7, "Stage 2/5 synced".to_owned())),
+            t0 + Duration::from_secs(6),
+        );
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            let body_txt = last.2["components"][0]["components"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(body_txt.contains("Stage 2/5 synced"), "got: {body_txt}");
+        }
+
+        // 5. STALE timeout collapses honestly — NEVER claims completed.
+        obs.tick_with_progress(
+            &api,
+            &reg,
+            false,
+            0,
+            Some((7, "Stage 2/5 synced".to_owned())),
+            t0 + Duration::from_secs(40),
+        );
+        assert!(obs.active_card.is_none());
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+        assert!(reg.list().is_empty());
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            assert_eq!(last.0, "PATCH");
+            let txt = last.2["components"][0]["content"].as_str().unwrap();
+            assert!(
+                txt.contains("⏸️"),
+                "stale collapse must be honest timeout, got: {txt}"
+            );
+            assert!(!txt.contains("✅"));
+        }
+
+        // 6. USER_INPUT arriving during Waiting collapses immediately (privacy gate).
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"schedule","args":{"DurationSeconds":60}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(42));
+        assert!(obs.active_card.is_some());
+        assert!(matches!(obs.task_state, ObserverTaskState::Waiting { .. }));
+
+        append_line(&tp, r#"{"type":"USER_INPUT","content":"local chat"}"#);
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(43));
+        assert!(obs.active_card.is_none());
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+
+        // 7. `fold_gen` (batonbird reply/send) collapses active Waiting card as completed.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo check"}}]}"#,
+        );
+        append_line(&tp, r#"{"type":"GENERIC","status":"RUNNING"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(45));
+        assert!(matches!(obs.task_state, ObserverTaskState::Waiting { .. }));
+        obs.tick(&api, &reg, false, 1, t0 + Duration::from_secs(46));
+        assert!(obs.active_card.is_none());
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            let txt = last.2["components"][0]["content"].as_str().unwrap();
+            assert!(txt.contains("✅"), "fold_gen must mark completed: {txt}");
         }
         let _ = fs::remove_dir_all(&dir);
     }

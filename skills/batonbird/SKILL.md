@@ -37,9 +37,9 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
 - **macOS permissions**: `batonbird permissions check [--config <path>] [--shim <path>] [--json]`, `batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`
 - **Desktop / local-peer consumer**:
   - `batonbird wait <actor> --replace` (auto-reconnects cleanly across daemon restarts)
-  - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--silent] --stdin`
-  - `batonbird reply <actor> [--reply-to <id>] --stdin`
-  - `batonbird progress <actor> --for <msg_id> --text "<step>"`
+  - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] --stdin`
+  - `batonbird reply <actor> [--reply-to <id>] [--badge-only] [--silent] --stdin`
+  - `batonbird progress <actor> [--for <msg_id>] --text "<step>"` (updates explicit or passive live trace card's ephemeral status line)
 - **Structured local peer bus** (always use single-quoted heredoc `<<'EOF'` + `--stdin` when body contains backticks or `$VAR`):
   - `batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] --stdin`
   - `handback`, `notify`, and `escalate` close the chain and wake the initiator once.

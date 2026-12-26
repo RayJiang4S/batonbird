@@ -1206,6 +1206,7 @@ pub(crate) fn execute_clone_turn(
     prompt: &str,
     header_note: Option<String>,
     silent: bool,
+    reply_to_owner: Option<Id>,
 ) -> Result<(String, Option<Id>)> {
     let rec = clones.get(clone_id).ok_or("clone_not_found")?;
     if rec.status != CloneStatus::Active {
@@ -1491,8 +1492,10 @@ pub(crate) fn execute_clone_turn(
         Ok(o) => o,
         Err(reason) => {
             let owner_uid = (!silent).then_some(daemon.config.owner.get());
-            let notice =
-                crate::lane_runtime::ensure_mention_prefix(failure_notice(reason), owner_uid);
+            let notice = crate::lane_runtime::append_owner_subtext_mention(
+                failure_notice(reason),
+                owner_uid,
+            );
             let _ = api.send_standalone_segment(
                 thread_ch,
                 &notice,
@@ -1551,8 +1554,17 @@ pub(crate) fn execute_clone_turn(
     } else {
         0
     };
-    let sent_ids = super::turn::send_standalone_with_overflow_fallback(
-        api, thread_ch, &plan, base_flags, None,
+    let reply_anchor = reply_to_owner
+        .filter(|_| !silent)
+        .map(|id| (id, daemon.config.notify_replied_user));
+    let sent_ids = super::turn::send_standalone_with_options(
+        api,
+        thread_ch,
+        &plan,
+        base_flags,
+        None,
+        None,
+        reply_anchor,
     )?;
     let first_sent_id = sent_ids.first().copied();
     if let Some(last) = sent_ids.last() {
@@ -1648,6 +1660,7 @@ pub(crate) fn spawn_owner_clone_turn(
                 &prompt,
                 None,
                 false,
+                Some(msg.id),
             );
         });
 }
@@ -1908,6 +1921,7 @@ pub(crate) fn handle_clone_spawn(
                     &brief_bg,
                     Some(hdr_bg),
                     false,
+                    None,
                 );
             });
 

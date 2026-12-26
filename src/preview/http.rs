@@ -674,6 +674,43 @@ impl DiscordPreview {
             .filter(|id| *id > channel)
     }
 
+    /// Send a reply segment referencing `reply_to` with controlled
+    /// `allowed_mentions.replied_user` (forced `false` when `SUPPRESS_NOTIFICATIONS` is set).
+    /// Used for headless Clone Thread owner replies so segment 0 triggers a native
+    /// zero-clutter app badge without adding `@owner` to the message text.
+    pub fn send_reply_segment(
+        &self,
+        channel: NonZeroU64,
+        reply_to: NonZeroU64,
+        text: &str,
+        flags: u64,
+        notify_replied_user: bool,
+        attachments: &[CodeAttachment],
+    ) -> Option<NonZeroU64> {
+        if text.trim().is_empty()
+            || text.encode_utf16().count() > 2000
+            || text.contains('\0')
+            || text.trim() == "NO_REPLY"
+        {
+            return None;
+        }
+        let mut req = crate::discord_projection::post_with_options(
+            channel.get(),
+            reply_to.get(),
+            text,
+            flags,
+            notify_replied_user,
+        );
+        req["body"]["message_reference"]["fail_if_not_exists"] = json!(false);
+        let raw = self.send_json_or_multipart(&req, attachments)?;
+        let ack = crate::turn_stream::decode_json(&raw).ok()?;
+        ack["id"]
+            .as_str()?
+            .parse::<NonZeroU64>()
+            .ok()
+            .filter(|id| *id > channel)
+    }
+
     /// Send a standalone message with interactive components (e.g. local peer-bus
     /// escalation card with `继续 +10轮` / `结案` buttons). Never retries POSTs.
     pub fn send_standalone_interactive(
@@ -2321,33 +2358,17 @@ impl DiscordPreview {
         attachments: &[CodeAttachment],
         request: &Value,
     ) -> Option<Vec<u8>> {
-        let answer = request["body"]["content"].as_str()?;
-        if channel == 0
-            || id <= channel
-            || answer.trim().is_empty()
-            || answer.encode_utf16().count() > 2000
-            || answer.contains('\0')
-            || answer.trim() == "NO_REPLY"
-        {
-            return None;
-        }
-        let mut expected = crate::discord_projection::post_with_flags(channel, id, answer, flags);
-        expected["body"]["nonce"] = json!(format!("bb:r:{id}"));
-        expected["body"]["enforce_nonce"] = json!(true);
-        if *request != expected {
-            return None;
-        }
-        self.send_json_or_multipart(&expected, attachments)
+        self.final_reply_with_ping(channel, id, flags, false, attachments, request)
     }
 
-    /// Single attempt for a controlled collaboration first reply with explicit
-    /// Discord `flags`, at most one peer mention, and optional text attachments.
-    pub(crate) fn final_collab_reply_with_options(
+    /// Single attempt for a reserved final reply with explicit Discord `flags`,
+    /// optional `replied_user` mention ping, and optional text attachments.
+    pub(crate) fn final_reply_with_ping(
         &self,
         channel: u64,
         id: u64,
         flags: u64,
-        mention_bot: Option<u64>,
+        notify_replied_user: bool,
         attachments: &[CodeAttachment],
         request: &Value,
     ) -> Option<Vec<u8>> {
@@ -2361,12 +2382,52 @@ impl DiscordPreview {
         {
             return None;
         }
-        let mut expected = crate::discord_projection::post_collab_with_flags(
+        let mut expected = crate::discord_projection::post_with_options(
+            channel,
+            id,
+            answer,
+            flags,
+            notify_replied_user,
+        );
+        expected["body"]["nonce"] = json!(format!("bb:r:{id}"));
+        expected["body"]["enforce_nonce"] = json!(true);
+        if *request != expected {
+            return None;
+        }
+        self.send_json_or_multipart(&expected, attachments)
+    }
+
+    /// Single attempt for a controlled collaboration first reply with explicit
+    /// Discord `flags`, at most one peer mention, optional `replied_user` ping,
+    /// and optional text attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn final_collab_reply_with_ping(
+        &self,
+        channel: u64,
+        id: u64,
+        flags: u64,
+        mention_bot: Option<u64>,
+        notify_replied_user: bool,
+        attachments: &[CodeAttachment],
+        request: &Value,
+    ) -> Option<Vec<u8>> {
+        let answer = request["body"]["content"].as_str()?;
+        if channel == 0
+            || id <= channel
+            || answer.trim().is_empty()
+            || answer.encode_utf16().count() > 2000
+            || answer.contains('\0')
+            || answer.trim() == "NO_REPLY"
+        {
+            return None;
+        }
+        let mut expected = crate::discord_projection::post_collab_with_options(
             channel,
             id,
             answer,
             flags,
             mention_bot,
+            notify_replied_user,
         );
         expected["body"]["nonce"] = json!(format!("bb:r:{id}"));
         expected["body"]["enforce_nonce"] = json!(true);

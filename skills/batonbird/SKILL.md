@@ -28,7 +28,7 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
 - **Health & status**: `batonbird status [--json] [--stats]`
 - **Desktop / local-peer consumer**:
   - `batonbird wait <actor> --replace` (auto-reconnects cleanly across daemon restarts)
-  - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--silent] --stdin`
+  - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--silent] --stdin`
   - `batonbird reply <actor> [--reply-to <id>] --stdin`
   - `batonbird progress <actor> --for <msg_id> --text "<step>"`
 - **Structured local peer bus** (always use single-quoted heredoc `<<'EOF'` + `--stdin` when body contains backticks or `$VAR`):
@@ -38,12 +38,16 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
   - Choice: `batonbird ask <actor> --title "<title>" --option "<opt1>" --option "<opt2>" [...] [--timeout <secs>]` (2–5 buttons, 6–25 select dropdown)
   - High-risk approval: `batonbird ask <actor> --title "<title>" --confirm [--danger] [--body <text|->] [--timeout <secs>]` (owner-only, one-shot anti-replay, wakes `<actor>`)
 - **Clone (`分身`) Thread lifecycle**:
-  - Spawn fresh: `batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] --brief -`
+  - Spawn fresh: `batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--auto-archive <60|1440|4320|10080>] --brief -` (defaults to `10080` = 7 days)
   - Rename active clone (syncs Discord Thread title & `clones.json`): `batonbird clone rename <clone_id> --name "<new_title>"`
   - Naming convention: pass a concise `--name` of 4–12 Chinese chars or 3–6 English words (`<subject> + <action/topic>`), strip filler/prefixes like `[task]` or `clone-`, and never auto-truncate `--brief`.
   - Adopt existing (zero-token):
-    - Headless: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] --engine <agy|codex|grok> --session-id <sid> [--fork]` (note: AGY rejects `--fork` fail-closed).
-    - Desktop proxy: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] --desktop-actor <actor>`
+    - Headless: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] --engine <agy|codex|grok> --session-id <sid> [--fork]` (note: AGY rejects `--fork` fail-closed).
+    - Desktop proxy: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] --desktop-actor <actor>`
+  - Discord native Thread controls (bidirectional `THREAD_UPDATE` sync):
+    - `Leave Thread`: hides into Active tray; `batonbird ask`, `--mention owner`, errors, and escalations pop it back into Joined.
+    - `Close Thread` / auto-archive (`archived: true, locked: false`): cold standby — `clones.json` stays `Active`, send a message to wake.
+    - `Lock Thread` (`locked: true`): auto-archives in `clones.json`, adds `✅ ` prefix, clears bilateral links, and sends owner handback. `Unlock` / reopen auto-revives and strips `✅ `.
   - Switch engine (preserves all engine sessions): `batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]`
   - List / Link / Unlink: `batonbird clone list [--owner <bot>] [--all]`, `link <a> <b>`, `unlink <a> <b>`
   - Archive (sends summary auto-handback, locks Thread, preserves disk sessions): `batonbird clone archive <clone_id> --stdin`

@@ -231,6 +231,28 @@ pub fn close_button_label(locale: Locale) -> &'static str {
     locale.pick("⏹ Close", "⏹ 结案")
 }
 
+pub fn clone_native_lock_handback(locale: Locale, name: &str, clone_id: &str) -> String {
+    match locale {
+        Locale::En => {
+            format!("Clone \"{name}\" (`{clone_id}`) was archived via native Discord thread lock.")
+        }
+        Locale::ZhCn => {
+            format!("分身「{name}」（`{clone_id}`）已通过 Discord 原生锁定归档。")
+        }
+    }
+}
+
+pub fn clone_native_unlock_notice(locale: Locale, name: &str, clone_id: &str) -> String {
+    match locale {
+        Locale::En => format!(
+            "-# 🔄 Clone \"{name}\" (`{clone_id}`) was automatically revived via native Discord unlock. Previous session context is intact — you can continue chatting."
+        ),
+        Locale::ZhCn => format!(
+            "-# 🔄 已通过 Discord 原生解锁自动复活分身「{name}」（`{clone_id}`），原会话上下文已恢复，可直接继续对话。"
+        ),
+    }
+}
+
 pub fn watchdog_desktop_recovered(locale: Locale, label: &str, bot: &str) -> String {
     match locale {
         Locale::En => {
@@ -559,5 +581,18 @@ mod tests {
         assert!(watchdog_desktop_offline(Locale::ZhCn, "Bot", "b", 5).contains("5 分钟"));
         assert!(watchdog_quota_redline(Locale::En, "Codex", 10).contains("10%"));
         assert!(watchdog_quota_redline(Locale::ZhCn, "Codex", 10).contains("额度红线"));
+        assert!(
+            clone_native_lock_handback(Locale::En, "API", "clone-1").contains("native Discord")
+        );
+        assert!(
+            clone_native_lock_handback(Locale::ZhCn, "API", "clone-1").contains("原生锁定归档")
+        );
+        assert!(
+            clone_native_unlock_notice(Locale::En, "API", "clone-1")
+                .contains("automatically revived")
+        );
+        assert!(
+            clone_native_unlock_notice(Locale::ZhCn, "API", "clone-1").contains("自动复活分身")
+        );
     }
 }

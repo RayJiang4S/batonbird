@@ -62,6 +62,7 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
             let mut reply_to = None;
             let mut react = None;
             let mut mention_bot = None;
+            let mut mention_owner = false;
             let mut silent = false;
             let mut plain = false;
             let mut read_stdin = false;
@@ -93,6 +94,19 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
                                 .parse::<u64>()
                                 .map_err(|_| "bad_arg")?,
                         );
+                    }
+                    "--mention" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("bad_arg")?;
+                        if val.eq_ignore_ascii_case("owner") {
+                            mention_owner = true;
+                        } else {
+                            let uid = val.parse::<u64>().map_err(|_| "bad_arg")?;
+                            if uid == 0 {
+                                return Err("bad_arg");
+                            }
+                            mention_bot = Some(uid);
+                        }
                     }
                     "--silent" => silent = true,
                     "--plain" => plain = true,
@@ -130,6 +144,7 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
                     text,
                     react,
                     mention_bot,
+                    mention_owner,
                     silent,
                     plain,
                     is_reply: sub == "reply",
@@ -419,6 +434,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut model = None;
             let mut effort = None;
             let mut brief = None;
+            let mut auto_archive_mins = None;
             let mut read_stdin = false;
             let mut i = 2usize;
             while i < args.len() {
@@ -442,6 +458,18 @@ pub(crate) fn parse_cli_clone_command(
                     "--effort" => {
                         i += 1;
                         effort = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--auto-archive" => {
+                        i += 1;
+                        let parsed = args
+                            .get(i)
+                            .ok_or("bad_arg")?
+                            .parse::<u32>()
+                            .map_err(|_| "bad_auto_archive")?;
+                        if !super::clone::is_valid_auto_archive_mins(parsed) {
+                            return Err("bad_auto_archive");
+                        }
+                        auto_archive_mins = Some(parsed);
                     }
                     "--brief" => {
                         i += 1;
@@ -488,6 +516,7 @@ pub(crate) fn parse_cli_clone_command(
                     engine,
                     model,
                     effort,
+                    auto_archive_mins,
                     brief,
                 },
                 true,
@@ -604,6 +633,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut effort = None;
             let mut fork = false;
             let mut desktop_actor = None;
+            let mut auto_archive_mins = None;
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -659,6 +689,18 @@ pub(crate) fn parse_cli_clone_command(
                     "--desktop-actor" => {
                         i += 1;
                         desktop_actor = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--auto-archive" => {
+                        i += 1;
+                        let parsed = args
+                            .get(i)
+                            .ok_or("bad_arg")?
+                            .parse::<u32>()
+                            .map_err(|_| "bad_auto_archive")?;
+                        if !super::clone::is_valid_auto_archive_mins(parsed) {
+                            return Err("bad_auto_archive");
+                        }
+                        auto_archive_mins = Some(parsed);
                     }
                     "--socket" => {
                         i += 1;
@@ -723,6 +765,7 @@ pub(crate) fn parse_cli_clone_command(
                     effort,
                     fork,
                     desktop_actor,
+                    auto_archive_mins,
                 },
                 true,
             ))
@@ -1248,6 +1291,7 @@ mod tests {
                 ref model,
                 ref effort,
                 ref brief,
+                ..
             } if owner == "lead-main"
                 && name == "专项排查"
                 && engine == "codex"
@@ -1591,5 +1635,134 @@ mod tests {
             .unwrap_err(),
             "ask_options_range"
         );
+    }
+
+    #[test]
+    fn auto_archive_and_mention_owner_cli_flags_validate() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        for mins in ["60", "1440", "4320", "10080"] {
+            let expected: u32 = mins.parse().unwrap();
+            let (_, req_sp, _) = parse_cli_clone_command(&args(&[
+                "clone",
+                "spawn",
+                "--owner",
+                "lead-main",
+                "--name",
+                "Audit",
+                "--engine",
+                "codex",
+                "--auto-archive",
+                mins,
+                "--brief",
+                "run",
+            ]))
+            .unwrap();
+            assert!(matches!(
+                req_sp,
+                DesktopIpcRequest::CloneSpawn {
+                    auto_archive_mins: Some(v),
+                    ..
+                } if v == expected
+            ));
+
+            let (_, req_ad, _) = parse_cli_clone_command(&args(&[
+                "clone",
+                "adopt",
+                "--owner",
+                "lead-main",
+                "--name",
+                "Audit",
+                "--engine",
+                "codex",
+                "--session-id",
+                "sess-1",
+                "--auto-archive",
+                mins,
+            ]))
+            .unwrap();
+            assert!(matches!(
+                req_ad,
+                DesktopIpcRequest::CloneAdopt {
+                    auto_archive_mins: Some(v),
+                    ..
+                } if v == expected
+            ));
+        }
+
+        for bad in ["120", "0", "9999", "abc"] {
+            assert_eq!(
+                parse_cli_clone_command(&args(&[
+                    "clone",
+                    "spawn",
+                    "--owner",
+                    "lead-main",
+                    "--name",
+                    "Audit",
+                    "--engine",
+                    "codex",
+                    "--auto-archive",
+                    bad,
+                    "--brief",
+                    "run",
+                ]))
+                .unwrap_err(),
+                "bad_auto_archive"
+            );
+            assert_eq!(
+                parse_cli_clone_command(&args(&[
+                    "clone",
+                    "adopt",
+                    "--owner",
+                    "lead-main",
+                    "--name",
+                    "Audit",
+                    "--engine",
+                    "codex",
+                    "--session-id",
+                    "sess-1",
+                    "--auto-archive",
+                    bad,
+                ]))
+                .unwrap_err(),
+                "bad_auto_archive"
+            );
+        }
+
+        let (_, send_owner) = parse_cli_ipc_command(&args(&[
+            "send",
+            "lead-main",
+            "--mention",
+            "owner",
+            "--text",
+            "Please check",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            send_owner,
+            DesktopIpcRequest::Send {
+                mention_owner: true,
+                mention_bot: None,
+                ..
+            }
+        ));
+
+        let (_, reply_uid) = parse_cli_ipc_command(&args(&[
+            "reply",
+            "lead-main",
+            "--mention",
+            "12345",
+            "--text",
+            "Ping peer",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            reply_uid,
+            DesktopIpcRequest::Send {
+                mention_owner: false,
+                mention_bot: Some(12345),
+                is_reply: true,
+                ..
+            }
+        ));
     }
 }

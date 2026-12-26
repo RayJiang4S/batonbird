@@ -676,6 +676,21 @@ impl DiscordPreview {
         }
     }
 
+    /// Update a Discord Thread's `auto_archive_duration` (only valid Discord
+    /// presets: 60, 1440, 4320, or 10080 minutes).
+    pub fn update_thread_auto_archive(&self, thread: NonZeroU64, auto_archive_mins: u32) -> bool {
+        if !matches!(auto_archive_mins, 60 | 1440 | 4320 | 10080) {
+            return false;
+        }
+        let path = format!("/channels/{thread}");
+        let Ok(body) = serde_json::to_vec(&json!({ "auto_archive_duration": auto_archive_mins }))
+        else {
+            return false;
+        };
+        let resp = self.guarded(|| self.http.send_with_post_agent("PATCH", &path, body));
+        resp["status"].as_u64() == Some(200)
+    }
+
     /// Rename a Discord Thread (`PATCH /channels/{thread}` with `{"name": ...}`).
     pub fn rename_thread(&self, thread: NonZeroU64, name: &str) -> bool {
         let trimmed = name.trim();
@@ -1620,6 +1635,19 @@ impl DiscordPreview {
         components: &Value,
         silent: bool,
     ) -> Option<NonZeroU64> {
+        self.send_standalone_v2_with_mentions(channel, components, silent, &[])
+    }
+
+    /// Post a standalone Components V2 message allowing explicit user mentions
+    /// (e.g. `<@owner>` on Clone Thread `ask` prompts so a left thread pops back
+    /// into Discord's Joined sidebar). Never includes `content` or `embeds`.
+    pub fn send_standalone_v2_with_mentions(
+        &self,
+        channel: NonZeroU64,
+        components: &Value,
+        silent: bool,
+        allowed_users: &[NonZeroU64],
+    ) -> Option<NonZeroU64> {
         if components.as_array().is_none_or(Vec::is_empty) {
             return None;
         }
@@ -1629,11 +1657,17 @@ impl DiscordPreview {
             } else {
                 0
             };
+        let allowed_mentions = if allowed_users.is_empty() {
+            json!({"parse": [], "replied_user": false})
+        } else {
+            let users: Vec<String> = allowed_users.iter().map(|id| id.to_string()).collect();
+            json!({"parse": [], "users": users, "replied_user": false})
+        };
         let path = format!("/channels/{channel}/messages");
         let body = json!({
             "flags": flags,
             "components": components,
-            "allowed_mentions": {"parse": [], "replied_user": false}
+            "allowed_mentions": allowed_mentions
         });
         let bytes = serde_json::to_vec(&body).ok()?;
         let resp = self.guarded(|| self.http.send_post(&path, bytes));
@@ -3496,9 +3530,17 @@ mod scope_tests {
         );
         let modal = json!({"custom_id": "bb:clone_submit:lead-main", "title": "Spawn Clone", "components": []});
         assert!(api.respond_interaction_modal("1234", "tok", &modal));
+        let owner_uid = NonZeroU64::new(999).unwrap();
+        assert_eq!(
+            api.send_standalone_v2_with_mentions(ch, &card, false, &[owner_uid])
+                .map(NonZeroU64::get),
+            Some(5001)
+        );
+        assert!(api.update_thread_auto_archive(NonZeroU64::new(7777).unwrap(), 10080));
+        assert!(!api.update_thread_auto_archive(NonZeroU64::new(7777).unwrap(), 120));
 
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.len(), 10);
+        assert_eq!(recorded.len(), 12);
         // Trace POST
         assert_eq!(
             recorded[0].2["flags"],
@@ -3566,5 +3608,17 @@ mod scope_tests {
             "bb:clone_submit:lead-main"
         );
         assert!(recorded[9].2["data"].get("flags").is_none());
+        // Standalone V2 with explicit allowed_mentions.users
+        assert_eq!(
+            recorded[10].2["flags"],
+            crate::components_v2::FLAG_IS_COMPONENTS_V2
+        );
+        assert_eq!(recorded[10].2["allowed_mentions"]["users"], json!(["999"]));
+        assert!(recorded[10].2.get("content").is_none());
+        assert!(recorded[10].2.get("embeds").is_none());
+        // Update thread auto_archive_duration (invalid 120 rejected without HTTP call)
+        assert_eq!(recorded[11].0, "PATCH");
+        assert_eq!(recorded[11].1, "/api/v10/channels/7777");
+        assert_eq!(recorded[11].2, json!({"auto_archive_duration": 10080}));
     }
 }

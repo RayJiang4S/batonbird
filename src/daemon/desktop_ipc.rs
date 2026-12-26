@@ -161,6 +161,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             engine,
             model,
             effort,
+            auto_archive_mins,
             brief,
         } => super::clone::handle_clone_spawn(
             ctx,
@@ -169,6 +170,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             &engine,
             model.as_deref(),
             effort.as_deref(),
+            auto_archive_mins,
             &brief,
         ),
         DesktopIpcRequest::CloneList { owner, all } => {
@@ -199,6 +201,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             effort,
             fork,
             desktop_actor,
+            auto_archive_mins,
         } => super::clone::handle_clone_adopt(
             ctx,
             &owner,
@@ -213,6 +216,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             effort.as_deref(),
             fork,
             desktop_actor.as_deref(),
+            auto_archive_mins,
         ),
         DesktopIpcRequest::CloneSwitch {
             clone_id,
@@ -256,12 +260,18 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             text,
             react,
             mention_bot,
+            mention_owner,
             silent,
             plain,
             is_reply,
         } => {
             let Some(hub) = ctx.hub.as_ref() else {
                 return json!({"ok": false, "error": "desktop_hub_missing"});
+            };
+            let effective_mention = if mention_owner {
+                Some(ctx.daemon.config.owner.get())
+            } else {
+                mention_bot
             };
             handle_desktop_send(
                 ctx,
@@ -271,7 +281,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 reply_to,
                 text.as_deref(),
                 react.as_deref(),
-                mention_bot,
+                effective_mention,
                 silent,
                 plain,
                 is_reply,
@@ -621,7 +631,7 @@ pub(crate) fn handle_desktop_send(
                 allowed_mention
             }
         } else {
-            None
+            allowed_mention
         };
         let mut prev: Option<Id> = None;
         for (idx, part) in parts.iter().enumerate() {
@@ -632,7 +642,7 @@ pub(crate) fn handle_desktop_send(
                     0
                 };
             let receipt_res = if idx == 0 {
-                if is_collab {
+                if is_collab || out_mention.is_some() {
                     let req =
                         post_collab_with_flags(ch.get(), orig.get(), part, seg_flags, out_mention);
                     ReservedReply {

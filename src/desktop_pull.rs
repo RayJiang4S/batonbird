@@ -759,6 +759,8 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         mention_bot: Option<u64>,
         #[serde(default)]
+        mention_owner: bool,
+        #[serde(default)]
         silent: bool,
         #[serde(default)]
         plain: bool,
@@ -796,6 +798,8 @@ pub enum DesktopIpcRequest {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        #[serde(default)]
+        auto_archive_mins: Option<u32>,
         brief: String,
     },
     CloneList {
@@ -843,6 +847,8 @@ pub enum DesktopIpcRequest {
         fork: bool,
         #[serde(default)]
         desktop_actor: Option<String>,
+        #[serde(default)]
+        auto_archive_mins: Option<u32>,
     },
     CloneSwitch {
         clone_id: String,
@@ -1983,6 +1989,7 @@ mod tests {
                 text: Some("ok".to_owned()),
                 react: None,
                 mention_bot: None,
+                mention_owner: false,
                 silent: false,
                 plain: false,
                 is_reply: true,

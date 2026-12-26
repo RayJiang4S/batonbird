@@ -35,7 +35,7 @@ A compact, fail-closed single-process Rust router that turns Discord into a tran
   - `/stop` — interrupts active turns or triggers owner brake.
   - `/jobs` — multi-dimensional dashboard over local scheduled jobs (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with one-click owner troubleshooting dispatch.
 - **Transparent Live Progress Cards**: Tech-blue Embed card (`0x3498DB`) showing task checklists, current tool heartbeat, and elapsed time — collapsing cleanly to a single subtext summary line when finished. Restart-safe via `active-traces.json` (`0600`).
-- **Clone (`分身`) Thread Lifecycle**: `spawn`, `adopt` (existing Threads, headless sessions with `--fork` on Codex/Grok, or desktop proxies), `switch`, `link` / `unlink`, `archive` (with auto-handback summary), and lossless `revive`.
+- **Clone (`分身`) Thread Lifecycle**: `spawn`, `adopt` (existing Threads, headless sessions with `--fork` on Codex/Grok, or desktop proxies), `switch`, `link` / `unlink`, `archive` (adds `✅ ` prefix, locks Thread, sends auto-handback summary), and lossless `revive` (restores clean title). Defaults to 7-day auto-archive (`10080` mins; configurable via `--auto-archive <60|1440|4320|10080>`). Bidirectional Discord `THREAD_UPDATE` sync treats `Close Thread` as cold standby (`Active`), `Lock Thread` as archive + owner handback, and `Unlock` as auto-revive. `batonbird ask`, `--mention owner`, errors, and escalations mention `<@owner>` inside Clone Threads so left threads pop back into Joined.
 - **Structured Local Peer Bus & Guardrail 2.0**: Fast Unix-socket inter-agent messaging (`dispatch` / `followup` / `handback` / `escalate` / `notify`) with `trust_domain` isolation, per-chain hop/turn limits (independent tasks never exhaust a global cap), 60s ping-pong breaker, repeated-output detection, explicit `handback` deduplication, and owner `🟥` brake.
 - **Mobile Zero-Typing Interactions (V2.3)**: Restrained one-tap `📦 Archive Clone` button on clone completion (`[完结]` / active `handback`), unified `batonbird ask` choice/approval cards (owner-only, one-shot anti-replay, TTL), `/status` native Spawn Clone Modal, and generic 0-token `reaction_hooks` (owner-only emoji → local script stdin JSON → `ack_emoji`, e.g., Apple Reminders / Notion / Todoist / Webhook).
 - **Zero-Certificate macOS TCC Helper**: Optional `batonbird-shim` parent shell preserves macOS Removable Volumes / Full Disk Access grants across hot rebuilds of `batonbird-daemon`.
@@ -94,8 +94,8 @@ batonbird ask <actor> --title "<title>" [--option "<o>" ... | --confirm [--dange
 batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
 
 # Clone (分身) Thread lifecycle
-batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] --brief <text|->
-batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>)
+batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--auto-archive <60|1440|4320|10080>] --brief <text|->
+batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>)
 batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]
 batonbird clone list [--owner <bot>] [--all]
 batonbird clone link <clone_a> <clone_b>

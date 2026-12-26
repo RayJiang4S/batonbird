@@ -35,7 +35,7 @@
   - `/stop`：即时强停在途无头回合，或在协作频道触发主人急刹。
   - `/jobs`：多维度只读定时任务看板（读取 `quota.jobs_dir` 或 `BATONBIRD_JOBS_DIR`），支持异常置顶与一键派对应负责人排查。
 - **蓝条 Embed 实时进度卡**：执行中以科技蓝竖条卡片呈现任务清单、当前动作心跳与累计耗时；完工瞬间优雅坍缩为 1 行清爽灰小字；配合 `active-traces.json`（`0600`）防止重启留下僵尸卡。
-- **完整分身（Clone）Thread 生命周期**：支持 `spawn`（孵化隔离分身）、`adopt`（无损纳管已有 Thread、Codex/Grok `--fork` 或桌面实时代理）、`switch`（三引擎热切保会话）、`link` / `unlink`（同安全域双向协作）、`archive`（自动结案回传摘要）与无损 `revive`。
+- **完整分身（Clone）Thread 生命周期**：支持 `spawn`（孵化隔离分身）、`adopt`（无损纳管已有 Thread、Codex/Grok `--fork` 或桌面实时代理）、`switch`（三引擎热切保会话）、`link` / `unlink`（同安全域双向协作）、`archive`（标题自动加 `✅ ` 前缀、锁定并回传摘要）与无损 `revive`（还原干净标题）。默认 7 天自动隐藏（`10080` 分钟，支持 `--auto-archive <60|1440|4320|10080>`）。双向同步 Discord 原生 `THREAD_UPDATE`：`Close Thread` 视作冷备休眠保持 `Active`，`Lock Thread` 自动归档并回传本尊，`Unlock` 自动复活并恢复原会话。分身 Thread 内仅在 `batonbird ask`、`--mention owner`、失败告警与升级通知时 `@owner`，把收在 Active 托盘的线程弹回 Joined。
 - **统一本地结构化总线与护栏 2.0**：走本机 Unix Socket 直投 `dispatch` / `followup` / `handback` / `escalate` / `notify`，按 `trust_domain` 强隔离（永久锁死 `family_restricted` / `shared_room`）；按链核算 `max_hops` / `max_auto_turns`（无关新任务永不互相消耗全局额度），配套 60s 乒乓熔断、重复输出检测、显式回传去重与 `🟥` 急刹。
 - **手机端零打字交互闭环（V2.3）**：分身 `[完结]` 或 `handback` 时附克制的 `📦 软归档回收` 按钮；统一 `batonbird ask` 单选/高风险审批卡（仅主人、一次性防重放、TTL）；`/status` 内嵌原生弹窗新建分身；可选纯 0-Token 通用 `reaction_hooks`（主人贴 Emoji → 本地脚本 stdin JSON → `ack_emoji`，可接 Apple Reminders / Notion / Todoist / Webhook）。
 - **零证书 macOS TCC 稳定启动壳**：可选的 `batonbird-shim` 父壳在热更新主程序时永不替换自身，保持外置盘 / 完全磁盘访问权限长期有效，无需手工建自签名证书。
@@ -94,8 +94,8 @@ batonbird ask <actor> --title "<标题>" [--option "<选项>" ... | --confirm [-
 batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
 
 # 分身（Clone）Thread 生命周期
-batonbird clone spawn --owner <bot> --name "<标题>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] --brief <text|->
-batonbird clone adopt --owner <bot> --name "<标题>" [--thread-id <id>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>)
+batonbird clone spawn --owner <bot> --name "<标题>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--auto-archive <60|1440|4320|10080>] --brief <text|->
+batonbird clone adopt --owner <bot> --name "<标题>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>)
 batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]
 batonbird clone list [--owner <bot>] [--all]
 batonbird clone link <clone_a> <clone_b>

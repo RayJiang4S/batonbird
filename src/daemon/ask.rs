@@ -67,6 +67,7 @@ pub struct AskPrompt {
     pub kind: AskKind,
     pub locale: Locale,
     pub timeout_secs: u64,
+    pub mention_owner: Option<u64>,
     expires_at: Instant,
     resolved: Option<AskResolution>,
 }
@@ -93,9 +94,15 @@ impl AskPrompt {
             kind,
             locale,
             timeout_secs,
+            mention_owner: None,
             expires_at: now + Duration::from_secs(timeout_secs),
             resolved: None,
         }
+    }
+
+    pub fn with_mention_owner(mut self, owner_id: Option<u64>) -> Self {
+        self.mention_owner = owner_id.filter(|id| *id != 0);
+        self
     }
 }
 
@@ -321,8 +328,20 @@ pub fn build_ask_v2_card(prompt: &AskPrompt, resolved: Option<&AskResolution>) -
         }
     };
 
+    let header_note = if resolved.is_none() {
+        prompt.mention_owner.map(|uid| format!("<@{uid}>"))
+    } else {
+        None
+    };
     let body = prompt.body.as_deref().unwrap_or("");
-    components_v2::card_container(color, None, &prompt.title, body, Some(&footer), &[row])
+    components_v2::card_container(
+        color,
+        header_note.as_deref(),
+        &prompt.title,
+        body,
+        Some(&footer),
+        &[row],
+    )
 }
 
 pub fn format_ask_wakeup_prompt(prompt: &AskPrompt, res: &AskResolution) -> String {
@@ -392,33 +411,34 @@ pub(crate) fn handle_ask(
             return Err("ask_timeout_invalid");
         }
 
-        let (api, target_ch, scope_route) = if let Some(clone) = ctx.clones.get(actor) {
-            let api = ctx
-                .clients
-                .get(&clone.owner_bot)
-                .ok_or("clone_owner_offline")?;
-            let owner_solo = ctx
-                .daemon
-                .routes
-                .iter()
-                .find(|r| {
-                    r.spec.mode.is_live()
-                        && r.bot.actor_key == clone.owner_bot
-                        && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
-                })
-                .ok_or("scope")?;
-            let tid = Id::new(clone.thread_id).ok_or("clone_thread_invalid")?;
-            (api, tid, owner_solo)
-        } else {
-            let api = ctx.clients.get(actor).ok_or("ask_actor_unknown")?;
-            let route = resolve_desktop_target_route(
-                &ctx.daemon,
-                actor,
-                channel_arg.or(Some("solo")),
-                None,
-            )?;
-            (api, route.spec.channel, route)
-        };
+        let (api, target_ch, scope_route, mention_owner) =
+            if let Some(clone) = ctx.clones.get(actor) {
+                let api = ctx
+                    .clients
+                    .get(&clone.owner_bot)
+                    .ok_or("clone_owner_offline")?;
+                let owner_solo = ctx
+                    .daemon
+                    .routes
+                    .iter()
+                    .find(|r| {
+                        r.spec.mode.is_live()
+                            && r.bot.actor_key == clone.owner_bot
+                            && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                    })
+                    .ok_or("scope")?;
+                let tid = Id::new(clone.thread_id).ok_or("clone_thread_invalid")?;
+                (api, tid, owner_solo, Some(ctx.daemon.config.owner.get()))
+            } else {
+                let api = ctx.clients.get(actor).ok_or("ask_actor_unknown")?;
+                let route = resolve_desktop_target_route(
+                    &ctx.daemon,
+                    actor,
+                    channel_arg.or(Some("solo")),
+                    None,
+                )?;
+                (api, route.spec.channel, route, None)
+            };
         if !super::check::check_route_scope(&ctx.daemon, api, scope_route) {
             return Err("scope");
         }
@@ -437,14 +457,18 @@ pub(crate) fn handle_ask(
             ctx.daemon.default_locale,
             timeout_secs,
             Instant::now(),
-        );
+        )
+        .with_mention_owner(mention_owner);
         let token = ctx.ask_store.register(prompt.clone(), Instant::now());
         let mut stored_prompt = prompt;
         stored_prompt.token = token.clone();
         let card = build_ask_v2_card(&stored_prompt, None);
-        let msg_id = api
-            .send_standalone_v2(target_ch, &card, false)
-            .ok_or("discord_send_failed")?;
+        let msg_id = if let Some(uid) = stored_prompt.mention_owner.and_then(Id::new) {
+            api.send_standalone_v2_with_mentions(target_ch, &card, false, &[uid])
+        } else {
+            api.send_standalone_v2(target_ch, &card, false)
+        }
+        .ok_or("discord_send_failed")?;
         Ok(json!({
             "ok": true,
             "ask_id": token,
@@ -807,5 +831,35 @@ mod tests {
             AskResolveError::Expired
         );
         assert!(store.is_empty() || store.prompts.lock().unwrap().get(&tok_6).is_none());
+
+        // 4. Clone Thread mention_owner renders top `<@owner>` subtext when unresolved and omits when resolved.
+        let tok_m = store.register(
+            AskPrompt::new(
+                String::new(),
+                "clone-audit".to_owned(),
+                7777,
+                "Approve migration?".to_owned(),
+                Some("Runs schema alter".to_owned()),
+                AskKind::Confirm { danger: true },
+                Locale::ZhCn,
+                60,
+                t0,
+            )
+            .with_mention_owner(Some(4242)),
+            t0,
+        );
+        let p_m = store.prompts.lock().unwrap().get(&tok_m).cloned().unwrap();
+        let open_m = build_ask_v2_card(&p_m, None);
+        assert_eq!(open_m.as_array().unwrap().len(), 2);
+        assert_eq!(open_m[0]["type"], 10);
+        assert!(open_m[0]["content"].as_str().unwrap().contains("<@4242>"));
+        assert_eq!(open_m[1]["type"], 17);
+
+        let (_, res_m) = store
+            .resolve(&tok_m, "approve", t0 + Duration::from_secs(2))
+            .unwrap();
+        let done_m = build_ask_v2_card(&p_m, Some(&res_m));
+        assert_eq!(done_m.as_array().unwrap().len(), 1);
+        assert_eq!(done_m[0]["type"], 17);
     }
 }

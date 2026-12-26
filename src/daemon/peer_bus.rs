@@ -247,19 +247,19 @@ fn post_foreground_escalation(
     reason: &EscalationReason,
     last_progress: &str,
 ) -> Option<(Id, Id)> {
-    let mut target: Option<(&Arc<crate::preview::DiscordPreview>, Id)> = None;
+    let mut target: Option<(&Arc<crate::preview::DiscordPreview>, Id, bool)> = None;
     for actor in preferred_actors {
         if let Some(clone) = ctx.clones.get(actor)
             && let Some(tid) = Id::new(clone.thread_id)
             && let Some(api) = ctx.clients.get(&clone.owner_bot)
         {
-            target = Some((api, tid));
+            target = Some((api, tid, true));
             break;
         }
         if let Some(ch) = ctx.daemon.actor_solo_channel(actor)
             && let Some(api) = ctx.clients.get(*actor)
         {
-            target = Some((api, ch));
+            target = Some((api, ch, false));
             break;
         }
     }
@@ -267,7 +267,7 @@ fn post_foreground_escalation(
         if let Some(ch) = ctx.daemon.actor_solo_channel("batonbird")
             && let Some(api) = ctx.clients.get("batonbird")
         {
-            target = Some((api, ch));
+            target = Some((api, ch, false));
         } else {
             for route in &ctx.daemon.routes {
                 if route.spec.mode.is_live()
@@ -277,14 +277,14 @@ fn post_foreground_escalation(
                     )
                     && let Some(api) = ctx.clients.get(&route.bot.actor_key)
                 {
-                    target = Some((api, route.spec.channel));
+                    target = Some((api, route.spec.channel, false));
                     break;
                 }
             }
         }
     }
-    let (api, ch) = target?;
-    let notice = crate::lane_runtime::format_escalation_notice_in(
+    let (api, ch, target_is_clone) = target?;
+    let mut notice = crate::lane_runtime::format_escalation_notice_in(
         None,
         reason,
         ch,
@@ -292,6 +292,10 @@ fn post_foreground_escalation(
         last_progress,
         ctx.daemon.default_locale,
     );
+    let mention_owner = target_is_clone.then_some(ctx.daemon.config.owner.get());
+    if mention_owner.is_some() {
+        notice = crate::lane_runtime::ensure_mention_prefix(&notice, mention_owner);
+    }
     let flags = if suppress_embeds_for_text(&notice) {
         FLAG_SUPPRESS_EMBEDS
     } else {
@@ -302,7 +306,7 @@ fn post_foreground_escalation(
         false,
         ctx.daemon.default_locale,
     );
-    let msg_id = api.send_standalone_interactive(ch, &notice, flags, None, &comps)?;
+    let msg_id = api.send_standalone_interactive(ch, &notice, flags, mention_owner, &comps)?;
     Some((ch, msg_id))
 }
 

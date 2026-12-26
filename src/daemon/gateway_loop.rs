@@ -472,6 +472,28 @@ fn run_bot_gateway(
             "routes": spec.live_routes.len(),
         }));
         let dispatch = |frame: &Value| {
+            if let Some(ev) = super::clone::parse_thread_update_event(frame, daemon.config.guild) {
+                let decision = super::clone::handle_thread_update_sync(
+                    &spec.ipc_ctx,
+                    &spec.bot.actor_key,
+                    &ev,
+                    Instant::now(),
+                );
+                if matches!(
+                    decision,
+                    super::clone::ThreadSyncDecision::SyncedArchive
+                        | super::clone::ThreadSyncDecision::SyncedRevive
+                ) {
+                    let _ = super::emit(json!({
+                        "thread_sync": format!("{decision:?}"),
+                        "thread_id": ev.thread_id,
+                        "bot": spec.bot.actor_key,
+                        "archived": ev.archived,
+                        "locked": ev.locked,
+                    }));
+                }
+                return;
+            }
             if let Some(parsed) =
                 parse_modal_interaction(frame, daemon.config.guild, daemon.config.owner)
             {
@@ -522,6 +544,7 @@ fn run_bot_gateway(
                                 &owner_owned,
                                 &name,
                                 &engine,
+                                None,
                                 None,
                                 None,
                                 &brief,

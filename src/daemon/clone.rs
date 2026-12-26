@@ -47,12 +47,89 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 const CLONES_FILE: &str = "clones.json";
 const MAX_CLONE_ID_LEN: usize = 48;
 const PLACEHOLDER_AGY_CONV_ID: &str = "00000000-0000-4000-8000-000000000001";
-const DEFAULT_THREAD_AUTO_ARCHIVE_MINS: u32 = 1440;
+pub const DEFAULT_THREAD_AUTO_ARCHIVE_MINS: u32 = 10080;
+pub const ARCHIVED_THREAD_PREFIX: &str = "✅ ";
+
+pub fn is_valid_auto_archive_mins(mins: u32) -> bool {
+    matches!(mins, 60 | 1440 | 4320 | 10080)
+}
+
+/// Strip one or more leading `✅` markers and trailing spaces so stored
+/// `CloneRecord.name` values stay clean and revive titles never drift.
+pub fn strip_archived_title_prefix(name: &str) -> String {
+    let mut cur = name.trim();
+    while let Some(rest) = cur.strip_prefix('✅') {
+        cur = rest.trim_start();
+    }
+    cur.to_owned()
+}
+
+/// Idempotently format a Clone Thread title for archived/locked state,
+/// respecting Discord's 100-character channel name limit.
+pub fn format_archived_thread_title(name: &str) -> String {
+    let clean = strip_archived_title_prefix(name);
+    let prefix_chars = ARCHIVED_THREAD_PREFIX.chars().count();
+    let max_body = 100usize.saturating_sub(prefix_chars);
+    let body: String = clean.chars().take(max_body).collect();
+    format!("{ARCHIVED_THREAD_PREFIX}{}", body.trim_end())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThreadSyncGuard {
+    in_progress: bool,
+    expected_locked: Option<bool>,
+    suppress_all_until: Option<Instant>,
+    until: Instant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadUpdateEvent {
+    pub guild_id: u64,
+    pub thread_id: u64,
+    pub name: Option<String>,
+    pub archived: bool,
+    pub locked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadSyncDecision {
+    IgnoredNotManaged,
+    IgnoredWrongOwner,
+    IgnoredSuppressed,
+    IgnoredColdSleep,
+    IgnoredAlreadyInState,
+    SyncedArchive,
+    SyncedRevive,
+}
+
+pub fn parse_thread_update_event(frame: &Value, expected_guild: Id) -> Option<ThreadUpdateEvent> {
+    if frame["t"].as_str() != Some("THREAD_UPDATE") {
+        return None;
+    }
+    let d = frame.get("d")?;
+    let guild_id = d["guild_id"].as_str()?.parse::<u64>().ok()?;
+    if guild_id != expected_guild.get() {
+        return None;
+    }
+    let thread_id = d["id"].as_str()?.parse::<u64>().ok().filter(|id| *id > 0)?;
+    let name = d["name"].as_str().map(str::to_owned);
+    let meta = d.get("thread_metadata");
+    let archived = meta.and_then(|m| m["archived"].as_bool()).unwrap_or(false);
+    let locked = meta.and_then(|m| m["locked"].as_bool()).unwrap_or(false);
+    Some(ThreadUpdateEvent {
+        guild_id,
+        thread_id,
+        name,
+        archived,
+        locked,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +201,7 @@ pub struct CloneRegistry {
     state: Mutex<CloneRegistryState>,
     cancellers: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     in_flight: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    thread_sync_guards: Mutex<BTreeMap<u64, ThreadSyncGuard>>,
 }
 
 struct FlagGuard(Arc<AtomicBool>);
@@ -157,6 +235,7 @@ impl CloneRegistry {
             state: Mutex::new(state),
             cancellers: Mutex::new(BTreeMap::new()),
             in_flight: Mutex::new(BTreeMap::new()),
+            thread_sync_guards: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -471,6 +550,39 @@ impl CloneRegistry {
         Ok(out)
     }
 
+    pub fn archive_if_active(&self, clone_id: &str) -> Result<Option<CloneRecord>> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if rec.status != CloneStatus::Active {
+            return Ok(None);
+        }
+        let now = now_epoch_secs();
+        let peers: Vec<String> = state
+            .clones
+            .get_mut(clone_id)
+            .map(|r| {
+                r.status = CloneStatus::Archived;
+                r.archived_epoch = Some(now);
+                let removed: Vec<String> = r.linked_clones.iter().cloned().collect();
+                r.linked_clones.clear();
+                removed
+            })
+            .unwrap_or_default();
+        for peer_id in peers {
+            if let Some(peer) = state.clones.get_mut(&peer_id) {
+                peer.linked_clones.remove(clone_id);
+            }
+        }
+        for other in state.clones.values_mut() {
+            other.linked_clones.remove(clone_id);
+        }
+        let out = state.clones.get(clone_id).cloned().unwrap();
+        self.persist_locked(&state)?;
+        Ok(Some(out))
+    }
+
     pub fn revive(&self, clone_id: &str) -> Result<CloneRecord> {
         let mut state = self.state.lock().map_err(|_| "clones_lock")?;
         let Some(rec) = state.clones.get_mut(clone_id) else {
@@ -481,6 +593,82 @@ impl CloneRegistry {
         let out = rec.clone();
         self.persist_locked(&state)?;
         Ok(out)
+    }
+
+    pub fn revive_if_archived(&self, clone_id: &str) -> Result<Option<CloneRecord>> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if rec.status != CloneStatus::Archived {
+            return Ok(None);
+        }
+        rec.status = CloneStatus::Active;
+        rec.archived_epoch = None;
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok(Some(out))
+    }
+
+    pub fn begin_thread_sync(&self, thread_id: u64, now: Instant) {
+        if let Ok(mut guards) = self.thread_sync_guards.lock() {
+            guards.retain(|_, g| now < g.until);
+            guards.insert(
+                thread_id,
+                ThreadSyncGuard {
+                    in_progress: true,
+                    expected_locked: None,
+                    suppress_all_until: None,
+                    until: now + Duration::from_secs(15),
+                },
+            );
+        }
+    }
+
+    pub fn finish_thread_sync(
+        &self,
+        thread_id: u64,
+        expected_locked: bool,
+        brief_unarchive_used: bool,
+        now: Instant,
+    ) {
+        if let Ok(mut guards) = self.thread_sync_guards.lock() {
+            guards.retain(|_, g| now < g.until);
+            guards.insert(
+                thread_id,
+                ThreadSyncGuard {
+                    in_progress: false,
+                    expected_locked: Some(expected_locked),
+                    suppress_all_until: brief_unarchive_used
+                        .then_some(now + Duration::from_secs(3)),
+                    until: now + Duration::from_secs(8),
+                },
+            );
+        }
+    }
+
+    pub fn should_suppress_thread_update(
+        &self,
+        thread_id: u64,
+        incoming_locked: bool,
+        now: Instant,
+    ) -> bool {
+        let Ok(guards) = self.thread_sync_guards.lock() else {
+            return false;
+        };
+        let Some(g) = guards.get(&thread_id) else {
+            return false;
+        };
+        if now >= g.until {
+            return false;
+        }
+        if g.in_progress {
+            return true;
+        }
+        if g.suppress_all_until.is_some_and(|u| now < u) {
+            return true;
+        }
+        g.expected_locked == Some(incoming_locked)
     }
 
     pub fn rename(&self, clone_id: &str, new_name: &str) -> Result<(String, CloneRecord)> {
@@ -1098,15 +1286,18 @@ pub(crate) fn execute_clone_turn(
     let out = match run_result {
         Ok(o) => o,
         Err(reason) => {
+            let owner_uid = (!silent).then_some(daemon.config.owner.get());
+            let notice =
+                crate::lane_runtime::ensure_mention_prefix(failure_notice(reason), owner_uid);
             let _ = api.send_standalone_segment(
                 thread_ch,
-                failure_notice(reason),
+                &notice,
                 if silent {
                     FLAG_SUPPRESS_NOTIFICATIONS
                 } else {
                     0
                 },
-                None,
+                owner_uid,
                 &[],
             );
             return Err(reason);
@@ -1328,11 +1519,12 @@ pub(crate) fn handle_clone_spawn(
     engine_raw: &str,
     model_opt: Option<&str>,
     effort_opt: Option<&str>,
+    auto_archive_mins_opt: Option<u32>,
     brief: &str,
 ) -> Value {
     let res: Result<Value> = (|| {
         let owner = owner.trim();
-        let name = name.trim();
+        let name = strip_archived_title_prefix(name);
         let brief = brief.trim();
         if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
             return Err("clone_name_invalid");
@@ -1340,6 +1532,11 @@ pub(crate) fn handle_clone_spawn(
         if brief.is_empty() {
             return Err("missing_brief");
         }
+        let auto_archive_mins = match auto_archive_mins_opt {
+            Some(v) if !is_valid_auto_archive_mins(v) => return Err("bad_auto_archive"),
+            Some(v) => v,
+            None => DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
+        };
         let engine = ActiveEngine::parse(engine_raw).ok_or("clone_engine_invalid")?;
         if let Some(e) = effort_opt
             && !is_valid_effort(e)
@@ -1359,11 +1556,7 @@ pub(crate) fn handle_clone_spawn(
             .cloned()
             .ok_or("clone_owner_offline")?;
         let thread_id = api
-            .create_thread(
-                inherited.parent_channel,
-                name,
-                DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
-            )
+            .create_thread(inherited.parent_channel, &name, auto_archive_mins)
             .ok_or("discord_thread_create_failed")?;
         let clone_id = ctx.clones.generate_clone_id(&ctx.daemon, owner);
         let (model, planner, effort) = match engine {
@@ -1529,6 +1722,173 @@ pub(crate) fn handle_clone_unlink(ctx: &DesktopIpcContext, clone_a: &str, clone_
         .unwrap_or_else(|e| json!({"ok": false, "error": e}))
 }
 
+/// Rename a thread with `✅ ` prefix BEFORE archiving+locking so Discord
+/// never rejects `PATCH name` with 50083. If the thread is already archived,
+/// briefly unarchives it, renames it, then archives+locks it.
+/// Returns `(thread_archived, thread_locked, did_brief_unarchive)`.
+fn archive_and_rename_thread(
+    api: &DiscordPreview,
+    tid: Id,
+    clean_name: &str,
+) -> (bool, bool, bool) {
+    let archived_title = format_archived_thread_title(clean_name);
+    let mut did_brief_unarchive = false;
+    let renamed = api.rename_thread(tid, &archived_title);
+    if !renamed && api.modify_thread_state(tid, false, false).is_some() {
+        did_brief_unarchive = true;
+        let _ = api.rename_thread(tid, &archived_title);
+    }
+    match api.modify_thread_state(tid, true, true) {
+        Some(applied_locked) => (true, applied_locked, did_brief_unarchive),
+        None => (false, false, did_brief_unarchive),
+    }
+}
+
+/// Unlock and unarchive a thread FIRST, then restore its clean title without
+/// any `✅ ` prefix.
+fn revive_and_restore_thread_title(api: &DiscordPreview, tid: Id, clean_name: &str) -> bool {
+    let ok = api.modify_thread_state(tid, false, false).is_some();
+    let clean = strip_archived_title_prefix(clean_name);
+    if !clean.is_empty() {
+        let _ = api.rename_thread(tid, &clean);
+    }
+    ok
+}
+
+fn apply_native_lock_sync(
+    ctx: &Arc<DesktopIpcContext>,
+    archived_rec: &CloneRecord,
+    ev: &ThreadUpdateEvent,
+) {
+    let needs_prefix = !ev
+        .name
+        .as_deref()
+        .is_some_and(|n| n.trim_start().starts_with('✅'));
+    let mut applied_locked = ev.locked;
+    let mut did_brief_unarchive = false;
+    if (needs_prefix || !ev.archived)
+        && let Some(api) = ctx.clients.get(&archived_rec.owner_bot)
+        && let Some(tid) = Id::new(archived_rec.thread_id)
+    {
+        let (_, locked_after, brief_unarch) =
+            archive_and_rename_thread(api, tid, &archived_rec.name);
+        applied_locked = locked_after;
+        did_brief_unarchive = brief_unarch;
+    }
+    ctx.clones.finish_thread_sync(
+        archived_rec.thread_id,
+        applied_locked,
+        did_brief_unarchive,
+        Instant::now(),
+    );
+    let body = crate::i18n::clone_native_lock_handback(
+        ctx.daemon.default_locale,
+        &archived_rec.name,
+        &archived_rec.clone_id,
+    );
+    let _ = super::peer_bus::dispatch_peer_send_inner(
+        ctx,
+        &archived_rec.clone_id,
+        &archived_rec.owner_bot,
+        "handback",
+        Some(&archived_rec.clone_id),
+        &body,
+        false,
+        true,
+    );
+}
+
+fn apply_native_unlock_sync(ctx: &Arc<DesktopIpcContext>, revived_rec: &CloneRecord) {
+    if let Some(api) = ctx.clients.get(&revived_rec.owner_bot)
+        && let Some(tid) = Id::new(revived_rec.thread_id)
+    {
+        let _ = revive_and_restore_thread_title(api, tid, &revived_rec.name);
+        ctx.clones
+            .finish_thread_sync(revived_rec.thread_id, false, false, Instant::now());
+        let notice = crate::i18n::clone_native_unlock_notice(
+            ctx.daemon.default_locale,
+            &revived_rec.name,
+            &revived_rec.clone_id,
+        );
+        if let Some(mid) =
+            api.send_standalone_segment(tid, &notice, FLAG_SUPPRESS_NOTIFICATIONS, None, &[])
+        {
+            ctx.clones
+                .update_watermark(&revived_rec.clone_id, mid.get());
+        }
+    } else {
+        ctx.clones
+            .finish_thread_sync(revived_rec.thread_id, false, false, Instant::now());
+    }
+}
+
+/// Synchronize native Discord Thread state changes (`Lock` / `Unlock` / `Close`)
+/// with `CloneRegistry`. Cold sleep (`archived: true, locked: false` on an Active
+/// clone) leaves `clones.json` untouched so replying wakes it seamlessly.
+pub(crate) fn handle_thread_update_sync(
+    ctx: &Arc<DesktopIpcContext>,
+    bot_actor_key: &str,
+    ev: &ThreadUpdateEvent,
+    now: Instant,
+) -> ThreadSyncDecision {
+    let Some(rec) = ctx.clones.find_by_thread_id(ev.thread_id) else {
+        return ThreadSyncDecision::IgnoredNotManaged;
+    };
+    if rec.owner_bot != bot_actor_key {
+        return ThreadSyncDecision::IgnoredWrongOwner;
+    }
+    if ctx
+        .clones
+        .should_suppress_thread_update(ev.thread_id, ev.locked, now)
+    {
+        return ThreadSyncDecision::IgnoredSuppressed;
+    }
+    match (rec.status, ev.archived, ev.locked) {
+        (CloneStatus::Active, _, true) => {
+            let Ok(Some(archived_rec)) = ctx.clones.archive_if_active(&rec.clone_id) else {
+                return ThreadSyncDecision::IgnoredAlreadyInState;
+            };
+            ctx.clones.begin_thread_sync(ev.thread_id, now);
+            #[cfg(test)]
+            {
+                apply_native_lock_sync(ctx, &archived_rec, ev);
+            }
+            #[cfg(not(test))]
+            {
+                let ctx_bg = Arc::clone(ctx);
+                let ev_bg = ev.clone();
+                let cid = archived_rec.clone_id.clone();
+                let _ = thread::Builder::new()
+                    .name(format!("thread-lock-sync-{cid}"))
+                    .spawn(move || apply_native_lock_sync(&ctx_bg, &archived_rec, &ev_bg));
+            }
+            ThreadSyncDecision::SyncedArchive
+        }
+        (CloneStatus::Active, true, false) => ThreadSyncDecision::IgnoredColdSleep,
+        (CloneStatus::Active, false, false) => ThreadSyncDecision::IgnoredAlreadyInState,
+        (CloneStatus::Archived, _, false) => {
+            let Ok(Some(revived_rec)) = ctx.clones.revive_if_archived(&rec.clone_id) else {
+                return ThreadSyncDecision::IgnoredAlreadyInState;
+            };
+            ctx.clones.begin_thread_sync(ev.thread_id, now);
+            #[cfg(test)]
+            {
+                apply_native_unlock_sync(ctx, &revived_rec);
+            }
+            #[cfg(not(test))]
+            {
+                let ctx_bg = Arc::clone(ctx);
+                let cid = revived_rec.clone_id.clone();
+                let _ = thread::Builder::new()
+                    .name(format!("thread-unlock-sync-{cid}"))
+                    .spawn(move || apply_native_unlock_sync(&ctx_bg, &revived_rec));
+            }
+            ThreadSyncDecision::SyncedRevive
+        }
+        (CloneStatus::Archived, _, true) => ThreadSyncDecision::IgnoredAlreadyInState,
+    }
+}
+
 pub(crate) fn handle_clone_archive(
     ctx: &Arc<DesktopIpcContext>,
     clone_id: &str,
@@ -1540,10 +1900,17 @@ pub(crate) fn handle_clone_archive(
         let mut thread_locked = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
             && let Some(tid) = Id::new(rec.thread_id)
-            && let Some(applied_locked) = api.modify_thread_state(tid, true, true)
         {
-            thread_archived = true;
-            thread_locked = applied_locked;
+            ctx.clones.begin_thread_sync(rec.thread_id, Instant::now());
+            let (arch, locked, brief_unarch) = archive_and_rename_thread(api, tid, &rec.name);
+            thread_archived = arch;
+            thread_locked = locked;
+            ctx.clones.finish_thread_sync(
+                rec.thread_id,
+                thread_locked,
+                brief_unarch,
+                Instant::now(),
+            );
         }
         let mut handback_ok = false;
         if let Some(summary) = summary_opt.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1584,7 +1951,10 @@ pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Va
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
             && let Some(tid) = Id::new(rec.thread_id)
         {
-            thread_revived = api.modify_thread_state(tid, false, false).is_some();
+            ctx.clones.begin_thread_sync(rec.thread_id, Instant::now());
+            thread_revived = revive_and_restore_thread_title(api, tid, &rec.name);
+            ctx.clones
+                .finish_thread_sync(rec.thread_id, false, false, Instant::now());
         }
         Ok(json!({
             "ok": true,
@@ -1606,7 +1976,7 @@ pub(crate) fn handle_clone_rename(
 ) -> Value {
     let res: Result<Value> = (|| {
         let cid = clone_id.trim();
-        let trimmed = new_name.trim();
+        let trimmed = strip_archived_title_prefix(new_name);
         if trimmed.is_empty()
             || trimmed.chars().count() > 100
             || trimmed.chars().any(char::is_control)
@@ -1622,10 +1992,10 @@ pub(crate) fn handle_clone_rename(
             .get(&rec.owner_bot)
             .ok_or("clone_owner_offline")?;
         let tid = Id::new(rec.thread_id).ok_or("clone_thread_invalid")?;
-        if !api.rename_thread(tid, trimmed) {
+        if !api.rename_thread(tid, &trimmed) {
             return Err("discord_thread_rename_failed");
         }
-        let (old_name, updated) = ctx.clones.rename(cid, trimmed)?;
+        let (old_name, updated) = ctx.clones.rename(cid, &trimmed)?;
         Ok(json!({
             "ok": true,
             "clone_id": updated.clone_id,
@@ -1653,13 +2023,19 @@ pub(crate) fn handle_clone_adopt(
     effort_opt: Option<&str>,
     fork: bool,
     desktop_actor_opt: Option<&str>,
+    auto_archive_mins_opt: Option<u32>,
 ) -> Value {
     let res: Result<Value> = (|| {
         let owner = owner.trim();
-        let name = name.trim();
+        let name = strip_archived_title_prefix(name);
         if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
             return Err("clone_name_invalid");
         }
+        let auto_archive_mins = match auto_archive_mins_opt {
+            Some(v) if !is_valid_auto_archive_mins(v) => return Err("bad_auto_archive"),
+            Some(v) => v,
+            None => DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
+        };
         let inherited = inherit_owner_context(&ctx.daemon, owner)?;
         let trust_domain = trust_domain_opt
             .map(str::trim)
@@ -1790,17 +2166,16 @@ pub(crate) fn handle_clone_adopt(
                 }
                 if let Some(ref client) = api {
                     let _ = client.modify_thread_state(tid, false, false);
+                    if let Some(mins) = auto_archive_mins_opt {
+                        let _ = client.update_thread_auto_archive(tid, mins);
+                    }
                 }
                 (tid, false)
             }
             None => {
                 let client = api.as_ref().ok_or("clone_owner_offline")?;
                 let tid = client
-                    .create_thread(
-                        inherited.parent_channel,
-                        name,
-                        DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
-                    )
+                    .create_thread(inherited.parent_channel, &name, auto_archive_mins)
                     .ok_or("discord_thread_create_failed")?;
                 (tid, true)
             }
@@ -2454,6 +2829,7 @@ mod tests {
             None,
             true,
             None,
+            None,
         );
         assert_eq!(mode_a["ok"], true);
         assert_eq!(mode_a["mode"], "headless");
@@ -2487,6 +2863,7 @@ mod tests {
             None,
             false,
             Some("billing-sync"),
+            None,
         );
         assert_eq!(mode_b["ok"], true);
         assert_eq!(mode_b["mode"], "desktop_proxy");
@@ -2612,6 +2989,7 @@ mod tests {
             None,
             true,
             None,
+            None,
         );
         assert_eq!(agy_fork["ok"], false);
         assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
@@ -2702,6 +3080,182 @@ mod tests {
         assert_eq!(rn_bad["ok"], false);
         assert_eq!(rn_bad["error"], "clone_name_invalid");
 
+        // Verify V2.4 default 7-day auto-archive, title prefix helpers, and
+        // THREAD_UPDATE bidirectional sync + anti-loop guards.
+        assert_eq!(DEFAULT_THREAD_AUTO_ARCHIVE_MINS, 10080);
+        assert_eq!(format_archived_thread_title("缺陷复盘"), "✅ 缺陷复盘");
+        assert_eq!(
+            format_archived_thread_title("✅ ✅ 缺陷复盘"),
+            "✅ 缺陷复盘"
+        );
+        assert_eq!(strip_archived_title_prefix("✅ ✅ 缺陷复盘"), "缺陷复盘");
+        let long_title = "a".repeat(120);
+        let truncated = format_archived_thread_title(&long_title);
+        assert!(truncated.starts_with("✅ "));
+        assert_eq!(truncated.chars().count(), 100);
+
+        let create_post = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, p, _)| m == "POST" && p.ends_with("/threads"))
+            .map(|(_, _, b)| b.clone())
+            .unwrap();
+        assert_eq!(create_post["auto_archive_duration"], 10080);
+
+        // Wrong owner bot is ignored.
+        let ev_cold = ThreadUpdateEvent {
+            guild_id: 3,
+            thread_id: 7777,
+            name: Some("缺陷复盘".to_owned()),
+            archived: true,
+            locked: false,
+        };
+        assert_eq!(
+            handle_thread_update_sync(&ctx_arch, "other-bot", &ev_cold, Instant::now()),
+            ThreadSyncDecision::IgnoredWrongOwner
+        );
+        // Cold sleep (archived: true, locked: false) keeps clone Active.
+        // Pass a timestamp past the post-revive echo window so cold sleep is exercised directly.
+        let after_guard = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            handle_thread_update_sync(&ctx_arch, "lead-work", &ev_cold, after_guard),
+            ThreadSyncDecision::IgnoredColdSleep
+        );
+        assert_eq!(
+            clones.get("demo-project").unwrap().status,
+            CloneStatus::Active
+        );
+
+        // Native Lock archives, strips bilateral links, renames with `✅ `, sends 1 handback.
+        let before_hb = hub2.bot_statuses()[0]["pending"].as_u64().unwrap_or(0);
+        let ev_lock = ThreadUpdateEvent {
+            guild_id: 3,
+            thread_id: 7777,
+            name: Some("缺陷复盘".to_owned()),
+            archived: true,
+            locked: true,
+        };
+        calls.lock().unwrap().clear();
+        assert_eq!(
+            handle_thread_update_sync(&ctx_arch, "lead-work", &ev_lock, Instant::now()),
+            ThreadSyncDecision::SyncedArchive
+        );
+        assert_eq!(
+            clones.get("demo-project").unwrap().status,
+            CloneStatus::Archived
+        );
+        assert_eq!(
+            hub2.bot_statuses()[0]["pending"].as_u64().unwrap_or(0),
+            before_hb + 1
+        );
+        // Duplicate echo right after Lock is suppressed without a second handback.
+        assert_eq!(
+            handle_thread_update_sync(&ctx_arch, "lead-work", &ev_lock, Instant::now()),
+            ThreadSyncDecision::IgnoredSuppressed
+        );
+        assert_eq!(
+            hub2.bot_statuses()[0]["pending"].as_u64().unwrap_or(0),
+            before_hb + 1
+        );
+        // Confirm rename happened BEFORE archive+lock.
+        let lock_calls = calls.lock().unwrap().clone();
+        let rename_pos = lock_calls
+            .iter()
+            .position(|(m, p, b)| {
+                m == "PATCH" && p == "/api/v10/channels/7777" && b.get("name").is_some()
+            })
+            .unwrap();
+        let arch_pos = lock_calls
+            .iter()
+            .position(|(m, p, b)| {
+                m == "PATCH"
+                    && p == "/api/v10/channels/7777"
+                    && b.get("locked") == Some(&json!(true))
+            })
+            .unwrap();
+        assert!(rename_pos < arch_pos);
+        assert_eq!(lock_calls[rename_pos].2["name"], "✅ 缺陷复盘");
+
+        // Opposite action (native Unlock) is NOT blocked by echo guard: revives and strips prefix.
+        calls.lock().unwrap().clear();
+        let ev_unlock = ThreadUpdateEvent {
+            guild_id: 3,
+            thread_id: 7777,
+            name: Some("✅ 缺陷复盘".to_owned()),
+            archived: false,
+            locked: false,
+        };
+        assert_eq!(
+            handle_thread_update_sync(&ctx_arch, "lead-work", &ev_unlock, Instant::now()),
+            ThreadSyncDecision::SyncedRevive
+        );
+        assert_eq!(
+            clones.get("demo-project").unwrap().status,
+            CloneStatus::Active
+        );
+        assert_eq!(clones.get("demo-project").unwrap().name, "缺陷复盘");
+        let unlock_calls = calls.lock().unwrap().clone();
+        let unarch_pos = unlock_calls
+            .iter()
+            .position(|(m, p, b)| {
+                m == "PATCH"
+                    && p == "/api/v10/channels/7777"
+                    && b.get("locked") == Some(&json!(false))
+            })
+            .unwrap();
+        let restore_pos = unlock_calls
+            .iter()
+            .position(|(m, p, b)| {
+                m == "PATCH" && p == "/api/v10/channels/7777" && b.get("name").is_some()
+            })
+            .unwrap();
+        assert!(unarch_pos < restore_pos);
+        assert_eq!(unlock_calls[restore_pos].2["name"], "缺陷复盘");
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_sync_guard_handles_403_fallback_without_false_revive() {
+        let dir = std::env::temp_dir().join(format!("batonbird-sync-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let clones = CloneRegistry::open(&dir).unwrap();
+        let t0 = Instant::now();
+        // Simulate archive 403 fallback where Discord only accepted `archived: true, locked: false`.
+        clones.begin_thread_sync(7777, t0);
+        assert!(clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(1)));
+        assert!(clones.should_suppress_thread_update(7777, true, t0 + Duration::from_secs(1)));
+        clones.finish_thread_sync(7777, false, false, t0 + Duration::from_secs(1));
+        assert!(clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(3)));
+        assert!(!clones.should_suppress_thread_update(7777, true, t0 + Duration::from_secs(3)));
+        // After TTL expires, nothing is suppressed.
+        assert!(!clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(10)));
+        // Brief unarchive guard suppresses both locked states for 3s.
+        clones.finish_thread_sync(7777, true, true, t0 + Duration::from_secs(10));
+        assert!(clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(11)));
+        assert!(clones.should_suppress_thread_update(7777, true, t0 + Duration::from_secs(12)));
+        assert!(!clones.should_suppress_thread_update(7777, false, t0 + Duration::from_secs(14)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_thread_update_event_validates_guild_and_metadata() {
+        let guild = Id::new(3).unwrap();
+        let frame = json!({
+            "t": "THREAD_UPDATE",
+            "d": {
+                "id": "7777",
+                "guild_id": "3",
+                "name": "✅ API Audit",
+                "thread_metadata": {"archived": true, "locked": true}
+            }
+        });
+        let ev = parse_thread_update_event(&frame, guild).unwrap();
+        assert_eq!(ev.thread_id, 7777);
+        assert_eq!(ev.name.as_deref(), Some("✅ API Audit"));
+        assert!(ev.archived && ev.locked);
+        assert!(parse_thread_update_event(&frame, Id::new(9).unwrap()).is_none());
     }
 }

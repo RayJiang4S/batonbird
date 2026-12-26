@@ -1907,25 +1907,37 @@ pub fn build_prompt(
     sections.join("\n\n")
 }
 
-pub fn failure_notice(reason: &str) -> &'static str {
+pub fn failure_notice_in(reason: &str, locale: crate::i18n::Locale) -> &'static str {
     match reason {
-        "first_timeout" => {
-            "AGY 这次一直没有返回工作进展，我已停止等待。原消息已保留，执行结果还不确定，我没有自动重试。你可以继续发消息。"
-        }
-        "idle_timeout" => {
-            "AGY 执行途中长时间没有新进展且进程树无活性，我已停止本轮。外部任务可能仍在运行，请先核对结果。我没有自动重试。"
-        }
-        "kernel_io_hang" => {
-            "AGY 子进程陷入内核不可中断等待（疑为外置卷或驱动挂起），我已停止本轮。请先检查权限或挂载状态，我没有自动重试。"
-        }
-        "active_wall_limit" => {
-            "AGY 本轮运行已达最大总时长上限，我已停止等待。外部任务结果尚未确认，我没有自动重试。"
-        }
-        "exit_timeout" => {
-            "AGY 返回了结果，但没有正常结束。我已停止本轮，暂时无法确认结果，没有自动重试。"
-        }
-        _ => "这次没能确认执行结果。我没有重跑，请先核对实际进度。",
+        "first_timeout" => locale.pick(
+            "Timed out waiting for the first step (context may be large or the model is busy). Stopped safely without auto-retry; your message is preserved and you may retry anytime.",
+            "首步等待超时（可能是上下文较大或模型繁忙），我已安全停止本轮且未自动重试。原消息已保留，请稍后重试或继续发消息。",
+        ),
+        "idle_timeout" => locale.pick(
+            "No new progress or process-tree activity for an extended period; stopped this turn without auto-retry. Please verify any external tasks before retrying.",
+            "执行途中长时间没有新进展且进程树无活性，我已停止本轮且未自动重试。外部任务可能仍在运行，请先核对结果。",
+        ),
+        "kernel_io_hang" => locale.pick(
+            "The worker entered an uninterruptible kernel wait (possibly an external volume or driver hang); stopped this turn without auto-retry. Check mount/permissions first.",
+            "子进程陷入内核不可中断等待（疑为外置卷或驱动挂起），我已停止本轮且未自动重试。请先检查权限或挂载状态。",
+        ),
+        "active_wall_limit" => locale.pick(
+            "Reached the maximum active runtime limit; stopped waiting without auto-retry. External task state is unconfirmed.",
+            "本轮运行已达最大总时长上限，我已停止等待且未自动重试。外部任务结果尚未确认。",
+        ),
+        "exit_timeout" => locale.pick(
+            "Received output, but the worker did not exit cleanly; stopped this turn without auto-retry. Please confirm the final state.",
+            "已返回部分结果，但进程没有正常结束。我已停止本轮且未自动重试，请核对实际状态。",
+        ),
+        _ => locale.pick(
+            "Could not confirm the execution result. No auto-retry was performed; please check actual progress first.",
+            "这次没能确认执行结果。我没有重跑，请先核对实际进度。",
+        ),
     }
+}
+
+pub fn failure_notice(reason: &str) -> &'static str {
+    failure_notice_in(reason, crate::i18n::process_locale())
 }
 
 pub fn wire_text(text: &str) -> &str {
@@ -3914,5 +3926,20 @@ let ignored = 1;
         assert!(post_body.get("enforce_nonce").is_none());
         assert_eq!(calls[3].0, "PATCH");
         assert_eq!(calls[3].1, "/api/v10/channels/22/messages/250");
+    }
+
+    #[test]
+    fn failure_notice_in_supports_bilingual_timeout_messages() {
+        let first_zh = failure_notice_in("first_timeout", crate::i18n::Locale::ZhCn);
+        assert!(first_zh.contains("首步等待超时"));
+        assert!(first_zh.contains("未自动重试"));
+        let first_en = failure_notice_in("first_timeout", crate::i18n::Locale::En);
+        assert!(first_en.contains("first step"));
+        assert!(first_en.contains("without auto-retry"));
+
+        let idle_zh = failure_notice_in("idle_timeout", crate::i18n::Locale::ZhCn);
+        assert!(idle_zh.contains("未自动重试"));
+        let idle_en = failure_notice_in("idle_timeout", crate::i18n::Locale::En);
+        assert!(idle_en.contains("without auto-retry"));
     }
 }

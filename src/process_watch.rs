@@ -26,7 +26,7 @@ pub struct Limits {
 }
 
 pub const LIVE: Limits = Limits {
-    first: Duration::from_secs(75),
+    first: Duration::from_secs(180),
     idle: Duration::from_secs(240),
     finish: Duration::from_secs(10),
 };
@@ -593,5 +593,11 @@ mod tests {
         assert_eq!(got, "ok");
         assert_eq!(w.renewals.get(), 0);
         assert_eq!(renewed_hits.get(), 0);
+    }
+
+    #[test]
+    fn live_limits_allow_180s_first_step_and_240s_idle() {
+        assert_eq!(LIVE.first, Duration::from_secs(180));
+        assert_eq!(LIVE.idle, Duration::from_secs(240));
     }
 }

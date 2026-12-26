@@ -903,6 +903,7 @@ pub(crate) fn run_agy_turn_on_pool(
     let mut first_fired = false;
     let mut output_bytes: u64 = 0;
     let mut last_event_at = Instant::now();
+    let turn_started_at = last_event_at;
     let mut cancel_sent_at: Option<Instant> = None;
     let mut liveness = LivenessTracker::new(LivenessPolicy::default(), last_event_at);
 
@@ -945,13 +946,23 @@ pub(crate) fn run_agy_turn_on_pool(
                         }
                     }
                     _ => {
-                        drop(_inflight);
-                        pool.evict_scope(scope_id);
-                        return Err(if first_fired {
+                        let stage = if first_fired {
                             "idle_timeout"
                         } else {
                             "first_timeout"
-                        });
+                        };
+                        let _ = super::emit(json!({
+                            "engine_timeout": true,
+                            "engine": "agy",
+                            "stage": stage,
+                            "elapsed_secs": now.saturating_duration_since(turn_started_at).as_secs(),
+                            "silent_secs": now.saturating_duration_since(last_event_at).as_secs(),
+                            "first_fired": first_fired,
+                            "scope": scope_id,
+                        }));
+                        drop(_inflight);
+                        pool.evict_scope(scope_id);
+                        return Err(stage);
                     }
                 }
             }

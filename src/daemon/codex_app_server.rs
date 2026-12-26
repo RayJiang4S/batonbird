@@ -31,7 +31,7 @@ pub(crate) const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const SIGTERM_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
-pub(crate) const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(75);
+pub(crate) const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(180);
 pub(crate) const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_LINE_BYTES: usize = 256 * 1024;
 pub(crate) const MAX_OUTPUT_CHARS: usize = 128 * 1024;
@@ -1023,6 +1023,7 @@ impl EngineSessionPool {
         let mut first_fired = false;
         let mut output_bytes: u64 = 0;
         let mut last_event_at = Instant::now();
+        let turn_started_at = last_event_at;
         let mut interrupt_sent_at: Option<Instant> = None;
         let mut liveness = LivenessTracker::new(LivenessPolicy::default(), last_event_at);
 
@@ -1066,13 +1067,23 @@ impl EngineSessionPool {
                             }
                         }
                         _ => {
-                            drop(_inflight);
-                            self.evict_scope(scope_id);
-                            return Err(if first_fired {
+                            let stage = if first_fired {
                                 "idle_timeout"
                             } else {
                                 "first_timeout"
-                            });
+                            };
+                            let _ = super::emit(json!({
+                                "engine_timeout": true,
+                                "engine": "codex",
+                                "stage": stage,
+                                "elapsed_secs": now.saturating_duration_since(turn_started_at).as_secs(),
+                                "silent_secs": now.saturating_duration_since(last_event_at).as_secs(),
+                                "first_fired": first_fired,
+                                "scope": scope_id,
+                            }));
+                            drop(_inflight);
+                            self.evict_scope(scope_id);
+                            return Err(stage);
                         }
                     }
                 }
@@ -1793,5 +1804,10 @@ for raw in sys.stdin:
 
         pool.shutdown_all();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_step_timeout_is_180_seconds() {
+        assert_eq!(FIRST_STEP_TIMEOUT, Duration::from_secs(180));
     }
 }

@@ -1,15 +1,15 @@
 ---
 name: batonbird
-description: "Install, initialize, and operate BatonBird (接力鸟) V2 assistants, Clone Threads, and the local peer bus. Use for 初始化接力鸟/Help me initialize BatonBird, 创建或回收分身、纳管已有会话、切换模型/引擎、委托、追加、停止、查看状态与进展. Skip ordinary chat and unrelated coding tasks."
+description: "Install, initialize, and operate BatonBird V2 assistants, Clone Threads, persistent Steer engines, local peer bus, and optional cross-host federation. Skip ordinary chat and unrelated coding tasks."
 ---
 
-# BatonBird · 接力鸟 (V2)
+# BatonBird V2 Operations Guide
 
 Respond in the user's language. Keep tokens, private reasoning, and raw logs out of chat. Never replay a side effect after an uncertain delivery without checking status first.
 
 ## 1. Guided Initialization SOP (For New Users)
 
-When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 BatonBird" / "Help me initialize BatonBird"):
+When the user asks to set up or initialize BatonBird (e.g., "Help me initialize BatonBird"):
 
 1. **Check local environment first (read-only)**:
    Run `batonbird init --check-env --json` (or `cargo build --release --bin batonbird-daemon --bin batonbird-shim` first if `batonbird` is not installed yet).
@@ -28,7 +28,10 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
 
 ## 2. Everyday Operations
 
-- **Health & status**: `batonbird status [--json] [--stats]`
+- **Health, telemetry & zero-interruption drain**:
+  - `batonbird status [--json] [--stats]` (includes `federation` listener state and 12 lock-free `runtime_stats` counters in `v0.8.5`)
+  - `batonbird drain [--timeout <secs>] [--cancel] [--json]` (pauses intake, returns HTTP `503` to inbound federation dispatches, waits for active turns before restart)
+- **Persistent mid-turn `Steer`**: Codex (`app-server`) and AGY (`acp --stdio`) lanes accept follow-up messages mid-turn without cancelling active work. New headless Codex/AGY clones default to `persistent`; use `--transport one_shot` to opt out.
 - **Lossless session rotation (no restart, old session preserved read-only)**: `batonbird session rotate <bot|lane|clone> [--engine <agy|codex|grok>] [--json]`
 - **Discord slash commands (7 total, no `/new`)**: `/status [current|all]` (includes `<= 64 KiB` read-only context Token watermark), `/model`, `/quota`, `/stop`, `/jobs`, `/compact [focus]`, and `/cmd <command> [prompt]`:
   - `AGY headless` (`persistent`/`one_shot`): `/compact [focus]` supported; `/cmd` allows `goal`, `plan`, `grill-me`, `boost`, `learn`.
@@ -43,23 +46,23 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
 - **Structured local peer bus** (always use single-quoted heredoc `<<'EOF'` + `--stdin` when body contains backticks or `$VAR`):
   - `batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] --stdin`
   - `handback`, `notify`, and `escalate` close the chain and wake the initiator once.
-- **Zero-trust cross-host federation (`v0.6.0`, optional)**:
-  - `batonbird federation status [--json]` (sanitized node reachability/health summary, HMAC-signed)
-  - When `--to` is `<remote_node>:<remote_actor>`, `batonbird peer send` routes over the private-network HMAC federation API using directional allowlists and one-shot `reply_token` reply-only leases (`dispatch`/`followup` outbound, single `handback` back; unsolicited reverse calls are rejected `403`). See `docs/federation.md`.
+- **Zero-trust cross-host federation (`v0.6.0` / `v0.8.4`, optional)**:
+  - `batonbird federation status [--json]` (sanitized node reachability/health summary plus `listener_bound`, `last_bind_error`, `bind_attempts`, `rebind_count`)
+  - When `--to` is `<remote_node>:<remote_actor>`, `batonbird peer send` routes over the private-network HMAC federation API using directional allowlists and one-shot `reply_token` reply-only leases (`dispatch`/`followup` outbound, single `handback` back; unsolicited reverse calls are rejected `403`). If the configured private/Tailscale `listen_addr` is unavailable at cold boot, the daemon stays online and retries binding in the background (`2s -> 5s -> 15s -> 30s`). See `docs/federation.md`.
 - **Interactive prompts & approvals (`batonbird ask`)**:
   - Choice: `batonbird ask <actor> --title "<title>" --option "<opt1>" --option "<opt2>" [...] [--timeout <secs>]` (2–5 buttons, 6–25 select dropdown)
   - High-risk approval: `batonbird ask <actor> --title "<title>" --confirm [--danger] [--body <text|->] [--timeout <secs>]` (owner-only, one-shot anti-replay, wakes `<actor>`)
-- **Clone (`分身`) Thread lifecycle**:
+- **Clone Thread lifecycle**:
   - Spawn fresh: `batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--auto-archive <60|1440|4320|10080>] --brief -` (defaults to `10080` = 7 days)
   - Rename active clone (syncs Discord Thread title & `clones.json`): `batonbird clone rename <clone_id> --name "<new_title>"`
-  - Naming convention: pass a concise `--name` of 4–12 Chinese chars or 3–6 English words (`<subject> + <action/topic>`), strip filler/prefixes like `[task]` or `clone-`, and never auto-truncate `--brief`.
+  - Naming convention: pass a concise `--name` of 4–12 words or a short `<subject> + <action/topic>` phrase, strip filler/prefixes like `[task]` or `clone-`, and never auto-truncate `--brief`.
   - Adopt existing (zero-token):
     - Headless: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] --engine <agy|codex|grok> --session-id <sid> [--fork]` (note: AGY rejects `--fork` fail-closed).
-    - Desktop proxy: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] --desktop-actor <actor>`
+    - Desktop proxy: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] --desktop-actor <actor> [--mirror-desktop]`
   - Discord native Thread controls (bidirectional `THREAD_UPDATE` sync):
     - `Leave Thread`: hides into Active tray; `batonbird ask`, `--mention owner`, errors, and escalations pop it back into Joined.
     - `Close Thread` / auto-archive (`archived: true, locked: false`): cold standby — `clones.json` stays `Active`, send a message to wake.
-    - `Lock Thread` (`locked: true`): auto-archives in `clones.json`, adds `✅ ` prefix, clears bilateral links, and sends owner handback. `Unlock` / reopen auto-revives and strips `✅ `.
+    - `Lock Thread` (`locked: true`): auto-archives in `clones.json`, adds completion title prefix, clears bilateral links, and sends owner handback. `Unlock` / reopen auto-revives and strips the prefix.
   - Switch engine (preserves all engine sessions): `batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]`
   - List / Link / Unlink: `batonbird clone list [--owner <bot>] [--all]`, `link <a> <b>`, `unlink <a> <b>`
   - Archive (sends summary auto-handback, locks Thread, preserves disk sessions): `batonbird clone archive <clone_id> --stdin`

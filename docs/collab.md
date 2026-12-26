@@ -29,7 +29,8 @@ All regressions use synthetic IDs and local scratch directories.
   Rejects webhooks, edits, self-echo (`author.id == self_bot`), unwhitelisted
   bots, and unmentioned broadcasts. Peer bot triggers require either an explicit
   mention of `self_bot` or a `type: 19` reply targeting `self_bot`. Messages
-  starting with `[通知]` / `[完结]` or containing `[已达协作跳数上限` are
+  starting with terminal labels (`[NOTICE]` / `[DONE]` in English, or their
+  localized `zh-CN` equivalents) or containing the hop-cap notice are
   classified as terminal notifications (`is_notify = true`).
 - **Dual-track durable `CollabLedger`**:
   Protected by an exclusive `0600` `collab.lock` and atomically persisted to
@@ -103,8 +104,9 @@ All regressions use synthetic IDs and local scratch directories.
   - Owner `MESSAGE_REACTION_ADD` with `🟥` in a collab channel immediately
     activates `trigger_owner_brake` and cancels any in-flight collab turn on
     that channel; a newer owner message resets counts and clears the brake.
-  - Outbound parses first-line terminal labels (`[完结]` / `[通知]` /
-    `[已达协作跳数上限`) or leading `@<actor_key>` / `<@bot_id>`, applies
+  - Outbound parses first-line terminal labels (`[DONE]` / `[NOTICE]` / hop-cap
+    notice, plus localized `zh-CN` equivalents) or leading `@<actor_key>` /
+    `<@bot_id>`, applies
     `CollabLedger::plan_outbound`, sends segment 0 via
     `ReservedReply::deliver_collab_checked` and follow-ups via
     `ReservedFollowup::deliver_collab_checked` (both supporting `flags: 4096`
@@ -115,7 +117,7 @@ All regressions use synthetic IDs and local scratch directories.
 | Phase 1 regression | Coverage |
 | --- | --- |
 | `daemon_config::tests::solo_and_collab_channels_coexist_with_config_and_legacy_guard` | Backwards-compatible config, invalid config rejections, legacy conflict check on solo + collab channels, and `check_collab_scope` fail-closed check. |
-| `lane_runtime::tests::collab_inbound_envelope_notify_unmentioned_echo_and_non_whitelist` | Explicit `@`, `type: 19` reply to self, `[完结]`/`[通知]` classification, echo/stranger/unmentioned/webhook/edited rejections, owner `🟥` brake parsing, and envelope format. |
+| `lane_runtime::tests::collab_inbound_envelope_notify_unmentioned_echo_and_non_whitelist` | Explicit `@`, `type: 19` reply to self, terminal `[DONE]`/`[NOTICE]` classification, echo/stranger/unmentioned/webhook/edited rejections, owner `🟥` brake parsing, and envelope format. |
 | `lane_runtime::tests::collab_outbound_handoff_hop3_cap_4turn_cap_and_owner_brake_reset` | Handoff parsing, hop 1–2 silent `@bot`, hop 3 stripping + cap notice, closed chain rejection, 4-turn unreferenced cap, and owner brake/reset. |
 | `gateway::wire::discord::receipts::collab_silent_reply_and_followup_accept_flags_4096_and_peer_sender` | Silent `flags: 4096` segment 0 + follow-up delivery and `by_id` reconciliation against a verified peer-bot original. |
 
@@ -128,19 +130,20 @@ channel minimal:
 
 - **Home channel (`solo_channel`)**:
   - Hosts the silent `LiveTraceCard` (posted via `trace_post_standalone` with
-    `bb:hp:<hex_id>` nonce and provenance header `📥 来自 <peer> 协作派单`,
+    `bb:hp:<hex_id>` nonce and a localized collaboration-dispatch provenance
+    header naming `<peer>`,
     collapsed on finish to a 0-token local-timestamp summary).
   - Receives the complete, presentation-adapted, multipart output via
     `ReservedHomeSegment` (`bb:h:<hex_id>:<idx>`, `type: 0`, silent
     `flags: 4096` on intermediate hops, `flags: 0` on terminal/capped/failure),
     stripping raw peer `<@bot>` tags.
-- **Bridge channel (`#🔗·ai协作`)**:
+- **Bridge channel (shared collaboration room)**:
   - After home delivery succeeds, replies once to the triggering bridge message
     with a deterministic 0-token receipt (`<= 380` chars, single segment)
     carrying the exact jump URL `https://discord.com/channels/{guild}/{solo}/{home_first_id}`
     and a 1–2 line extracted summary.
   - Budget handoffs carry single-target `<@peer_bot>` + `flags: 4096`;
-    `[完结]`/`[通知]`, cap/brake, and failures strip `<@bot>` and use
+    terminal `[DONE]`/`[NOTICE]`, cap/brake, and failures strip `<@bot>` and use
     `flags: 0` (preserving `CAP_REACHED_NOTICE` without truncation).
   - `CollabLedger` (3-hop / 4-turn caps), owner `🟥` brake, and owner reset
     continue to operate strictly against the bridge channel.
@@ -155,9 +158,9 @@ channel minimal:
 ## Phase 2.1 — Independent-Task `auto_turns` Reset
 
 When the owner works mainly in a separate channel, closing independent bridge tasks
-with `[完结]` / `[通知]` must not lock the 5th task:
+with terminal `[DONE]` / `[NOTICE]` markers must not lock the 5th task:
 
-- Inbound `is_notify` (`[完结]` / `[通知]`) still produces no AI reply, but
+- Inbound `is_notify` (`[DONE]` / `[NOTICE]`) still produces no AI reply, but
   now marks its chain (reply root or message ID) `closed = true` and persists
   the ledger.
 - A fresh unreferenced top-level peer dispatch (`reply_to: None`) resets
@@ -170,12 +173,14 @@ with `[完结]` / `[通知]` must not lock the 5th task:
 ## Collab Guardrails 2.0
 
 - **Relaxed default budgets**: `DEFAULT_MAX_HOPS = 10` (range `1..=20`) and
-  `DEFAULT_MAX_AUTO_TURNS = 12` (range `1..=24`). `[完结]` / `[通知]` closure,
+  `DEFAULT_MAX_AUTO_TURNS = 12` (range `1..=24`). Terminal `[DONE]` / `[NOTICE]`
+  closure,
   `🟥` brake, and permanent `family_restricted` / `shared_room` hard locks
   remain unchanged.
 - **80% soft budget warning**: When `remaining_budget <= 2`
-  (`BUDGET_WARNING_THRESHOLD`), the inbound collaboration prompt appends:
-  `[协作预算提示：仅剩 N 轮，请收敛结论带 [完结] 或整理卡点升级给主人]`.
+  (`BUDGET_WARNING_THRESHOLD`), the inbound collaboration prompt appends a
+  localized budget-warning reminder asking the agent to converge with a
+  terminal `[DONE]` marker or escalate blockers to the owner.
 - **High-frequency & repeat/error loop breakers**:
   - Pairwise sliding window (`PAIRWISE_WINDOW_SECS = 60`,
     `PAIRWISE_MAX_EVENTS = 6`): `> 6` back-and-forth events between the same
@@ -187,22 +192,22 @@ with `[完结]` / `[通知]` must not lock the 5th task:
 - **Graceful escalation & real-time failure wakeup**:
   - Tripping any guardrail marks the chain `ChainStatus::EscalatedToHuman`,
     freezes auto-triggers (never silently auto-reset by fresh unreferenced
-    dispatches), and sends a structured `[升级人工]` wakeup mentioning the
-    initiator with reason, home jump URL, latest progress, and resume hints.
+    dispatches), and sends a structured localized escalation wakeup mentioning
+    the initiator with reason, home jump URL, latest progress, and resume hints.
   - Subprocess failures (`idle_timeout`, crash, non-zero exit) send an
-    immediate `[失败通知]` / `[失败升级]` wakeup mentioning the initiator so
-    event-driven callers wake up immediately instead of polling.
+    immediate localized failure notice/escalation wakeup mentioning the
+    initiator so event-driven callers wake up immediately instead of polling.
   - Optional `escalation_channel_id` on `PrivateCollab` routes reserves a
     direct Owner escalation target for Phase 2.2.
 - **Owner commands**:
-  - Reply containing `继续` (`OwnerCollabCommand::ResumeGrant`): unfreezes the
+  - Reply containing a localized resume command (`OwnerCollabCommand::ResumeGrant`): unfreezes the
     chain(s), clears pairwise windows, and grants `+10` extra turns/hops
     across restarts.
   - Reply containing `🟥` (`OwnerCollabCommand::HardClose`): cancels active
     execution, closes all chains, and activates the brake lock.
 - **Backwards compatibility**: All new `collab-ledger.json` fields use
   `#[serde(default)]`, loading existing `version: 1` ledgers without migration.
-- **One-way `[完结]` wakeup (Phase 2.2)**: Bridge receipts starting with
-  `[完结]` retain `<@initiator_bot>` to wake the requester once, while closing
-  the chain (`is_notify = true`) so no auto-loop continues. `is_terminal_notify`
-  ignores leading `<@bot>` mentions before terminal tags.
+- **One-way terminal wakeup (Phase 2.2)**: Bridge receipts starting with the
+  terminal `[DONE]` marker retain `<@initiator_bot>` to wake the requester once,
+  while closing the chain (`is_notify = true`) so no auto-loop continues.
+  `is_terminal_notify` ignores leading `<@bot>` mentions before terminal tags.

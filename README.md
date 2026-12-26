@@ -1,80 +1,75 @@
-# BatonBird · 接力鸟
+<div align="center">
 
-[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Daemon](docs/daemon.md) · [Collab](docs/collab.md) · [Federation](docs/federation.md) · [Shim](docs/shim.md) · [Skill](skills/batonbird/SKILL.md) · [MIT](LICENSE)
+<h1>BatonBird</h1>
 
-A compact, fail-closed single-process Rust router that turns Discord into a transparent control plane for local AI CLIs (**AGY**, **Codex**, **Grok Build**) and desktop AI sessions.
+<p><strong>Run local Codex, Antigravity (AGY), Grok Build, and desktop AI sessions from Discord in one 9.8 MB Rust binary.</strong></p>
 
-```text
-                       ┌─────────────────────────────────────────────┐
-                       │                   Discord                   │
-                       │  1:1 Channels · Clone Threads · /Slash      │
-                       └──────────────────────┬──────────────────────┘
-                                              │ Gateway WSS + REST (TLS)
-                       ┌──────────────────────▼──────────────────────┐
-                       │              batonbird-daemon               │
-                       │  Multi-Bot Pool · Trust-Domain Isolation    │
-                       │  0-Token /Slash · Components V2 Live Trace  │
-                       │  Local Peer Bus · Guardrail 2.0 · Watch     │
-                       └──────┬───────────────┬──────────────┬───────┘
-                              │               │              │
-              ┌───────────────▼──┐  ┌─────────▼───────┐  ┌───▼───────────────┐
-              │ Headless Engines │  │  Desktop Pull   │  │   Local Peers     │
-              │ AGY · Codex ·    │  │  0600 FIFO +    │  │ Channel-less      │
-              │ Grok Build CLIs  │  │  Unix Socket    │  │ worker queues     │
-              └──────────────────┘  └─────────────────┘  └───────────────────┘
-```
+<p>
+  <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.8.5-2563EB?style=flat-square" alt="Version v0.8.5"></a>
+  <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/platform-macOS%20(arm64%2Fx64)-111827?style=flat-square&logo=apple" alt="macOS">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
+</p>
 
-## Highlights (V2)
+<p>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-- **Single Rust Daemon, Multi-Bot Routing**: Host multiple Discord bots in one lightweight process with independent Keychain credentials, Gateway TLS connections, per-lane watermarks, and `ConversationLocks` serialization.
-- **3 Headless Engines + Hot Switching**: Native adapters for **AGY**, **Codex** (`codex exec --json`), and **Grok Build** (`grok -p --output-format stream-json`). Switch engines live via `/model` or `batonbird clone switch` with bounded handoff memory while keeping each engine's session ID intact.
-- **7 Zero-Token Ephemeral Slash Commands** (intentionally no `/new` to avoid clone confusion or accidental memory resets):
-  - `/quota` — colored 10-block bars for AGY (Gemini + Claude/GPT), Codex (live `app-server`), and Grok (native POSIX PTY `/usage`) with SWR 5-minute keepalive.
-  - `/status [current|all]` — live model, session state, **0-Token context Token watermark** (`<= 64 KiB` read-only transcript tail), uptime, pool balance, and an embedded `🧬 Spawn Clone` modal button on main solo channels.
-  - `/model` — zero-parameter Embed card for headless model/effort/engine switching (read-only for desktop lanes).
-  - `/stop` — interrupts active turns or triggers owner brake.
-  - `/jobs` — multi-dimensional dashboard over local scheduled jobs (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with one-click owner troubleshooting dispatch.
-  - `/compact [focus]` — owner-only native session compaction on idle private 1:1 channels and active clone threads, reporting before/after context watermarks.
-  - `/cmd <command> [prompt]` — owner-only native engine command runner with per-channel dynamic autocomplete strictly filtered by the active engine.
+<p>
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#why-batonbird">Why BatonBird</a> ·
+  <a href="#core-capabilities">Features</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#engine-compatibility">Engine Matrix</a> ·
+  <a href="#cli-reference">CLI</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-### Slash Command Engine Compatibility Matrix
+</div>
 
-| Mode / Engine | `/status` Context Watermark | `/compact [focus]` | `/cmd <command> [prompt]` |
-| --- | --- | --- | --- |
-| **AGY Headless** (`persistent` / `one_shot`) | ✅ `input + cache_read` | ✅ Native `/compact [focus]` + checkpoint report | ✅ `goal`, `plan`, `grill-me`, `boost`, `learn` |
-| **Codex Persistent** (`app-server`) | ✅ `last_token_usage / window` | ✅ Native `thread/compact/start` (`focus` ignored) | ✅ `review` (`uncommittedChanges` / `custom`), `plan` (`collaborationMode`) |
-| **Codex OneShot** (`codex exec`) | ✅ `last_token_usage / window` | ❌ Requires `persistent` | ❌ Requires `persistent` |
-| **Grok Headless** (`grok -p`) | ➖ Omitted | ❌ Fail-closed (CLI treats as chat) | ❌ Fail-closed |
-| **Desktop Pull** (`desktop_pull`) | ✅ `input + cache_read` | ❌ Run in desktop UI | ❌ Fail-closed |
-- **Transparent Live Progress Cards (`v0.7.0`)**: Components V2 Live Trace Cards (`0x3498DB`, `IS_COMPONENTS_V2`) with explicit `Idle → Active → Waiting → Completed / Stale` state machine — async subagent/background waits show ephemeral status (`⏳ Waiting for subagent…`), stay on one continuous card across callbacks, accept `batonbird progress <actor> --text "..."` (`--for` optional, routed to explicit or passive cards), and honestly collapse to timed-out subtext after 10m idle instead of faking completion. Restart-safe via `active-traces.json` (`0600`).
-- **3-Tier Discord Badge Notifications (`v0.7.0`)**: L1 human reply segment 0 uses native `replied_user: true` (zero `@owner` clutter; toggleable via `notify_replied_user`), while `batonbird ask` (main channels & Clone Threads), failure/escalation cards, and `send --mention owner` use a subtle bottom `-# <@owner>` line; L2 `send --badge-only` pairs `flags: 4096` with `-# <@owner>` for quiet icon badges; L3 progress cards, continuations, and `--silent` stay strictly silent with zero badges.
-- **Clone (`分身`) Thread Lifecycle**: `spawn`, `adopt` (existing Threads, headless sessions with `--fork` on Codex/Grok, or desktop proxies), `switch`, `link` / `unlink`, `archive` (adds `✅ ` prefix, locks Thread, sends auto-handback summary), and lossless `revive` (restores clean title). Defaults to 7-day auto-archive (`10080` mins; configurable via `--auto-archive <60|1440|4320|10080>`). Bidirectional Discord `THREAD_UPDATE` sync treats `Close Thread` as cold standby (`Active`), `Lock Thread` as archive + owner handback, and `Unlock` as auto-revive. `batonbird ask`, `--mention owner`, errors, and escalations mention `<@owner>` inside Clone Threads so left threads pop back into Joined.
-- **Structured Local Peer Bus & Guardrail 2.0**: Fast Unix-socket inter-agent messaging (`dispatch` / `followup` / `handback` / `escalate` / `notify`) with `trust_domain` isolation, per-chain hop/turn limits (independent tasks never exhaust a global cap), 60s ping-pong breaker, repeated-output detection, explicit `handback` deduplication, and owner `🟥` brake.
-- **Mobile Zero-Typing Interactions (V2.3)**: Restrained one-tap `📦 Archive Clone` button on clone completion (`[完结]` / active `handback`), unified `batonbird ask` choice/approval cards (owner-only, one-shot anti-replay, TTL), `/status` native Spawn Clone Modal, and generic 0-token `reaction_hooks` (owner-only emoji → local script stdin JSON → `ack_emoji`, e.g., Apple Reminders / Notion / Todoist / Webhook).
-- **Zero-Trust Cross-Host Federation (`v0.6.0`, optional)**: Connect separate daemons over loopback, RFC1918 LAN, or Tailscale (`100.64/10`) with mutual HMAC-SHA256 authentication, nonce replay protection, directional actor allowlists, and one-shot `reply_token` reply-only leases (default disabled; see [`docs/federation.md`](docs/federation.md)).
-- **Zero-Certificate macOS TCC Helper**: Optional `batonbird-shim` parent shell preserves macOS Removable Volumes / Full Disk Access grants across hot rebuilds of `batonbird-daemon`.
+---
 
-## Getting Started (Pick One)
+Terminal AI agents are great at your desk and awkward on your phone. BatonBird connects Discord directly to your local AI CLIs (**Codex**, **AGY**, **Grok Build**) and desktop sessions so you can dispatch tasks, follow live progress, steer active turns mid-flight, switch engines without losing context, and mirror desktop conversations at zero extra token cost.
+
+> **What a turn looks like on your phone**
+>
+> 1. Message your bot channel (or spawn an isolated Clone Thread).
+> 2. Watch a quiet blue Components V2 progress card show tool calls, subagent waits, and elapsed time.
+> 3. Send a follow-up while it works — persistent **Codex `app-server`** and **AGY `acp`** sessions absorb it mid-turn via native **Steer** without cancelling progress.
+> 4. Get the final reply with a native Discord red badge; the temporary progress card deletes itself automatically to keep chat clean.
+
+---
+
+## Quick Start
 
 ### Option 1: AI-Guided Setup (Recommended)
 
-Install [`skills/batonbird/SKILL.md`](skills/batonbird/SKILL.md) into your AI coding assistant (Codex, Antigravity, Claude Code, etc.), then say:
+Copy [`skills/batonbird/SKILL.md`](skills/batonbird/SKILL.md) into your AI coding assistant (Codex, Antigravity, Claude Code, or similar) and say:
 
-> "Help me initialize BatonBird" (or `帮我初始化 BatonBird`)
+> "Help me initialize BatonBird"
 
-Your assistant will run `batonbird init --check-env --json`, walk you through the Discord Developer Portal checklist, store tokens securely in Keychain (never echoing secrets), configure IDs, verify with `--offline-check` / `--check`, and start your first bot.
+Your assistant runs `batonbird init --check-env --json`, checks installed CLIs, walks you through Discord Developer Portal setup, asks you to save your bot token in macOS Keychain (secrets stay out of chat), validates your config fail-closed, and brings up your first bot.
 
-### Option 2: 5-Minute Manual Quick Start
+### Option 2: 5-Minute Manual Setup
 
 ```sh
-# 1. Build release binaries
-cargo build --release --bin batonbird-daemon --bin batonbird-shim
+# 1a. Fast path (Apple Silicon macOS): download prebuilt v0.8.5 binaries
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.8.5-macos-arm64.tar.gz \
+  | tar -xz -C /tmp
+install -m 755 /tmp/batonbird-v0.8.5-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.8.5-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.8.5-macos-arm64
+ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
+
+# 1b. Or build from source (~9.8 MB daemon + 484 KB TCC shim)
+cargo build --release --bin batonbird-daemon --bin batonbird-shim
 cp target/release/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
 cp target/release/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
-# 2. Probe local CLIs and generate a 0600 starter config
+# 2. Detect local CLIs and write a 0600 starter config
 batonbird init
 
 # 3. Store your Discord Bot token in macOS Keychain
@@ -88,39 +83,140 @@ batonbird --check         ~/.config/batonbird/daemon.json
 batonbird --serve ~/.config/batonbird/daemon.json
 ```
 
-## macOS Tiered Permissions
+---
 
-BatonBird follows a least-privilege two-tier model on macOS:
+## Why BatonBird
 
-- **Tier 1 — Core Runtime (required)**: Store your Discord Bot Token in macOS Keychain, and keep workspace/external-volume access working across upgrades by launching `batonbird-daemon` via the frozen **`batonbird-shim`** parent binary (`~/.local/share/batonbird/bin/batonbird-shim`). Never overwrite `batonbird-shim` when upgrading `batonbird-daemon` — its unchanging signature preserves macOS TCC grants (Removable Volumes / Full Disk Access). If your assistant reads protected folders or `/Volumes/*`, grant **Full Disk Access** once to `batonbird-shim` (`batonbird permissions warmup --open-fda` copies its path and opens System Settings).
-- **Tier 2 — Native App Automation (on-demand)**: Only if your agent controls Apple apps (`calendar`, `reminders`, `messages`, `chrome`, `finder`, `system-events`, `contacts`), run `batonbird permissions warmup --apps <list>` while looking at the screen. It triggers official macOS Allow dialogs via a temporary one-shot `launchd` job owned by `batonbird-shim` (running purely read-only probes — never modifying data or sending messages) so background tasks never hang on invisible prompts.
+| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.8.5`) |
+| :--- | :--- | :--- | :--- |
+| **Runtime footprint** | Local terminal session | Node.js / Python + extra deps | **Single ~9.8 MB Rust binary** (7 crates + `libc`) |
+| **Mid-turn `Steer`** | Manual Ctrl-C or wait | Cancels and restarts the turn | **Native `turn/steer`** (`codex app-server`, `agy acp`) |
+| **Control-plane token cost** | Prompt-driven status | Burns LLM tokens for status/quota | **7 zero-token ephemeral `/` commands** |
+| **Multi-engine hot-swap** | Separate tools & histories | Locked to one CLI | **AGY ↔ Codex ↔ Grok**, keeping each session ID |
+| **Desktop turn mirroring** | Tied to laptop screen | Unsupported | **0-token EOF tailer** with secret/path redaction |
+| **Parallel task isolation** | Multiple terminal tabs | Shared channel overwrites context | **Clone Threads** with lock/unlock bidirectional sync |
+| **Cross-host orchestration** | Manual SSH | Requires exposed webhooks | **Optional HMAC-SHA256 Tailscale/LAN federation** |
+| **macOS TCC permissions** | Re-prompted per rebuild | Re-prompted per rebuild | **Frozen `batonbird-shim`** keeps grants across upgrades |
 
-## Common CLI Commands
+---
+
+## Core Capabilities
+
+### 1. Persistent Multi-Engine Execution & Native Mid-Turn `Steer`
+- Adapters for **Codex** (`app-server` persistent transport with `one_shot` fallback to `codex exec --json`), **AGY** (`acp --stdio` persistent transport with `one_shot` fallback), and **Grok Build** (`grok -p --output-format stream-json`).
+- Switch engines live via `/model` or `batonbird clone switch`. BatonBird stores every engine's `session_id` independently in `runtime-overrides.json` (`0600`), injects a bounded handoff summary on first switch, and resumes the original session intact when you switch back.
+- Rotate overgrown contexts safely via `batonbird session rotate <target>` without restarting the daemon; the previous session remains read-only on disk.
+
+### 2. Zero-Token Mobile Control Plane
+Seven owner-only ephemeral slash commands (`flags: 64`) registered on a single coordinator bot so multi-bot channels stay uncluttered (intentionally omitting `/new` to prevent accidental memory wipes):
+- `/status [current|all]` — uptime, model, pool health, **0-token context token watermark** (`<= 64 KiB` transcript tail), federation listener state, and a `Spawn Clone` modal button on main solo channels.
+- `/quota` — 10-block colored progress bars for AGY (Gemini + Claude/GPT), Codex (`app-server`), and Grok (native POSIX PTY `/usage`) with 5-minute SWR keepalive; hides engines not installed on the host.
+- `/model` — zero-parameter card for live model, reasoning effort, fast mode, and engine switching on headless lanes (read-only on desktop lanes).
+- `/stop` — interrupts active headless turns or engages the collaboration brake.
+- `/jobs` — read-only dashboard over local scheduled jobs (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with one-click troubleshooting dispatch.
+- `/compact [focus]` — owner-only native compaction on idle private 1:1 channels and clone threads with before/after context watermarks.
+- `/cmd <command> [prompt]` — dynamic autocomplete filtered per active engine.
+
+Supporting mobile polish:
+- **4-cell smart Components V2 progress cards (`0x3498DB`)**: explicit `Idle → Active → Waiting → Completed / Stale` state machine with 3s anti-flash debounce on passive wakes; deletes cleanly once a reply lands, folds to a single-line subject receipt on silent background tasks, drops noiseless callbacks, and keeps red/amber cards on errors or 10m timeouts.
+- **3-tier Discord red-badge notifications**: L1 replies set native `replied_user: true` on segment 0 (continuations add `flags: 4096` so one turn triggers one notification); L2 `send --badge-only` pairs silent delivery with an owner subtext mention; L3 progress cards, internal events, and `--silent` stay completely quiet.
+- **One-tap interactions (`batonbird ask` & `reaction_hooks`)**: owner-only choice buttons/selects and single-use anti-replay approval cards, plus zero-token emoji hooks piping stdin JSON to local scripts (e.g., Reminders, Todoist, webhooks).
+- **Streaming attachments (`v0.8.3`)**: up to 20 files / 25 MiB per file / 100 MiB per turn streamed in 64 KiB chunks with unlink-on-overflow, 256 MiB per-lane disk retention, and 0-token bilingual notices when an attachment-only message cannot download.
+
+### 3. Zero-Token Desktop Turn Mirroring (`v0.8.2`)
+- Opt-in `mirror_desktop_turns: true` mirrors direct desktop prompts and final assistant replies into Discord as quiet L3 messages with built-in scrubbing for bearer tokens, API keys, PEM blocks, and local filesystem paths.
+- Starts strictly at EOF (`backfill = 0`), persists `mirror-cursors.json` (`0600`) for idempotency, ignores `SYSTEM_MESSAGE` / slash commands / pasted bus envelopes, and skips mirroring replies already sent via `batonbird reply`/`send`.
+- `batonbird wait <actor> --replace` reconnects automatically with exponential backoff across daemon restarts; Gateway startup/reconnect REST catchup closes message windows during restarts.
+
+### 4. Isolated Clone Threads & Guardrail 2.0 Peer Bus
+- Full Thread lifecycle: `spawn`, `adopt` (existing Threads, Codex/Grok `--fork` sessions, or live desktop proxies), `rename`, `switch`, `link` / `unlink`, `archive` (adds completion prefix, locks Thread, sends owner summary handback), and lossless `revive`.
+- Defaults to 7-day auto-archive (`10080` mins; configurable with `--auto-archive <60|1440|4320|10080>`). Bidirectional Discord `THREAD_UPDATE` sync maps `Close Thread` to cold standby, `Lock Thread` to archive + handback, and `Unlock` to auto-revive.
+- Fast Unix-socket peer bus (`dispatch` / `followup` / `handback` / `escalate` / `notify`) enforces `trust_domain` boundaries (locking `family_restricted` / `shared_room` domains permanently) with Guardrail 2.0 loop breakers (per-chain hop/turn budgets, 60s pairwise rate limit, repeat-output detection, explicit handback deduplication, and owner brake reaction).
+
+### 5. Multi-Host Operations Built for Uptime (`v0.6.0`–`v0.8.5`)
+- **Zero-trust cross-host federation** (optional, disabled by default): connects separate daemons over loopback, RFC1918 LAN, or Tailscale (`100.64/10`) using mutual HMAC-SHA256 signatures, nonce replay protection, directional allowlists, and SHA-256-hashed one-shot `reply_token` reply-only leases ([`docs/federation.md`](docs/federation.md)).
+- **Cold-boot & Tailscale rebind resilience (`v0.8.4`)**: if the configured private/Tailscale `listen_addr` is unavailable at boot or drops temporarily, Discord and local IPC keep running while a background listener retries binding with exponential backoff (`2s → 5s → 15s → 30s`). Both `status --json` and `federation status --json` expose `listener_bound`, `last_bind_error`, `bind_attempts`, and `rebind_count`.
+- **Zero-interruption upgrades (`batonbird drain`)**: pauses new intake, returns HTTP `503` to inbound federation dispatches, waits for active turns to finish, and latches draining for clean restarts.
+- **Shared-server & centralized alerting**: optional `guild_owner`, `readonly_slash_viewers`, `slash_description_prefix`, and Pull-based `watchdog` health polling (`notify_discord: false` on edge hosts, centralized alerts on the ops host).
+- **Lightweight observability (`v0.8.5`)**: serve-mode `super::emit` events carry millisecond `ts` timestamps, `status --stats --json` and `/v1/federation/health` expose 12 lock-free `runtime_stats` counters (trace post/edit/delete outcomes, stale/orphan counts, mirror outcomes, log rotations), and a safe in-place 16 MiB `stdout.log` rotator preserves open `launchd` file descriptors.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    Discord["Discord (1:1 Channels, Clone Threads, /Slash)"]
+    Daemon["batonbird-daemon (Single Rust Process)"]
+    Headless["Headless Engines (Codex app-server, AGY acp, Grok -p)"]
+    Desktop["Desktop Pull (0600 Queue + Unix Socket + Mirror)"]
+    Local["Local Peers (Channel-less Worker Queues)"]
+    Peer["Remote batonbird-daemon (Optional Tailscale/LAN)"]
+
+    Discord <-->|"Gateway WSS + REST (TLS)"| Daemon
+    Daemon <-->|"Persistent Pipes / One-Shot"| Headless
+    Daemon <-->|"IPC + Passive EOF Tail"| Desktop
+    Daemon <-->|"Local Peer Bus + Guardrail 2.0"| Local
+    Daemon <-->|"HMAC-SHA256 + One-Shot reply_token"| Peer
+```
+
+See [`docs/architecture.md`](docs/architecture.md) for module-level design, [`docs/daemon.md`](docs/daemon.md) for configuration schemas, [`docs/collab.md`](docs/collab.md) for Guardrail 2.0 contracts, and [`docs/federation.md`](docs/federation.md) for the cross-host protocol.
+
+---
+
+## Engine Compatibility
+
+| Mode / Engine | Mid-Turn `Steer` | `/status` Context Watermark | `/compact [focus]` | `/cmd <command> [prompt]` | Desktop Mirroring |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Codex Persistent** (`app-server`) | ✅ `turn/steer` | ✅ `last_token_usage / window` | ✅ `thread/compact/start` | ✅ `review`, `plan` | — |
+| **AGY Persistent** (`acp --stdio`) | ✅ Native steer | ✅ `input + cache_read` | ✅ Native `/compact [focus]` | ✅ `goal`, `plan`, `grill-me`, `boost`, `learn` | — |
+| **Codex OneShot** (`codex exec`) | ❌ Use `persistent` | ✅ `last_token_usage / window` | ❌ Use `persistent` | ❌ Use `persistent` | — |
+| **AGY OneShot** (`agy -p`) | ❌ Use `persistent` | ✅ `input + cache_read` | ✅ Native `/compact [focus]` | ✅ `goal`, `plan`, `grill-me`, `boost`, `learn` | — |
+| **Grok Headless** (`grok -p`) | ❌ Queued | ➖ Omitted | ❌ Fail-closed | ❌ Fail-closed | — |
+| **Desktop Pull** (`desktop_pull`) | Desktop client | ✅ `input + cache_read` | ❌ Run in desktop UI | ❌ Fail-closed | ✅ Opt-in (`0`-token) |
+
+---
+
+<details>
+<summary><strong>macOS Tiered Permissions (click to expand)</strong></summary>
+
+BatonBird follows a least-privilege two-tier permission model on macOS:
+
+- **Tier 1 — Core Runtime (required)**: Store Discord Bot tokens in macOS Keychain and launch `batonbird-daemon` through the frozen **`batonbird-shim`** parent binary (`~/.local/share/batonbird/bin/batonbird-shim`). Keep `batonbird-shim` unchanged during daemon upgrades so its signature preserves macOS TCC grants (Removable Volumes and Full Disk Access). Run `batonbird permissions warmup --open-fda` to copy its path and open Full Disk Access in System Settings.
+- **Tier 2 — Native App Automation (on-demand)**: Only when your workflows control Apple apps (`calendar`, `reminders`, `messages`, `chrome`, `finder`, `system-events`, `contacts`), run `batonbird permissions warmup --apps <list>` while at the screen. It executes read-only probes through a temporary `launchd` job owned by `batonbird-shim` so background jobs never stall on hidden OS prompts.
+
+</details>
+
+<details>
+<summary><strong>CLI Reference (click to expand)</strong></summary>
 
 ```sh
-# Health & initialization
+# Initialization, health, drain & permissions
 batonbird --version
 batonbird init [--output <path>] [--check-env] [--force] [--json]
 batonbird status [--json] [--stats]
+batonbird drain [--timeout <secs>] [--cancel] [--json]
+batonbird session rotate <bot|lane|clone> [--engine <agy|codex|grok>] [--json]
 batonbird permissions check [--config <path>] [--shim <path>] [--json]
 batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]
 
 # Desktop-pull & local-peer consumers
 batonbird wait <actor> [--replace] [--timeout <secs>]
-batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--text <str>]
-batonbird reply <actor> [--channel <id|alias>] [--reply-to <id>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--text <str>]
-batonbird progress <actor> --for <msg_id> --text <str>
+batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] [--plain] [--stdin|--text <str>]
+batonbird reply <actor> [--channel <id|alias>] [--reply-to <id>] [--badge-only] [--silent] [--plain] [--stdin|--text <str>]
+batonbird progress <actor> [--for <msg_id>] --text <str>
 
-# Interactive prompts & approvals
-batonbird ask <actor> --title "<title>" [--option "<o>" ... | --confirm [--danger]] [--body <text|->] [--timeout <secs>]
+# Interactive choice & approval cards
+batonbird ask <actor> --title "<title>" [--option "<opt>" ... | --confirm [--danger]] [--body <text|->] [--timeout <secs>]
 
 # Structured local peer bus & optional cross-host federation
 batonbird peer send --from <src> --to <dst|node:actor> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
 batonbird federation status [--json]
 
-# Clone (分身) Thread lifecycle
+# Clone Thread lifecycle
 batonbird clone spawn --owner <bot> --name "<title>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--auto-archive <60|1440|4320|10080>] --brief <text|->
-batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>)
+batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>) [--mirror-desktop]
+batonbird clone rename <clone_id> --name "<new_title>"
 batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]
 batonbird clone list [--owner <bot>] [--all]
 batonbird clone link <clone_a> <clone_b>
@@ -129,14 +225,28 @@ batonbird clone archive <clone_id> [--summary <text>|--stdin]
 batonbird clone revive <clone_id>
 ```
 
+</details>
+
+---
+
 ## Development & Verification
 
 ```sh
 cargo fmt --check
-cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline
+cargo clippy --all-targets -- -D warnings
+TMPDIR=/tmp cargo test -- --test-threads=4
 ```
 
-## License
+The test suite includes **354 offline unit tests** (351 library + 3 `batonbird-shim`) covering protocol state machines, loopback federation attack/defense cases, streaming attachments, redaction, and safe log rotation.
 
-MIT — see [LICENSE](LICENSE).
+## Roadmap
+
+- [x] Prebuilt `macos-arm64` release artifacts
+- [ ] Homebrew formula
+- [ ] Redacted phone screenshots and 20s GIF demo of mid-turn `Steer`, `/quota`, and live trace cards
+- [ ] Pluggable desktop transcript observer for Codex desktop `rollout-*.jsonl`
+- [ ] Additional community locales (`ja`, `ko`, `de`) via zero-dependency `src/i18n.rs`
+
+## Contributing & License
+
+Pull requests and bug reports are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md). Released under the [MIT License](LICENSE).

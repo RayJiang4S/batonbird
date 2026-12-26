@@ -1,60 +1,47 @@
-# BatonBird · 接力鸟
+<div align="center">
 
-[English](README.md) · [架构总览](docs/architecture.md) · [守护进程](docs/daemon.md) · [协作护栏](docs/collab.md) · [跨机联邦](docs/federation.md) · [macOS Shim](docs/shim.md) · [AI 引导 Skill](skills/batonbird/SKILL.md) · [MIT](LICENSE)
+<h1>BatonBird · 接力鸟</h1>
 
-轻量化、默认闭锁（fail-closed）的单进程 Rust 路由器，将 Discord 变成连接本地 AI CLI（**AGY**、**Codex**、**Grok Build**）与桌面 AI 会话的透明控制面。
+<p><strong>仅一个 9.8 MB 的单进程 Rust 二进制，让你在手机 Discord 里透明控盘本机 Codex、Antigravity (AGY)、Grok Build 与桌面 AI 会话。</strong></p>
 
-```text
-                       ┌──────────────────────────────────────────┐
-                       │                 Discord                  │
-                       │  1:1 主频道 · 分身 Thread · 斜线命令      │
-                       └────────────────────┬─────────────────────┘
-                                            │ Gateway WSS + REST (TLS)
-                       ┌────────────────────▼─────────────────────┐
-                       │             batonbird-daemon             │
-                       │  多 Bot 连接池 · 安全域强隔离             │
-                       │  0-Token /命令 · 蓝条实时进度卡           │
-                       │  本地结构化总线 · 护栏 2.0 · 活动感知监控 │
-                       └──────┬─────────────┬─────────────┬───────┘
-                              │             │             │
-              ┌───────────────▼──┐  ┌───────▼─────────┐  ┌▼──────────────────┐
-              │   无头 CLI 引擎  │  │  桌面拉取会话    │  │   纯本地专项节点   │
-              │ AGY · Codex ·    │  │  0600 持久化队列 │  │ 零 Discord 噪音    │
-              │ Grok Build       │  │  + Unix Socket  │  │ 统一总线直投       │
-              └──────────────────┘  └─────────────────┘  └───────────────────┘
-```
+<p>
+  <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.8.5-2563EB?style=flat-square" alt="Version v0.8.5"></a>
+  <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
+  <img src="https://img.shields.io/badge/platform-macOS%20(arm64%2Fx64)-111827?style=flat-square&logo=apple" alt="macOS">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
+</p>
 
-## 核心能力（V2）
+<p>
+  <a href="README.md">English</a> · <strong>简体中文</strong>
+</p>
 
-- **单 Rust 进程多 Bot 路由**：一个轻量常驻进程同时托管多路 Discord Bot，各自独立 Keychain 凭证、TLS Gateway 连接、水位线与 `ConversationLocks` 会话级互斥锁。
-- **三引擎原生适配 + 热切换**：内置 **AGY**、**Codex**（`codex exec --json`）、**Grok Build**（`grok -p --output-format stream-json`）三套适配器。支持通过 `/model` 或 `batonbird clone switch` 跨引擎热切，各自独立保留 `session_id` 并自动注入精简记忆交接，切回原引擎无缝续聊。
-- **7 大 0-Token 仅自己可见斜线命令**（刻意不提供 `/new`，避免与分身线程混淆及误清记忆）：
-  - `/quota`：10 格彩色方块进度条，实时展示 AGY（Gemini + Claude/GPT）、Codex（`app-server`）与 Grok（原生 POSIX PTY `/usage`）额度，后台每 5 分钟静默 SWR 保活。
-  - `/status [current|all]`：查看当前频道或全机运行状态、模型、**0-Token 上下文 Token 水位**（`<= 64 KiB` 只读尾段扫描）、在线态与所属额度池余量，主频道卡片底部内嵌 `🧬 新建分身` 原生弹窗按钮。
-  - `/model`：零参数直弹彩色选型 Embed 卡，无头车道原地切换引擎/模型/思考强度，桌面车道诚实只读提示。
-  - `/stop`：即时强停在途无头回合，或在协作频道触发主人急刹。
-  - `/jobs`：多维度只读定时任务看板（读取 `quota.jobs_dir` 或 `BATONBIRD_JOBS_DIR`），支持异常置顶与一键派对应负责人排查。
-  - `/compact [focus]`：仅主人、需会话空闲，在私人 1:1 主频道或活跃分身线程触发原生上下文压缩并对比压缩前后水位。
-  - `/cmd <command> [prompt]`：仅主人，按当前频道/分身实际引擎动态过滤补全候选项并原生执行对应引擎命令。
+<p>
+  <a href="#快速上手">快速上手</a> ·
+  <a href="#为什么选择-batonbird">方案对比</a> ·
+  <a href="#核心能力">核心能力</a> ·
+  <a href="#系统架构">系统架构</a> ·
+  <a href="#引擎兼容矩阵">兼容矩阵</a> ·
+  <a href="#cli-命令速查">CLI 速查</a> ·
+  <a href="CHANGELOG.md">更新日志</a>
+</p>
 
-### 斜线命令各引擎兼容矩阵
+</div>
 
-| 模式 / 引擎 | `/status` 上下文水位 | `/compact [focus]` | `/cmd <command> [prompt]` |
-| --- | --- | --- | --- |
-| **AGY 无头**（`persistent` / `one_shot`） | ✅ `input + cache_read` | ✅ 原生 `/compact [focus]` + checkpoint 说明 | ✅ `goal`、`plan`、`grill-me`、`boost`、`learn` |
-| **Codex 持久**（`app-server`） | ✅ `last_token_usage / window` | ✅ 原生 `thread/compact/start`（忽略 `focus`） | ✅ `review`（未提交改动 / 自定义）、`plan`（`collaborationMode`） |
-| **Codex 单次**（`codex exec`） | ✅ `last_token_usage / window` | ❌ 需启用 `persistent` | ❌ 需启用 `persistent` |
-| **Grok 无头**（`grok -p`） | ➖ 优雅省略 | ❌ Fail-closed（CLI 会当普通聊天发出） | ❌ Fail-closed |
-| **桌面协同**（`desktop_pull`） | ✅ `input + cache_read` | ❌ 请在桌面端直接输入 `/compact` | ❌ Fail-closed |
-- **Components V2 蓝条实时进度卡（`v0.7.0`）**：执行中以科技蓝竖条卡片（`0x3498DB`, `IS_COMPONENTS_V2`）呈现任务清单、当前动作心跳与累计耗时；内置显式 `Idle → Active → Waiting → Completed / Stale` 状态机（派发子代理/后台任务后展示 `⏳ 等待子代理返回…` 且回调延续同一张卡，超过 10 分钟静默诚实坍缩为超时态，绝不谎报完成）；`batonbird progress` 支持省略 `--for` 并贯通被动观察卡；配合 `active-traces.json`（`0600`）防止重启留下僵尸卡。
-- **Discord 三级小红点分级通知（`v0.7.0`）**：L1 人工回复首段启用原生 `replied_user: true`（正文零 `@owner` 污染，可用 `notify_replied_user` 关闭），主频道与分身 Thread 的 `batonbird ask`、失败/升级卡及 `send --mention owner` 在末尾附低调 `-# <@owner>`；L2 `send --badge-only` 组合 `flags: 4096` 与 `-# <@owner>` 实现静默留痕红标；L3 进度卡、续段与 `--silent` 严格零横幅零红标。
-- **完整分身（Clone）Thread 生命周期**：支持 `spawn`（孵化隔离分身）、`adopt`（无损纳管已有 Thread、Codex/Grok `--fork` 或桌面实时代理）、`switch`（三引擎热切保会话）、`link` / `unlink`（同安全域双向协作）、`archive`（标题自动加 `✅ ` 前缀、锁定并回传摘要）与无损 `revive`（还原干净标题）。默认 7 天自动隐藏（`10080` 分钟，支持 `--auto-archive <60|1440|4320|10080>`）。双向同步 Discord 原生 `THREAD_UPDATE`：`Close Thread` 视作冷备休眠保持 `Active`，`Lock Thread` 自动归档并回传本尊，`Unlock` 自动复活并恢复原会话。分身 Thread 内仅在 `batonbird ask`、`--mention owner`、失败告警与升级通知时 `@owner`，把收在 Active 托盘的线程弹回 Joined。
-- **统一本地结构化总线与护栏 2.0**：走本机 Unix Socket 直投 `dispatch` / `followup` / `handback` / `escalate` / `notify`，按 `trust_domain` 强隔离（永久锁死 `family_restricted` / `shared_room`）；按链核算 `max_hops` / `max_auto_turns`（无关新任务永不互相消耗全局额度），配套 60s 乒乓熔断、重复输出检测、显式回传去重与 `🟥` 急刹。
-- **手机端零打字交互闭环（V2.3）**：分身 `[完结]` 或 `handback` 时附克制的 `📦 软归档回收` 按钮；统一 `batonbird ask` 单选/高风险审批卡（仅主人、一次性防重放、TTL）；`/status` 内嵌原生弹窗新建分身；可选纯 0-Token 通用 `reaction_hooks`（主人贴 Emoji → 本地脚本 stdin JSON → `ack_emoji`，可接 Apple Reminders / Notion / Todoist / Webhook）。
-- **跨机零信任单向联邦（`v0.6.0`，默认关闭）**：通过回环、RFC1918 私网或 Tailscale（`100.64/10`）连接多台 `batonbird-daemon`，内置双向 HMAC-SHA256 验签、Nonce 防重放、有向角色白名单与仅存 SHA-256 的一次性 `reply_token` 仅可回复租约（详见 [`docs/federation.md`](docs/federation.md)）。
-- **零证书 macOS TCC 稳定启动壳**：可选的 `batonbird-shim` 父壳在热更新主程序时永不替换自身，保持外置盘 / 完全磁盘访问权限长期有效，无需手工建自签名证书。
+---
 
-## 快速上手（任选其一）
+终端里的 AI 助手在电脑前很好用，离开工位就非常憋屈。BatonBird 把 Discord 直接连到你本机的 AI CLI（**Codex**、**AGY**、**Grok Build**）和桌面会话上，让你在手机上派任务、看实时进度、忙时中途插话转向、跨引擎热切换不丢记忆，还能以 **0 额外 Token** 把桌面端对话透明镜像到频道里。
+
+> **手机上一轮对话的实际体验**
+>
+> 1. 在对应助手频道发消息（或直接新开一条隔离的分身 Thread）。
+> 2. 安静的蓝色 Components V2 进度卡实时展示工具调用、等待子代理与耗时。
+> 3. 干活中途随时补充需求——持久化 **Codex `app-server`** 与 **AGY `acp`** 会话通过原生 **Steer** 直接融入当前回合，无需取消重跑。
+> 4. 收到最终答复时亮起原生 Discord 小红点，临时进度卡自动删除清场，聊天流保持干净。
+
+---
+
+## 快速上手
 
 ### 方式一：AI 引导式安装（推荐）
 
@@ -62,14 +49,22 @@
 
 > 「帮我初始化 BatonBird」
 
-AI 会自动执行 `batonbird init --check-env --json`，逐步引导你完成 Discord Developer Portal 配置、Keychain 凭证录入（绝不回显 Token）、填写配置 ID、`--offline-check` / `--check` 验通，并启动你的第一个助手。
+AI 会先执行 `batonbird init --check-env --json` 探测本机 CLI，引导你完成 Discord Developer Portal 配置、把 Token 安全录入 macOS Keychain（绝不回显密钥）、校验配置并通过 `--offline-check` / `--check` 验通启动。
 
 ### 方式二：5 分钟手动快速开始
 
 ```sh
-# 1. 编译 release 二进制
-cargo build --release --bin batonbird-daemon --bin batonbird-shim
+# 1a. 快速安装（Apple Silicon macOS）：直接下载 v0.8.5 预编译包
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.8.5-macos-arm64.tar.gz \
+  | tar -xz -C /tmp
+install -m 755 /tmp/batonbird-v0.8.5-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.8.5-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.8.5-macos-arm64
+ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
+
+# 1b. 或从源码编译（主程序约 9.8 MB + 冻结 TCC 启动壳 484 KB）
+cargo build --release --bin batonbird-daemon --bin batonbird-shim
 cp target/release/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
 cp target/release/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
@@ -80,47 +75,146 @@ batonbird init
 # 3. 将 Discord Bot Token 存入 macOS Keychain
 security add-generic-password -s batonbird -a assistant -w '<YOUR_BOT_TOKEN>'
 
-# 4. 编辑 ~/.config/batonbird/daemon.json 填入真实 guild / owner / bot / channel ID 后验通
+# 4. 在 ~/.config/batonbird/daemon.json 中填入 guild / owner / bot / channel ID 后验通
 batonbird --offline-check ~/.config/batonbird/daemon.json
 batonbird --check         ~/.config/batonbird/daemon.json
 
-# 5. 启动守护进程，在 Discord 试敲 /status、/quota、/model
+# 5. 启动守护进程，在 Discord 里试敲 /status、/quota、/model
 batonbird --serve ~/.config/batonbird/daemon.json
 ```
 
-## macOS 分层权限引导
+---
 
-BatonBird 在 macOS 上遵循「最小权限、分层按需」原则：
+## 为什么选择 BatonBird
 
-- **Tier 1 — 基础运行（必开）**：将 Discord Bot Token 存入 macOS Keychain，并通过**冻结的 `batonbird-shim`**（`~/.local/share/batonbird/bin/batonbird-shim`）拉起 `batonbird-daemon`。升级 `batonbird-daemon` 时**切勿覆写 `batonbird-shim`**，以保持其代码签名哈希恒定、TCC 授权长期有效。若助手需要访问受保护目录或 `/Volumes/*` 外置卷，给 `batonbird-shim` 开启一次**完全磁盘访问权限**即可（运行 `batonbird permissions warmup --open-fda` 可自动复制路径并打开系统设置）。
-- **Tier 2 — 原生 App 自动化（按需预热）**：仅当你的助手确实需要控制 Apple 原生 App（`calendar`、`reminders`、`messages`、`chrome`、`finder`、`system-events`、`contacts`）时，在安装阶段对着屏幕运行 `batonbird permissions warmup --apps <清单>`。该命令会通过一次性临时 `launchd` 任务以 `batonbird-shim` 为父进程执行纯只读探测（绝不修改数据或发消息），把官方 Allow 弹窗一次点完，避免后台无人值守任务被隐形弹窗卡死。
+| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.8.5`) |
+| :--- | :--- | :--- | :--- |
+| **运行体积** | 终端窗口常驻 | Node.js / Python + 大量依赖 | **单个约 9.8 MB Rust 二进制**（7 个直接依赖 + `libc`） |
+| **忙时中途 `Steer`** | 手动 Ctrl-C 或干等 | 直接中断重跑 | **原生 `turn/steer`**（`codex app-server`、`agy acp`） |
+| **控制面 Token 消耗** | 靠聊天问进度 | 每次查状态都烧大模型 Token | **7 大 0-Token 仅自己可见斜线命令** |
+| **多引擎热切换** | 工具与记忆割裂 | 锁死单一 CLI | **AGY ↔ Codex ↔ Grok** 各自保留原会话 ID |
+| **桌面端对话镜像** | 绑死电脑屏幕 | 不支持 | **0-Token EOF 尾随镜像**，自动脱敏密钥与本地路径 |
+| **多任务并发隔离** | 开一堆终端标签 | 共用频道互相串上下文 | **独立分身 Thread**，双向同步 Discord 归档/锁定 |
+| **跨主机协同** | 手动 SSH | 依赖公网 Webhook | **可选 HMAC-SHA256 Tailscale/私网联邦** |
+| **macOS TCC 权限** | 每次重编译重弹窗 | 每次重编译重弹窗 | **冻结 `batonbird-shim`** 跨升级保住磁盘/App 授权 |
 
-## 常用 CLI 速查
+---
+
+## 核心能力
+
+### 1. 持久化三引擎适配与原生中途 `Steer`
+- 内置 **Codex**（`app-server` 持久传输，保留 `codex exec --json` 一键回退）、**AGY**（`acp --stdio` 持久传输，保留单次模式回退）与 **Grok Build**（`grok -p --output-format stream-json`）。
+- 通过 `/model` 或 `batonbird clone switch` 原地热切引擎。各引擎的 `session_id` 独立保存于 `runtime-overrides.json`（`0600`），首次切换自动注入精简记忆交接，切回原引擎无缝续聊。
+- 可通过 `batonbird session rotate <target>` 在不重启守护进程的前提下无损轮换过长会话，旧会话以只读形式完整保留在磁盘上。
+
+### 2. 0-Token 手机端控制面
+7 大仅主人可见（`flags: 64`）斜线命令统一挂在单个主协调 Bot 下，避免多 Bot 频道出现重复 `/` 菜单（刻意不提供 `/new`，防止与分身线程混淆及误清记忆）：
+- `/status [current|all]`：查看在线态、模型、额度池余量、**0-Token 上下文 Token 水位**（`<= 64 KiB` 只读尾段扫描）、联邦监听状态，并在主频道底部内嵌 `Spawn Clone` 原生弹窗按钮。
+- `/quota`：10 格彩色进度条展示 AGY（Gemini + Claude/GPT）、Codex（`app-server`）与 Grok（原生 POSIX PTY `/usage`）实时余量，每 5 分钟后台 SWR 静默保活，自动隐藏本机未安装的引擎。
+- `/model`：零参数直弹选型卡片，无头车道原地切模型/思考强度/Fast/引擎，桌面车道诚实只读提示。
+- `/stop`：即时中断在途无头回合，或在协作频道触发急刹。
+- `/jobs`：多维度只读定时任务看板（读取 `quota.jobs_dir` 或 `BATONBIRD_JOBS_DIR`），支持异常置顶与一键派负责人排查。
+- `/compact [focus]`：仅主人、需空闲，在私人 1:1 频道或活跃分身线程触发原生上下文压缩并对比压缩前后水位。
+- `/cmd <command> [prompt]`：按当前频道/分身实际引擎动态过滤补全候选项并原生执行。
+
+配套手机端减噪与交互细节：
+- **四格智能 Components V2 进度卡（`0x3498DB`）**：内置显式 `Idle → Active → Waiting → Completed / Stale` 状态机，被动观察自带 3s 防闪烁延迟；发正文回复时自动删卡清场，无正文但有事由的静默任务折叠为 1 行带事由灰小字，无事由回调直接静默收起，异常或 10 分钟超时则保留警示卡。
+- **Discord 三级小红点分级通知**：L1 人工回复仅在首段启用原生 `replied_user: true`（多段续段自动叠加 `flags: 4096`，确保一轮只响一次）；L2 `send --badge-only` 静默留痕红标；L3 进度卡、内部通知与 `--silent` 零横幅零红标。
+- **零打字互动（`batonbird ask` 与 `reaction_hooks`）**：支持仅主人可点的单选按钮/下拉与防重放高风险审批卡；可选 0-Token Emoji 钩子将主人反应以 stdin JSON 投递至本地脚本（可接 Reminders、Todoist、Webhook）。
+- **流式附件护栏（`v0.8.3`）**：单轮最多 20 个附件 / 单文件 25 MiB / 总量 100 MiB，64 KiB 分块流式落盘并在超限时立即删除半成品，单车道 256 MiB 滚动清理，纯附件失败返回 0-Token 双语提示，不再静默吞消息。
+
+### 3. 0-Token 桌面端对话镜像（`v0.8.2`）
+- 按需开启 `mirror_desktop_turns: true` 后，直接从桌面端发起的提问与最终答复会以 L3 静默消息镜像到 Discord，内置脱敏器自动清洗 Bearer Token、API Key、PEM 私钥与本地路径。
+- 严格从 EOF 起读（零历史回放），`mirror-cursors.json`（`0600`）保证幂等不重发，自动忽略 `SYSTEM_MESSAGE` / 斜杠命令 / 粘贴总线信封，并跳过已通过 `batonbird reply`/`send` 发送的答复。
+- `batonbird wait <actor> --replace` 在守护进程重启时自动指数退避重连；Gateway 启动/重连后自动执行 REST 补扫，消除重启瞬间漏消息窗口。
+
+### 4. 隔离分身（Clone）Thread 与护栏 2.0 总线
+- 完整生命周期：`spawn`、`adopt`（原地接管已有 Thread、Codex/Grok `--fork` 或桌面实时代理）、`rename`、`switch`、`link` / `unlink`、`archive`（加完成前缀、锁定并回传摘要）与无损 `revive`。
+- 默认 7 天自动隐藏（`10080` 分钟，支持 `--auto-archive <60|1440|4320|10080>`）。双向同步 Discord 原生 `THREAD_UPDATE`：`Close Thread` 保持冷备 `Active`，`Lock Thread` 自动归档并回传本尊，`Unlock` 自动复活恢复原会话。
+- 本机 Unix Socket 结构化总线（`dispatch` / `followup` / `handback` / `escalate` / `notify`）按 `trust_domain` 强隔离（永久锁死 `family_restricted` / `shared_room`），配套护栏 2.0（按链核算跳数与轮次、60s 乒乓熔断、重复输出检测、显式回传去重与急刹反应）。
+
+### 5. 面向长期稳态的多主机运维（`v0.6.0`–`v0.8.5`）
+- **跨机零信任单向联邦**（默认关闭）：通过回环、RFC1918 私网或 Tailscale（`100.64/10`）连接多台 `batonbird-daemon`，采用双向 HMAC-SHA256 验签、Nonce 防重放、有向角色白名单及仅存 SHA-256 摘要的一次性 `reply_token` 仅可回复租约（详见 [`docs/federation.md`](docs/federation.md)）。
+- **冷启动与 Tailscale 闪断抗性（`v0.8.4`）**：合法私网/Tailscale `listen_addr` 暂不可绑时，主进程与 Discord 通道照常运行，后台独立监听线程按 `2s → 5s → 15s → 30s` 指数退避自动重绑；`status --json` 与 `federation status --json` 如实暴露 `listener_bound`、`last_bind_error`、`bind_attempts`、`rebind_count`。
+- **零中断双机升级（`batonbird drain`）**：暂停接新活、对新联邦派单返回 HTTP `503`、等在途回合自然完工并锁存 draining 后再重启。
+- **共享服务器与集中告警**：支持可选 `guild_owner`、`readonly_slash_viewers`、`slash_description_prefix` 及 Pull 模式集中 `watchdog`（边缘节点设 `notify_discord: false`，中心节点统一告警）。
+- **轻量可观测与日志卫生（`v0.8.5`）**：`--serve` 模式下 `super::emit` 自动带毫秒 `ts` 时间戳，`status --stats --json` 与 `/v1/federation/health` 透出 12 项无锁 `runtime_stats` 计数器（进度卡增改删成败、Stale/孤儿卡、镜像成败与轮转次数），内置安全 in-place 16 MiB `stdout.log` 轮转护栏（保留 1 份 `.1`，不丢 launchd 句柄）。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart TB
+    Discord["Discord (1:1 主频道、分身 Thread、斜线命令)"]
+    Daemon["batonbird-daemon (单进程 Rust 守护)"]
+    Headless["无头引擎 (Codex app-server、AGY acp、Grok -p)"]
+    Desktop["桌面拉取 (0600 队列 + Unix Socket + 镜像)"]
+    Local["纯本机节点 (无频道 Worker 队列)"]
+    Peer["远端 batonbird-daemon (可选 Tailscale/私网)"]
+
+    Discord <-->|"Gateway WSS + REST (TLS)"| Daemon
+    Daemon <-->|"持久管道 / 单次执行"| Headless
+    Daemon <-->|"IPC + 被动 EOF 尾随"| Desktop
+    Daemon <-->|"本地总线 + 护栏 2.0"| Local
+    Daemon <-->|"HMAC-SHA256 + 一次性 reply_token"| Peer
+```
+
+延伸阅读：[`docs/architecture.md`](docs/architecture.md) · [`docs/daemon.md`](docs/daemon.md) · [`docs/collab.md`](docs/collab.md) · [`docs/federation.md`](docs/federation.md) · [`docs/shim.md`](docs/shim.md)。
+
+---
+
+## 引擎兼容矩阵
+
+| 运行模式 / 引擎 | 忙时中途 `Steer` | `/status` 上下文水位 | `/compact [focus]` | `/cmd <command> [prompt]` | 桌面端镜像 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Codex 持久** (`app-server`) | ✅ `turn/steer` | ✅ `last_token_usage / window` | ✅ `thread/compact/start` | ✅ `review`、`plan` | — |
+| **AGY 持久** (`acp --stdio`) | ✅ 原生 Steer | ✅ `input + cache_read` | ✅ 原生 `/compact [focus]` | ✅ `goal`、`plan`、`grill-me`、`boost`、`learn` | — |
+| **Codex 单次** (`codex exec`) | ❌ 需开 `persistent` | ✅ `last_token_usage / window` | ❌ 需开 `persistent` | ❌ 需开 `persistent` | — |
+| **AGY 单次** (`agy -p`) | ❌ 需开 `persistent` | ✅ `input + cache_read` | ✅ 原生 `/compact [focus]` | ✅ `goal`、`plan`、`grill-me`、`boost`、`learn` | — |
+| **Grok 无头** (`grok -p`) | ❌ 排队执行 | ➖ 优雅省略 | ❌ Fail-closed | ❌ Fail-closed | — |
+| **桌面协同** (`desktop_pull`) | 桌面客户端内处理 | ✅ `input + cache_read` | ❌ 请在桌面端运行 | ❌ Fail-closed | ✅ 按需开启（0-Token） |
+
+---
+
+<details>
+<summary><strong>macOS 分层权限指引（点击展开）</strong></summary>
+
+- **Tier 1 — 基础运行（必开）**：将 Discord Bot Token 存入 macOS Keychain，并通过**冻结的 `batonbird-shim`**（`~/.local/share/batonbird/bin/batonbird-shim`）拉起 `batonbird-daemon`。升级主程序时**切勿覆写 `batonbird-shim`**，以便其签名哈希保持恒定，持续保留外置盘与完全磁盘访问权限。运行 `batonbird permissions warmup --open-fda` 可复制路径并直达系统设置。
+- **Tier 2 — 原生 App 自动化（按需预热）**：仅当助手需要控制 Apple 原生 App（`calendar`、`reminders`、`messages`、`chrome`、`finder`、`system-events`、`contacts`）时，在屏幕前运行 `batonbird permissions warmup --apps <清单>`，通过一次性临时 `launchd` 任务执行纯只读探测点完系统弹窗，避免后台任务被隐形弹窗卡死。
+
+</details>
+
+<details>
+<summary><strong>CLI 命令速查（点击展开）</strong></summary>
 
 ```sh
-# 初始化与体检
+# 初始化、体检、排水升级与权限
 batonbird --version
 batonbird init [--output <path>] [--check-env] [--force] [--json]
 batonbird status [--json] [--stats]
+batonbird drain [--timeout <secs>] [--cancel] [--json]
+batonbird session rotate <bot|lane|clone> [--engine <agy|codex|grok>] [--json]
 batonbird permissions check [--config <path>] [--shim <path>] [--json]
 batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]
 
-# 桌面拉取与纯本机专项节点监听/回复
+# 桌面拉取与纯本机节点
 batonbird wait <actor> [--replace] [--timeout <secs>]
-batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--text <str>]
-batonbird reply <actor> [--channel <id|alias>] [--reply-to <id>] [--mention-bot <uid>] [--silent] [--plain] [--stdin|--text <str>]
-batonbird progress <actor> --for <msg_id> --text <str>
+batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] [--plain] [--stdin|--text <str>]
+batonbird reply <actor> [--channel <id|alias>] [--reply-to <id>] [--badge-only] [--silent] [--plain] [--stdin|--text <str>]
+batonbird progress <actor> [--for <msg_id>] --text <str>
 
-# 交互式提问与高风险审批
+# 交互式选择与高风险审批
 batonbird ask <actor> --title "<标题>" [--option "<选项>" ... | --confirm [--danger]] [--body <text|->] [--timeout <secs>]
 
-# 统一本地结构化总线与可选跨机联邦
+# 本地结构化总线与跨机联邦
 batonbird peer send --from <src> --to <dst|node:actor> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] (--body <text>|--stdin) [--silent]
 batonbird federation status [--json]
 
-# 分身（Clone）Thread 生命周期
+# 分身 Thread 生命周期
 batonbird clone spawn --owner <bot> --name "<标题>" --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--auto-archive <60|1440|4320|10080>] --brief <text|->
-batonbird clone adopt --owner <bot> --name "<标题>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>)
+batonbird clone adopt --owner <bot> --name "<标题>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>) [--mirror-desktop]
+batonbird clone rename <clone_id> --name "<新标题>"
 batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]
 batonbird clone list [--owner <bot>] [--all]
 batonbird clone link <clone_a> <clone_b>
@@ -129,14 +223,28 @@ batonbird clone archive <clone_id> [--summary <text>|--stdin]
 batonbird clone revive <clone_id>
 ```
 
+</details>
+
+---
+
 ## 本地构建与验证
 
 ```sh
 cargo fmt --check
-cargo clippy --offline --all-targets -- -D warnings
-cargo test --offline
+cargo clippy --all-targets -- -D warnings
+TMPDIR=/tmp cargo test -- --test-threads=4
 ```
 
-## 许可证
+当前仓库内置 **354 项离线单元测试**（351 项核心库 + 3 项 `batonbird-shim`），覆盖协议状态机、回环联邦攻防用例、流式附件、镜像脱敏与安全日志轮转。
 
-MIT，详见 [LICENSE](LICENSE)。
+## 后续路线图
+
+- [x] 提供 `macos-arm64` 预编译 Release 附件
+- [ ] 提供 Homebrew 安装方式
+- [ ] 补充脱敏手机实拍截图与 20s GIF 演示（中途 `Steer`、`/quota` 与实时进度卡）
+- [ ] 可插拔桌面观察器接入 Codex 桌面 `rollout-*.jsonl`
+- [ ] 基于零依赖 `src/i18n.rs` 扩展更多社区语言（`ja`、`ko`、`de`）
+
+## 贡献与许可证
+
+欢迎提交 Issue 与 Pull Request，规范详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)，版本变化见 [`CHANGELOG.md`](CHANGELOG.md)。采用 [MIT 许可证](LICENSE)。

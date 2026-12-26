@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to BatonBird are documented here by version tag.
+
+## `v0.8.5`
+
+- Stamp millisecond `ts` timestamps onto `super::emit` structured events when running in `--serve` mode (CLI JSON output unchanged).
+- Add 12 lock-free `runtime_stats` atomic counters (trace post/edit/delete outcomes, stale/orphan counts, desktop mirror outcomes, and stdout rotation count) exposed in `status --json`, `status --stats`, and `/v1/federation/health`.
+- Add safe in-place `stdout.log` rotation (`16 MiB` threshold, keeping one `.1` backup while preserving the open `launchd` fd/inode).
+
+## `v0.8.4`
+
+- Defer `federation.listen_addr` bind failures at cold boot or during Tailscale churn instead of exiting the daemon; retry in the background with exponential backoff (`2s -> 5s -> 15s -> 30s`) and recover cleanly on accept errors.
+- Expose `listener_bound`, `last_bind_error`, `bind_attempts`, and `rebind_count` across `status --json`, `federation status --json`, and human-readable CLI output.
+
+## `v0.8.3`
+
+- Stream attachment downloads in 64 KiB chunks with unlink-on-overflow, raising caps to 20 files / 25 MiB per file / 100 MiB per turn and 256 MiB per-lane disk retention.
+- Replace silent attachment drops with deterministic 0-token bilingual notices across main lanes and clone threads, and keep prompt guidance engine-agnostic.
+
+## `v0.8.2`
+
+- Add opt-in 0-token desktop turn mirroring (`mirror_desktop_turns`) with built-in secret and local-path redaction, EOF start, and persistent `mirror-cursors.json`.
+- Fix parallel `wait`/`reply` trace card races and ignore generic `*-relay wait` and `IsDaemon` listeners in passive observation.
+- Add 3s passive anti-flash debounce and 4-cell trace completion behavior (delete on replied turns, 1-line subject receipt on silent tasks, drop empty callbacks, keep error/timeout cards).
+- Add `slash_description_prefix` and `readonly_slash_viewers` for multi-host shared Discord servers.
+
+## `v0.8.0` – `v0.8.1`
+
+- Add `batonbird drain` for zero-interruption upgrades (returns HTTP `503` on new inbound federation dispatches and waits for active turns).
+- Add bounded `SIGTERM` grace, `grok_pty_probe` config gate, semantic trace card improvements, and safe restart adoption.
+
+## `v0.7.0` – `v0.7.3`
+
+- Ship explicit trace state machine (`Idle -> Active -> Waiting -> Completed / Stale`) and 3-tier Discord red-badge notifications (`replied_user: true`, `--badge-only`, strictly silent L3).
+- Preserve explicit `--reply-to` reference and badge semantics after `wait --replace`.
+- Centralize federated node health alerts via Pull `GET /v1/federation/health`.
+- Detect background `GENERIC DONE` tasks and reap orphan desktop traces.
+
+## `v0.6.0` – `v0.6.4`
+
+- Add optional zero-trust cross-host federation (HMAC-SHA256, nonce anti-replay, directional allowlists, one-shot `reply_token` reply-only leases).
+- Surface upstream API retries with amber cards and bounded circuit breakers.
+- Support empty AGY conversations, lossless `batonbird session rotate`, and optional `guild_owner` for shared Discord servers.
+
+## `v0.5.0` – `v0.5.2`
+
+- Add `/compact`, engine-filtered dynamic `/cmd`, and `<= 64 KiB` read-only `/status` context token watermarks.
+- Tighten mobile trace step density (icon + tail-first detail, 52-column budget) and auto-hide uninstalled engines in `/quota`.
+
+## `v0.1.0`
+
+- Initial public release: single-process multi-bot Rust daemon, AGY/Codex/Grok adapters, Clone Thread lifecycle, local peer bus with Guardrail 2.0, bilingual i18n (`en` / `zh-CN`), Components V2 trace cards, `batonbird init`, and frozen `batonbird-shim` macOS TCC helper.

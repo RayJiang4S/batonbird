@@ -98,9 +98,8 @@ batonbird-daemon status [--json] [--socket <path>]
   Every accepted connection verifies peer UID via `getpeereid`.
   Inbound messages immediately trigger `Typing...`, persist atomically in
   `<queue_dir>/desktop-queue.json`, deliver immediately to an active `wait`
-  consumer (with rollback on disconnect), or post a silent
-  `-# 📥 桌面会话暂离线，消息已安全入队，上线后自动处理。` card after
-  `offline_notice_delay_secs` (default `3s`).
+  consumer (with rollback on disconnect), or posts a silent localized
+  offline-queued notice card after `offline_notice_delay_secs` (default `3s`).
 - **0-token Antigravity `transcript.jsonl` tailing**:
   Optional `transcript_path` on `runtime.kind = "desktop_pull"` seeks to EOF
   when handed to `wait` (never replaying older turns) and tails newly appended
@@ -120,18 +119,19 @@ batonbird-daemon status [--json] [--socket <path>]
   `turn-<id>-<phase>` markers via `prune_turn_phase_markers` (keeping up to
   200 newest turns within 7 days).
 - **Native Discord interactive buttons (`INTERACTION_CREATE` `type=3`)**:
-  - Headless running `LiveTraceCard`s carry a red `⏹ 停止` button
+  - Headless running `LiveTraceCard`s carry a red localized Stop button
     (`bb:stop:<lane>:<msg_id>`, owner-only), cleared when the card collapses.
-  - Collab escalation notices carry `▶️ 继续 +10轮`
-    (`bb:collab_resume:<chain_root>`) and `⏹ 结案`
+  - Collab escalation notices carry localized Resume (`+10` turns,
+    `bb:collab_resume:<chain_root>`) and Close
     (`bb:collab_close:<chain_root>`) buttons (owner-only, disabled in place
-    upon click; text `继续` / `🟥` remain as fallbacks).
+    upon click; text resume / `🟥` remain as fallbacks).
   - Non-owner clicks receive an ephemeral rejection (`flags: 64`).
-- **One-way `[完结]` wakeup**:
-  Bridge receipts starting with `[完结]` preserve `<@initiator_bot>` for a
-  single terminal wakeup while still closing the chain in `CollabLedger` to
-  prevent auto-loops. `is_terminal_notify` recognizes leading `<@bot>` before
-  `[完结]` / `[通知]` / `[升级人工]` / `[失败通知]` / `[失败升级]`.
+- **One-way terminal wakeup**:
+  Bridge receipts starting with the terminal `[DONE]` marker (or its localized
+  `zh-CN` equivalent) preserve `<@initiator_bot>` for a single terminal wakeup
+  while still closing the chain in `CollabLedger` to prevent auto-loops.
+  `is_terminal_notify` recognizes leading `<@bot>` before terminal done,
+  notice, escalation, and failure tags.
 
 ### Synthetic 3-Bot Example (`batonbird` + `lead-ops` + `lead-main`)
 
@@ -281,7 +281,8 @@ batonbird-daemon status [--json] [--socket <path>]
   `deliver_to_home` anchors `prev_home_id` at `home.watermark.max(msg.id)` to
   avoid `receipt_page_full` after prior solo messages. Any post-admission error
   or home/bridge delivery failure on a peer collaboration turn sends a single
-  idempotent `<@initiator_bot> [失败通知]` wakeup to the bridge channel (guarded
+  idempotent `<@initiator_bot>` localized failure-notice wakeup to the bridge
+  channel (guarded
   by the `held-wakeup-sent` phase marker).
 - **Modular `src/daemon/` layout**:
   `src/bin/batonbird-daemon.rs` is reduced to a `<15`-line entrypoint calling
@@ -322,9 +323,9 @@ old context-menu apps) in a single atomic request.
 
 - **Guild-wide single-entry routing & colored Embed cards (`BotSpec.slash_commands`, all Ephemeral `flags: 64`, owner-only)**:
   - Slash commands can be registered on a single coordinator bot (e.g. `lead-main`) with sibling bots set to `slash_commands: []` to avoid duplicate `/` menus in multi-bot channels; handlers resolve target lanes across ALL `daemon.routes` by `channel_id` (including cross-bot `/stop` cancellers, `runtime-overrides.json`, and `collab_ledger`).
-  - `/status [scope: current|all]` — colored Embed card (green/amber/red) with human-readable titles, no internal lane/runtime jargon, inline colored-square 10-block progress bar (`🟩`/`🟨`/`🟥`/`⬜`) with zero-wrap multi-line layout & Beijing countdown (zero buttons; hides `fast: N/A` for AGY/desktop).
-  - `/model` — zero-parameter slash command (`options: []`) that opens a colored Embed card immediately with flat 2-row controls for headless lanes (`Row 1`: `StringSelect` dynamic base models with pool badges & active default; `Row 2`: `Low`/`Medium`/`High`/`XHigh` or Codex `⚡ Fast` + `恢复默认`), updating in place via `type=7`. Desktop lanes stay read-only with zero controls.
-  - `/quota` — colored Embed card with zero-wrap multi-line colored-square bars (`🟩`/`🟨`/`🟥`/`⬜`) + single flat 5-button row (`总览` | `AGY` | `Codex` | `Grok` | `🔄 刷新`, active view highlighted blue). Shared 60s TTL cache (`type=5` deferred ephemeral + webhook `PATCH` on miss; `🔄 刷新` forces refresh). AGY `usage`/`models` reuse `build_sandboxed_command` + internal `TMPDIR` (12s timeout). Codex collects live 0-Token quota via `codex app-server` (5s), falling back to latest `~/.codex/sessions/**/rollout-*.jsonl` and then external JSON caches. Grok collects live 0-Token quota over a native POSIX 120×40 PTY (`libc::openpty`, `quota.grok_executable` or `~/.grok/bin/grok`, 8s timeout with full process-group and session-dir cleanup), falling back to unexpired local JSON caches. Any snapshot with `reset_time < now` or `observed_at` older than 24h is marked stale (`⚪ 快照已过期`) and omitted from `/model` badges.
+  - `/status [scope: current|all]` — colored Embed card (green/amber/red) with human-readable titles, no internal lane/runtime jargon, inline colored-square 10-block progress bar (`🟩`/`🟨`/`🟥`/`⬜`) with zero-wrap multi-line layout & local-timezone countdown (zero buttons; hides `fast: N/A` for AGY/desktop).
+  - `/model` — zero-parameter slash command (`options: []`) that opens a colored Embed card immediately with flat 2-row controls for headless lanes (`Row 1`: `StringSelect` dynamic base models with pool badges & active default; `Row 2`: `Low`/`Medium`/`High`/`XHigh` or Codex `Fast` + Reset Default), updating in place via `type=7`. Desktop lanes stay read-only with zero controls.
+  - `/quota` — colored Embed card with zero-wrap multi-line colored-square bars (`🟩`/`🟨`/`🟥`/`⬜`) + single flat 5-button row (Overview | `AGY` | `Codex` | `Grok` | Refresh, active view highlighted blue). Shared 60s TTL cache (`type=5` deferred ephemeral + webhook `PATCH` on miss; Refresh forces refresh). AGY `usage`/`models` reuse `build_sandboxed_command` + internal `TMPDIR` (12s timeout). Codex collects live 0-Token quota via `codex app-server` (5s), falling back to latest `~/.codex/sessions/**/rollout-*.jsonl` and then external JSON caches. Grok collects live 0-Token quota over a native POSIX 120×40 PTY (`libc::openpty`, `quota.grok_executable` or `~/.grok/bin/grok`, 8s timeout with full process-group and session-dir cleanup), falling back to unexpired local JSON caches. Any snapshot with `reset_time < now` or `observed_at` older than 24h is marked stale and omitted from `/model` badges.
   - `/stop` — interrupts active headless turn (including cross-lane) or triggers owner brake (`CollabLedger::trigger_owner_brake`) on collaboration channels; honest notice on `desktop_pull`.
 - **Guardrail 2.0 cross-solo refresh**:
   - Verified owner messages in any `PrivateSolo` 1:1 channel call `CollabLedger::refresh_auto_turns_from_solo_owner()`, resetting `auto_turns_since_owner = 0` on non-braked collaboration surfaces without clearing `🟥` brakes, resetting per-chain `hop` counts (`max_hops = 10`), or unfreezing escalated chains.

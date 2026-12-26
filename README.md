@@ -74,12 +74,21 @@ batonbird --check         ~/.config/batonbird/daemon.json
 batonbird --serve ~/.config/batonbird/daemon.json
 ```
 
+## macOS Tiered Permissions
+
+BatonBird follows a least-privilege two-tier model on macOS:
+
+- **Tier 1 — Core Runtime (required)**: Store your Discord Bot Token in macOS Keychain, and keep workspace/external-volume access working across upgrades by launching `batonbird-daemon` via the frozen **`batonbird-shim`** parent binary (`~/.local/share/batonbird/bin/batonbird-shim`). Never overwrite `batonbird-shim` when upgrading `batonbird-daemon` — its unchanging signature preserves macOS TCC grants (Removable Volumes / Full Disk Access). If your assistant reads protected folders or `/Volumes/*`, grant **Full Disk Access** once to `batonbird-shim` (`batonbird permissions warmup --open-fda` copies its path and opens System Settings).
+- **Tier 2 — Native App Automation (on-demand)**: Only if your agent controls Apple apps (`calendar`, `reminders`, `messages`, `chrome`, `finder`, `system-events`, `contacts`), run `batonbird permissions warmup --apps <list>` while looking at the screen. It triggers official macOS Allow dialogs via a temporary one-shot `launchd` job owned by `batonbird-shim` (running purely read-only probes — never modifying data or sending messages) so background tasks never hang on invisible prompts.
+
 ## Common CLI Commands
 
 ```sh
 # Health & initialization
 batonbird init [--output <path>] [--check-env] [--force] [--json]
 batonbird status [--json] [--stats]
+batonbird permissions check [--config <path>] [--shim <path>] [--json]
+batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]
 
 # Desktop-pull & local-peer consumers
 batonbird wait <actor> [--replace] [--timeout <secs>]

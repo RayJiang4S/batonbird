@@ -21,11 +21,15 @@ When the user asks to set up or initialize BatonBird (e.g., "帮我初始化 Bat
    - **macOS Keychain**: Have the user run `security add-generic-password -s batonbird -a assistant -w '<TOKEN>'` locally themselves — never ask them to paste the token into chat.
    - **Fill IDs in `daemon.json`**: Replace placeholder `guild`, `owner`, `bot`, `channel`, and optional `conversation` UUID / `cwd` / `quota.jobs_dir`.
    - **Validate fail-closed**: Run `batonbird --offline-check ~/.config/batonbird/daemon.json` first, then `batonbird --check ~/.config/batonbird/daemon.json`.
-   - **Start & verify**: Run `batonbird --serve ~/.config/batonbird/daemon.json` (or create a LaunchAgent at `~/Library/LaunchAgents/com.batonbird.daemon.plist`, wrapping with `batonbird-shim` only if accessing `/Volumes/*` on macOS). Ask the user to test `/status`, `/quota`, and `/model` in Discord.
+   - **Start & verify**: Run `batonbird --serve ~/.config/batonbird/daemon.json` (or create a LaunchAgent at `~/Library/LaunchAgents/com.batonbird.daemon.plist`, wrapping with the frozen `batonbird-shim` binary so future `batonbird-daemon` upgrades never drop TCC grants). Ask the user to test `/status`, `/quota`, and `/model` in Discord.
+4. **Tiered macOS permissions (least privilege)**:
+   - **Tier 1 (core runtime)**: Run `batonbird permissions check` (read-only) to verify the frozen `batonbird-shim` SHA-256, config workspace / `/Volumes/*` readability, and visible TCC entries. Never overwrite `batonbird-shim` during daemon upgrades. If protected directories or external volumes are needed, run `batonbird permissions warmup --open-fda` to copy `batonbird-shim`'s path and open Full Disk Access in System Settings.
+   - **Tier 2 (on-demand Apple app automation)**: Only when the user's workflows actually control native apps (`calendar`, `reminders`, `messages`, `chrome`, `finder`, `system-events`, `contacts`), ask them to sit at the screen and run `batonbird permissions warmup --apps <csv>` (or `--apps all`). Probes run purely read-only through a temporary `launchd` job owned by `batonbird-shim` and clean up automatically so headless jobs never stall on invisible prompts.
 
 ## 2. Everyday Operations
 
 - **Health & status**: `batonbird status [--json] [--stats]`
+- **macOS permissions**: `batonbird permissions check [--config <path>] [--shim <path>] [--json]`, `batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`
 - **Desktop / local-peer consumer**:
   - `batonbird wait <actor> --replace` (auto-reconnects cleanly across daemon restarts)
   - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--silent] --stdin`

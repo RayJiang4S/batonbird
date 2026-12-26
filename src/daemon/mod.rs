@@ -18,6 +18,7 @@ pub mod jobs;
 pub mod model_catalog;
 pub mod pagination;
 pub mod peer_bus;
+pub mod permissions;
 pub mod reaction_hooks;
 pub mod slash;
 pub mod telemetry;
@@ -154,6 +155,26 @@ fn start() -> Result<()> {
                 Ok(())
             } else {
                 Err("ipc_failed")
+            }
+        }
+        "permissions" => {
+            let cmd = permissions::parse_permissions_args(&args)?;
+            if cmd.is_warmup() {
+                install_signal_handlers();
+            }
+            let (resp, human, ok) = permissions::run_permissions_command(&cmd, &STOPPING)?;
+            if cmd.as_json() {
+                emit(resp)?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{human}")
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if ok {
+                Ok(())
+            } else {
+                Err("permissions_failed")
             }
         }
         "send" | "reply" | "progress" | "notify" | "peer" | "ask" => {

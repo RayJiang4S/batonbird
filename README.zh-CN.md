@@ -74,12 +74,21 @@ batonbird --check         ~/.config/batonbird/daemon.json
 batonbird --serve ~/.config/batonbird/daemon.json
 ```
 
+## macOS 分层权限引导
+
+BatonBird 在 macOS 上遵循「最小权限、分层按需」原则：
+
+- **Tier 1 — 基础运行（必开）**：将 Discord Bot Token 存入 macOS Keychain，并通过**冻结的 `batonbird-shim`**（`~/.local/share/batonbird/bin/batonbird-shim`）拉起 `batonbird-daemon`。升级 `batonbird-daemon` 时**切勿覆写 `batonbird-shim`**，以保持其代码签名哈希恒定、TCC 授权长期有效。若助手需要访问受保护目录或 `/Volumes/*` 外置卷，给 `batonbird-shim` 开启一次**完全磁盘访问权限**即可（运行 `batonbird permissions warmup --open-fda` 可自动复制路径并打开系统设置）。
+- **Tier 2 — 原生 App 自动化（按需预热）**：仅当你的助手确实需要控制 Apple 原生 App（`calendar`、`reminders`、`messages`、`chrome`、`finder`、`system-events`、`contacts`）时，在安装阶段对着屏幕运行 `batonbird permissions warmup --apps <清单>`。该命令会通过一次性临时 `launchd` 任务以 `batonbird-shim` 为父进程执行纯只读探测（绝不修改数据或发消息），把官方 Allow 弹窗一次点完，避免后台无人值守任务被隐形弹窗卡死。
+
 ## 常用 CLI 速查
 
 ```sh
 # 初始化与体检
 batonbird init [--output <path>] [--check-env] [--force] [--json]
 batonbird status [--json] [--stats]
+batonbird permissions check [--config <path>] [--shim <path>] [--json]
+batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]
 
 # 桌面拉取与纯本机专项节点监听/回复
 batonbird wait <actor> [--replace] [--timeout <secs>]

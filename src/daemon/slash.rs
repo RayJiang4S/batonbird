@@ -2346,6 +2346,7 @@ pub(crate) mod tests {
                 desktop_actor: None,
                 pending_fork: false,
                 transport: None,
+                mirror_desktop_turns: false,
             })
             .unwrap();
         let overrides = Arc::new(RuntimeOverridesStore::open(&dir.join("state")));

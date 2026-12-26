@@ -11,7 +11,8 @@ use super::clone::CloneRegistry;
 use crate::{
     daemon_config::{DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
     desktop_pull::{
-        DesktopHub, is_generic_background_task, is_self_relay_command_str, parse_transcript_record,
+        DesktopHub, classify_generic_background_task, is_self_relay_command_str,
+        parse_transcript_record,
     },
     lane_runtime::{PROGRESS_PATCH_INTERVAL, Result, ensure_private_dir},
     live_trace::{LiveEvent, LiveTraceCard, PlanStep, now_epoch_secs},
@@ -40,6 +41,8 @@ const INITIAL_TAIL_SCAN_BYTES: u64 = 64 * 1024;
 const ADOPTED_FRESH_MAX_AGE_SECS: u64 = 60;
 const ADOPTED_STALE_CLEANUP_SECS: i64 = 6 * 3600;
 pub(crate) const STALE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const STALE_ACTIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const WAIT_RACE_SUPPRESS_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -328,7 +331,10 @@ pub struct ObservedTranscriptEvent {
     pub subagent_waits: Vec<Option<String>>,
     pub has_schedule_wait: bool,
     pub has_non_self_run_command: bool,
+    pub has_self_wait: bool,
+    pub has_self_reply_or_send: bool,
     pub generic_background_running: bool,
+    pub generic_background_explicit: bool,
 }
 
 /// Classify a `SYSTEM_MESSAGE` strictly by structural markers (never copies body text).
@@ -420,10 +426,14 @@ impl TranscriptParser for AgyTranscriptParser {
                 )),
                 ..ObservedTranscriptEvent::default()
             },
-            Some("GENERIC") => ObservedTranscriptEvent {
-                generic_background_running: is_generic_background_task(&val),
-                ..ObservedTranscriptEvent::default()
-            },
+            Some("GENERIC") => {
+                let (running, explicit) = classify_generic_background_task(&val);
+                ObservedTranscriptEvent {
+                    generic_background_running: running,
+                    generic_background_explicit: explicit,
+                    ..ObservedTranscriptEvent::default()
+                }
+            }
             Some("PLANNER_RESPONSE") => {
                 let rec = parse_transcript_record(trimmed);
                 let raw_calls = val["tool_calls"].as_array();
@@ -451,7 +461,10 @@ impl TranscriptParser for AgyTranscriptParser {
                     subagent_waits: rec.subagent_waits,
                     has_schedule_wait: rec.has_schedule_wait,
                     has_non_self_run_command: rec.has_non_self_run_command,
+                    has_self_wait: rec.has_self_wait,
+                    has_self_reply_or_send: rec.has_self_reply_or_send,
                     generic_background_running: false,
+                    generic_background_explicit: false,
                 }
             }
             _ => ObservedTranscriptEvent::default(),
@@ -570,13 +583,19 @@ pub(crate) struct PassiveObserverState {
     last_patch: Instant,
     step_seq: u64,
     last_fold_gen: u64,
+    last_channel_reply_gen: u64,
     task_state: ObserverTaskState,
     last_activity_at: Instant,
     pending_subagents: Vec<Option<String>>,
     pending_background_task: bool,
     last_had_non_self_cmd: bool,
+    last_batch_had_self_wait: bool,
+    replied_this_turn: bool,
+    suppress_new_cards_this_turn: bool,
+    recent_wait_fold_at: Option<Instant>,
     last_progress_gen: u64,
     stale_wait_timeout: Duration,
+    stale_active_timeout: Duration,
 }
 
 impl PassiveObserverState {
@@ -684,6 +703,7 @@ impl PassiveObserverState {
             last_patch: now,
             step_seq,
             last_fold_gen: initial_fold_gen,
+            last_channel_reply_gen: 0,
             task_state: if active_card.is_some() {
                 ObserverTaskState::Active
             } else {
@@ -693,9 +713,19 @@ impl PassiveObserverState {
             pending_subagents: Vec::new(),
             pending_background_task: false,
             last_had_non_self_cmd: false,
+            last_batch_had_self_wait: false,
+            replied_this_turn: false,
+            suppress_new_cards_this_turn: false,
+            recent_wait_fold_at: None,
             last_progress_gen: 0,
             stale_wait_timeout: STALE_WAIT_TIMEOUT,
+            stale_active_timeout: STALE_ACTIVE_TIMEOUT,
         }
+    }
+
+    pub(crate) fn with_initial_reply_gen(mut self, reply_gen: u64) -> Self {
+        self.last_channel_reply_gen = reply_gen;
+        self
     }
 
     #[cfg(test)]
@@ -704,11 +734,18 @@ impl PassiveObserverState {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_stale_active_timeout(mut self, timeout: Duration) -> Self {
+        self.stale_active_timeout = timeout;
+        self
+    }
+
     fn reset_wait_state(&mut self) {
         self.task_state = ObserverTaskState::Idle;
         self.pending_subagents.clear();
         self.pending_background_task = false;
         self.last_had_non_self_cmd = false;
+        self.last_batch_had_self_wait = false;
     }
 
     fn ensure_trace(&mut self, now: Instant) -> &mut LiveTraceCard {
@@ -887,6 +924,7 @@ impl PassiveObserverState {
         self.tick_with_progress(api, registry, explicit_active, (fold_gen, true), None, now);
     }
 
+    #[cfg(test)]
     pub(crate) fn tick_with_progress(
         &mut self,
         api: &DiscordPreview,
@@ -896,18 +934,58 @@ impl PassiveObserverState {
         passive_progress: Option<(u64, String)>,
         now: Instant,
     ) {
+        self.tick_with_signals(
+            api,
+            registry,
+            explicit_active,
+            fold_state,
+            self.last_channel_reply_gen,
+            passive_progress,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick_with_signals(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        explicit_active: bool,
+        fold_state: (u64, bool),
+        channel_reply_gen: u64,
+        passive_progress: Option<(u64, String)>,
+        now: Instant,
+    ) {
+        if channel_reply_gen != self.last_channel_reply_gen {
+            self.last_channel_reply_gen = channel_reply_gen;
+            self.replied_this_turn = true;
+            self.suppress_new_cards_this_turn = true;
+            if self.active_card.is_some() {
+                self.collapse_active(api, registry, true, now);
+            }
+        }
+
         let (fold_gen, replied_in_channel) = fold_state;
         if fold_gen != self.last_fold_gen {
             self.last_fold_gen = fold_gen;
-            if self.active_card.is_some() {
-                if replied_in_channel {
+            if replied_in_channel {
+                self.replied_this_turn = true;
+                self.suppress_new_cards_this_turn = true;
+                if self.active_card.is_some() {
                     self.collapse_active(api, registry, true, now);
-                } else {
-                    self.delete_active(api, registry, now);
                 }
             } else {
-                self.trace = None;
-                self.reset_wait_state();
+                self.recent_wait_fold_at = Some(now);
+                if self.active_card.is_some() {
+                    if self.replied_this_turn {
+                        self.collapse_active(api, registry, true, now);
+                    } else {
+                        self.delete_active(api, registry, now);
+                    }
+                } else {
+                    self.trace = None;
+                    self.reset_wait_state();
+                }
             }
         }
 
@@ -919,7 +997,10 @@ impl PassiveObserverState {
             && prog_gen != self.last_progress_gen
         {
             self.last_progress_gen = prog_gen;
-            if !explicit_active && self.last_origin != TurnOrigin::User {
+            if !explicit_active
+                && self.last_origin != TurnOrigin::User
+                && !self.suppress_new_cards_this_turn
+            {
                 self.last_activity_at = now;
                 let trace = self.ensure_trace(now);
                 trace.apply(LiveEvent::EphemeralStatus { text: Some(text) }, now);
@@ -967,16 +1048,24 @@ impl PassiveObserverState {
                                 self.pending_subagents.clear();
                                 self.pending_background_task = false;
                                 self.last_had_non_self_cmd = false;
+                                self.last_batch_had_self_wait = false;
                                 continue;
                             }
                             if self.active_card.is_some() {
-                                self.delete_active(api, registry, now);
+                                if self.replied_this_turn {
+                                    self.collapse_active(api, registry, true, now);
+                                } else {
+                                    self.delete_active(api, registry, now);
+                                }
                             } else {
                                 self.reset_wait_state();
                             }
                             self.last_origin = new_origin;
                             self.step_seq = 0;
                             self.adopted_awaiting_data = false;
+                            self.replied_this_turn = false;
+                            self.suppress_new_cards_this_turn = false;
+                            self.recent_wait_fold_at = None;
                             self.last_activity_at = now;
                             let loc = crate::i18n::process_locale();
                             self.trace = (new_origin == TurnOrigin::SystemMessage
@@ -1001,7 +1090,10 @@ impl PassiveObserverState {
                             continue;
                         }
                         if ev.generic_background_running {
-                            if self.last_had_non_self_cmd {
+                            if self.last_had_non_self_cmd
+                                && (!self.last_batch_had_self_wait
+                                    || ev.generic_background_explicit)
+                            {
                                 self.pending_background_task = true;
                                 self.last_activity_at = now;
                             }
@@ -1011,6 +1103,11 @@ impl PassiveObserverState {
                         let saw_tools = !ev.tool_calls.is_empty();
                         if saw_planner_progress {
                             self.last_had_non_self_cmd = ev.has_non_self_run_command;
+                            self.last_batch_had_self_wait = ev.has_self_wait;
+                            if ev.has_self_reply_or_send {
+                                self.replied_this_turn = true;
+                                self.suppress_new_cards_this_turn = true;
+                            }
                             self.last_activity_at = now;
                         }
                         if !ev.subagent_waits.is_empty() {
@@ -1059,7 +1156,14 @@ impl PassiveObserverState {
                         if saw_tools && matches!(self.task_state, ObserverTaskState::Idle) {
                             self.task_state = ObserverTaskState::Active;
                         }
-                        if self.active_card.is_none() && has_meaningful {
+                        let recent_wait_race = self.recent_wait_fold_at.is_some_and(|t| {
+                            now.saturating_duration_since(t) <= WAIT_RACE_SUPPRESS_WINDOW
+                        });
+                        if self.active_card.is_none()
+                            && has_meaningful
+                            && !self.suppress_new_cards_this_turn
+                            && !(ev.has_self_wait && recent_wait_race)
+                        {
                             self.post_or_patch_now(api, registry, now);
                         }
                         if ev.turn_finished {
@@ -1080,7 +1184,11 @@ impl PassiveObserverState {
                                 self.last_activity_at = now;
                                 force_patch_wait = true;
                             } else if self.active_card.is_some() {
-                                self.delete_active(api, registry, now);
+                                if self.replied_this_turn {
+                                    self.collapse_active(api, registry, true, now);
+                                } else {
+                                    self.delete_active(api, registry, now);
+                                }
                             } else {
                                 self.trace = None;
                                 self.reset_wait_state();
@@ -1095,6 +1203,15 @@ impl PassiveObserverState {
             && !explicit_active
             && now.saturating_duration_since(since.max(self.last_activity_at))
                 >= self.stale_wait_timeout
+        {
+            self.collapse_stale(api, registry, now);
+            return;
+        }
+
+        if matches!(self.task_state, ObserverTaskState::Active)
+            && self.active_card.is_some()
+            && !explicit_active
+            && now.saturating_duration_since(self.last_activity_at) >= self.stale_active_timeout
         {
             self.collapse_stale(api, registry, now);
             return;
@@ -1115,16 +1232,22 @@ impl PassiveObserverState {
 }
 
 /// Spawn one 1s `stat()` passive observer thread per live `desktop_pull` bot
-/// that configures `transcript_path`.
+/// that configures `transcript_path` (or `mirror_desktop_turns: true`), plus
+/// one shared supervisor thread for active `desktop_actor` Clone Threads with
+/// `mirror_desktop_turns: true`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_passive_observers(
-    daemon: &ValidatedDaemon,
+    daemon: &Arc<ValidatedDaemon>,
+    clones: &Arc<CloneRegistry>,
     clients: &BTreeMap<String, Arc<DiscordPreview>>,
     hub: Option<Arc<DesktopHub>>,
     registry: Arc<ActiveTraceRegistry>,
+    mirror_cursors: Arc<super::desktop_mirror::MirrorCursorStore>,
     mut adopted: BTreeMap<String, ActiveTraceEntry>,
     stopping: Arc<AtomicBool>,
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
+    let mut mirrored_solo_keys: BTreeSet<(u64, PathBuf)> = BTreeSet::new();
     for route in &daemon.routes {
         if !route.spec.mode.is_live()
             || !matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
@@ -1132,11 +1255,25 @@ pub(crate) fn spawn_passive_observers(
             continue;
         }
         let DaemonRuntimeSpec::DesktopPull {
-            transcript_path: Some(tp),
+            conversation,
+            transcript_path,
             workspace_root,
+            mirror_desktop_turns,
             ..
         } = &route.spec.runtime
         else {
+            continue;
+        };
+        let resolved_tp = transcript_path.clone().or_else(|| {
+            if *mirror_desktop_turns {
+                std::env::var_os("HOME").and_then(|h| {
+                    super::context_tokens::agy_desktop_transcript_path(Path::new(&h), conversation)
+                })
+            } else {
+                None
+            }
+        });
+        let Some(path) = resolved_tp else {
             continue;
         };
         let bot_key = route.bot.actor_key.clone();
@@ -1145,11 +1282,18 @@ pub(crate) fn spawn_passive_observers(
         };
         let ch = route.spec.channel;
         let ws = workspace_root.clone();
-        let path = tp.clone();
         let reg = Arc::clone(&registry);
         let hub_bg = hub.clone();
         let stop = Arc::clone(&stopping);
         let adopted_entry = adopted.remove(&bot_key);
+        let enable_mirror = *mirror_desktop_turns
+            && !crate::collab::is_restricted_shared_domain(&route.spec.trust_domain);
+        if enable_mirror {
+            mirrored_solo_keys.insert((ch.get(), path.clone()));
+        }
+        let cursors_bg = Arc::clone(&mirror_cursors);
+        let locale = daemon.default_locale;
+        let has_explicit_tp = transcript_path.is_some();
         let parser: Arc<dyn TranscriptParser> = Arc::new(AgyTranscriptParser);
 
         if let Ok(handle) = thread::Builder::new()
@@ -1159,18 +1303,35 @@ pub(crate) fn spawn_passive_observers(
                     .as_deref()
                     .map(|h| h.passive_fold_state(&bot_key).0)
                     .unwrap_or(0);
-                let mut state = PassiveObserverState::new(
-                    bot_key.clone(),
-                    ch,
-                    ws,
-                    path,
-                    parser,
-                    adopted_entry,
-                    &api,
-                    &reg,
-                    init_fold,
-                    Instant::now(),
-                );
+                let init_reply_gen = hub_bg
+                    .as_deref()
+                    .map(|h| h.channel_reply_gen(ch.get()))
+                    .unwrap_or(0);
+                let mut state = has_explicit_tp.then(|| {
+                    PassiveObserverState::new(
+                        bot_key.clone(),
+                        ch,
+                        ws.clone(),
+                        path.clone(),
+                        parser,
+                        adopted_entry,
+                        &api,
+                        &reg,
+                        init_fold,
+                        Instant::now(),
+                    )
+                    .with_initial_reply_gen(init_reply_gen)
+                });
+                let mut mirror = enable_mirror.then(|| {
+                    super::desktop_mirror::DesktopMirrorState::new(
+                        format!("route:{bot_key}"),
+                        ch,
+                        path,
+                        ws,
+                        &cursors_bg,
+                        init_reply_gen,
+                    )
+                });
                 while !stop.load(Ordering::Acquire) {
                     thread::sleep(OBSERVER_STAT_INTERVAL);
                     if stop.load(Ordering::Acquire) {
@@ -1183,15 +1344,25 @@ pub(crate) fn spawn_passive_observers(
                         .as_deref()
                         .map(|h| h.passive_fold_state(&bot_key))
                         .unwrap_or((0, true));
+                    let reply_gen = hub_bg
+                        .as_deref()
+                        .map(|h| h.channel_reply_gen(ch.get()))
+                        .unwrap_or(0);
                     let passive_prog = hub_bg.as_deref().and_then(|h| h.passive_progress(&bot_key));
-                    state.tick_with_progress(
-                        &api,
-                        &reg,
-                        explicit_active,
-                        fold_state,
-                        passive_prog,
-                        Instant::now(),
-                    );
+                    if let Some(ref mut obs) = state {
+                        obs.tick_with_signals(
+                            &api,
+                            &reg,
+                            explicit_active,
+                            fold_state,
+                            reply_gen,
+                            passive_prog,
+                            Instant::now(),
+                        );
+                    }
+                    if let Some(ref mut m) = mirror {
+                        m.tick(&api, &cursors_bg, reply_gen, locale);
+                    }
                 }
             })
         {
@@ -1200,6 +1371,88 @@ pub(crate) fn spawn_passive_observers(
     }
     for (_, leftover) in adopted {
         collapse_and_unregister_desktop(daemon, clients, &registry, &leftover);
+    }
+
+    // Shared 1s supervisor thread for active `desktop_actor` Clone Threads with `mirror_desktop_turns: true`.
+    let daemon_sup = Arc::clone(daemon);
+    let clones_sup = Arc::clone(clones);
+    let clients_sup = clients.clone();
+    let hub_sup = hub;
+    let cursors_sup = mirror_cursors;
+    let stop_sup = stopping;
+    if let Ok(handle) = thread::Builder::new()
+        .name("clone-desktop-mirror".to_owned())
+        .spawn(move || {
+            let mut active_mirrors: BTreeMap<String, super::desktop_mirror::DesktopMirrorState> =
+                BTreeMap::new();
+            let locale = daemon_sup.default_locale;
+            while !stop_sup.load(Ordering::Acquire) {
+                thread::sleep(OBSERVER_STAT_INTERVAL);
+                if stop_sup.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut live_ids = BTreeSet::new();
+                for rec in clones_sup.list(None, false) {
+                    if rec.status != super::clone::CloneStatus::Active
+                        || !rec.mirror_desktop_turns
+                        || crate::collab::is_restricted_shared_domain(&rec.trust_domain)
+                    {
+                        continue;
+                    }
+                    let Some(ref desktop_actor) = rec.desktop_actor else {
+                        continue;
+                    };
+                    let Some(thread_id) = Id::new(rec.thread_id) else {
+                        continue;
+                    };
+                    let Some(api) = clients_sup.get(&rec.owner_bot) else {
+                        continue;
+                    };
+                    let Some((_, tp_opt, ws_opt)) =
+                        super::clone::resolve_desktop_actor_meta(&daemon_sup, desktop_actor)
+                    else {
+                        continue;
+                    };
+                    let Some(tp) = tp_opt else {
+                        continue;
+                    };
+                    if mirrored_solo_keys.contains(&(thread_id.get(), tp.clone())) {
+                        continue;
+                    }
+                    live_ids.insert(rec.clone_id.clone());
+                    let reply_gen = hub_sup
+                        .as_deref()
+                        .map(|h| h.channel_reply_gen(thread_id.get()))
+                        .unwrap_or(0);
+                    let entry = active_mirrors
+                        .entry(rec.clone_id.clone())
+                        .or_insert_with(|| {
+                            super::desktop_mirror::DesktopMirrorState::new(
+                                format!("clone:{}", rec.clone_id),
+                                thread_id,
+                                tp.clone(),
+                                ws_opt.clone().or_else(|| Some(rec.cwd.clone())),
+                                &cursors_sup,
+                                reply_gen,
+                            )
+                        });
+                    if entry.channel() != thread_id || entry.transcript_path() != tp.as_path() {
+                        *entry = super::desktop_mirror::DesktopMirrorState::new(
+                            format!("clone:{}", rec.clone_id),
+                            thread_id,
+                            tp,
+                            ws_opt.or_else(|| Some(rec.cwd.clone())),
+                            &cursors_sup,
+                            reply_gen,
+                        );
+                    }
+                    entry.tick(api, &cursors_sup, reply_gen, locale);
+                }
+                active_mirrors.retain(|cid, _| live_ids.contains(cid));
+            }
+        })
+    {
+        handles.push(handle);
     }
     handles
 }
@@ -2002,11 +2255,18 @@ mod tests {
             },
         );
         let stopping = Arc::new(AtomicBool::new(true));
+        let daemon_arc = Arc::new(daemon);
+        let clones_arc = Arc::new(clones);
+        let cursors_arc = Arc::new(
+            crate::daemon::desktop_mirror::MirrorCursorStore::open(&dir.join("state")).unwrap(),
+        );
         let handles = spawn_passive_observers(
-            &daemon,
+            &daemon_arc,
+            &clones_arc,
             &clients,
             None,
             Arc::clone(&reg),
+            cursors_arc,
             leftover_map,
             stopping,
         );
@@ -2267,6 +2527,288 @@ mod tests {
             PassiveTriggerKind::PeerBus,
         );
         assert!(serialized.contains(expected_hdr), "got: {serialized}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_wait_peer_send_reply_race_never_posts_lagging_or_stuck_card() {
+        let dir = temp_dir("parallel-race");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        // Ordering A: IPC `reply` + `wait --replace` fold arrives 0.26s BEFORE poll reads transcript batch.
+        let mut obs_a = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        obs_a.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        // Reply arrives + silent wait fold fires before transcript lines are read.
+        obs_a.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (1, false),
+            1,
+            None,
+            t0 + Duration::from_millis(200),
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"/bin/batonbird wait lead-main --replace","toolSummary":"Wait"}},{"name":"run_command","args":{"CommandLine":"batonbird peer send --from lead-main --to worker --intent handback","toolSummary":"Send handback"}},{"name":"run_command","args":{"CommandLine":"batonbird reply lead-main --reply-to 123","toolSummary":"Reply"}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"waiting"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs_a.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (1, false),
+            1,
+            None,
+            t0 + Duration::from_millis(460),
+        );
+        assert!(obs_a.active_card.is_none());
+        assert_eq!(obs_a.task_state, ObserverTaskState::Idle);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "must never post lagging card"
+        );
+
+        // Ordering B: transcript batch arrives BEFORE IPC fold.
+        let tp_b = dir.join("transcript-b.jsonl");
+        fs::write(&tp_b, "").unwrap();
+        let mut obs_b = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp_b.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        append_line(&tp_b, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp_b,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird wait lead-main --replace"}},{"name":"run_command","args":{"CommandLine":"python3 helper.py","toolSummary":"Send handback"}},{"name":"run_command","args":{"CommandLine":"batonbird reply lead-main --reply-to 123"}}]}"#,
+        );
+        append_line(
+            &tp_b,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"listening"}"#,
+        );
+        append_line(
+            &tp_b,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs_b.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(1),
+        );
+        assert!(obs_b.active_card.is_none());
+        assert_eq!(obs_b.task_state, ObserverTaskState::Idle);
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn active_card_already_open_closes_cleanly_after_parallel_wait_and_reply() {
+        let dir = temp_dir("open-card-parallel-close");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        assert_eq!(obs.active_card.map(Id::get), Some(5001));
+
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird wait lead-main --replace"}},{"name":"run_command","args":{"CommandLine":"batonbird peer send --from lead-main --to w --intent handback"}},{"name":"run_command","args":{"CommandLine":"batonbird reply lead-main --reply-to 123"}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"waiting"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(obs.active_card.is_none());
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.last().unwrap().0, "PATCH");
+        let txt = recorded.last().unwrap().2["components"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            txt.contains("✅"),
+            "expected collapsed ✅ summary, got: {txt}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_wait_replace_at_turn_start_still_allows_subsequent_work_card() {
+        let dir = temp_dir("early-wait");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        );
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird wait lead-main --replace"}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (1, false),
+            0,
+            None,
+            t0 + Duration::from_millis(100),
+        );
+        assert!(obs.active_card.is_none());
+
+        // Subsequent real work step must still open a live trace card.
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/work.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (1, false),
+            0,
+            None,
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(obs.active_card.map(Id::get), Some(5001));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_active_card_without_turn_finished_collapses_after_timeout() {
+        let dir = temp_dir("stale-active");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "lead-main".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_stale_active_timeout(Duration::from_secs(20));
+
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        assert_eq!(obs.active_card.map(Id::get), Some(5001));
+        assert_eq!(obs.task_state, ObserverTaskState::Active);
+
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(25),
+        );
+        assert!(obs.active_card.is_none());
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+        let txt = calls.lock().unwrap().last().unwrap().2["components"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            txt.contains("⏸️"),
+            "expected stale timeout collapse, got: {txt}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

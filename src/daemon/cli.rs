@@ -725,6 +725,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut desktop_actor = None;
             let mut auto_archive_mins = None;
             let mut transport = None;
+            let mut mirror_desktop_turns = false;
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -777,6 +778,7 @@ pub(crate) fn parse_cli_clone_command(
                         effort = Some(args.get(i).ok_or("bad_arg")?.clone());
                     }
                     "--fork" => fork = true,
+                    "--mirror-desktop" => mirror_desktop_turns = true,
                     "--desktop-actor" => {
                         i += 1;
                         desktop_actor = Some(args.get(i).ok_or("bad_arg")?.clone());
@@ -868,7 +870,33 @@ pub(crate) fn parse_cli_clone_command(
                     desktop_actor,
                     auto_archive_mins,
                     transport,
+                    mirror_desktop_turns,
                 },
+                true,
+            ))
+        }
+        "mirror" => {
+            let clone_id = args.get(2).ok_or("missing_clone_id")?.clone();
+            let raw_state = args.get(3).ok_or("bad_arg")?.to_ascii_lowercase();
+            let enabled = match raw_state.as_str() {
+                "on" | "true" | "1" => true,
+                "off" | "false" | "0" => false,
+                _ => return Err("bad_arg"),
+            };
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::CloneMirror { clone_id, enabled },
                 true,
             ))
         }
@@ -2090,6 +2118,46 @@ mod tests {
                 } if v == expected
             ));
         }
+
+        let (_, req_mirror_adopt, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "adopt",
+            "--owner",
+            "lead-main",
+            "--name",
+            "Mirror",
+            "--desktop-actor",
+            "reader-arch",
+            "--mirror-desktop",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_mirror_adopt,
+            DesktopIpcRequest::CloneAdopt {
+                mirror_desktop_turns: true,
+                ..
+            }
+        ));
+        let (_, req_mirror_on, _) =
+            parse_cli_clone_command(&args(&["clone", "mirror", "reader-arch", "on"])).unwrap();
+        assert!(matches!(
+            req_mirror_on,
+            DesktopIpcRequest::CloneMirror {
+                ref clone_id,
+                enabled: true,
+            } if clone_id == "reader-arch"
+        ));
+        let (_, req_mirror_off, _) =
+            parse_cli_clone_command(&args(&["clone", "mirror", "reader-arch", "off"])).unwrap();
+        assert!(matches!(
+            req_mirror_off,
+            DesktopIpcRequest::CloneMirror { enabled: false, .. }
+        ));
+        assert_eq!(
+            parse_cli_clone_command(&args(&["clone", "mirror", "reader-arch", "maybe"]))
+                .unwrap_err(),
+            "bad_arg"
+        );
 
         for bad in ["120", "0", "9999", "abc"] {
             assert_eq!(

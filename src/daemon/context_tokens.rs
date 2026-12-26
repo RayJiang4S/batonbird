@@ -259,7 +259,7 @@ pub(crate) fn agy_headless_transcript_path(home: &Path, sid: &str) -> Option<Pat
     )
 }
 
-fn agy_desktop_transcript_path(home: &Path, sid: &str) -> Option<PathBuf> {
+pub(crate) fn agy_desktop_transcript_path(home: &Path, sid: &str) -> Option<PathBuf> {
     let clean = sid.trim();
     if !is_safe_thread_id(clean) {
         return None;

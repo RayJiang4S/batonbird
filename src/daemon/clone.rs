@@ -191,6 +191,8 @@ pub struct CloneRecord {
     pub pending_fork: bool,
     #[serde(default)]
     pub transport: Option<crate::daemon_config::TransportMode>,
+    #[serde(default)]
+    pub mirror_desktop_turns: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1070,6 +1072,7 @@ pub fn synthesize_compiled_route(
             transcript_path,
             workspace_root: ws_opt.or_else(|| Some(rec.cwd.clone())),
             offline_notice_delay_secs: None,
+            mirror_desktop_turns: rec.mirror_desktop_turns,
         }
     } else {
         let (profile, worker, models) = fallback_agy_ids(daemon, bot.bot);
@@ -1917,6 +1920,7 @@ pub(crate) fn handle_clone_spawn(
             desktop_actor: None,
             pending_fork: false,
             transport,
+            mirror_desktop_turns: false,
         };
         ctx.clones.insert(rec.clone())?;
         let _ = ctx.overrides.set_for_lanes(
@@ -2372,6 +2376,7 @@ pub(crate) fn handle_clone_adopt(
     desktop_actor_opt: Option<&str>,
     auto_archive_mins_opt: Option<u32>,
     transport_opt: Option<&str>,
+    mirror_desktop_turns: bool,
 ) -> Value {
     let res: Result<Value> = (|| {
         let owner = owner.trim();
@@ -2422,6 +2427,9 @@ pub(crate) fn handle_clone_adopt(
         }
         if desktop_actor.is_none() && engine_opt.is_none() {
             return Err("missing_adopt_mode");
+        }
+        if mirror_desktop_turns && desktop_actor.is_none() {
+            return Err("clone_mirror_requires_desktop_actor");
         }
 
         let (
@@ -2578,6 +2586,7 @@ pub(crate) fn handle_clone_adopt(
             desktop_actor: desktop_actor.clone(),
             pending_fork,
             transport: effective_transport,
+            mirror_desktop_turns,
         };
         ctx.clones.insert(rec.clone())?;
         if desktop_actor.is_none() {
@@ -2604,6 +2613,29 @@ pub(crate) fn handle_clone_adopt(
             "created_thread": created_thread,
             "clone": rec,
             "thread_url": crate::lane_runtime::discord_jump_url(ctx.daemon.config.guild, thread_id, thread_id),
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+/// Toggle `mirror_desktop_turns` for an existing `desktop_actor` Clone Thread.
+pub(crate) fn handle_clone_mirror(ctx: &DesktopIpcContext, clone_id: &str, enabled: bool) -> Value {
+    let res: Result<Value> = (|| {
+        let mut state = ctx.clones.state.lock().map_err(|_| "clone_lock")?;
+        let rec = state.clones.get_mut(clone_id).ok_or("clone_not_found")?;
+        if enabled && rec.desktop_actor.is_none() {
+            return Err("clone_mirror_requires_desktop_actor");
+        }
+        if enabled && is_restricted_shared_domain(&rec.trust_domain) {
+            return Err("clone_domain_restricted");
+        }
+        rec.mirror_desktop_turns = enabled;
+        let updated = rec.clone();
+        ctx.clones.persist_locked(&state)?;
+        Ok(json!({
+            "ok": true,
+            "clone_id": updated.clone_id,
+            "mirror_desktop_turns": updated.mirror_desktop_turns,
         }))
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
@@ -2882,6 +2914,7 @@ mod tests {
             desktop_actor: None,
             pending_fork: false,
             transport: None,
+            mirror_desktop_turns: false,
         };
         reg.insert(make_rec(&id_a, "lead-main", 1001, "personal"))
             .unwrap();
@@ -2968,6 +3001,7 @@ mod tests {
             desktop_actor: None,
             pending_fork: false,
             transport: None,
+            mirror_desktop_turns: false,
         })
         .unwrap();
 
@@ -3234,6 +3268,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         assert_eq!(mode_a["ok"], true);
         assert_eq!(mode_a["mode"], "headless");
@@ -3269,12 +3304,24 @@ mod tests {
             Some("billing-sync"),
             None,
             None,
+            true,
         );
         assert_eq!(mode_b["ok"], true);
         assert_eq!(mode_b["mode"], "desktop_proxy");
         assert_eq!(mode_b["created_thread"], true);
         assert_eq!(mode_b["clone"]["thread_id"], 8888);
         assert_eq!(mode_b["clone"]["desktop_actor"], "billing-sync");
+        assert_eq!(mode_b["clone"]["mirror_desktop_turns"], true);
+        let toggled_off = handle_clone_mirror(&ctx, "billing-sync", false);
+        assert_eq!(toggled_off["ok"], true);
+        assert_eq!(toggled_off["mirror_desktop_turns"], false);
+        let toggled_headless = handle_clone_mirror(&ctx, "demo-project", true);
+        assert_eq!(toggled_headless["ok"], false);
+        assert_eq!(
+            toggled_headless["error"],
+            "clone_mirror_requires_desktop_actor"
+        );
+        assert_eq!(handle_clone_mirror(&ctx, "billing-sync", true)["ok"], true);
         assert!(
             calls
                 .lock()
@@ -3396,6 +3443,7 @@ mod tests {
             None,
             None,
             Some("one_shot"),
+            false,
         );
         assert_eq!(agy_fork["ok"], false);
         assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
@@ -3418,6 +3466,7 @@ mod tests {
             None,
             None,
             None,
+            false,
         );
         assert_eq!(agy_fork_acp["ok"], true);
         let rec_acp = clones.get("agy-fork-acp").unwrap();
@@ -3935,6 +3984,7 @@ mod tests {
             watermark: 0,
             created_epoch: 1,
             archived_epoch: None,
+            mirror_desktop_turns: false,
         };
         let en = build_clone_identity_prompt(&rec, "Owner", crate::i18n::Locale::En);
         assert!(en.contains("independent Clone Thread"));

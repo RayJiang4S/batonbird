@@ -210,6 +210,8 @@ pub enum DaemonRuntimeSpec {
         workspace_root: Option<PathBuf>,
         #[serde(default)]
         offline_notice_delay_secs: Option<u64>,
+        #[serde(default)]
+        mirror_desktop_turns: bool,
     },
 }
 
@@ -726,6 +728,18 @@ impl ValidatedDaemon {
             let is_shared_locked = matches!(spec.surface, RouteSurfaceSpec::SharedLocked { .. });
             if restricted && !is_shared_locked {
                 return Err("restricted_surface_forbidden");
+            }
+            if matches!(
+                spec.runtime,
+                DaemonRuntimeSpec::DesktopPull {
+                    mirror_desktop_turns: true,
+                    ..
+                }
+            ) && (restricted
+                || is_shared_locked
+                || !matches!(spec.surface, RouteSurfaceSpec::PrivateSolo))
+            {
+                return Err("desktop_mirror_surface_forbidden");
             }
             if let RouteSurfaceSpec::SharedLocked {
                 allowed_senders, ..
@@ -2204,5 +2218,110 @@ mod tests {
             .unwrap_err(),
             "daemon_watchdog_config"
         );
+    }
+
+    #[test]
+    fn desktop_mirror_allows_private_solo_and_fails_closed_on_shared_or_restricted() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-mirror-cfg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let make = |surface: Value, domain: &str, mirror: Option<bool>| {
+            let mut runtime = json!({
+                "kind": "desktop_pull",
+                "queue_dir": dir.join("q"),
+                "conversation": "11111111-2222-3333-4444-555555555555"
+            });
+            if let Some(m) = mirror {
+                runtime["mirror_desktop_turns"] = json!(m);
+            }
+            json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "state_dir": dir.join("state"),
+                "bots": [
+                    {"actor_key": "lead", "bot": 40, "keychain_service": "s", "keychain_account": "a"}
+                ],
+                "routes": [{
+                    "lane_key": "lead-solo",
+                    "channel": 100,
+                    "bot_actor": "lead",
+                    "trust_domain": domain,
+                    "surface": surface,
+                    "runtime": runtime
+                }]
+            })
+        };
+
+        // Omitted defaults to false.
+        let def = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(
+                &serde_json::to_vec(&make(json!({"kind": "private_solo"}), "personal", None))
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            def.routes[0].spec.runtime,
+            DaemonRuntimeSpec::DesktopPull {
+                mirror_desktop_turns: false,
+                ..
+            }
+        ));
+
+        // Explicit true on private_solo succeeds.
+        let ok = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(
+                &serde_json::to_vec(&make(
+                    json!({"kind": "private_solo"}),
+                    "personal",
+                    Some(true),
+                ))
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            ok.routes[0].spec.runtime,
+            DaemonRuntimeSpec::DesktopPull {
+                mirror_desktop_turns: true,
+                ..
+            }
+        ));
+
+        // SharedLocked, family_restricted, shared_room, and private_collab fail closed.
+        for (surf, dom) in [
+            (
+                json!({"kind": "shared_locked", "allowed_senders": [1], "require_mention": true}),
+                "personal",
+            ),
+            (
+                json!({"kind": "shared_locked", "allowed_senders": [1], "require_mention": true}),
+                "family_restricted",
+            ),
+            (
+                json!({"kind": "shared_locked", "allowed_senders": [1], "require_mention": true}),
+                "shared_room",
+            ),
+            (
+                json!({"kind": "private_collab", "peers": ["lead"], "deliver_to_home": false}),
+                "personal",
+            ),
+        ] {
+            let err = ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(
+                    &serde_json::to_vec(&make(surf, dom, Some(true))).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap_err();
+            assert_eq!(err, "desktop_mirror_surface_forbidden");
+        }
     }
 }

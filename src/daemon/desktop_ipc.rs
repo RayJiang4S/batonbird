@@ -259,6 +259,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             desktop_actor,
             auto_archive_mins,
             transport,
+            mirror_desktop_turns,
         } => super::clone::handle_clone_adopt(
             ctx,
             &owner,
@@ -275,7 +276,11 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             desktop_actor.as_deref(),
             auto_archive_mins,
             transport.as_deref(),
+            mirror_desktop_turns,
         ),
+        DesktopIpcRequest::CloneMirror { clone_id, enabled } => {
+            super::clone::handle_clone_mirror(ctx, &clone_id, enabled)
+        }
         DesktopIpcRequest::CloneTransport {
             clone_id,
             transport,
@@ -684,6 +689,8 @@ pub(crate) fn handle_desktop_send_ex(
             ctx.clones.update_watermark(&rec.clone_id, last.get());
         }
         hub.bump_passive_fold(bot);
+        hub.bump_channel_reply_gen(ch.get());
+        hub.bump_channel_reply_gen(home_ch.get());
         return Ok(json!({
             "ok": true,
             "bot": bot,
@@ -913,6 +920,7 @@ pub(crate) fn handle_desktop_send_ex(
             ctx.clones.update_watermark(&rec.clone_id, last.get());
         }
         hub.bump_passive_fold(bot);
+        hub.bump_channel_reply_gen(ch.get());
         return Ok(json!({
             "ok": true,
             "bot": bot,
@@ -1026,6 +1034,7 @@ pub(crate) fn handle_desktop_send_ex(
         ctx.clones.update_watermark(&rec.clone_id, last.get());
     }
     hub.bump_passive_fold_with_reply(bot, replied_in_home);
+    hub.bump_channel_reply_gen(ch.get());
     if target_msg_id.is_some() {
         Ok(json!({
             "ok": true,
@@ -1578,6 +1587,7 @@ mod tests {
                 pending_fork: true,
                 parent_channel: 100,
                 transport: None,
+                mirror_desktop_turns: false,
             })
             .unwrap();
         let ok_clone = handle_session_rotate(&ctx, "c-1", None);

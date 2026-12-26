@@ -532,6 +532,14 @@ pub fn adopted_finished_notice(locale: Locale) -> &'static str {
     )
 }
 
+pub fn mirror_desktop_prompt_header(locale: Locale) -> &'static str {
+    locale.pick("-# 💻 Desktop prompt", "-# 💻 桌面端提问")
+}
+
+pub fn mirror_desktop_reply_header(locale: Locale) -> &'static str {
+    locale.pick("-# 💻 Desktop reply", "-# 💻 桌面端回复")
+}
+
 pub fn waiting_subagent_single(locale: Locale, label: Option<&str>) -> String {
     let clean = label.map(str::trim).filter(|s| !s.is_empty());
     match (locale, clean) {
@@ -693,6 +701,32 @@ mod tests {
         }
         assert!(adopted_finished_notice(Locale::En).contains("restart"));
         assert!(adopted_finished_notice(Locale::ZhCn).contains("重启"));
+        assert_eq!(
+            mirror_desktop_prompt_header(Locale::En),
+            "-# 💻 Desktop prompt"
+        );
+        assert_eq!(
+            mirror_desktop_prompt_header(Locale::ZhCn),
+            "-# 💻 桌面端提问"
+        );
+        assert_eq!(
+            mirror_desktop_reply_header(Locale::En),
+            "-# 💻 Desktop reply"
+        );
+        assert_eq!(
+            mirror_desktop_reply_header(Locale::ZhCn),
+            "-# 💻 桌面端回复"
+        );
+        assert!(
+            !mirror_desktop_prompt_header(Locale::En)
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        );
+        assert!(
+            !mirror_desktop_reply_header(Locale::En)
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        );
         assert_eq!(
             overflow_attached_notice(Locale::En, 5120),
             "-# 📎 Full output attached (5120 chars)"

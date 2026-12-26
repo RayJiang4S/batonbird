@@ -295,11 +295,16 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         &ipc_clients,
         &trace_registry,
     );
+    let mirror_cursors = Arc::new(super::desktop_mirror::MirrorCursorStore::open(
+        &daemon.config.state_dir,
+    )?);
     let observer_handles = super::trace_observer::spawn_passive_observers(
         &daemon,
+        &clones,
         &ipc_clients,
         desktop_hub.clone(),
         Arc::clone(&trace_registry),
+        mirror_cursors,
         adopted_desktop,
         Arc::clone(&ipc_stopping),
     );

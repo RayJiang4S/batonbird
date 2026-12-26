@@ -1686,6 +1686,7 @@ mod tests {
             desktop_actor: None,
             pending_fork: false,
             transport: None,
+            mirror_desktop_turns: false,
         };
         clones
             .insert(mk("c-a1", "lead-main", 1001, "personal"))

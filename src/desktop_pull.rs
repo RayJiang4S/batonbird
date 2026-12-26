@@ -279,7 +279,7 @@ pub fn unquote_json_string(raw: &str) -> String {
     cur
 }
 
-pub(crate) fn is_self_relay_command_str(raw: &str) -> bool {
+fn batonbird_subcommand(raw: &str) -> Option<&'static str> {
     let s = raw.to_ascii_lowercase();
     let tokens: Vec<&str> = s
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
@@ -305,13 +305,28 @@ pub(crate) fn is_self_relay_command_str(raw: &str) -> bool {
                 skipped += 1;
                 continue;
             }
-            if matches!(arg, "wait" | "reply" | "send" | "progress") {
-                return true;
-            }
-            break;
+            return match arg {
+                "wait" => Some("wait"),
+                "reply" => Some("reply"),
+                "send" => Some("send"),
+                "progress" => Some("progress"),
+                _ => None,
+            };
         }
     }
-    false
+    None
+}
+
+pub(crate) fn is_self_relay_command_str(raw: &str) -> bool {
+    batonbird_subcommand(raw).is_some()
+}
+
+pub(crate) fn is_self_wait_command_str(raw: &str) -> bool {
+    matches!(batonbird_subcommand(raw), Some("wait"))
+}
+
+pub(crate) fn is_self_reply_or_send_command_str(raw: &str) -> bool {
+    matches!(batonbird_subcommand(raw), Some("reply" | "send"))
 }
 
 fn is_self_relay_call(name: &str, detail: &str, cmdline: &str) -> bool {
@@ -334,7 +349,10 @@ pub struct TranscriptRecord {
     pub subagent_waits: Vec<Option<String>>,
     pub has_schedule_wait: bool,
     pub has_non_self_run_command: bool,
+    pub has_self_wait: bool,
+    pub has_self_reply_or_send: bool,
     pub generic_background_running: bool,
+    pub generic_background_explicit: bool,
 }
 
 fn parse_steps_arg(val: &Value) -> Option<Vec<PlanStep>> {
@@ -399,21 +417,24 @@ fn format_schedule_detail(args: &Value) -> String {
 
 const BACKGROUND_TASK_MARKER: &str = "Tool is running as a background task with task id:";
 
-pub(crate) fn is_generic_background_task(val: &Value) -> bool {
+pub(crate) fn classify_generic_background_task(val: &Value) -> (bool, bool) {
     let status_running = val["status"].as_str() == Some("RUNNING");
     let content = val["content"].as_str().unwrap_or("");
     let has_bg_marker = content.contains(BACKGROUND_TASK_MARKER);
     if !status_running && !has_bg_marker {
-        return false;
+        return (false, false);
     }
     if let Some(desc_line) = content
         .lines()
         .find_map(|l| l.trim().strip_prefix("Task Description:"))
         && is_self_relay_command_str(desc_line.trim())
     {
-        return false;
+        return (false, false);
     }
-    true
+    if content.lines().any(|l| is_self_wait_command_str(l.trim())) {
+        return (false, false);
+    }
+    (true, has_bg_marker)
 }
 
 /// Parse `model`, native `update_focus`/`update_steps`, and safe `tool_calls`
@@ -434,9 +455,10 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         };
     }
     if val["type"].as_str() == Some("GENERIC") {
-        let running = is_generic_background_task(&val);
+        let (running, explicit) = classify_generic_background_task(&val);
         return TranscriptRecord {
             generic_background_running: running,
+            generic_background_explicit: explicit,
             ..TranscriptRecord::default()
         };
     }
@@ -453,6 +475,8 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
     let mut subagent_waits = Vec::new();
     let mut has_schedule_wait = false;
     let mut has_non_self_run_command = false;
+    let mut has_self_wait = false;
+    let mut has_self_reply_or_send = false;
     if let Some(calls) = val["tool_calls"].as_array() {
         for call in calls {
             let Some(name) = call["name"].as_str().filter(|s| !s.is_empty()) else {
@@ -527,6 +551,14 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
             } else {
                 detail
             };
+            if is_self_wait_command_str(&cmdline) || is_self_wait_command_str(&effective_detail) {
+                has_self_wait = true;
+            }
+            if is_self_reply_or_send_command_str(&cmdline)
+                || is_self_reply_or_send_command_str(&effective_detail)
+            {
+                has_self_reply_or_send = true;
+            }
             if is_self_relay_call(name, &effective_detail, &cmdline) {
                 continue;
             }
@@ -546,7 +578,10 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         subagent_waits,
         has_schedule_wait,
         has_non_self_run_command,
+        has_self_wait,
+        has_self_reply_or_send,
         generic_background_running: false,
+        generic_background_explicit: false,
     }
 }
 
@@ -1118,6 +1153,12 @@ pub enum DesktopIpcRequest {
         auto_archive_mins: Option<u32>,
         #[serde(default)]
         transport: Option<String>,
+        #[serde(default)]
+        mirror_desktop_turns: bool,
+    },
+    CloneMirror {
+        clone_id: String,
+        enabled: bool,
     },
     CloneSwitch {
         clone_id: String,
@@ -1334,6 +1375,7 @@ struct HubInner {
     trace_configs: BTreeMap<String, TraceConfig>,
     recent_items: BTreeMap<String, VecDeque<DesktopQueueItem>>,
     passive_fold_state: BTreeMap<String, (u64, bool)>,
+    channel_reply_gen: BTreeMap<u64, u64>,
     passive_progress: BTreeMap<String, (u64, String)>,
     next_gen: u64,
 }
@@ -1368,6 +1410,7 @@ impl DesktopHub {
                 trace_configs: BTreeMap::new(),
                 recent_items: BTreeMap::new(),
                 passive_fold_state: BTreeMap::new(),
+                channel_reply_gen: BTreeMap::new(),
                 passive_progress: BTreeMap::new(),
                 next_gen: 1,
             }),
@@ -1442,6 +1485,21 @@ impl DesktopHub {
             .ok()
             .and_then(|inner| inner.passive_fold_state.get(bot).copied())
             .unwrap_or((0, true))
+    }
+
+    pub fn bump_channel_reply_gen(&self, channel_id: u64) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let entry = inner.channel_reply_gen.entry(channel_id).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    pub fn channel_reply_gen(&self, channel_id: u64) -> u64 {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.channel_reply_gen.get(&channel_id).copied())
+            .unwrap_or(0)
     }
 
     pub fn passive_progress(&self, bot: &str) -> Option<(u64, String)> {
@@ -2393,6 +2451,7 @@ mod tests {
                 DesktopIpcRequest::CloneArchive { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneRevive { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneAdopt { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CloneMirror { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneSwitch { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneRename { .. } => json!({"ok": true}),
                 DesktopIpcRequest::CloneTransport { .. } => json!({"ok": true}),

@@ -11,6 +11,7 @@ pub mod clone;
 pub mod codex_app_server;
 pub mod context_tokens;
 pub mod desktop_ipc;
+pub mod desktop_mirror;
 pub mod engines;
 pub mod federation;
 pub mod gateway_loop;

@@ -42,10 +42,14 @@ use ureq::Agent;
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
-pub const MAX_ATTACHMENTS: usize = 6;
-pub const MAX_ATTACHMENT_BYTES: u64 = 15 * 1024 * 1024;
-pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_ATTACHMENTS: usize = 20;
+pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 pub const KEEP_ATTACHMENT_TURNS: usize = 20;
+pub const MAX_RETAINED_ATTACHMENT_DIR_BYTES: u64 = 256 * 1024 * 1024;
+pub const ATTACHMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const ATTACHMENT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const ATTACHMENT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub const PROGRESS_CARD_DELAY: Duration = Duration::from_secs(3);
 pub const TYPING_INTERVAL: Duration = Duration::from_secs(8);
 pub const PROGRESS_PATCH_INTERVAL: Duration = Duration::from_millis(2500);
@@ -715,11 +719,8 @@ pub fn parse_attachment_meta(item: &Value) -> Option<AttachmentMeta> {
         return None;
     }
     let size = obj.get("size")?.as_u64()?;
-    if !(1..=MAX_ATTACHMENT_BYTES).contains(&size) {
-        return None;
-    }
-    let url = obj.get("url")?.as_str()?;
-    if !valid_discord_cdn_url(url) {
+    let url = obj.get("url")?.as_str()?.trim();
+    if url.is_empty() || url.contains('\0') {
         return None;
     }
     let content_type = obj
@@ -787,9 +788,6 @@ pub fn select_solo_inbound(
         _ => return None,
     };
     let arr = d["attachments"].as_array()?;
-    if arr.len() > MAX_ATTACHMENTS {
-        return None;
-    }
     let mut attachments = Vec::with_capacity(arr.len());
     for item in arr {
         attachments.push(parse_attachment_meta(item)?);
@@ -901,9 +899,6 @@ pub fn select_shared_inbound(
         }
     }
     let arr = d["attachments"].as_array()?;
-    if arr.len() > MAX_ATTACHMENTS {
-        return None;
-    }
     let mut attachments = Vec::with_capacity(arr.len());
     for item in arr {
         attachments.push(parse_attachment_meta(item)?);
@@ -979,9 +974,6 @@ pub fn select_collab_inbound(
         reply_target_author_id,
     )?;
     let arr = d["attachments"].as_array()?;
-    if arr.len() > MAX_ATTACHMENTS {
-        return None;
-    }
     let mut attachments = Vec::with_capacity(arr.len());
     for item in arr {
         attachments.push(parse_attachment_meta(item)?);
@@ -1194,21 +1186,130 @@ pub fn verify_authoritative_matches(authoritative: &Value, inbound: &InboundMess
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentError {
+    CountLimitExceeded,
+    EmptyFile,
+    FileTooLarge,
+    TotalBudgetExceeded,
+    DisallowedUrl,
+    RequestBuildFailed,
+    DownloadFailed,
+    HttpStatus(u16),
+    IoFailed,
+}
+
+impl AttachmentError {
+    pub fn describe(self, locale: crate::i18n::Locale) -> String {
+        use crate::i18n::Locale;
+        let single_mib = MAX_ATTACHMENT_BYTES / (1024 * 1024);
+        let total_mib = MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024);
+        match (self, locale) {
+            (Self::CountLimitExceeded, Locale::En) => {
+                format!("exceeds max {MAX_ATTACHMENTS} attachments per message")
+            }
+            (Self::CountLimitExceeded, Locale::ZhCn) => {
+                format!("超过单条消息 {MAX_ATTACHMENTS} 个附件上限")
+            }
+            (Self::EmptyFile, Locale::En) => "empty file (0 bytes)".to_owned(),
+            (Self::EmptyFile, Locale::ZhCn) => "空文件（0 字节）".to_owned(),
+            (Self::FileTooLarge, Locale::En) => {
+                format!("exceeds {single_mib} MiB single-file limit")
+            }
+            (Self::FileTooLarge, Locale::ZhCn) => {
+                format!("超过单文件 {single_mib} MiB 上限")
+            }
+            (Self::TotalBudgetExceeded, Locale::En) => {
+                format!("exceeds {total_mib} MiB per-turn total budget")
+            }
+            (Self::TotalBudgetExceeded, Locale::ZhCn) => {
+                format!("超过单轮总大小 {total_mib} MiB 上限")
+            }
+            (Self::DisallowedUrl, Locale::En) => {
+                "URL is not an allowed Discord CDN host".to_owned()
+            }
+            (Self::DisallowedUrl, Locale::ZhCn) => "附件地址不在允许的 Discord CDN 域名".to_owned(),
+            (Self::RequestBuildFailed, Locale::En) => "failed to build request".to_owned(),
+            (Self::RequestBuildFailed, Locale::ZhCn) => "附件请求构建失败".to_owned(),
+            (Self::DownloadFailed, Locale::En) => "download failed or timed out".to_owned(),
+            (Self::DownloadFailed, Locale::ZhCn) => "附件下载失败或超时".to_owned(),
+            (Self::HttpStatus(code), Locale::En) => format!("unexpected HTTP status {code}"),
+            (Self::HttpStatus(code), Locale::ZhCn) => format!("附件下载状态异常（HTTP {code}）"),
+            (Self::IoFailed, Locale::En) => "failed to write attachment to disk".to_owned(),
+            (Self::IoFailed, Locale::ZhCn) => "附件落盘失败".to_owned(),
+        }
+    }
+}
+
+fn stream_reader_to_private_file<R: io::Read>(
+    reader: &mut R,
+    dest: &Path,
+    single_limit: u64,
+    remaining_budget: u64,
+) -> std::result::Result<u64, AttachmentError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(dest)
+        .map_err(|_| AttachmentError::IoFailed)?;
+    let mut buf = vec![0u8; ATTACHMENT_STREAM_CHUNK_BYTES];
+    let mut written: u64 = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                drop(file);
+                let _ = fs::remove_file(dest);
+                return Err(AttachmentError::DownloadFailed);
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let next = written.saturating_add(n as u64);
+        if next > single_limit {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err(AttachmentError::FileTooLarge);
+        }
+        if next > remaining_budget {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err(AttachmentError::TotalBudgetExceeded);
+        }
+        if file.write_all(&buf[..n]).is_err() {
+            drop(file);
+            let _ = fs::remove_file(dest);
+            return Err(AttachmentError::IoFailed);
+        }
+        written = next;
+    }
+    if written == 0 {
+        drop(file);
+        let _ = fs::remove_file(dest);
+        return Err(AttachmentError::EmptyFile);
+    }
+    if file.sync_all().is_err() {
+        drop(file);
+        let _ = fs::remove_file(dest);
+        return Err(AttachmentError::IoFailed);
+    }
+    Ok(written)
+}
+
 pub fn download_attachments(
     state_dir: &Path,
     turn_id: Id,
     attachments: &[AttachmentMeta],
-) -> Vec<(AttachmentMeta, std::result::Result<PathBuf, &'static str>)> {
+) -> Vec<(
+    AttachmentMeta,
+    std::result::Result<PathBuf, AttachmentError>,
+)> {
     if attachments.is_empty() {
         return Vec::new();
-    }
-    let total: u64 = attachments.iter().map(|a| a.size).sum();
-    if total > MAX_TOTAL_ATTACHMENT_BYTES {
-        return attachments
-            .iter()
-            .cloned()
-            .map(|a| (a, Err("附件总大小超过 25 MiB 上限")))
-            .collect();
     }
     let root = state_dir.join("attachments");
     let turn_dir = root.join(format!("turn-{turn_id}"));
@@ -1216,81 +1317,148 @@ pub fn download_attachments(
         return attachments
             .iter()
             .cloned()
-            .map(|a| (a, Err("无法创建附件目录")))
+            .map(|a| (a, Err(AttachmentError::IoFailed)))
             .collect();
     }
-    prune_old_attachments(&root, KEEP_ATTACHMENT_TURNS);
     let agent: Agent = Agent::config_builder()
         .https_only(true)
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(15)))
+        .timeout_connect(Some(ATTACHMENT_CONNECT_TIMEOUT))
+        .timeout_global(Some(ATTACHMENT_DOWNLOAD_TIMEOUT))
         .build()
         .into();
     let mut results = Vec::with_capacity(attachments.len());
+    let mut used_bytes: u64 = 0;
+    let mut any_saved = false;
     for (idx, meta) in attachments.iter().enumerate() {
+        if idx >= MAX_ATTACHMENTS {
+            results.push((meta.clone(), Err(AttachmentError::CountLimitExceeded)));
+            continue;
+        }
+        if meta.size == 0 {
+            results.push((meta.clone(), Err(AttachmentError::EmptyFile)));
+            continue;
+        }
+        if meta.size > MAX_ATTACHMENT_BYTES {
+            results.push((meta.clone(), Err(AttachmentError::FileTooLarge)));
+            continue;
+        }
+        if used_bytes.saturating_add(meta.size) > MAX_TOTAL_ATTACHMENT_BYTES {
+            results.push((meta.clone(), Err(AttachmentError::TotalBudgetExceeded)));
+            continue;
+        }
         if !valid_discord_cdn_url(&meta.url) {
-            results.push((meta.clone(), Err("附件地址不在允许的 Discord CDN 域名")));
+            results.push((meta.clone(), Err(AttachmentError::DisallowedUrl)));
             continue;
         }
         let safe_name = sanitize_filename(&meta.filename);
         let dest = turn_dir.join(format!("{idx}-{safe_name}"));
-        let outcome = (|| -> std::result::Result<PathBuf, &'static str> {
+        let remaining_budget = MAX_TOTAL_ATTACHMENT_BYTES.saturating_sub(used_bytes);
+        let outcome = (|| -> std::result::Result<(PathBuf, u64), AttachmentError> {
             let req = ureq::http::Request::builder()
                 .method("GET")
                 .uri(&meta.url)
                 .body(())
-                .map_err(|_| "附件请求构建失败")?;
-            let mut resp = agent.run(req).map_err(|_| "附件下载失败")?;
-            if resp.status().as_u16() != 200 {
-                return Err("附件下载状态异常");
+                .map_err(|_| AttachmentError::RequestBuildFailed)?;
+            let mut resp = agent
+                .run(req)
+                .map_err(|_| AttachmentError::DownloadFailed)?;
+            let status = resp.status().as_u16();
+            if status != 200 {
+                return Err(AttachmentError::HttpStatus(status));
             }
-            let bytes = resp
-                .body_mut()
-                .with_config()
-                .limit(MAX_ATTACHMENT_BYTES + 1)
-                .read_to_vec()
-                .map_err(|_| "附件读取失败")?;
-            if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-                return Err("附件超过 15 MiB 上限");
-            }
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&dest)
-                .map_err(|_| "附件写入失败")?;
-            f.write_all(&bytes).map_err(|_| "附件写入失败")?;
-            f.sync_all().map_err(|_| "附件落盘失败")?;
-            Ok(dest)
+            let mut reader = resp.body_mut().as_reader();
+            let written = stream_reader_to_private_file(
+                &mut reader,
+                &dest,
+                MAX_ATTACHMENT_BYTES,
+                remaining_budget,
+            )?;
+            Ok((dest, written))
         })();
-        results.push((meta.clone(), outcome));
+        match outcome {
+            Ok((path, written)) => {
+                used_bytes = used_bytes.saturating_add(written);
+                any_saved = true;
+                results.push((meta.clone(), Ok(path)));
+            }
+            Err(err) => {
+                results.push((meta.clone(), Err(err)));
+            }
+        }
     }
+    if !any_saved {
+        let _ = fs::remove_dir(&turn_dir);
+    }
+    prune_old_attachments_with_budget(
+        &root,
+        KEEP_ATTACHMENT_TURNS,
+        MAX_RETAINED_ATTACHMENT_DIR_BYTES,
+        any_saved.then_some(turn_id.get()),
+    );
     results
 }
 
+fn dir_regular_file_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    total
+}
+
 pub fn prune_old_attachments(root: &Path, keep: usize) {
+    prune_old_attachments_with_budget(root, keep, MAX_RETAINED_ATTACHMENT_DIR_BYTES, None);
+}
+
+pub fn prune_old_attachments_with_budget(
+    root: &Path,
+    keep: usize,
+    max_total_bytes: u64,
+    protected_turn_id: Option<u64>,
+) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
-    let mut turns: Vec<(u64, PathBuf)> = entries
+    let mut turns: Vec<(u64, PathBuf, u64)> = entries
         .filter_map(std::result::Result::ok)
         .filter_map(|e| {
+            let path = e.path();
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.file_type().is_dir() {
+                return None;
+            }
             let name = e.file_name().into_string().ok()?;
             let id_str = name.strip_prefix("turn-")?;
             let id = id_str.parse::<u64>().ok()?;
-            Some((id, e.path()))
+            let bytes = dir_regular_file_bytes(&path);
+            Some((id, path, bytes))
         })
         .collect();
-    if turns.len() <= keep {
-        return;
-    }
-    turns.sort_by_key(|(id, _)| *id);
-    let drop_count = turns.len() - keep;
-    for (_, path) in turns.into_iter().take(drop_count) {
-        let _ = fs::remove_dir_all(path);
+    turns.sort_by_key(|(id, _, _)| *id);
+    let mut remaining_count = turns.len();
+    let mut remaining_bytes: u64 = turns.iter().map(|(_, _, b)| *b).sum();
+    for (id, path, bytes) in turns {
+        if remaining_count <= keep && remaining_bytes <= max_total_bytes {
+            break;
+        }
+        if Some(id) == protected_turn_id {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            remaining_count = remaining_count.saturating_sub(1);
+            remaining_bytes = remaining_bytes.saturating_sub(bytes);
+        }
     }
 }
 
@@ -1340,11 +1508,72 @@ pub fn format_quote_block_named(
     format!("[引用消息 | 来自={role} | id={msg_id}]\n{truncated}{att_note}")
 }
 
+pub fn attachment_only_failure_notice(
+    content: &str,
+    downloaded: &[(
+        AttachmentMeta,
+        std::result::Result<PathBuf, AttachmentError>,
+    )],
+    locale: crate::i18n::Locale,
+) -> Option<String> {
+    use crate::i18n::Locale;
+    if !content.trim().is_empty()
+        || downloaded.is_empty()
+        || downloaded.iter().any(|(_, res)| res.is_ok())
+    {
+        return None;
+    }
+    let single_mib = MAX_ATTACHMENT_BYTES / (1024 * 1024);
+    let total_mib = MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024);
+    let mut lines = vec![match locale {
+        Locale::En => "⚠️ No attachment could be downloaded (this turn was skipped without invoking the model):".to_owned(),
+        Locale::ZhCn => "⚠️ 附件均未能下载，已跳过本轮处理（未调用模型）：".to_owned(),
+    }];
+    let show_limit = 5usize;
+    for (meta, res) in downloaded.iter().take(show_limit) {
+        if let Err(err) = res {
+            lines.push(format!("- `{}`: {}", meta.filename, err.describe(locale)));
+        }
+    }
+    if downloaded.len() > show_limit {
+        let extra = downloaded.len() - show_limit;
+        lines.push(match locale {
+            Locale::En => format!("- …and {extra} more"),
+            Locale::ZhCn => format!("- …其余 {extra} 个附件同样失败"),
+        });
+    }
+    lines.push(match locale {
+        Locale::En => format!(
+            "Limits: up to {MAX_ATTACHMENTS} files, {single_mib} MiB per file, {total_mib} MiB per turn. Please compress or split and resend."
+        ),
+        Locale::ZhCn => format!(
+            "当前上限：单条最多 {MAX_ATTACHMENTS} 个、单文件 {single_mib} MiB、单轮总计 {total_mib} MiB。请压缩或分批重发。"
+        ),
+    });
+    Some(lines.join("\n"))
+}
+
 pub fn build_prompt(
     content: &str,
     quote_block: Option<&str>,
-    attachments: &[(AttachmentMeta, std::result::Result<PathBuf, &'static str>)],
+    attachments: &[(
+        AttachmentMeta,
+        std::result::Result<PathBuf, AttachmentError>,
+    )],
 ) -> String {
+    build_prompt_in(content, quote_block, attachments, crate::i18n::Locale::ZhCn)
+}
+
+pub fn build_prompt_in(
+    content: &str,
+    quote_block: Option<&str>,
+    attachments: &[(
+        AttachmentMeta,
+        std::result::Result<PathBuf, AttachmentError>,
+    )],
+    locale: crate::i18n::Locale,
+) -> String {
+    use crate::i18n::Locale;
     if quote_block.is_none() && attachments.is_empty() {
         return content.to_owned();
     }
@@ -1353,36 +1582,65 @@ pub fn build_prompt(
         sections.push(q.to_owned());
     }
     if !attachments.is_empty() {
-        let mut lines = vec!["[用户附件]".to_owned()];
+        let mut lines = vec![match locale {
+            Locale::En => "[User Attachments]".to_owned(),
+            Locale::ZhCn => "[用户附件]".to_owned(),
+        }];
         for (meta, res) in attachments {
             let ct = meta.content_type.as_deref().unwrap_or("unknown");
             match res {
                 Ok(path) => {
-                    lines.push(format!(
-                        "- {} ({}, {} bytes) -> 本地路径: {}",
-                        meta.filename,
-                        ct,
-                        meta.size,
-                        path.display()
-                    ));
+                    lines.push(match locale {
+                        Locale::En => format!(
+                            "- {} ({}, {} bytes) -> local path: {}",
+                            meta.filename,
+                            ct,
+                            meta.size,
+                            path.display()
+                        ),
+                        Locale::ZhCn => format!(
+                            "- {} ({}, {} bytes) -> 本地路径: {}",
+                            meta.filename,
+                            ct,
+                            meta.size,
+                            path.display()
+                        ),
+                    });
                 }
-                Err(reason) => {
-                    lines.push(format!(
-                        "- {} ({}, {} bytes) -> 下载失败: {}",
-                        meta.filename, ct, meta.size, reason
-                    ));
+                Err(err) => {
+                    let reason = err.describe(locale);
+                    lines.push(match locale {
+                        Locale::En => format!(
+                            "- {} ({}, {} bytes) -> skipped: {}",
+                            meta.filename, ct, meta.size, reason
+                        ),
+                        Locale::ZhCn => format!(
+                            "- {} ({}, {} bytes) -> 未下载: {}",
+                            meta.filename, ct, meta.size, reason
+                        ),
+                    });
                 }
             }
         }
-        lines.push("如需查看图片或文件内容，请直接用 read_file 读取上述本地路径。".to_owned());
+        lines.push(match locale {
+            Locale::En => "Attachments are saved at the local paths above; inspect or process them according to your available tools and role instructions (mind context size for multiple images or large files).".to_owned(),
+            Locale::ZhCn => "附件已保存至上述本地路径；请按自身可用工具与角色规范读取或处理（多图或大文件请注意控制上下文体积）。".to_owned(),
+        });
         sections.push(lines.join("\n"));
     }
     let body = if content.trim().is_empty() {
-        "(无附带文字，请直接查看上述附件)"
+        match locale {
+            Locale::En => "(No accompanying text; see the attachments above.)",
+            Locale::ZhCn => "(无附带文字，请查看上述附件)",
+        }
     } else {
         content
     };
-    sections.push(format!("[当前消息]\n{body}"));
+    let msg_hdr = match locale {
+        Locale::En => "[Current Message]",
+        Locale::ZhCn => "[当前消息]",
+    };
+    sections.push(format!("{msg_hdr}\n{body}"));
     sections.join("\n\n")
 }
 
@@ -3335,5 +3593,272 @@ let ignored = 1;
         let compact_en = failure_notice_in("compact_timeout", crate::i18n::Locale::En);
         assert!(compact_en.contains("Context compaction timed out"));
         assert!(compact_en.contains("15-minute"));
+    }
+
+    #[test]
+    fn inbound_selectors_accept_large_and_many_attachments_without_silent_drop() {
+        let guild = Id::new(3).unwrap();
+        let ch = Id::new(100).unwrap();
+        let owner = Id::new(1).unwrap();
+        let bot = Id::new(2).unwrap();
+        let mut atts = Vec::new();
+        for i in 0..12u64 {
+            atts.push(json!({
+                "id": format!("{}", 500 + i),
+                "filename": format!("img-{i}.heic"),
+                "content_type": "image/heic",
+                "size": if i == 0 { 30 * 1024 * 1024 } else { 1024 },
+                "url": format!("https://cdn.discordapp.com/attachments/3/100/img-{i}.heic")
+            }));
+        }
+        let frame = json!({
+            "t": "MESSAGE_CREATE",
+            "d": {
+                "id": "900",
+                "guild_id": "3",
+                "channel_id": "100",
+                "type": 0,
+                "content": "please check",
+                "author": {"id": "1", "bot": false},
+                "edited_timestamp": null,
+                "mentions": [{"id": "2"}],
+                "attachments": atts
+            }
+        });
+        let solo = select_solo_inbound(&frame, guild, ch, owner, 0).unwrap();
+        assert_eq!(solo.attachments.len(), 12);
+        assert_eq!(solo.attachments[0].size, 30 * 1024 * 1024);
+        assert!(verify_authoritative_matches(&frame["d"], &solo));
+
+        let shared = select_shared_inbound(&frame, guild, ch, bot, &[owner], true, 0).unwrap();
+        assert_eq!(shared.attachments.len(), 12);
+
+        let mut allowed_bots = BTreeSet::new();
+        allowed_bots.insert(bot.get());
+        allowed_bots.insert(40);
+        let collab_route = CollabRoute {
+            channel: ch,
+            surface: crate::collab::CollabSurface::PrivateCollab {
+                guild: guild.get(),
+                channel: ch.get(),
+                owner: owner.get(),
+                allowed_bots: allowed_bots.clone(),
+                trust_domain: "personal".to_owned(),
+            },
+            self_actor: crate::collab::ActorRef {
+                kind: crate::collab::ActorKind::Root,
+                actor_key: "worker".to_owned(),
+                transport_bot_id: bot.get(),
+                parent_actor: None,
+                trust_domain: "personal".to_owned(),
+            },
+            peers: BTreeMap::new(),
+            peer_names: BTreeMap::new(),
+            allowed_bots,
+            limits: crate::collab::CollabLimits::default(),
+            policy: crate::collab::CollabPolicy::default(),
+            deliver_to_home: false,
+            escalation_channel_id: None,
+        };
+        let collab = select_collab_inbound(&frame, &collab_route, 0).unwrap();
+        assert_eq!(collab.attachments.len(), 12);
+    }
+
+    #[test]
+    fn stream_reader_enforces_single_and_budget_limits_and_unlinks_partials() {
+        struct FailReader {
+            data: Vec<u8>,
+            sent: bool,
+        }
+        impl io::Read for FailReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let n = self.data.len().min(out.len());
+                    out[..n].copy_from_slice(&self.data[..n]);
+                    return Ok(n);
+                }
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "drop"))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-stream-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let ok_path = dir.join("ok.bin");
+        let payload = vec![7u8; 70_000];
+        let mut cur = io::Cursor::new(payload.as_slice());
+        assert_eq!(
+            stream_reader_to_private_file(&mut cur, &ok_path, 70_000, 70_000).unwrap(),
+            70_000
+        );
+        assert_eq!(
+            fs::metadata(&ok_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let single_path = dir.join("single.bin");
+        let mut cur_big = io::Cursor::new(vec![1u8; 80_000]);
+        assert_eq!(
+            stream_reader_to_private_file(&mut cur_big, &single_path, 70_000, 100_000),
+            Err(AttachmentError::FileTooLarge)
+        );
+        assert!(!single_path.exists());
+
+        let budget_path = dir.join("budget.bin");
+        let mut cur_bud = io::Cursor::new(vec![1u8; 80_000]);
+        assert_eq!(
+            stream_reader_to_private_file(&mut cur_bud, &budget_path, 100_000, 70_000),
+            Err(AttachmentError::TotalBudgetExceeded)
+        );
+        assert!(!budget_path.exists());
+
+        let empty_path = dir.join("empty.bin");
+        let mut cur_empty = io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(
+            stream_reader_to_private_file(&mut cur_empty, &empty_path, 100, 100),
+            Err(AttachmentError::EmptyFile)
+        );
+        assert!(!empty_path.exists());
+
+        let fail_path = dir.join("fail.bin");
+        let mut failing = FailReader {
+            data: vec![3u8; 4096],
+            sent: false,
+        };
+        assert_eq!(
+            stream_reader_to_private_file(&mut failing, &fail_path, 100_000, 100_000),
+            Err(AttachmentError::DownloadFailed)
+        );
+        assert!(!fail_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn download_attachments_enforces_per_file_limits_and_cleans_empty_turn_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-dl-lim-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let make = |id: u64, name: &str, size: u64, url: &str| AttachmentMeta {
+            id: Id::new(id).unwrap(),
+            filename: name.to_owned(),
+            content_type: Some("image/jpeg".to_owned()),
+            size,
+            url: url.to_owned(),
+        };
+        let mut list = vec![
+            make(1, "zero.jpg", 0, "https://cdn.discordapp.com/a/1/z.jpg"),
+            make(
+                2,
+                "huge.jpg",
+                MAX_ATTACHMENT_BYTES + 1,
+                "https://cdn.discordapp.com/a/1/h.jpg",
+            ),
+            make(3, "evil.jpg", 100, "https://example.invalid/evil.jpg"),
+        ];
+        for i in 0..MAX_ATTACHMENTS {
+            list.push(make(
+                10 + i as u64,
+                &format!("extra-{i}.jpg"),
+                100,
+                "https://example.invalid/e.jpg",
+            ));
+        }
+        let res = download_attachments(&dir, Id::new(777).unwrap(), &list);
+        assert_eq!(res[0].1, Err(AttachmentError::EmptyFile));
+        assert_eq!(res[1].1, Err(AttachmentError::FileTooLarge));
+        assert_eq!(res[2].1, Err(AttachmentError::DisallowedUrl));
+        assert_eq!(
+            res[MAX_ATTACHMENTS].1,
+            Err(AttachmentError::CountLimitExceeded)
+        );
+        assert!(!dir.join("attachments/turn-777").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_old_attachments_with_budget_enforces_count_and_bytes_and_protects_current_turn() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-prune-budget-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = dir.join("attachments");
+        for (id, sz) in [(10u64, 40usize), (20, 40), (30, 40), (40, 40)] {
+            let td = root.join(format!("turn-{id}"));
+            fs::create_dir_all(&td).unwrap();
+            fs::write(td.join("f.bin"), vec![0u8; sz]).unwrap();
+        }
+        prune_old_attachments_with_budget(&root, 10, 80, Some(10));
+        // Protected turn 10 stays; oldest unprotected turns 20 and 30 are evicted so total <= 80.
+        assert!(root.join("turn-10").exists());
+        assert!(!root.join("turn-20").exists());
+        assert!(!root.join("turn-30").exists());
+        assert!(root.join("turn-40").exists());
+
+        prune_old_attachments_with_budget(&root, 1, 10_000, None);
+        assert!(!root.join("turn-10").exists());
+        assert!(root.join("turn-40").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_prompt_in_and_attachment_only_failure_notice_are_bilingual_and_tool_neutral() {
+        use crate::i18n::Locale;
+        let mk = |id: u64, name: &str| AttachmentMeta {
+            id: Id::new(id).unwrap(),
+            filename: name.to_owned(),
+            content_type: Some("image/heic".to_owned()),
+            size: 1024,
+            url: "https://cdn.discordapp.com/attachments/1/2/a.heic".to_owned(),
+        };
+        let mixed = vec![
+            (mk(1, "ok.heic"), Ok(PathBuf::from("/tmp/ok.heic"))),
+            (mk(2, "bad.heic"), Err(AttachmentError::FileTooLarge)),
+        ];
+        let zh = build_prompt_in("", None, &mixed, Locale::ZhCn);
+        assert!(zh.contains("[用户附件]"));
+        assert!(zh.contains("本地路径: /tmp/ok.heic"));
+        assert!(zh.contains("未下载: 超过单文件 25 MiB 上限"));
+        assert!(!zh.contains("read_file"));
+
+        let en = build_prompt_in("", None, &mixed, Locale::En);
+        assert!(en.contains("[User Attachments]"));
+        assert!(en.contains("local path: /tmp/ok.heic"));
+        assert!(en.contains("skipped: exceeds 25 MiB single-file limit"));
+        assert!(!en.contains("read_file"));
+
+        assert!(attachment_only_failure_notice("", &mixed, Locale::En).is_none());
+        let failed: Vec<_> = (1..=6u64)
+            .map(|i| {
+                (
+                    mk(i, &format!("f{i}.heic")),
+                    Err(AttachmentError::FileTooLarge),
+                )
+            })
+            .collect();
+        assert!(attachment_only_failure_notice("has text", &failed, Locale::ZhCn).is_none());
+        let notice_zh = attachment_only_failure_notice("", &failed, Locale::ZhCn).unwrap();
+        assert!(notice_zh.contains("20 个"));
+        assert!(notice_zh.contains("25 MiB"));
+        assert!(notice_zh.contains("100 MiB"));
+        assert!(notice_zh.contains("其余 1 个"));
+        let notice_en = attachment_only_failure_notice("", &failed, Locale::En).unwrap();
+        assert!(notice_en.contains("20 files"));
+        assert!(notice_en.contains("and 1 more"));
     }
 }

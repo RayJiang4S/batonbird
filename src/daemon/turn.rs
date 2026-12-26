@@ -24,11 +24,12 @@ use crate::{
     },
     lane_runtime::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, TURN_MARKER_MAX_KEEP,
-        TURN_MARKER_RETENTION_SECS, apply_collab_directive, build_collab_escalation_components,
-        build_prompt, discord_jump_url, download_attachments, extract_deterministic_summary,
-        format_bridge_receipt, format_escalation_notice, format_failure_wakeup_notice,
-        format_home_collab_header, format_quote_block_named, leading_terminal_prefix,
-        parse_collab_handoff, peer_display_label, prune_turn_phase_markers, reserve_turn_phase,
+        TURN_MARKER_RETENTION_SECS, apply_collab_directive, attachment_only_failure_notice,
+        build_collab_escalation_components, build_prompt_in, discord_jump_url,
+        download_attachments, extract_deterministic_summary, format_bridge_receipt,
+        format_escalation_notice, format_failure_wakeup_notice, format_home_collab_header,
+        format_quote_block_named, leading_terminal_prefix, parse_collab_handoff,
+        peer_display_label, prune_turn_phase_markers, reserve_turn_phase,
         run_agy_turn_with_session, save_watermark, strip_peer_bot_mentions,
         verify_authoritative_matches, verify_peer_target, wire_text,
     },
@@ -1154,7 +1155,32 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         Some(format_quote_block_named(&quote, owner, bot_id, bot_label))
     });
     let downloaded = download_attachments(&ctx.state_dir, msg.id, &msg.attachments);
-    let base_prompt = build_prompt(&msg.content, quote_block.as_deref(), &downloaded);
+    if let Some(notice) =
+        attachment_only_failure_notice(&msg.content, &downloaded, ctx.daemon.default_locale)
+    {
+        let flags = if sender_is_bot {
+            FLAG_SUPPRESS_NOTIFICATIONS
+        } else {
+            0
+        };
+        let ping = !sender_is_bot && ctx.daemon.config.notify_replied_user;
+        let _ = ctx
+            .api
+            .send_reply_segment(msg.channel, msg.id, &notice, flags, ping, &[]);
+        bump_watermark(&ctx.watermark, &ctx.state_dir, msg.id);
+        let _ = super::emit(json!({
+            "attachment_rejected": msg.id,
+            "lane": ctx.route.spec.lane_key,
+            "channel": msg.channel,
+        }));
+        return Ok(());
+    }
+    let base_prompt = build_prompt_in(
+        &msg.content,
+        quote_block.as_deref(),
+        &downloaded,
+        ctx.daemon.default_locale,
+    );
     let prompt = match (collab_route, &peer_sender, &admitted_turn) {
         (Some(_route), Some((actor_key, bid, _)), Some(admitted)) => {
             let env = format_peer_envelope(
@@ -1648,7 +1674,32 @@ fn enqueue_desktop_pull_turn(
             Some(format_quote_block_named(&quote, owner, bot_id, bot_label))
         });
         let downloaded = download_attachments(&ctx.state_dir, msg.id, &msg.attachments);
-        let base_prompt = build_prompt(&msg.content, quote_block.as_deref(), &downloaded);
+        if let Some(notice) =
+            attachment_only_failure_notice(&msg.content, &downloaded, ctx.daemon.default_locale)
+        {
+            let flags = if sender_is_bot {
+                FLAG_SUPPRESS_NOTIFICATIONS
+            } else {
+                0
+            };
+            let ping = !sender_is_bot && ctx.daemon.config.notify_replied_user;
+            let _ = ctx
+                .api
+                .send_reply_segment(msg.channel, msg.id, &notice, flags, ping, &[]);
+            bump_watermark(&ctx.watermark, &ctx.state_dir, msg.id);
+            let _ = super::emit(json!({
+                "attachment_rejected": msg.id,
+                "lane": ctx.route.spec.lane_key,
+                "channel": msg.channel,
+            }));
+            return Ok(());
+        }
+        let base_prompt = build_prompt_in(
+            &msg.content,
+            quote_block.as_deref(),
+            &downloaded,
+            ctx.daemon.default_locale,
+        );
         let prompt = match (collab_route, &peer_sender, &admitted_turn) {
             (Some(_route), Some((actor_key, bid, _)), Some(admitted)) => {
                 let env = format_peer_envelope(

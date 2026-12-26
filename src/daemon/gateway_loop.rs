@@ -64,6 +64,7 @@ struct BotGatewaySpec {
     socket_path: PathBuf,
 }
 
+#[cfg(test)]
 fn compose_solo_steer_prompt<FRef, FAtt>(
     event: &InboundMessage,
     authoritative: &Value,
@@ -79,7 +80,39 @@ where
         &[crate::lane_runtime::AttachmentMeta],
     ) -> Vec<(
         crate::lane_runtime::AttachmentMeta,
-        std::result::Result<PathBuf, &'static str>,
+        std::result::Result<PathBuf, crate::lane_runtime::AttachmentError>,
+    )>,
+{
+    compose_solo_steer_prompt_in(
+        event,
+        authoritative,
+        owner,
+        bot_id,
+        bot_label,
+        crate::i18n::Locale::ZhCn,
+        fetch_ref,
+        download_atts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_solo_steer_prompt_in<FRef, FAtt>(
+    event: &InboundMessage,
+    authoritative: &Value,
+    owner: Id,
+    bot_id: Id,
+    bot_label: Option<&str>,
+    locale: crate::i18n::Locale,
+    fetch_ref: FRef,
+    download_atts: FAtt,
+) -> String
+where
+    FRef: FnOnce(Id) -> Option<Value>,
+    FAtt: FnOnce(
+        &[crate::lane_runtime::AttachmentMeta],
+    ) -> Vec<(
+        crate::lane_runtime::AttachmentMeta,
+        std::result::Result<PathBuf, crate::lane_runtime::AttachmentError>,
     )>,
 {
     let quote_block = event.reference_id.and_then(|ref_id| {
@@ -103,7 +136,7 @@ where
     } else {
         download_atts(&event.attachments)
     };
-    crate::lane_runtime::build_prompt(&event.content, quote_block.as_deref(), &saved)
+    crate::lane_runtime::build_prompt_in(&event.content, quote_block.as_deref(), &saved, locale)
 }
 
 pub(crate) fn serve(config_path: &Path) -> Result<()> {
@@ -703,20 +736,49 @@ fn dispatch_inbound_message(
                             ) {
                                 return;
                             }
-                            let prompt = compose_solo_steer_prompt(
+                            let saved = if event.attachments.is_empty() {
+                                Vec::new()
+                            } else {
+                                crate::lane_runtime::download_attachments(
+                                    &attach_dir_bg,
+                                    event.id,
+                                    &event.attachments,
+                                )
+                            };
+                            if let Some(notice) =
+                                crate::lane_runtime::attachment_only_failure_notice(
+                                    &event.content,
+                                    &saved,
+                                    d_bg.default_locale,
+                                )
+                            {
+                                let _ = api_bg.send_reply_segment(
+                                    event.channel,
+                                    event.id,
+                                    &notice,
+                                    0,
+                                    d_bg.config.notify_replied_user,
+                                    &[],
+                                );
+                                if let Some(dir) = lane_dir_bg {
+                                    super::turn::bump_watermark(&wm_bg, &dir, event.id);
+                                }
+                                let _ = super::emit(json!({
+                                    "steer_attachment_rejected": event.id,
+                                    "lane": lane_key_bg,
+                                    "bot": actor_bg,
+                                }));
+                                return;
+                            }
+                            let prompt = compose_solo_steer_prompt_in(
                                 &event,
                                 &authoritative,
                                 owner_bg,
                                 bot_id_bg,
                                 Some(bot_label_bg.as_str()),
+                                d_bg.default_locale,
                                 |ref_id| api_bg.fetch_message_optional(event.channel, ref_id),
-                                |atts| {
-                                    crate::lane_runtime::download_attachments(
-                                        &attach_dir_bg,
-                                        event.id,
-                                        atts,
-                                    )
-                                },
+                                |_| saved,
                             );
                             let text = prompt.trim();
                             if !text.is_empty()

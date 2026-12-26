@@ -13,10 +13,14 @@ without altering live single-bot operation.
 - **`src/lane_runtime.rs`**:
   Private file/dir guards, Keychain loading, atomic watermarks, turn phase
   reservations, internal-disk `resolve_tmpdir`, bounded 2s `/Volumes/*` TCC
-  probes, CDN attachment fetch/pruning, quote blocks, `ProgressHandle`
-  (`LiveTraceCard`), deterministic Discord presentation + multipart segment
-  prep, `CollabRoute` builder, inbound/handoff helpers, and `legacy_config`
-  conflict guards.
+  probes, streaming CDN attachment fetch/pruning (up to 20 files / 25 MiB per
+  file / 100 MiB per turn, 64 KiB chunks with unlink-on-overflow, 10s connect /
+  30s download timeouts, 20-turn + 256 MiB per-lane retention protecting the
+  active turn, 0-Token bilingual notice for attachment-only failures, and
+  neutral engine-agnostic bilingual prompt guidance), quote blocks,
+  `ProgressHandle` (`LiveTraceCard`), deterministic Discord presentation +
+  multipart segment prep, `CollabRoute` builder, inbound/handoff helpers, and
+  `legacy_config` conflict guards.
 
 `batonbird-daemon` delegates directly to these shared modules with full
 backwards compatibility for single-bot config JSON auto-upgrade.

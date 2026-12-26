@@ -23,9 +23,9 @@ use crate::{
     },
     discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
     lane_runtime::{
-        AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, build_prompt,
-        download_attachments, ensure_private_dir, format_quote_block_named,
-        run_agy_turn_with_session, verify_authoritative_matches,
+        AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result,
+        attachment_only_failure_notice, build_prompt_in, download_attachments, ensure_private_dir,
+        format_quote_block_named, run_agy_turn_with_session, verify_authoritative_matches,
     },
     live_trace::now_epoch_secs,
     neon::{MODEL, PLANNER, default_planner_for_agy_model, is_valid_effort},
@@ -1195,15 +1195,7 @@ pub fn select_clone_thread_inbound(
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(|a| {
-                    Some(crate::lane_runtime::AttachmentMeta {
-                        id: a["id"].as_str()?.parse::<Id>().ok()?,
-                        filename: a["filename"].as_str()?.to_owned(),
-                        url: a["url"].as_str()?.to_owned(),
-                        size: a["size"].as_u64().unwrap_or(0),
-                        content_type: a["content_type"].as_str().map(str::to_owned),
-                    })
-                })
+                .filter_map(crate::lane_runtime::parse_attachment_meta)
                 .collect()
         })
         .unwrap_or_default();
@@ -1674,6 +1666,21 @@ pub(crate) fn spawn_owner_clone_turn(
             } else {
                 download_attachments(&state_dir, msg.id, &msg.attachments)
             };
+            if let Some(notice) =
+                attachment_only_failure_notice(&msg.content, &saved, daemon.default_locale)
+            {
+                let _ = api.send_reply_segment(
+                    msg.channel,
+                    msg.id,
+                    &notice,
+                    0,
+                    daemon.config.notify_replied_user,
+                    &[],
+                );
+                clones.update_watermark(&cid, msg.id.get());
+                let _ = super::emit(json!({"clone_attachment_rejected": cid, "msg_id": msg.id}));
+                return;
+            }
             let bot_label = format!("🧬 {}", rec.name);
             let Some(owner_bot_id) = daemon.bots.get(&rec.owner_bot).map(|b| b.bot) else {
                 return;
@@ -1687,7 +1694,12 @@ pub(crate) fn spawn_owner_clone_turn(
                     Some(&bot_label),
                 ))
             });
-            let prompt = build_prompt(&msg.content, quote.as_deref(), &saved);
+            let prompt = build_prompt_in(
+                &msg.content,
+                quote.as_deref(),
+                &saved,
+                daemon.default_locale,
+            );
             if session_pool.has_active_turn(&cid)
                 && super::codex_app_server::can_attempt_owner_steer(
                     true,
@@ -1752,6 +1764,21 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
             } else {
                 download_attachments(&state_dir, msg.id, &msg.attachments)
             };
+            if let Some(notice) =
+                attachment_only_failure_notice(&msg.content, &saved, daemon.default_locale)
+            {
+                let _ = api.send_reply_segment(
+                    msg.channel,
+                    msg.id,
+                    &notice,
+                    0,
+                    daemon.config.notify_replied_user,
+                    &[],
+                );
+                clones.update_watermark(&cid, msg.id.get());
+                let _ = super::emit(json!({"clone_attachment_rejected": cid, "msg_id": msg.id}));
+                return;
+            }
             let bot_label = format!("🧬 {}", rec.name);
             let Some(owner_bot_id) = daemon.bots.get(&rec.owner_bot).map(|b| b.bot) else {
                 return;
@@ -1765,7 +1792,12 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                     Some(&bot_label),
                 ))
             });
-            let prompt = build_prompt(&msg.content, quote.as_deref(), &saved);
+            let prompt = build_prompt_in(
+                &msg.content,
+                quote.as_deref(),
+                &saved,
+                daemon.default_locale,
+            );
             clones.update_watermark(&cid, msg.id.get());
             let (_, transcript_path, ws_opt) = resolve_desktop_actor_meta(&daemon, &desktop_actor)
                 .unwrap_or((PathBuf::new(), None, Some(rec.cwd.clone())));

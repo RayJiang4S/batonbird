@@ -1229,6 +1229,14 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
             ));
         }
     }
+    if let Some(clones) = resp["in_flight_clones"].as_array()
+        && !clones.is_empty()
+    {
+        let ids: Vec<&str> = clones.iter().filter_map(Value::as_str).collect();
+        if !ids.is_empty() {
+            lines.push(format!("in_flight_clones: {}", ids.join(", ")));
+        }
+    }
     lines.join("\n")
 }
 

@@ -117,8 +117,13 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             }),
         },
         DesktopIpcRequest::Status => {
-            ctx.telemetry
-                .snapshot(&ctx.daemon, ctx.hub.as_deref(), &ctx.socket_path)
+            let in_flight_clones = ctx.clones.in_flight_ids();
+            ctx.telemetry.snapshot_with_clones(
+                &ctx.daemon,
+                ctx.hub.as_deref(),
+                &in_flight_clones,
+                &ctx.socket_path,
+            )
         }
         DesktopIpcRequest::SessionRotate { target, engine } => {
             handle_session_rotate(ctx, &target, engine.as_deref())

@@ -734,8 +734,15 @@ pub(crate) fn execute_local_notify_agy(
         },
     );
     let progress_card = progress.finish(run_result.is_ok());
+    let interrupted_by_restart = run_result.is_err()
+        && super::STOPPING.load(Ordering::Acquire)
+        && !ctx.active_cancelled.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
-        let _ = ctx.api.trace_collapse_v2(channel, synth_id, card, summary);
+        let collapse_summary =
+            select_collapse_summary(summary, interrupted_by_restart, ctx.daemon.default_locale);
+        let _ = ctx
+            .api
+            .trace_collapse_v2(channel, synth_id, card, collapse_summary);
     }
     let (out, render_engine) = run_result?;
     let trimmed = out.text.trim();
@@ -766,6 +773,18 @@ pub(crate) fn execute_local_notify_agy(
         bump_watermark(&ctx.watermark, &ctx.state_dir, *last);
     }
     Ok(())
+}
+
+pub(crate) fn select_collapse_summary(
+    summary: &str,
+    interrupted_by_restart: bool,
+    locale: crate::i18n::Locale,
+) -> &str {
+    if interrupted_by_restart {
+        crate::i18n::restart_orphan_notice(locale)
+    } else {
+        summary
+    }
 }
 
 /// Execute a local structured peer-bus turn on a headless solo lane, keeping
@@ -817,8 +836,15 @@ pub(crate) fn execute_peer_bus_headless(
         },
     );
     let progress_card = progress.finish(run_result.is_ok());
+    let interrupted_by_restart = run_result.is_err()
+        && super::STOPPING.load(Ordering::Acquire)
+        && !ctx.active_cancelled.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
-        let _ = ctx.api.trace_collapse_v2(channel, synth_id, card, summary);
+        let collapse_summary =
+            select_collapse_summary(summary, interrupted_by_restart, ctx.daemon.default_locale);
+        let _ = ctx
+            .api
+            .trace_collapse_v2(channel, synth_id, card, collapse_summary);
     }
     let (out, render_engine) = run_result?;
     let trimmed = out.text.trim();
@@ -863,6 +889,7 @@ pub(crate) fn execute_lane_turn(ctx: &LaneContext, msg: InboundMessage) -> Resul
     if let Err(reason) = res
         && initiator_bot.is_some()
         && ctx.route.collab.is_some()
+        && !super::STOPPING.load(Ordering::Acquire)
     {
         notify_collab_held_failure(ctx, &msg, initiator_bot, reason, None, chain_root);
     }
@@ -1189,6 +1216,19 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
             "lane": ctx.route.spec.lane_key,
             "channel": msg.channel,
         }));
+    }
+
+    if super::STOPPING.load(Ordering::Acquire) && run_result.is_err() {
+        let _ = mark("restarting");
+        if let Some((card, _)) = progress_card {
+            let _ = ctx.api.trace_collapse_v2(
+                trace_channel,
+                msg.id,
+                card,
+                crate::i18n::restart_orphan_notice(ctx.daemon.default_locale),
+            );
+        }
+        return Err("restarting");
     }
 
     let failure = run_result.as_ref().err().copied();
@@ -1899,9 +1939,14 @@ fn deliver_collab_to_home(
     for (idx, part_text) in home_parts.iter().enumerate() {
         if !active() || !mark(&format!("home-part-{idx}-posting"))? {
             if let Some((card, ref summary)) = progress_card {
+                let collapse_summary = select_collapse_summary(
+                    summary,
+                    super::STOPPING.load(Ordering::Acquire),
+                    ctx.daemon.default_locale,
+                );
                 let _ = ctx
                     .api
-                    .trace_collapse_v2(trace_channel, msg.id, card, summary);
+                    .trace_collapse_v2(trace_channel, msg.id, card, collapse_summary);
             }
             return Err("inactive");
         }
@@ -2310,9 +2355,14 @@ fn deliver_inline_turn(
     for (idx, part_text) in deliver_parts.iter().enumerate() {
         if !active() {
             if let Some((card, ref summary)) = progress_card {
+                let collapse_summary = select_collapse_summary(
+                    summary,
+                    super::STOPPING.load(Ordering::Acquire),
+                    ctx.daemon.default_locale,
+                );
                 let _ = ctx
                     .api
-                    .trace_collapse_v2(trace_channel, msg.id, card, summary);
+                    .trace_collapse_v2(trace_channel, msg.id, card, collapse_summary);
             }
             return Err("inactive");
         }
@@ -3288,5 +3338,26 @@ for raw in sys.stdin:
 
         ctx.session_pool.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_collapse_summary_switches_to_restart_notice_only_when_interrupted() {
+        let orig = "-# ⚠️ 执行异常（12s）";
+        assert_eq!(
+            select_collapse_summary(orig, true, crate::i18n::Locale::ZhCn),
+            crate::i18n::restart_orphan_notice(crate::i18n::Locale::ZhCn)
+        );
+        assert_eq!(
+            select_collapse_summary(orig, true, crate::i18n::Locale::En),
+            crate::i18n::restart_orphan_notice(crate::i18n::Locale::En)
+        );
+        assert_eq!(
+            select_collapse_summary(orig, false, crate::i18n::Locale::ZhCn),
+            orig
+        );
+        assert_eq!(
+            select_collapse_summary(orig, false, crate::i18n::Locale::En),
+            orig
+        );
     }
 }

@@ -162,6 +162,16 @@ impl DaemonTelemetry {
         hub: Option<&DesktopHub>,
         socket_path: &Path,
     ) -> Value {
+        self.snapshot_with_clones(daemon, hub, &[], socket_path)
+    }
+
+    pub(crate) fn snapshot_with_clones(
+        &self,
+        daemon: &ValidatedDaemon,
+        hub: Option<&DesktopHub>,
+        in_flight_clones: &[String],
+        socket_path: &Path,
+    ) -> Value {
         let legacy_guard_ok = daemon.check_daemon_legacy_guard().is_ok();
         let desktop = hub.map(DesktopHub::bot_statuses).unwrap_or_default();
         let mut all_live_bots_online = true;
@@ -192,7 +202,7 @@ impl DaemonTelemetry {
             }));
         }
         let mut total_queued = 0usize;
-        let mut any_in_flight = false;
+        let mut in_flight_lanes = Vec::new();
         let mut lanes_json = Vec::new();
         for route in &daemon.routes {
             let lt = self.lanes.get(&route.spec.lane_key);
@@ -203,7 +213,7 @@ impl DaemonTelemetry {
             let consecutive_err = lt.map(LaneTelemetry::consecutive_errors).unwrap_or(0);
             total_queued = total_queued.saturating_add(queued);
             if in_flight {
-                any_in_flight = true;
+                in_flight_lanes.push(route.spec.lane_key.clone());
             }
             let (surface_kind, require_mention) = match &route.spec.surface {
                 RouteSurfaceSpec::PrivateSolo => ("private_solo", false),
@@ -238,9 +248,12 @@ impl DaemonTelemetry {
                 "consecutive_err": consecutive_err,
             }));
         }
+        let desktop_in_flight = desktop.iter().any(|d| !d["in_flight"].is_null());
         let desktop_busy = desktop
             .iter()
             .any(|d| d["pending"].as_u64().unwrap_or(0) > 0 || !d["in_flight"].is_null());
+        let any_in_flight =
+            !in_flight_lanes.is_empty() || !in_flight_clones.is_empty() || desktop_in_flight;
         let idle = total_queued == 0 && !any_in_flight && !desktop_busy;
         let healthy = legacy_guard_ok && all_live_bots_online;
         json!({
@@ -250,6 +263,9 @@ impl DaemonTelemetry {
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "healthy": healthy,
             "idle": idle,
+            "any_in_flight": any_in_flight,
+            "in_flight_lanes": in_flight_lanes,
+            "in_flight_clones": in_flight_clones,
             "legacy_guard_ok": legacy_guard_ok,
             "socket": socket_path.to_string_lossy(),
             "bots": bots_json,
@@ -344,6 +360,70 @@ mod tests {
             false
         );
         assert_eq!(tel.snapshot(&daemon, None, &sock)["idle"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapshot_with_clones_tracks_any_in_flight_lanes_and_clones() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-telemetry-clones-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [{"actor_key": "lead", "bot": 20, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "lead-solo",
+                "channel": 200,
+                "bot_actor": "lead",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            }]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let tel = DaemonTelemetry::new(&daemon);
+        let sock = dir.join("d.sock");
+
+        // All clear.
+        let s0 = tel.snapshot_with_clones(&daemon, None, &[], &sock);
+        assert_eq!(s0["idle"], true);
+        assert_eq!(s0["any_in_flight"], false);
+        assert_eq!(s0["in_flight_lanes"], json!([]));
+        assert_eq!(s0["in_flight_clones"], json!([]));
+
+        // Only clone in flight -> idle=false, any_in_flight=true.
+        let clones = vec!["clone-1".to_owned()];
+        let s1 = tel.snapshot_with_clones(&daemon, None, &clones, &sock);
+        assert_eq!(s1["idle"], false);
+        assert_eq!(s1["any_in_flight"], true);
+        assert_eq!(s1["in_flight_lanes"], json!([]));
+        assert_eq!(s1["in_flight_clones"], json!(["clone-1"]));
+
+        // Lane also in flight.
+        let g = tel.lanes["lead-solo"].enter_in_flight();
+        let s2 = tel.snapshot_with_clones(&daemon, None, &clones, &sock);
+        assert_eq!(s2["idle"], false);
+        assert_eq!(s2["any_in_flight"], true);
+        assert_eq!(s2["in_flight_lanes"], json!(["lead-solo"]));
+        assert_eq!(s2["in_flight_clones"], json!(["clone-1"]));
+
+        drop(g);
+        let s3 = tel.snapshot_with_clones(&daemon, None, &[], &sock);
+        assert_eq!(s3["idle"], true);
+        assert_eq!(s3["any_in_flight"], false);
+        assert_eq!(s3["in_flight_lanes"], json!([]));
+        assert_eq!(s3["in_flight_clones"], json!([]));
 
         let _ = fs::remove_dir_all(&dir);
     }

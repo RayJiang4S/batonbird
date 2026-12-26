@@ -857,6 +857,18 @@ impl CloneRegistry {
             .and_then(|m| m.get(clone_id).map(|f| f.load(Ordering::Acquire)))
             .unwrap_or(false)
     }
+
+    pub fn in_flight_ids(&self) -> Vec<String> {
+        self.in_flight
+            .lock()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, flag)| flag.load(Ordering::Acquire))
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 pub struct InheritedCloneContext {
@@ -1485,12 +1497,23 @@ pub(crate) fn execute_clone_turn(
     })();
 
     let progress_card = progress.finish(run_result.is_ok());
+    let interrupted_by_restart = run_result.is_err()
+        && super::STOPPING.load(Ordering::Acquire)
+        && !cancel_flag.load(Ordering::Acquire);
     if let Some((card, ref summary)) = progress_card {
-        let _ = api.trace_collapse_v2(thread_ch, synth_id, card, summary);
+        let collapse_summary = super::turn::select_collapse_summary(
+            summary,
+            interrupted_by_restart,
+            daemon.default_locale,
+        );
+        let _ = api.trace_collapse_v2(thread_ch, synth_id, card, collapse_summary);
     }
     let out = match run_result {
         Ok(o) => o,
         Err(reason) => {
+            if interrupted_by_restart {
+                return Err("restarting");
+            }
             let owner_uid = (!silent).then_some(daemon.config.owner.get());
             let notice = crate::lane_runtime::append_owner_subtext_mention(
                 failure_notice(reason),
@@ -3817,5 +3840,30 @@ mod tests {
         assert_eq!(ev.name.as_deref(), Some("✅ API Audit"));
         assert!(ev.archived && ev.locked);
         assert!(parse_thread_update_event(&frame, Id::new(9).unwrap()).is_none());
+    }
+
+    #[test]
+    fn in_flight_ids_returns_sorted_active_clones_and_clears() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-clone-inflight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let clones = CloneRegistry::open(&dir).unwrap();
+        assert!(clones.in_flight_ids().is_empty());
+
+        let f_b = clones.in_flight_flag("clone-b");
+        let f_a = clones.in_flight_flag("clone-a");
+        let f_c = clones.in_flight_flag("clone-c");
+        f_b.store(true, Ordering::Release);
+        f_a.store(true, Ordering::Release);
+        f_c.store(false, Ordering::Release);
+        assert_eq!(clones.in_flight_ids(), vec!["clone-a", "clone-b"]);
+
+        f_a.store(false, Ordering::Release);
+        assert_eq!(clones.in_flight_ids(), vec!["clone-b"]);
+
+        f_b.store(false, Ordering::Release);
+        assert!(clones.in_flight_ids().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

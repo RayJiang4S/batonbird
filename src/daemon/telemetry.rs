@@ -20,13 +20,22 @@ pub(crate) struct BotTelemetry {
 
 pub(crate) struct LaneTelemetry {
     queued: AtomicUsize,
-    pub(crate) in_flight: AtomicBool,
+    in_flight_count: AtomicUsize,
     turns_ok: AtomicU64,
     turns_err: AtomicU64,
     consecutive_err: AtomicU64,
 }
 
 impl LaneTelemetry {
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.in_flight_count.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn enter_in_flight(&self) -> LaneInFlightGuard<'_> {
+        self.in_flight_count.fetch_add(1, Ordering::AcqRel);
+        LaneInFlightGuard(self)
+    }
+
     pub(crate) fn consecutive_errors(&self) -> u64 {
         self.consecutive_err.load(Ordering::Acquire)
     }
@@ -58,7 +67,7 @@ impl DaemonTelemetry {
                 route.spec.lane_key.clone(),
                 LaneTelemetry {
                     queued: AtomicUsize::new(0),
-                    in_flight: AtomicBool::new(false),
+                    in_flight_count: AtomicUsize::new(0),
                     turns_ok: AtomicU64::new(0),
                     turns_err: AtomicU64::new(0),
                     consecutive_err: AtomicU64::new(0),
@@ -158,7 +167,7 @@ impl DaemonTelemetry {
         for route in &daemon.routes {
             let lt = self.lanes.get(&route.spec.lane_key);
             let queued = lt.map(|l| l.queued.load(Ordering::Acquire)).unwrap_or(0);
-            let in_flight = lt.is_some_and(|l| l.in_flight.load(Ordering::Acquire));
+            let in_flight = lt.is_some_and(LaneTelemetry::is_in_flight);
             let turns_ok = lt.map(|l| l.turns_ok.load(Ordering::Acquire)).unwrap_or(0);
             let turns_err = lt.map(|l| l.turns_err.load(Ordering::Acquire)).unwrap_or(0);
             let consecutive_err = lt.map(LaneTelemetry::consecutive_errors).unwrap_or(0);
@@ -224,6 +233,88 @@ pub(crate) struct LaneInFlightGuard<'a>(pub(crate) &'a LaneTelemetry);
 
 impl Drop for LaneInFlightGuard<'_> {
     fn drop(&mut self) {
-        self.0.in_flight.store(false, Ordering::Release);
+        let _ = self
+            .0
+            .in_flight_count
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon_config::DaemonConfig;
+    use std::fs;
+
+    #[test]
+    fn concurrent_in_flight_guards_keep_lane_busy_until_all_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-telemetry-refcount-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [{"actor_key": "lead", "bot": 20, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "lead-solo",
+                "channel": 200,
+                "bot_actor": "lead",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            }]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let tel = DaemonTelemetry::new(&daemon);
+        let lane = &tel.lanes["lead-solo"];
+        let sock = dir.join("d.sock");
+
+        assert!(!lane.is_in_flight());
+        assert_eq!(
+            tel.snapshot(&daemon, None, &sock)["lanes"][0]["in_flight"],
+            false
+        );
+        assert_eq!(tel.snapshot(&daemon, None, &sock)["idle"], true);
+
+        let g1 = lane.enter_in_flight();
+        assert!(lane.is_in_flight());
+        let g2 = lane.enter_in_flight();
+        assert!(lane.is_in_flight());
+        assert_eq!(
+            tel.snapshot(&daemon, None, &sock)["lanes"][0]["in_flight"],
+            true
+        );
+        assert_eq!(tel.snapshot(&daemon, None, &sock)["idle"], false);
+
+        drop(g1);
+        assert!(lane.is_in_flight());
+        assert_eq!(
+            tel.snapshot(&daemon, None, &sock)["lanes"][0]["in_flight"],
+            true
+        );
+        assert_eq!(tel.snapshot(&daemon, None, &sock)["idle"], false);
+
+        drop(g2);
+        assert!(!lane.is_in_flight());
+        assert_eq!(
+            tel.snapshot(&daemon, None, &sock)["lanes"][0]["in_flight"],
+            false
+        );
+        assert_eq!(tel.snapshot(&daemon, None, &sock)["idle"], true);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

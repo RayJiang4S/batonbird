@@ -908,11 +908,10 @@ fn handle_local_notify(
                 .name(format!("local-notify-{bot}"))
                 .spawn(move || {
                     let lane_key = lane_ctx.route.spec.lane_key.clone();
-                    let _guard = tel.lanes.get(&lane_key).map(|l| {
-                        l.in_flight
-                            .store(true, std::sync::atomic::Ordering::Release);
-                        super::telemetry::LaneInFlightGuard(l)
-                    });
+                    let _guard = tel
+                        .lanes
+                        .get(&lane_key)
+                        .map(super::telemetry::LaneTelemetry::enter_in_flight);
                     let res = super::turn::execute_local_notify_agy(
                         &lane_ctx,
                         synthetic_id,

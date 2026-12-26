@@ -350,10 +350,10 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         Box::new(move |msg: InboundMessage| {
             let lane_key = &ctx.route.spec.lane_key;
             tel.dec_lane_queued(lane_key);
-            let _guard = tel.lanes.get(lane_key).map(|l| {
-                l.in_flight.store(true, Ordering::Release);
-                super::telemetry::LaneInFlightGuard(l)
-            });
+            let _guard = tel
+                .lanes
+                .get(lane_key)
+                .map(super::telemetry::LaneTelemetry::enter_in_flight);
             let id = msg.id;
             let res = super::turn::execute_lane_turn(&ctx, msg);
             tel.record_turn_result(lane_key, res.is_ok());

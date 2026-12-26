@@ -2271,7 +2271,7 @@ fn lane_in_flight(
     telemetry
         .lanes
         .get(lane_key)
-        .is_some_and(|l| l.in_flight.load(Ordering::Acquire))
+        .is_some_and(super::telemetry::LaneTelemetry::is_in_flight)
         || clones.is_some_and(|reg| reg.is_in_flight(lane_key))
 }
 

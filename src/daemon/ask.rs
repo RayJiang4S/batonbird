@@ -658,11 +658,10 @@ fn wake_actor_with_ask_decision(
                     .name(format!("ask-wake-{actor}"))
                     .spawn(move || {
                         let lk = lane_ctx.route.spec.lane_key.clone();
-                        let _g = tel.lanes.get(&lk).map(|l| {
-                            l.in_flight
-                                .store(true, std::sync::atomic::Ordering::Release);
-                            super::telemetry::LaneInFlightGuard(l)
-                        });
+                        let _g = tel
+                            .lanes
+                            .get(&lk)
+                            .map(super::telemetry::LaneTelemetry::enter_in_flight);
                         let r = super::turn::execute_local_notify_agy(
                             &lane_ctx,
                             msg_id,

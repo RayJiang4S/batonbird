@@ -306,6 +306,35 @@ pub fn watchdog_quota_recovered(locale: Locale, pool_name: &str, pct: u8) -> Str
     }
 }
 
+/// Leading semantic emoji icon for known cross-engine tools; returns `None`
+/// for empty or unknown future tool names.
+pub fn semantic_tool_icon(raw_tool: &str) -> Option<&'static str> {
+    let trimmed = raw_tool.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "read" | "read_file" | "view_file" | "glob" | "grep" | "find_by_name" | "grep_search"
+        | "list_dir" => Some("📖"),
+        "edit"
+        | "edit_file"
+        | "write_file"
+        | "write"
+        | "file_change"
+        | "replace_file_content"
+        | "multi_replace_file_content" => Some("✏️"),
+        "execute" | "run_command" | "command_execution" | "bash" | "shell" | "other" => Some("⚙️"),
+        "search" => Some("🔎"),
+        "fetch" | "search_web" | "websearch" | "webfetch" | "web_search" | "web_fetch"
+        | "x_keyword_search" | "x_semantic_search" => Some("🌐"),
+        "think" | "thinking" | "reasoning" | "update_focus" | "update_steps" | "todo_list"
+        | "todowrite" => Some("🧠"),
+        "invoke_subagent" | "send_message" | "spawn_subagent" | "peer_send" => Some("🤝"),
+        "steer" => Some("↪️"),
+        _ => None,
+    }
+}
+
 /// Fail-safe cross-engine semantic tool label (AGY, Codex, Grok Build).
 /// Never panics or rejects unknown future tool names; falls back to `🔧 <raw>`.
 pub fn semantic_tool_label(raw_tool: &str, locale: Locale) -> String {
@@ -474,6 +503,15 @@ mod tests {
         ] {
             assert_eq!(semantic_tool_label(raw, Locale::En), en, "en for {raw}");
             assert_eq!(semantic_tool_label(raw, Locale::ZhCn), zh, "zh for {raw}");
+            if matches!(raw.trim(), "" | "quantum_future_tool") {
+                assert_eq!(semantic_tool_icon(raw), None, "icon for {raw}");
+            } else {
+                assert_eq!(
+                    semantic_tool_icon(raw),
+                    en.split_whitespace().next(),
+                    "icon for {raw}"
+                );
+            }
         }
         assert!(adopted_finished_notice(Locale::En).contains("restart"));
         assert!(adopted_finished_notice(Locale::ZhCn).contains("重启"));

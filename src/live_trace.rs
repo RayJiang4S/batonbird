@@ -15,7 +15,7 @@ const MAX_PLAN_STEPS: usize = 12;
 const MAX_PLAN_STEPS_RENDER: usize = 10;
 const MAX_FOCUS_CHARS: usize = 96;
 const MAX_PLAN_TITLE_COLS: usize = 38;
-const MAX_STEP_LINE_COLS: usize = 38;
+const MAX_STEP_LINE_COLS: usize = 52;
 const MAX_FOOTER_ITEM_COLS: usize = 36;
 const MAX_SINGLE_FILENAME_COLS: usize = 24;
 const MAX_FILE_DETAIL_COLS: usize = 24;
@@ -721,32 +721,40 @@ fn step_label(kind: &str, detail: &str) -> String {
     kind.to_owned()
 }
 
-/// Format a tool step using the fail-safe cross-engine semantic label,
-/// appending concise detail without repeating the leading raw tool name.
+/// Format a tool step compactly as `<icon> <detail>` when specific detail is
+/// present (saving mobile width), falling back to the full semantic label when
+/// `detail` is empty or identical to `kind`.
 pub fn format_step_display(kind: &str, detail: &str, locale: Locale) -> String {
     let semantic = crate::i18n::semantic_tool_label(kind, locale);
     let trimmed = detail.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(kind.trim()) {
         return semantic;
     }
-    let stripped = kind
-        .trim()
-        .is_empty()
-        .then_some(trimmed)
-        .or_else(|| {
-            let k = kind.trim();
-            let k_len = k.len();
-            if trimmed.len() > k_len
-                && trimmed.is_char_boundary(k_len)
-                && trimmed[..k_len].eq_ignore_ascii_case(k)
-                && trimmed[k_len..].starts_with(|c: char| c.is_whitespace() || c == ':')
-            {
-                Some(trimmed[k_len..].trim_start_matches(|c: char| c.is_whitespace() || c == ':'))
-            } else {
-                None
-            }
-        })
-        .unwrap_or(trimmed);
+    let known_icon = crate::i18n::semantic_tool_icon(kind);
+    let stripped = if known_icon.is_some() {
+        kind.trim()
+            .is_empty()
+            .then_some(trimmed)
+            .or_else(|| {
+                let k = kind.trim();
+                let k_len = k.len();
+                if trimmed.len() > k_len
+                    && trimmed.is_char_boundary(k_len)
+                    && trimmed[..k_len].eq_ignore_ascii_case(k)
+                    && trimmed[k_len..].starts_with(|c: char| c.is_whitespace() || c == ':')
+                {
+                    Some(
+                        trimmed[k_len..]
+                            .trim_start_matches(|c: char| c.is_whitespace() || c == ':'),
+                    )
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
     let formatted = if is_file_step_kind(kind) {
         format_file_step_detail(stripped, None)
     } else if is_command_step_kind(kind) {
@@ -757,7 +765,8 @@ pub fn format_step_display(kind: &str, detail: &str, locale: Locale) -> String {
     if formatted.is_empty() {
         semantic
     } else {
-        format!("{semantic} · {formatted}")
+        let icon = known_icon.unwrap_or_else(|| semantic.split_whitespace().next().unwrap_or("🔧"));
+        format!("{icon} {formatted}")
     }
 }
 
@@ -1580,12 +1589,40 @@ mod tests {
         }
         let (_, en_embed) = en_card.render_running_embed(t0 + Duration::from_secs(5));
         let desc = en_embed["description"].as_str().unwrap();
-        assert!(desc.contains("⚙️ Running command · cargo test"));
-        assert!(desc.contains("⚙️ Running command · ls -la"));
-        assert!(desc.contains("🔧 quantum_future_tool · --probe"));
+        assert!(desc.contains("⚙️ cargo test"));
+        assert!(desc.contains("⚙️ ls -la"));
+        assert!(desc.contains("🔧 quantum_future_tool --probe"));
         assert_eq!(
             format_step_display("edit_file", "edit_file src/lib.rs", Locale::ZhCn),
-            "✏️ 编辑代码 · src/lib.rs"
+            "✏️ src/lib.rs"
+        );
+        assert_eq!(
+            format_step_display(
+                "run_command",
+                "Read-only SSH audit of worker-mac-mini",
+                Locale::ZhCn
+            ),
+            "⚙️ Read-only SSH audit of worker-mac-mini"
+        );
+        assert!(
+            !format_step_display(
+                "run_command",
+                "Read-only SSH audit of worker-mac-mini",
+                Locale::ZhCn
+            )
+            .contains("执行命令 · ")
+        );
+        assert_eq!(
+            format_step_display("run_command", "", Locale::ZhCn),
+            "⚙️ 执行命令"
+        );
+        assert_eq!(
+            format_step_display("read_file", "", Locale::ZhCn),
+            "📖 阅读文件"
+        );
+        assert_eq!(
+            format_step_display("run_command", "run_command", Locale::En),
+            "⚙️ Running command"
         );
         assert_eq!(
             format_step_display("thinking", "", Locale::ZhCn),
@@ -1593,7 +1630,7 @@ mod tests {
         );
         assert_eq!(
             format_step_display("WebSearch", "rust discord", Locale::En),
-            "🌐 Searching web · rust discord"
+            "🌐 rust discord"
         );
         assert_eq!(
             format_step_display("invoke_subagent", "", Locale::En),
@@ -1603,6 +1640,25 @@ mod tests {
             format_step_display("mystery_op", "mystery_op", Locale::ZhCn),
             "🔧 mystery_op"
         );
+
+        let mut ssh_card =
+            LiveTraceCard::with_start(None, 1_798_176_155, t0).with_locale(Locale::ZhCn);
+        ssh_card.apply(
+            LiveEvent::StepStart {
+                step_index: Some(1),
+                kind: "run_command".to_owned(),
+                detail: Some("Read-only SSH audit of worker-mac-mini".to_owned()),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        let (_, ssh_embed) = ssh_card.render_running_embed(t0 + Duration::from_secs(3));
+        let ssh_desc = ssh_embed["description"].as_str().unwrap();
+        assert!(
+            ssh_desc.contains("⚙️ Read-only SSH audit of worker-mac-mini"),
+            "got: {ssh_desc}"
+        );
+        assert!(!ssh_desc.contains("执行命令 · "), "got: {ssh_desc}");
+        assert!(!ssh_desc.contains('…'), "got: {ssh_desc}");
 
         let summary =
             en_card.render_final_summary(1_798_176_160, t0 + Duration::from_secs(5), true);
@@ -1638,7 +1694,7 @@ mod tests {
             inner[0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("📖 阅读文件 · src/lib.rs")
+                .contains("📖 src/lib.rs")
         );
         assert_eq!(inner[1]["type"], 14);
         assert_eq!(inner[2]["type"], 10);
@@ -1716,7 +1772,7 @@ mod tests {
             assert!(!desc.contains(banned), "unexpected token in desc: {banned}");
         }
         let footer = embed["footer"]["text"].as_str().unwrap();
-        assert!(footer.contains("当前：📖 阅读文件 · file-5.rs"));
+        assert!(footer.contains("当前：📖 file-5.rs"));
         assert!(footer.contains("累计 6 步"));
         assert!(footer.contains("耗时 12s"));
 
@@ -1832,7 +1888,7 @@ mod tests {
                 step_index: Some(1),
                 kind: "execute".to_owned(),
                 detail: Some(
-                    "cd /Users/alice/Repositories/proj && TMPDIR=/tmp 这是一段非常非常长包含中文宽字符的命令输出测试参数".to_owned(),
+                    "cd /Users/alice/Repositories/proj && TMPDIR=/tmp 这是一段非常非常长并且超过五十二个显示列的中文宽字符命令输出测试参数".to_owned(),
                 ),
             },
             t0 + Duration::from_secs(1),
@@ -1847,6 +1903,7 @@ mod tests {
             .and_then(|s| s.rsplit_once("** ("))
             .map(|(l, _)| l)
             .unwrap();
+        assert!(inner.ends_with('…'), "expected clipping: {inner}");
         assert!(
             display_width(inner) <= MAX_STEP_LINE_COLS,
             "width {} > {MAX_STEP_LINE_COLS}: {inner}",

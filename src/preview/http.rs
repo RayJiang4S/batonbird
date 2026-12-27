@@ -38,6 +38,13 @@ pub(crate) enum ScopeGetOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchV2Outcome {
+    Ok,
+    NotFound,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScopeFetchError {
     InvalidInput,
     RateLimited,
@@ -1164,6 +1171,33 @@ impl DiscordPreview {
                 crate::daemon::emit(json!({"trace_op_failed": "edit", "channel": channel.get()}));
         }
         ok
+    }
+
+    /// Patch a silent Components V2 message and distinguish `404 Not Found`
+    /// (deleted message requiring recreate) from transient failures.
+    pub fn patch_v2_message_checked(
+        &self,
+        channel: NonZeroU64,
+        msg_id: NonZeroU64,
+        components: &Value,
+    ) -> PatchV2Outcome {
+        if msg_id <= channel || components.as_array().is_none_or(Vec::is_empty) {
+            return PatchV2Outcome::Failed;
+        }
+        let path = format!("/channels/{channel}/messages/{msg_id}");
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return PatchV2Outcome::Failed;
+        };
+        match self.guarded(|| self.http.send("PATCH", &path, bytes))["status"].as_u64() {
+            Some(200) => PatchV2Outcome::Ok,
+            Some(404) => PatchV2Outcome::NotFound,
+            _ => PatchV2Outcome::Failed,
+        }
     }
 
     /// Update an existing silent Components V2 trace card by `(channel, card)`.

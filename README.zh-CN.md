@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.9.0-2563EB?style=flat-square" alt="Version v0.9.0"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.10.0-2563EB?style=flat-square" alt="Version v0.10.0"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20(arm64%2Fx64)-111827?style=flat-square&logo=apple" alt="macOS">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -56,13 +56,13 @@ AI 会先执行 `batonbird init --check-env --json` 探测本机 CLI，引导你
 ### 方式二：5 分钟手动快速开始
 
 ```sh
-# 1a. 快速安装（Apple Silicon macOS）：直接下载 v0.9.0 预编译包
+# 1a. 快速安装（Apple Silicon macOS）：直接下载 v0.10.0 预编译包
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.9.0-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.10.0-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.9.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.9.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.9.0-macos-arm64
+install -m 755 /tmp/batonbird-v0.10.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.10.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.10.0-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. 或从源码编译（主程序约 9.8 MB + 冻结 TCC 启动壳 484 KB）
@@ -89,7 +89,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## 为什么选择 BatonBird
 
-| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.9.0`) |
+| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.10.0`) |
 | :--- | :--- | :--- | :--- |
 | **运行体积** | 终端窗口常驻 | Node.js / Python + 大量依赖 | **单个约 9.8 MB Rust 二进制**（7 个直接依赖 + `libc`） |
 | **忙时中途 `Steer`** | 手动 Ctrl-C 或干等 | 直接中断重跑 | **原生 `turn/steer`**（`codex app-server`、`agy acp`） |
@@ -137,7 +137,9 @@ batonbird --serve ~/.config/batonbird/daemon.json
 - 默认 7 天自动隐藏（`10080` 分钟，支持 `--auto-archive <60|1440|4320|10080>`）。双向同步 Discord 原生 `THREAD_UPDATE`：`Close Thread` 保持冷备 `Active`，`Lock Thread` 自动归档并回传本尊，`Unlock` 自动复活恢复原会话。
 - 本机 Unix Socket 结构化总线（`dispatch` / `followup` / `handback` / `escalate` / `notify`）按 `trust_domain` 强隔离（永久锁死 `family_restricted` / `shared_room`），配套护栏 2.0（按链核算跳数与轮次、60s 乒乓熔断、重复输出检测、显式回传去重与急刹反应）。
 
-### 5. 面向长期稳态的多主机运维（`v0.6.0`–`v0.9.0`）
+### 5. 面向长期稳态的多主机运维（`v0.6.0`–`v0.10.0`）
+- **实时运行中枢 Live Cockpit（`v0.10.0`）**：可选单消息 Components V2 原地刷新看板（独立私有频道，**0 未读黑点、0 推送、空闲 0 `PATCH`**），顶部外露正在运行的主通道/分身/桌面任务与待主人处理审批（含直达跳转与 `<t:...:R>` 原生计时），底部折叠空闲分身与跨机联邦脱敏活跃计数。
+- **未读黑点与小红点治理建议**：Discord 协议层 `SUPPRESS_NOTIFICATIONS`（`4096`）无法隐藏未读黑点；建议对后台/镜像频道使用 **Mute Channel（按频道静音，切勿 Mute Server 静音整个服务器）**，即可彻底隐藏 L3 普通小黑点，同时 100% 保留 L1（`replied_user: true`）与 L2（`<@owner>`）带数字小红点。
 - **跨机零信任单向联邦**（默认关闭）：通过回环、RFC1918 私网或 Tailscale（`100.64/10`）连接多台 `batonbird-daemon`，采用双向 HMAC-SHA256 验签、Nonce 防重放、有向角色白名单及仅存 SHA-256 摘要的一次性 `reply_token` 仅可回复租约（详见 [`docs/federation.md`](docs/federation.md)）。
 - **冷启动与 Tailscale 闪断抗性（`v0.8.4`）**：合法私网/Tailscale `listen_addr` 暂不可绑时，主进程与 Discord 通道照常运行，后台独立监听线程按 `2s → 5s → 15s → 30s` 指数退避自动重绑；`status --json` 与 `federation status --json` 如实暴露 `listener_bound`、`last_bind_error`、`bind_attempts`、`rebind_count`。
 - **零中断双机升级（`batonbird drain`）**：暂停接新活、对新联邦派单返回 HTTP `503`、等在途回合自然完工并锁存 draining 后再重启。

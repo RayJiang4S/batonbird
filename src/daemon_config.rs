@@ -464,6 +464,29 @@ pub struct ReactionHookSpec {
     pub timeout_sec: u64,
 }
 
+fn default_cockpit_debounce_secs() -> u64 {
+    5
+}
+
+fn default_cockpit_refresh_secs() -> u64 {
+    60
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CockpitConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub bot: String,
+    pub channel: Id,
+    #[serde(default = "default_true")]
+    pub include_federation: bool,
+    #[serde(default = "default_cockpit_debounce_secs")]
+    pub debounce_secs: u64,
+    #[serde(default = "default_cockpit_refresh_secs")]
+    pub refresh_interval_secs: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WatchdogConfig {
@@ -507,6 +530,8 @@ pub struct DaemonConfig {
     pub quota: QuotaConfig,
     #[serde(default)]
     pub watchdog: WatchdogConfig,
+    #[serde(default)]
+    pub cockpit: Option<CockpitConfig>,
     #[serde(default)]
     pub peer_bus: PeerBusConfig,
     #[serde(default)]
@@ -898,6 +923,38 @@ impl ValidatedDaemon {
             let key = raw.trim();
             if key.is_empty() || !bots.contains_key(key) {
                 return Err("daemon_watchdog_config");
+            }
+        }
+
+        // Validate optional single-message Live Cockpit config (strictly dedicated PrivateSolo channel).
+        if let Some(ref ck) = cfg.cockpit
+            && ck.enabled
+        {
+            let bot_key = ck.bot.trim();
+            let Some(bot_spec) = bots.get(bot_key) else {
+                return Err("daemon_cockpit_config");
+            };
+            if !bot_spec.enabled
+                || !(1..=60).contains(&ck.debounce_secs)
+                || !(15..=600).contains(&ck.refresh_interval_secs)
+                || ck.channel == cfg.guild
+                || ck.channel == cfg.owner
+                || bots.values().any(|b| b.bot == ck.channel)
+            {
+                return Err("daemon_cockpit_config");
+            }
+            for r in &routes {
+                if r.spec.channel == ck.channel {
+                    if matches!(
+                        r.spec.surface,
+                        RouteSurfaceSpec::SharedLocked { .. }
+                            | RouteSurfaceSpec::PrivateCollab { .. }
+                    ) || is_restricted_shared_domain(&r.spec.trust_domain)
+                    {
+                        return Err("cockpit_channel_forbidden");
+                    }
+                    return Err("cockpit_channel_conflict");
+                }
             }
         }
 

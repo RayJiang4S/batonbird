@@ -221,6 +221,7 @@ pub(crate) struct FlagGuard(pub(crate) Arc<AtomicBool>);
 impl Drop for FlagGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
+        super::cockpit::notify_cockpit_dirty();
     }
 }
 

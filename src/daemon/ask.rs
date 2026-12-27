@@ -57,11 +57,22 @@ pub enum AskResolveError {
     InvalidChoice,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingAskSummary {
+    pub channel_id: u64,
+    pub message_id: Option<u64>,
+    pub actor: String,
+    pub title: String,
+    pub danger: bool,
+    pub expires_epoch: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct AskPrompt {
     pub token: String,
     pub actor: String,
     pub channel_id: u64,
+    pub message_id: Option<u64>,
     pub title: String,
     pub body: Option<String>,
     pub kind: AskKind,
@@ -89,6 +100,7 @@ impl AskPrompt {
             token,
             actor,
             channel_id,
+            message_id: None,
             title,
             body,
             kind,
@@ -154,7 +166,45 @@ impl AskStore {
             }
             map.insert(token.clone(), prompt);
         }
+        super::cockpit::notify_cockpit_dirty();
         token
+    }
+
+    pub fn set_message_id(&self, token: &str, msg_id: u64) {
+        if let Ok(mut map) = self.prompts.lock()
+            && let Some(p) = map.get_mut(token)
+        {
+            p.message_id = Some(msg_id);
+        }
+        super::cockpit::notify_cockpit_dirty();
+    }
+
+    pub fn list_pending(&self, now: Instant) -> Vec<PendingAskSummary> {
+        let Ok(mut map) = self.prompts.lock() else {
+            return Vec::new();
+        };
+        map.retain(|_, p| p.expires_at > now);
+        let now_ep = now_epoch_secs();
+        let mut out: Vec<PendingAskSummary> = map
+            .values()
+            .filter(|p| p.resolved.is_none() && p.expires_at > now)
+            .map(|p| {
+                let danger = match &p.kind {
+                    AskKind::Confirm { danger } | AskKind::Choice { danger, .. } => *danger,
+                };
+                let rem = p.expires_at.saturating_duration_since(now).as_secs() as i64;
+                PendingAskSummary {
+                    channel_id: p.channel_id,
+                    message_id: p.message_id,
+                    actor: p.actor.clone(),
+                    title: p.title.clone(),
+                    danger,
+                    expires_epoch: now_ep.saturating_add(rem),
+                }
+            })
+            .collect();
+        out.sort_by_key(|a| (!a.danger, a.expires_epoch));
+        out
     }
 
     pub fn resolve(
@@ -204,7 +254,10 @@ impl AskStore {
             }
         };
         prompt.resolved = Some(resolution.clone());
-        Ok((prompt.clone(), resolution))
+        let cloned = prompt.clone();
+        drop(map);
+        super::cockpit::notify_cockpit_dirty();
+        Ok((cloned, resolution))
     }
 
     pub fn has_pending_for_channel(&self, channel_id: u64, now: Instant) -> bool {
@@ -527,6 +580,7 @@ pub(crate) fn handle_ask(
             api.send_standalone_v2(target_ch, &card, false)
         }
         .ok_or("discord_send_failed")?;
+        ctx.ask_store.set_message_id(&token, msg_id.get());
         Ok(json!({
             "ok": true,
             "ask_id": token,

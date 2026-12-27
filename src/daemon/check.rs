@@ -92,6 +92,7 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         .filter(|f| f.enabled)
         .map(|f| f.nodes.len())
         .unwrap_or(0);
+    let cockpit_enabled = daemon.config.cockpit.as_ref().is_some_and(|c| c.enabled);
     json!({
         "bots": daemon.bots.len(),
         "enabled_bots": daemon.enabled_bots().len(),
@@ -102,10 +103,28 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "shared_locked_routes": shared_locked_routes,
         "federation_enabled": federation_enabled,
         "federation_nodes": federation_nodes,
+        "cockpit_enabled": cockpit_enabled,
         "legacy_guard": true,
         "external_volumes_checked": probes_checked,
         "external_volumes_ok": true,
     })
+}
+
+pub(crate) fn check_cockpit_scope(
+    daemon: &ValidatedDaemon,
+    api: &DiscordPreview,
+    ck: &crate::daemon_config::CockpitConfig,
+) -> bool {
+    let Some(bot) = daemon.bots.get(ck.bot.trim()) else {
+        return false;
+    };
+    api.check_gateway_scope_with_guild_owner(
+        daemon.config.guild.get(),
+        ck.channel.get(),
+        daemon.config.owner.get(),
+        daemon.config.effective_guild_owner().get(),
+        bot.bot.get(),
+    )
 }
 
 pub(crate) fn check_route_scope(
@@ -180,6 +199,14 @@ pub(crate) fn live_check(config_path: &Path) -> Result<Value> {
                 RouteSurfaceSpec::PrivateCollab { .. } => Err("collab_scope"),
                 _ => Err("scope"),
             };
+        }
+    }
+    if let Some(ref ck) = daemon.config.cockpit
+        && ck.enabled
+    {
+        let api = clients.get(ck.bot.trim()).ok_or("identity")?;
+        if !check_cockpit_scope(&daemon, api, ck) {
+            return Err("cockpit_scope");
         }
     }
     let mut summary = summarize_counts(&daemon, probes.len());

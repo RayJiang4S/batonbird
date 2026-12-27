@@ -402,7 +402,8 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
         | ButtonAction::JobsDispatch { .. }
         | ButtonAction::CloneArchive { .. }
         | ButtonAction::OpenCloneModal { .. }
-        | ButtonAction::AskAnswer { .. } => false,
+        | ButtonAction::AskAnswer { .. }
+        | ButtonAction::CockpitRefresh => false,
     }
 }
 
@@ -3529,6 +3530,7 @@ pub(crate) mod tests {
         assert!(!is_readonly_component_action(&ButtonAction::LaneRotate {
             lane_key: "batonbird-solo".to_owned(),
         }));
+        assert!(!is_readonly_component_action(&ButtonAction::CockpitRefresh));
         let _ = fs::remove_dir_all(&dir);
     }
 }

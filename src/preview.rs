@@ -1,3 +1,3 @@
 //! Supervisor Discord HTTP client.
 mod http;
-pub use http::{DiscordPreview, PreviewHttp, ThreadRenameOutcome};
+pub use http::{DiscordPreview, PatchV2Outcome, PreviewHttp, ThreadRenameOutcome};

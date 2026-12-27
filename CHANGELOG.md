@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.0`
+
+- Add opt-in single-message **Live Cockpit** (`cockpit: { enabled, bot, channel, include_federation, debounce_secs, refresh_interval_secs }`): edits one silent Components V2 card in place inside a dedicated `PrivateSolo` channel (0 unread dots, 0 push noise), automatically persists `message_id` in `<state_dir>/cockpit.json` (`0600`), recreates cleanly on `404` without duplicating on transient failures, and enforces fail-closed privacy validation (`cockpit_channel_forbidden` / `cockpit_channel_conflict` / `cockpit_scope`).
+- Show active local lanes, clones, and desktop background traces (`<t:{epoch}:R>` native client-side timers + `<#channel_id>` jump links), pending owner `batonbird ask` approvals (`AskStore::list_pending`) and runtime faults, collapsed idle/clone inventory, optional sanitized cross-host federation summary, and an owner-only `🔄 Refresh` (`bb:cockpit_refresh`) button. Event-driven with debounce coalescing and content-hash deduplication (strictly 0 `PATCH`es when idle and unchanged).
+- Extend `/v1/federation/health` with strictly sanitized active metadata counts and actor/lane identifiers (`active_count`, `pending_ask_count`, `active_actors`, capped at 16) with zero chat content, titles, or remote links.
+- Add `Live Cockpit` setup docs and the **Mute Channel (not Server)** notification hygiene recommendation to `README.md`, `README.zh-CN.md`, `docs/daemon.md`, and `skills/batonbird/SKILL.md` (includes `v0.9.2` `add_thread_member` auto-Joined Clone Threads; Bot `OP 3 Presence` intentionally skipped).
+
 ## `v0.9.2`
 
 - Add `DiscordPreview::add_thread_member` (`PUT /channels/{thread}/thread-members/{owner}`) and call it best-effort on `clone spawn` and first-time `clone adopt` so newly created or adopted Clone Threads appear immediately under Joined in Discord's sidebar without mentioning or notifying the owner (errors log a warning without blocking clone creation). Subsequent ordinary turns never re-add the owner, strictly preserving Discord's `Leave Thread` semantics.

@@ -8,6 +8,7 @@ pub mod ask;
 pub mod check;
 pub mod cli;
 pub mod clone;
+pub mod cockpit;
 pub mod codex_app_server;
 pub mod context_tokens;
 pub mod desktop_ipc;

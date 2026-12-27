@@ -131,13 +131,19 @@ impl ActiveTraceRegistry {
             state.entries.insert(entry.card_msg_id, entry);
             let _ = self.persist_locked(&state);
         }
+        super::cockpit::notify_cockpit_dirty();
     }
 
     pub fn unregister(&self, card_msg_id: u64) {
+        let mut removed = false;
         if let Ok(mut state) = self.state.lock()
             && state.entries.remove(&card_msg_id).is_some()
         {
             let _ = self.persist_locked(&state);
+            removed = true;
+        }
+        if removed {
+            super::cockpit::notify_cockpit_dirty();
         }
     }
 
@@ -156,6 +162,14 @@ pub fn install_global_registry(reg: Arc<ActiveTraceRegistry>) {
     if let Ok(mut guard) = slot.lock() {
         *guard = Some(reg);
     }
+}
+
+pub(crate) fn global_trace_registry() -> Option<Arc<ActiveTraceRegistry>> {
+    GLOBAL_TRACE_REGISTRY
+        .get()?
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
 }
 
 pub fn register_global_trace(entry: ActiveTraceEntry) {

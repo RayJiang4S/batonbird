@@ -151,6 +151,7 @@ impl LaneTelemetry {
 
     pub(crate) fn enter_in_flight(&self) -> LaneInFlightGuard<'_> {
         self.in_flight_count.fetch_add(1, Ordering::AcqRel);
+        super::cockpit::notify_cockpit_dirty();
         LaneInFlightGuard(self)
     }
 
@@ -493,6 +494,7 @@ pub(crate) struct LaneInFlightGuard<'a>(pub(crate) &'a LaneTelemetry);
 impl Drop for LaneInFlightGuard<'_> {
     fn drop(&mut self) {
         atomic_saturating_dec(&self.0.in_flight_count);
+        super::cockpit::notify_cockpit_dirty();
     }
 }
 

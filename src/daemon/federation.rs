@@ -1072,6 +1072,17 @@ impl FederationManager {
                 "desktop_waiters_total": val["desktop_waiters_total"].as_u64().unwrap_or(0),
                 "offline_waiters": val["offline_waiters"].as_array().cloned().unwrap_or_default(),
                 "degraded_lanes": val["degraded_lanes"].as_array().cloned().unwrap_or_default(),
+                "active_count": val["active_count"].as_u64().unwrap_or(0),
+                "pending_ask_count": val["pending_ask_count"].as_u64().unwrap_or(0),
+                "active_actors": val["active_actors"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .take(16)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
                 "draining": val["draining"].as_bool().unwrap_or(false),
                 "rebind_count": val["rebind_count"].as_u64().unwrap_or(0),
             }),
@@ -1103,6 +1114,7 @@ impl FederationManager {
         if let Ok(mut guard) = self.last_probe.lock() {
             *guard = Some((now_epoch_secs(), probed.clone()));
         }
+        super::cockpit::notify_cockpit_dirty();
         probed
     }
 
@@ -1644,10 +1656,14 @@ fn handle_connection(
         ("GET", PATH_HEALTH) => {
             let (uptime_secs, healthy, bots_online, bots_total) =
                 ctx.telemetry.health_summary(&ctx.daemon);
-            let ops = super::watchdog::collect_operational_health(
+            let trace_reg = super::trace_observer::global_trace_registry();
+            let ops = super::watchdog::collect_operational_health_with_work(
                 &ctx.daemon,
                 ctx.hub.as_deref(),
                 &ctx.telemetry,
+                Some(&ctx.clones),
+                Some(&ctx.ask_store),
+                trace_reg.as_deref(),
             );
             write_http_json(
                 &mut stream,
@@ -1665,6 +1681,9 @@ fn handle_connection(
                     "desktop_waiters_total": ops.desktop_waiters_total,
                     "offline_waiters": ops.offline_waiters,
                     "degraded_lanes": ops.degraded_lanes,
+                    "active_count": ops.active_count,
+                    "pending_ask_count": ops.pending_ask_count,
+                    "active_actors": ops.active_actors,
                     "draining": ctx.telemetry.is_draining(),
                     "rebind_count": fed.listener_snapshot().rebind_count,
                     "runtime_stats": super::telemetry::runtime_counters_snapshot(),

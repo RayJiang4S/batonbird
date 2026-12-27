@@ -2254,6 +2254,7 @@ impl DesktopHub {
         let cfg = inner
             .trace_configs
             .remove(&format!("{bot}:{}", item.msg_id));
+        crate::daemon::cockpit::notify_cockpit_dirty();
         Ok(Some((item, sess, cfg.map(|c| c.api))))
     }
 
@@ -2284,6 +2285,7 @@ impl DesktopHub {
                 .remove(&format!("{bot}:{}", item.msg_id));
             (item, sess, cfg.map(|c| c.api))
         };
+        crate::daemon::cockpit::notify_cockpit_dirty();
         if let Some(sess) = trace_sess {
             return finish_trace_session(&item, sess, api, succeeded, replied_in_channel);
         }

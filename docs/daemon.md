@@ -422,3 +422,36 @@ window between checking `status --json` (`idle == true`) and running
   - Codex reserves `model`/`effort`/`fast` while permanently blocking `fast: true` on `shared_locked` / restricted domains.
   - Grok allowlist helper (`is_allowed_grok_model`) strictly restricts IDs to `grok-*`.
   - `desktop_pull` lanes stay strictly read-only for `/model` and `/stop`.
+
+## Live Cockpit (`v0.10.0`, optional)
+
+Add a dedicated `PrivateSolo` channel (owner + bot only, never shared with chat
+routes) to `daemon.json`:
+
+```json
+"cockpit": {
+  "enabled": true,
+  "bot": "coordinator",
+  "channel": 123456789012345678,
+  "include_federation": true,
+  "debounce_secs": 5,
+  "refresh_interval_secs": 60
+}
+```
+
+- **Fail-closed privacy gate**: compilation rejects restricted/shared route
+  channels (`cockpit_channel_forbidden`) and existing route channels
+  (`cockpit_channel_conflict`); `--check` and every runtime `POST`/`PATCH`
+  verify exact `PrivateSolo` channel permissions (`cockpit_scope`).
+- **Self-healing & zero noise**: persists `message_id` in
+  `<state_dir>/cockpit.json` (`0600`), recreates automatically on `404`
+  (never duplicates on transient errors), edits in place with `0` unread dots,
+  and emits `0` `PATCH`es when idle and unchanged.
+- **Sanitized federation metrics**: `/v1/federation/health` carries only
+  `active_count`, `pending_ask_count`, and capped `active_actors` IDs (no
+  remote message content, titles, or `<#channel_id>` links).
+- **Unread dot vs red badge hygiene**: Discord's `SUPPRESS_NOTIFICATIONS`
+  (`4096`) flag still shows unread dots. Mute noisy background/mirror channels
+  individually (**Mute Channel**, never **Mute Server**) to hide L3 unread dots
+  while keeping 100% of L1 (`replied_user: true`) and L2 (`<@owner>`) numbered
+  red badges.

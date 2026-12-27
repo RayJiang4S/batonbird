@@ -119,6 +119,7 @@ pub enum ButtonAction {
         token: String,
         page: usize,
     },
+    CockpitRefresh,
     CloneArchive {
         clone_id: String,
     },
@@ -327,6 +328,8 @@ pub fn parse_button_interaction(
             view: view.to_owned(),
             owner: owner.to_owned(),
         }
+    } else if custom_id == "bb:cockpit_refresh" {
+        ButtonAction::CockpitRefresh
     } else if custom_id == "bb:quota_refresh" {
         ButtonAction::QuotaRefresh {
             view: "overview".to_owned(),
@@ -777,5 +780,14 @@ mod tests {
             assert_eq!(parsed.action, expected);
             assert!(parsed.is_owner);
         }
+
+        let ck_parsed = parse_button_interaction(
+            &btn_frame(2, "bb:cockpit_refresh", json!([]), "1"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(ck_parsed.action, ButtonAction::CockpitRefresh);
+        assert!(ck_parsed.is_owner);
     }
 }

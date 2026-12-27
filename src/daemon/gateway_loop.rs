@@ -60,6 +60,7 @@ struct BotGatewaySpec {
     conv_locks: Arc<super::turn::ConversationLocks>,
     ipc_ctx: Arc<super::desktop_ipc::DesktopIpcContext>,
     reaction_runner: Arc<super::reaction_hooks::ReactionHookRunner>,
+    cockpit: Option<Arc<super::cockpit::CockpitController>>,
     live: Arc<AtomicBool>,
     socket_path: PathBuf,
 }
@@ -392,9 +393,24 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         telemetry: Arc::clone(&telemetry),
         quota_store: Arc::clone(&quota_store),
         federation: ipc_ctx.federation.clone(),
-        clients: watchdog_clients,
+        clients: watchdog_clients.clone(),
         stopping: Arc::clone(&ipc_stopping),
     });
+    let cockpit_spawned = super::cockpit::spawn_cockpit(
+        Arc::clone(&daemon),
+        desktop_hub.clone(),
+        Arc::clone(&telemetry),
+        Arc::clone(&clones),
+        Arc::clone(&ipc_ctx.ask_store),
+        Arc::clone(&trace_registry),
+        ipc_ctx.federation.clone(),
+        &watchdog_clients,
+        Arc::clone(&ipc_stopping),
+    );
+    let (cockpit_ctrl, cockpit_handle) = match cockpit_spawned {
+        Some((ctrl, handle)) => (Some(ctrl), Some(handle)),
+        None => (None, None),
+    };
 
     let active_keys: Vec<String> = lane_contexts.keys().cloned().collect();
     let contexts_for_pool = lane_contexts.clone();
@@ -461,6 +477,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             conv_locks: Arc::clone(&conv_locks),
             ipc_ctx: Arc::clone(&ipc_ctx),
             reaction_runner: Arc::clone(&reaction_runner),
+            cockpit: cockpit_ctrl.clone(),
             live: Arc::clone(&live),
             socket_path: sock_path.clone(),
         };
@@ -506,6 +523,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     super::HARD_STOP.store(true, Ordering::Release);
     live.store(false, Ordering::Release);
     ipc_stopping.store(true, Ordering::Release);
+    super::cockpit::wake_cockpit_shutdown();
     if let Some(ref hub) = desktop_hub {
         hub.shutdown_waiters();
     }
@@ -516,6 +534,9 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     }
     if let Some(wh) = watchdog_handle {
         let _ = wh.join();
+    }
+    if let Some(ch) = cockpit_handle {
+        let _ = ch.join();
     }
     let _ = reaper_handle.join();
     session_pool.shutdown_all();
@@ -1332,6 +1353,15 @@ fn run_bot_gateway(
                             value,
                             locale,
                         );
+                    }
+                    ButtonAction::CockpitRefresh => {
+                        let _ = spec.api.respond_interaction_deferred_update(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                        );
+                        if let Some(ref ck) = spec.cockpit {
+                            ck.request_force_refresh();
+                        }
                     }
                     ButtonAction::QuotaView { .. }
                     | ButtonAction::QuotaRefresh { .. }

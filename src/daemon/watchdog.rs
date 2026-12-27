@@ -58,14 +58,21 @@ pub(crate) struct OperationalHealthMetrics {
     pub(crate) desktop_waiters_total: usize,
     pub(crate) offline_waiters: Vec<String>,
     pub(crate) degraded_lanes: Vec<String>,
+    pub(crate) active_count: usize,
+    pub(crate) pending_ask_count: usize,
+    pub(crate) active_actors: Vec<String>,
 }
 
-pub(crate) fn collect_operational_health(
+pub(crate) fn collect_operational_health_with_work(
     daemon: &ValidatedDaemon,
     hub: Option<&DesktopHub>,
     telemetry: &DaemonTelemetry,
+    clones: Option<&super::clone::CloneRegistry>,
+    ask_store: Option<&super::ask::AskStore>,
+    trace_registry: Option<&super::trace_observer::ActiveTraceRegistry>,
 ) -> OperationalHealthMetrics {
     let mut out = OperationalHealthMetrics::default();
+    let mut active_set: BTreeSet<String> = BTreeSet::new();
     if let Some(hub) = hub {
         for st in hub.bot_statuses() {
             let Some(bot) = st["bot"].as_str() else {
@@ -78,6 +85,9 @@ pub(crate) fn collect_operational_health(
             let online = st["waiter_online"].as_bool().unwrap_or(false);
             let has_in_flight = !st["in_flight"].is_null();
             let active_trace = st["active_trace"].as_bool().unwrap_or(false);
+            if has_in_flight || active_trace {
+                active_set.insert(bot.to_owned());
+            }
             let transcript = resolve_bot_transcript_path(daemon, bot);
             if is_desktop_bot_effectively_active(
                 online,
@@ -93,9 +103,29 @@ pub(crate) fn collect_operational_health(
         }
     }
     for (lane_key, lt) in &telemetry.lanes {
+        if lt.is_in_flight() {
+            active_set.insert(lane_key.clone());
+        }
         if lt.consecutive_errors() >= HEADLESS_CONSECUTIVE_FAIL_THRESHOLD {
             out.degraded_lanes.push(lane_key.clone());
         }
+    }
+    if let Some(clones) = clones {
+        for cid in clones.in_flight_ids() {
+            active_set.insert(cid);
+        }
+    }
+    if let Some(reg) = trace_registry {
+        for entry in reg.list() {
+            if !entry.actor_key.trim().is_empty() {
+                active_set.insert(entry.actor_key);
+            }
+        }
+    }
+    out.active_count = active_set.len();
+    out.active_actors = active_set.into_iter().take(16).collect();
+    if let Some(asks) = ask_store {
+        out.pending_ask_count = asks.list_pending(Instant::now()).len();
     }
     out
 }
@@ -913,7 +943,8 @@ mod tests {
         tel.record_turn_result("down-solo", false);
         tel.record_turn_result("down-solo", false);
 
-        let metrics = collect_operational_health(&daemon, Some(&hub), &tel);
+        let metrics =
+            collect_operational_health_with_work(&daemon, Some(&hub), &tel, None, None, None);
         assert_eq!(metrics.desktop_waiters_total, 2);
         assert_eq!(metrics.desktop_waiters_online, 1);
         assert_eq!(metrics.offline_waiters, vec!["down"]);

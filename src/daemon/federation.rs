@@ -1072,6 +1072,8 @@ impl FederationManager {
                 "desktop_waiters_total": val["desktop_waiters_total"].as_u64().unwrap_or(0),
                 "offline_waiters": val["offline_waiters"].as_array().cloned().unwrap_or_default(),
                 "degraded_lanes": val["degraded_lanes"].as_array().cloned().unwrap_or_default(),
+                "active_routes": val["active_routes"].as_u64().unwrap_or(0),
+                "active_clones": val["active_clones"].as_u64().unwrap_or(0),
                 "active_count": val["active_count"].as_u64().unwrap_or(0),
                 "pending_ask_count": val["pending_ask_count"].as_u64().unwrap_or(0),
                 "active_actors": val["active_actors"]
@@ -1681,6 +1683,8 @@ fn handle_connection(
                     "desktop_waiters_total": ops.desktop_waiters_total,
                     "offline_waiters": ops.offline_waiters,
                     "degraded_lanes": ops.degraded_lanes,
+                    "active_routes": ops.active_routes,
+                    "active_clones": ops.active_clones,
                     "active_count": ops.active_count,
                     "pending_ask_count": ops.pending_ask_count,
                     "active_actors": ops.active_actors,

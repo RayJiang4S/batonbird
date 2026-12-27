@@ -447,9 +447,11 @@ routes) to `daemon.json`:
   `<state_dir>/cockpit.json` (`0600`), recreates automatically on `404`
   (never duplicates on transient errors), edits in place with `0` unread dots,
   and emits `0` `PATCH`es when idle and unchanged.
+- **Hierarchical main → clone tree**: groups running work by `owner_bot` with `├`/`└` child indentation for both headless and desktop-proxy Clone Threads (`<t:{epoch}:R>` native timers and `<#channel_id>` / `<#thread_id>` jump links). Standby main channels show how many subordinate clones are busy, pending owner approvals and faults carry `owner › clone` breadcrumbs, and idle clones aggregate per owner inside the collapsed drawer to stay well below Discord's `40`-component / `4000`-char ceiling.
 - **Sanitized federation metrics**: `/v1/federation/health` carries only
-  `active_count`, `pending_ask_count`, and capped `active_actors` IDs (no
-  remote message content, titles, or `<#channel_id>` links).
+  `active_routes`, `active_clones`, `active_count`, `pending_ask_count`, and
+  capped `active_actors` IDs (no remote message content, titles, or
+  `<#channel_id>` links).
 - **Unread dot vs red badge hygiene**: Discord's `SUPPRESS_NOTIFICATIONS`
   (`4096`) flag still shows unread dots. Mute noisy background/mirror channels
   individually (**Mute Channel**, never **Mute Server**) to hide L3 unread dots

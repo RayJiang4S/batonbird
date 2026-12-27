@@ -51,8 +51,15 @@ const COCKPIT_STATE_FILE: &str = "cockpit.json";
 const COLOR_GREEN: u32 = 0x2ECC71;
 const COLOR_BLUE: u32 = 0x3498DB;
 const COLOR_RED: u32 = 0xE74C3C;
-const MAX_RUNNING_ROWS: usize = 12;
-const MAX_IDLE_ROWS: usize = 12;
+const MAX_RUNNING_GROUPS: usize = 8;
+const MAX_CLONES_PER_GROUP: usize = 6;
+const MAX_TOTAL_RUNNING_LINES: usize = 18;
+const MAX_IDLE_OWNER_ROWS: usize = 16;
+const INLINE_IDLE_CLONES_TOTAL_MAX: usize = 6;
+const INLINE_IDLE_CLONES_PER_OWNER_MAX: usize = 3;
+const MAX_BODY_CHARS: usize = 2000;
+const MAX_IDLE_CHARS: usize = 900;
+const MAX_FED_CHARS: usize = 500;
 const MAX_NOTE_COLS: usize = 48;
 const MAX_TITLE_COLS: usize = 56;
 
@@ -161,19 +168,56 @@ impl CockpitStateStore {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CockpitRunningItem {
-    pub(crate) label: String,
-    pub(crate) channel_id: u64,
+pub(crate) struct CockpitRunningClone {
+    pub(crate) clone_id: String,
+    pub(crate) thread_id: u64,
+    pub(crate) runtime_tag: String,
+    pub(crate) is_desktop_proxy: bool,
     pub(crate) started_epoch: Option<i64>,
     pub(crate) note: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CockpitIdleItem {
-    pub(crate) label: String,
-    pub(crate) channel_id: u64,
-    pub(crate) online: bool,
+pub(crate) struct CockpitRunningGroup {
+    pub(crate) owner_bot: String,
+    pub(crate) owner_display: String,
+    pub(crate) main_channel_id: Option<u64>,
+    pub(crate) owner_online: bool,
+    pub(crate) main_running: bool,
+    pub(crate) main_started_epoch: Option<i64>,
+    pub(crate) main_note: Option<String>,
+    pub(crate) active_clones: Vec<CockpitRunningClone>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CockpitAttentionAsk {
+    pub(crate) ask: PendingAskSummary,
+    pub(crate) owner_display: String,
     pub(crate) is_clone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CockpitFaultItem {
+    pub(crate) key: String,
+    pub(crate) owner_display: String,
+    pub(crate) channel_id: Option<u64>,
+    pub(crate) is_clone: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CockpitIdleClone {
+    pub(crate) clone_id: String,
+    pub(crate) thread_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CockpitIdleGroup {
+    pub(crate) owner_bot: String,
+    pub(crate) owner_display: String,
+    pub(crate) main_channel_id: Option<u64>,
+    pub(crate) owner_online: bool,
+    pub(crate) main_busy: bool,
+    pub(crate) idle_clones: Vec<CockpitIdleClone>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -185,6 +229,8 @@ pub(crate) struct CockpitRemoteNode {
     pub(crate) bots_total: u64,
     pub(crate) desktop_online: u64,
     pub(crate) desktop_total: u64,
+    pub(crate) active_routes: u64,
+    pub(crate) active_clones: u64,
     pub(crate) active_count: u64,
     pub(crate) pending_ask_count: u64,
     pub(crate) active_actors: Vec<String>,
@@ -196,11 +242,11 @@ pub(crate) struct CockpitSnapshot {
     pub(crate) guild_id: u64,
     pub(crate) bots_online: usize,
     pub(crate) bots_total: usize,
-    pub(crate) running: Vec<CockpitRunningItem>,
-    pub(crate) pending_asks: Vec<PendingAskSummary>,
-    pub(crate) offline_waiters: Vec<String>,
-    pub(crate) degraded_lanes: Vec<String>,
-    pub(crate) idle_items: Vec<CockpitIdleItem>,
+    pub(crate) running_groups: Vec<CockpitRunningGroup>,
+    pub(crate) pending_asks: Vec<CockpitAttentionAsk>,
+    pub(crate) offline_waiters: Vec<CockpitFaultItem>,
+    pub(crate) degraded_lanes: Vec<CockpitFaultItem>,
+    pub(crate) idle_groups: Vec<CockpitIdleGroup>,
     pub(crate) federation_enabled: bool,
     pub(crate) federation_listener_bound: bool,
     pub(crate) remote_nodes: Vec<CockpitRemoteNode>,
@@ -219,6 +265,105 @@ fn sanitize_note(raw: &str, max_cols: usize) -> Option<String> {
     (!clipped.trim().is_empty()).then_some(clipped)
 }
 
+fn clip_chars_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn merge_earlier_epoch(dst: &mut Option<i64>, incoming: Option<i64>) {
+    match (*dst, incoming) {
+        (None, Some(ep)) => *dst = Some(ep),
+        (Some(cur), Some(ep)) if ep < cur => *dst = Some(ep),
+        _ => {}
+    }
+}
+
+fn merge_note(dst: &mut Option<String>, incoming: Option<String>) {
+    if dst.is_none() && incoming.is_some() {
+        *dst = incoming;
+    }
+}
+
+fn resolve_clone_for_entry(
+    clones: &CloneRegistry,
+    channel_id: u64,
+    actor_key: &str,
+) -> Option<super::clone::CloneRecord> {
+    clones
+        .find_by_thread_id(channel_id)
+        .or_else(|| clones.get(actor_key))
+        .or_else(|| {
+            clones
+                .find_active_by_desktop_actor(actor_key)
+                .into_iter()
+                .next()
+        })
+}
+
+fn ensure_running_group<'a>(
+    groups: &'a mut BTreeMap<String, CockpitRunningGroup>,
+    daemon: &ValidatedDaemon,
+    bot_solo_channel: &BTreeMap<String, u64>,
+    bot_online_map: &BTreeMap<String, bool>,
+    owner_bot: &str,
+    fallback_channel: Option<u64>,
+) -> &'a mut CockpitRunningGroup {
+    groups
+        .entry(owner_bot.to_owned())
+        .or_insert_with(|| CockpitRunningGroup {
+            owner_bot: owner_bot.to_owned(),
+            owner_display: daemon.actor_display_name(owner_bot),
+            main_channel_id: bot_solo_channel
+                .get(owner_bot)
+                .copied()
+                .or(fallback_channel),
+            owner_online: bot_online_map.get(owner_bot).copied().unwrap_or(false),
+            main_running: false,
+            main_started_epoch: None,
+            main_note: None,
+            active_clones: Vec::new(),
+        })
+}
+
+fn upsert_running_clone(
+    group: &mut CockpitRunningGroup,
+    rec: &super::clone::CloneRecord,
+    started_epoch: Option<i64>,
+    note: Option<String>,
+) {
+    let is_desktop_proxy = rec.desktop_actor.is_some();
+    let runtime_tag = if is_desktop_proxy {
+        "desktop".to_owned()
+    } else {
+        rec.engine.as_str().to_owned()
+    };
+    if let Some(existing) = group
+        .active_clones
+        .iter_mut()
+        .find(|c| c.clone_id == rec.clone_id)
+    {
+        merge_earlier_epoch(&mut existing.started_epoch, started_epoch);
+        merge_note(&mut existing.note, note);
+        return;
+    }
+    group.active_clones.push(CockpitRunningClone {
+        clone_id: rec.clone_id.clone(),
+        thread_id: rec.thread_id,
+        runtime_tag,
+        is_desktop_proxy,
+        started_epoch,
+        note,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_cockpit_snapshot(
     daemon: &ValidatedDaemon,
@@ -232,7 +377,7 @@ pub(crate) fn collect_cockpit_snapshot(
     now: Instant,
 ) -> CockpitSnapshot {
     let (_, _, bots_online, bots_total) = telemetry.health_summary(daemon);
-    let (_, in_flight_lanes, in_flight_clones, desktop_in_flight) =
+    let (_, in_flight_lanes, in_flight_clones, _) =
         telemetry.active_work_summary(daemon, clones, hub);
     let ops = collect_operational_health_with_work(
         daemon,
@@ -242,84 +387,25 @@ pub(crate) fn collect_cockpit_snapshot(
         Some(ask_store),
         Some(trace_registry),
     );
-    let pending_asks = ask_store.list_pending(now);
 
-    let mut running_map: BTreeMap<(u64, String), CockpitRunningItem> = BTreeMap::new();
-    let mut busy_channels: BTreeSet<u64> = BTreeSet::new();
+    let bot_order: BTreeMap<String, usize> = daemon
+        .config
+        .bots
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.actor_key.clone(), i))
+        .collect();
 
-    for entry in trace_registry.list() {
-        if entry.channel_id == 0 {
-            continue;
-        }
-        let label = clones
-            .get(&entry.actor_key)
-            .map(|c| c.name)
-            .unwrap_or_else(|| daemon.actor_display_name(&entry.actor_key));
-        let note = entry
-            .header_note
-            .as_deref()
-            .and_then(|n| sanitize_note(n, MAX_NOTE_COLS));
-        busy_channels.insert(entry.channel_id);
-        running_map.insert(
-            (entry.channel_id, entry.actor_key),
-            CockpitRunningItem {
-                label,
-                channel_id: entry.channel_id,
-                started_epoch: (entry.started_epoch > 0).then_some(entry.started_epoch),
-                note,
-            },
-        );
-    }
-
-    for lane_key in in_flight_lanes {
-        if let Some(route) = daemon.routes.iter().find(|r| r.spec.lane_key == lane_key) {
-            let ch = route.spec.channel.get();
-            busy_channels.insert(ch);
-            running_map
-                .entry((ch, route.bot.actor_key.clone()))
-                .or_insert_with(|| CockpitRunningItem {
-                    label: daemon.actor_display_name(&route.bot.actor_key),
-                    channel_id: ch,
-                    started_epoch: None,
-                    note: None,
-                });
+    let mut bot_solo_channel: BTreeMap<String, u64> = BTreeMap::new();
+    for route in &daemon.routes {
+        if route.spec.mode.is_live() && matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
+        {
+            bot_solo_channel
+                .entry(route.bot.actor_key.clone())
+                .or_insert_with(|| route.spec.channel.get());
         }
     }
 
-    for cid in in_flight_clones {
-        if let Some(rec) = clones.get(&cid) {
-            busy_channels.insert(rec.thread_id);
-            running_map
-                .entry((rec.thread_id, cid))
-                .or_insert_with(|| CockpitRunningItem {
-                    label: rec.name,
-                    channel_id: rec.thread_id,
-                    started_epoch: None,
-                    note: None,
-                });
-        }
-    }
-
-    for bot in desktop_in_flight {
-        if let Some(route) = daemon.routes.iter().find(|r| {
-            r.spec.mode.is_live()
-                && r.bot.actor_key == bot
-                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
-        }) {
-            let ch = route.spec.channel.get();
-            busy_channels.insert(ch);
-            running_map
-                .entry((ch, bot.clone()))
-                .or_insert_with(|| CockpitRunningItem {
-                    label: daemon.actor_display_name(&bot),
-                    channel_id: ch,
-                    started_epoch: None,
-                    note: None,
-                });
-        }
-    }
-
-    let running: Vec<CockpitRunningItem> = running_map.into_values().collect();
     let bot_online_map: BTreeMap<String, bool> = {
         let snap = telemetry.snapshot(daemon, hub, &daemon.resolved_desktop_socket());
         snap["bots"]
@@ -337,42 +423,294 @@ pub(crate) fn collect_cockpit_snapshot(
             .unwrap_or_default()
     };
 
-    let mut idle_items = Vec::new();
-    let mut seen_idle_ch = BTreeSet::new();
-    for route in &daemon.routes {
-        if !route.spec.mode.is_live()
-            || !matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
-        {
+    let mut groups_map: BTreeMap<String, CockpitRunningGroup> = BTreeMap::new();
+    let mut busy_main_bots: BTreeSet<String> = BTreeSet::new();
+    let mut busy_clone_ids: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Live trace cards (match clones FIRST so subordinate threads never flatten as top-level owners).
+    for entry in trace_registry.list() {
+        if entry.channel_id == 0 {
             continue;
         }
-        let ch = route.spec.channel.get();
-        if busy_channels.contains(&ch) || !seen_idle_ch.insert(ch) {
-            continue;
+        let started_epoch = (entry.started_epoch > 0).then_some(entry.started_epoch);
+        let note = entry
+            .header_note
+            .as_deref()
+            .and_then(|n| sanitize_note(n, MAX_NOTE_COLS));
+        if let Some(rec) = resolve_clone_for_entry(clones, entry.channel_id, &entry.actor_key) {
+            busy_clone_ids.insert(rec.clone_id.clone());
+            let grp = ensure_running_group(
+                &mut groups_map,
+                daemon,
+                &bot_solo_channel,
+                &bot_online_map,
+                &rec.owner_bot,
+                Some(rec.parent_channel),
+            );
+            upsert_running_clone(grp, &rec, started_epoch, note);
+        } else {
+            let route = daemon.routes.iter().find(|r| {
+                r.spec.mode.is_live()
+                    && (r.spec.channel.get() == entry.channel_id
+                        || r.spec.lane_key == entry.actor_key
+                        || r.bot.actor_key == entry.actor_key)
+            });
+            let owner_bot = route
+                .map(|r| r.bot.actor_key.clone())
+                .unwrap_or_else(|| entry.actor_key.clone());
+            let fallback_ch = route
+                .map(|r| r.spec.channel.get())
+                .or(Some(entry.channel_id));
+            busy_main_bots.insert(owner_bot.clone());
+            let grp = ensure_running_group(
+                &mut groups_map,
+                daemon,
+                &bot_solo_channel,
+                &bot_online_map,
+                &owner_bot,
+                fallback_ch,
+            );
+            grp.main_running = true;
+            merge_earlier_epoch(&mut grp.main_started_epoch, started_epoch);
+            merge_note(&mut grp.main_note, note);
         }
-        idle_items.push(CockpitIdleItem {
-            label: daemon.actor_display_name(&route.bot.actor_key),
-            channel_id: ch,
-            online: bot_online_map
-                .get(&route.bot.actor_key)
-                .copied()
-                .unwrap_or(false),
-            is_clone: false,
-        });
+    }
+
+    // 2. Headless in-flight lanes.
+    for lane_key in in_flight_lanes {
+        if let Some(route) = daemon.routes.iter().find(|r| r.spec.lane_key == lane_key) {
+            let owner = route.bot.actor_key.clone();
+            busy_main_bots.insert(owner.clone());
+            let grp = ensure_running_group(
+                &mut groups_map,
+                daemon,
+                &bot_solo_channel,
+                &bot_online_map,
+                &owner,
+                Some(route.spec.channel.get()),
+            );
+            grp.main_running = true;
+        }
+    }
+
+    // 3. Headless in-flight clones.
+    for cid in in_flight_clones {
+        if let Some(rec) = clones.get(&cid) {
+            busy_clone_ids.insert(rec.clone_id.clone());
+            let grp = ensure_running_group(
+                &mut groups_map,
+                daemon,
+                &bot_solo_channel,
+                &bot_online_map,
+                &rec.owner_bot,
+                Some(rec.parent_channel),
+            );
+            upsert_running_clone(grp, &rec, None, None);
+        }
+    }
+
+    // 4. DesktopHub active bots & desktop-proxy clones.
+    if let Some(hub) = hub {
+        for st in hub.bot_statuses() {
+            let Some(bot) = st["bot"].as_str() else {
+                continue;
+            };
+            let is_busy =
+                !st["in_flight"].is_null() || st["active_trace"].as_bool().unwrap_or(false);
+            if !is_busy {
+                continue;
+            }
+            if let Some(solo_ch) = bot_solo_channel.get(bot).copied() {
+                busy_main_bots.insert(bot.to_owned());
+                let grp = ensure_running_group(
+                    &mut groups_map,
+                    daemon,
+                    &bot_solo_channel,
+                    &bot_online_map,
+                    bot,
+                    Some(solo_ch),
+                );
+                grp.main_running = true;
+            } else {
+                for rec in clones.find_active_by_desktop_actor(bot) {
+                    busy_clone_ids.insert(rec.clone_id.clone());
+                    let grp = ensure_running_group(
+                        &mut groups_map,
+                        daemon,
+                        &bot_solo_channel,
+                        &bot_online_map,
+                        &rec.owner_bot,
+                        Some(rec.parent_channel),
+                    );
+                    upsert_running_clone(grp, &rec, None, None);
+                }
+            }
+        }
+    }
+
+    let mut running_groups: Vec<CockpitRunningGroup> = groups_map
+        .into_values()
+        .map(|mut g| {
+            g.active_clones.sort_by_key(|c| {
+                (
+                    c.started_epoch.is_none(),
+                    c.started_epoch.unwrap_or(i64::MAX),
+                    c.thread_id,
+                )
+            });
+            g
+        })
+        .collect();
+    running_groups.sort_by(|a, b| {
+        let oa = bot_order.get(&a.owner_bot).copied().unwrap_or(usize::MAX);
+        let ob = bot_order.get(&b.owner_bot).copied().unwrap_or(usize::MAX);
+        (oa, &a.owner_bot).cmp(&(ob, &b.owner_bot))
+    });
+
+    // Enrich pending asks with parent › clone breadcrumbs.
+    let pending_asks: Vec<CockpitAttentionAsk> = ask_store
+        .list_pending(now)
+        .into_iter()
+        .map(|ask| {
+            if let Some(rec) = resolve_clone_for_entry(clones, ask.channel_id, &ask.actor) {
+                CockpitAttentionAsk {
+                    ask,
+                    owner_display: daemon.actor_display_name(&rec.owner_bot),
+                    is_clone: true,
+                }
+            } else {
+                let owner_bot = daemon
+                    .routes
+                    .iter()
+                    .find(|r| {
+                        r.spec.mode.is_live()
+                            && (r.spec.channel.get() == ask.channel_id
+                                || r.spec.lane_key == ask.actor
+                                || r.bot.actor_key == ask.actor)
+                    })
+                    .map(|r| r.bot.actor_key.clone())
+                    .unwrap_or_else(|| ask.actor.clone());
+                CockpitAttentionAsk {
+                    ask,
+                    owner_display: daemon.actor_display_name(&owner_bot),
+                    is_clone: false,
+                }
+            }
+        })
+        .collect();
+
+    // Enrich degraded lanes and offline desktop waiters with owner attribution.
+    let degraded_lanes: Vec<CockpitFaultItem> = ops
+        .degraded_lanes
+        .into_iter()
+        .map(|key| {
+            if let Some(route) = daemon.routes.iter().find(|r| r.spec.lane_key == key) {
+                CockpitFaultItem {
+                    key,
+                    owner_display: daemon.actor_display_name(&route.bot.actor_key),
+                    channel_id: Some(route.spec.channel.get()),
+                    is_clone: false,
+                }
+            } else if let Some(rec) = clones.get(&key) {
+                CockpitFaultItem {
+                    key,
+                    owner_display: daemon.actor_display_name(&rec.owner_bot),
+                    channel_id: Some(rec.thread_id),
+                    is_clone: true,
+                }
+            } else {
+                let owner_display = daemon.actor_display_name(&key);
+                CockpitFaultItem {
+                    key,
+                    owner_display,
+                    channel_id: None,
+                    is_clone: false,
+                }
+            }
+        })
+        .collect();
+
+    let offline_waiters: Vec<CockpitFaultItem> = ops
+        .offline_waiters
+        .into_iter()
+        .map(|key| {
+            if let Some(ch) = bot_solo_channel.get(&key).copied() {
+                CockpitFaultItem {
+                    owner_display: daemon.actor_display_name(&key),
+                    key,
+                    channel_id: Some(ch),
+                    is_clone: false,
+                }
+            } else if let Some(rec) = clones.find_active_by_desktop_actor(&key).into_iter().next() {
+                CockpitFaultItem {
+                    key,
+                    owner_display: daemon.actor_display_name(&rec.owner_bot),
+                    channel_id: Some(rec.thread_id),
+                    is_clone: true,
+                }
+            } else {
+                let owner_display = daemon.actor_display_name(&key);
+                CockpitFaultItem {
+                    key,
+                    owner_display,
+                    channel_id: None,
+                    is_clone: false,
+                }
+            }
+        })
+        .collect();
+
+    // Aggregate idle main channels + idle subordinate clones strictly by owner_bot.
+    let mut idle_map: BTreeMap<String, CockpitIdleGroup> = BTreeMap::new();
+    for (owner_bot, ch) in &bot_solo_channel {
+        idle_map.insert(
+            owner_bot.clone(),
+            CockpitIdleGroup {
+                owner_bot: owner_bot.clone(),
+                owner_display: daemon.actor_display_name(owner_bot),
+                main_channel_id: Some(*ch),
+                owner_online: bot_online_map.get(owner_bot).copied().unwrap_or(false),
+                main_busy: busy_main_bots.contains(owner_bot),
+                idle_clones: Vec::new(),
+            },
+        );
     }
     for rec in clones.list(None, false) {
-        if rec.status != CloneStatus::Active || busy_channels.contains(&rec.thread_id) {
+        if rec.status != CloneStatus::Active || busy_clone_ids.contains(&rec.clone_id) {
             continue;
         }
-        if !seen_idle_ch.insert(rec.thread_id) {
-            continue;
-        }
-        idle_items.push(CockpitIdleItem {
-            label: rec.name,
-            channel_id: rec.thread_id,
-            online: bot_online_map.get(&rec.owner_bot).copied().unwrap_or(true),
-            is_clone: true,
+        let owner_bot = rec.owner_bot.clone();
+        let grp = idle_map
+            .entry(owner_bot.clone())
+            .or_insert_with(|| CockpitIdleGroup {
+                owner_bot: owner_bot.clone(),
+                owner_display: daemon.actor_display_name(&owner_bot),
+                main_channel_id: bot_solo_channel
+                    .get(&owner_bot)
+                    .copied()
+                    .or(Some(rec.parent_channel)),
+                owner_online: bot_online_map.get(&owner_bot).copied().unwrap_or(true),
+                main_busy: busy_main_bots.contains(&owner_bot),
+                idle_clones: Vec::new(),
+            });
+        grp.idle_clones.push(CockpitIdleClone {
+            clone_id: rec.clone_id,
+            thread_id: rec.thread_id,
         });
     }
+    let mut idle_groups: Vec<CockpitIdleGroup> = idle_map
+        .into_values()
+        .filter(|g| !g.main_busy || !g.idle_clones.is_empty())
+        .map(|mut g| {
+            g.idle_clones.sort_by_key(|c| c.thread_id);
+            g
+        })
+        .collect();
+    idle_groups.sort_by(|a, b| {
+        let oa = bot_order.get(&a.owner_bot).copied().unwrap_or(usize::MAX);
+        let ob = bot_order.get(&b.owner_bot).copied().unwrap_or(usize::MAX);
+        (oa, &a.owner_bot).cmp(&(ob, &b.owner_bot))
+    });
 
     let mut federation_enabled = false;
     let mut federation_listener_bound = true;
@@ -394,6 +732,8 @@ pub(crate) fn collect_cockpit_snapshot(
                     bots_total: n["bots_total"].as_u64().unwrap_or(0),
                     desktop_online: n["desktop_waiters_online"].as_u64().unwrap_or(0),
                     desktop_total: n["desktop_waiters_total"].as_u64().unwrap_or(0),
+                    active_routes: n["active_routes"].as_u64().unwrap_or(0),
+                    active_clones: n["active_clones"].as_u64().unwrap_or(0),
                     active_count: n["active_count"].as_u64().unwrap_or(0),
                     pending_ask_count: n["pending_ask_count"].as_u64().unwrap_or(0),
                     active_actors: n["active_actors"]
@@ -415,15 +755,49 @@ pub(crate) fn collect_cockpit_snapshot(
         guild_id: daemon.config.guild.get(),
         bots_online,
         bots_total,
-        running,
+        running_groups,
         pending_asks,
-        offline_waiters: ops.offline_waiters,
-        degraded_lanes: ops.degraded_lanes,
-        idle_items,
+        offline_waiters,
+        degraded_lanes,
+        idle_groups,
         federation_enabled,
         federation_listener_bound,
         remote_nodes,
     }
+}
+
+fn remote_node_active_total(rn: &CockpitRemoteNode) -> usize {
+    let split = rn.active_routes.saturating_add(rn.active_clones);
+    if split > 0 {
+        split as usize
+    } else {
+        rn.active_count as usize
+    }
+}
+
+fn format_fault_breadcrumb(item: &CockpitFaultItem) -> String {
+    match item.channel_id {
+        Some(ch) if item.is_clone => format!("**{}** › 🧬 <#{ch}>", item.owner_display),
+        Some(ch) => format!("**{}** <#{ch}>", item.owner_display),
+        None => format!("`{}`", item.key),
+    }
+}
+
+fn format_running_clone_line(branch: &str, clone: &CockpitRunningClone, locale: Locale) -> String {
+    let rt_label = if clone.is_desktop_proxy {
+        locale.pick("desktop", "桌面代理")
+    } else {
+        clone.runtime_tag.as_str()
+    };
+    let mut line = format!("{branch} 🧬 <#{}>", clone.thread_id);
+    match clone.note.as_deref() {
+        Some(note) if !note.is_empty() => line.push_str(&format!(" · {note} ({rt_label})")),
+        _ => line.push_str(&format!(" · {rt_label}")),
+    }
+    if let Some(ep) = clone.started_epoch {
+        line.push_str(&format!(" · <t:{ep}:R>"));
+    }
+    line
 }
 
 /// Render the single-message Components V2 Live Cockpit card (strictly `<= 40`
@@ -433,11 +807,16 @@ pub(crate) fn render_cockpit_v2(
     locale: Locale,
     manual_refreshed_epoch: Option<i64>,
 ) -> Value {
+    let local_running_units: usize = snap
+        .running_groups
+        .iter()
+        .map(|g| usize::from(g.main_running).saturating_add(g.active_clones.len()))
+        .sum();
     let remote_active_total: usize = snap
         .remote_nodes
         .iter()
         .filter(|n| n.reachable)
-        .map(|n| n.active_count as usize)
+        .map(remote_node_active_total)
         .sum();
     let remote_ask_total: usize = snap
         .remote_nodes
@@ -448,7 +827,7 @@ pub(crate) fn render_cockpit_v2(
     let any_remote_degraded = snap.federation_enabled
         && (!snap.federation_listener_bound
             || snap.remote_nodes.iter().any(|n| !n.reachable || !n.healthy));
-    let total_running = snap.running.len().saturating_add(remote_active_total);
+    let total_running = local_running_units.saturating_add(remote_active_total);
     let total_pending_attention = snap
         .pending_asks
         .len()
@@ -480,10 +859,11 @@ pub(crate) fn render_cockpit_v2(
     let mut body_sections = Vec::new();
     body_sections.push(kpi);
 
-    // 1. Attention block (pending owner asks + degraded/offline/remote faults).
+    // 1. Attention block (pending owner asks with parent › clone breadcrumbs + faults).
     if total_pending_attention > 0 {
         let mut att_lines = Vec::new();
-        for ask in snap.pending_asks.iter().take(6) {
+        for item in snap.pending_asks.iter().take(6) {
+            let ask = &item.ask;
             let icon = if ask.danger { "🚨" } else { "❓" };
             let title_clip = sanitize_note(&ask.title, MAX_TITLE_COLS).unwrap_or_default();
             let link = if let Some(mid) = ask.message_id {
@@ -494,16 +874,21 @@ pub(crate) fn render_cockpit_v2(
             } else {
                 format!("<#{}>", ask.channel_id)
             };
+            let target = if item.is_clone {
+                format!("**{}** › 🧬 {link}", item.owner_display)
+            } else {
+                format!("**{}** {link}", item.owner_display)
+            };
             att_lines.push(match locale {
                 Locale::En => {
                     format!(
-                        "{icon} {link} · {title_clip} · expires <t:{}:R>",
+                        "{icon} {target} · {title_clip} · expires <t:{}:R>",
                         ask.expires_epoch
                     )
                 }
                 Locale::ZhCn => {
                     format!(
-                        "{icon} {link} · {title_clip} · <t:{}:R> 过期",
+                        "{icon} {target} · {title_clip} · <t:{}:R> 过期",
                         ask.expires_epoch
                     )
                 }
@@ -520,32 +905,51 @@ pub(crate) fn render_cockpit_v2(
             let lanes = snap
                 .degraded_lanes
                 .iter()
-                .take(6)
-                .cloned()
+                .take(4)
+                .map(format_fault_breadcrumb)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let extra_cnt = snap.degraded_lanes.len().saturating_sub(4);
+            let suffix = if extra_cnt > 0 {
+                match locale {
+                    Locale::En => format!(" (+{extra_cnt})"),
+                    Locale::ZhCn => format!("（+{extra_cnt}）"),
+                }
+            } else {
+                String::new()
+            };
             att_lines.push(match locale {
-                Locale::En => format!("⚠️ Degraded lane(s): `{lanes}`"),
-                Locale::ZhCn => format!("⚠️ 连续异常车道：`{lanes}`"),
+                Locale::En => format!("⚠️ Degraded lane(s): {lanes}{suffix}"),
+                Locale::ZhCn => format!("⚠️ 连续异常车道：{lanes}{suffix}"),
             });
         }
         if !snap.offline_waiters.is_empty() {
             let waiters = snap
                 .offline_waiters
                 .iter()
-                .take(6)
-                .cloned()
+                .take(4)
+                .map(format_fault_breadcrumb)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let extra_cnt = snap.offline_waiters.len().saturating_sub(4);
+            let suffix = if extra_cnt > 0 {
+                match locale {
+                    Locale::En => format!(" (+{extra_cnt})"),
+                    Locale::ZhCn => format!("（+{extra_cnt}）"),
+                }
+            } else {
+                String::new()
+            };
             att_lines.push(match locale {
-                Locale::En => format!("⚠️ Desktop listener offline: `{waiters}`"),
-                Locale::ZhCn => format!("⚠️ 桌面监听离线：`{waiters}`"),
+                Locale::En => format!("⚠️ Desktop listener offline: {waiters}{suffix}"),
+                Locale::ZhCn => format!("⚠️ 桌面监听离线：{waiters}{suffix}"),
             });
         }
         for rn in snap
             .remote_nodes
             .iter()
             .filter(|n| n.reachable && n.pending_ask_count > 0)
+            .take(4)
         {
             att_lines.push(match locale {
                 Locale::En => format!(
@@ -573,6 +977,7 @@ pub(crate) fn render_cockpit_v2(
                 .remote_nodes
                 .iter()
                 .filter(|n| !n.reachable || !n.healthy)
+                .take(4)
             {
                 let err = rn.error.as_deref().unwrap_or("degraded");
                 att_lines.push(match locale {
@@ -585,41 +990,136 @@ pub(crate) fn render_cockpit_v2(
         body_sections.push(format!("{att_hdr}\n{}", att_lines.join("\n")));
     }
 
-    // 2. Running block (local active lanes/clones/traces + sanitized remote active nodes).
+    // 2. Hierarchical Running block (owner_bot -> subordinate Clone Threads tree).
     let run_hdr = locale.pick("**🔄 Running Now**", "**🔄 正在运行**");
     let mut run_lines = Vec::new();
-    for item in snap.running.iter().take(MAX_RUNNING_ROWS) {
-        let mut line = format!("• **{}** <#{}>", item.label, item.channel_id);
-        if let Some(ep) = item.started_epoch {
-            line.push_str(&format!(" · <t:{ep}:R>"));
+    let mut used_lines = 0usize;
+    let mut hidden_groups = 0usize;
+    let mut hidden_units = 0usize;
+
+    for (idx, group) in snap.running_groups.iter().enumerate() {
+        if idx >= MAX_RUNNING_GROUPS || used_lines >= MAX_TOTAL_RUNNING_LINES {
+            hidden_groups = hidden_groups.saturating_add(1);
+            hidden_units = hidden_units
+                .saturating_add(usize::from(group.main_running))
+                .saturating_add(group.active_clones.len());
+            continue;
         }
-        if let Some(ref note) = item.note {
-            line.push_str(&format!(" · {note}"));
+        let ch_chip = group
+            .main_channel_id
+            .map(|id| format!(" <#{id}>"))
+            .unwrap_or_default();
+        let status = if group.main_running {
+            let mut detail_parts = Vec::new();
+            if let Some(ref note) = group.main_note {
+                detail_parts.push(note.clone());
+            }
+            if let Some(ep) = group.main_started_epoch {
+                detail_parts.push(format!("<t:{ep}:R>"));
+            }
+            if detail_parts.is_empty() {
+                locale.pick("🔄 Running", "🔄 运行中").to_owned()
+            } else {
+                match locale {
+                    Locale::En => format!("🔄 Running ({})", detail_parts.join(" · ")),
+                    Locale::ZhCn => format!("🔄 运行中（{}）", detail_parts.join(" · ")),
+                }
+            }
+        } else {
+            let n = group.active_clones.len();
+            match (locale, group.owner_online) {
+                (Locale::En, true) => format!("🟢 Standby ({n} clone(s) running)"),
+                (Locale::En, false) => format!("⚫ Offline ({n} clone(s) running)"),
+                (Locale::ZhCn, true) => format!("🟢 待命（名下 {n} 个分身运行中）"),
+                (Locale::ZhCn, false) => format!("⚫ 离线（名下 {n} 个分身运行中）"),
+            }
+        };
+        run_lines.push(format!("**{}**{ch_chip} · {status}", group.owner_display));
+        used_lines = used_lines.saturating_add(1);
+
+        let total_clones = group.active_clones.len();
+        if total_clones == 0 {
+            continue;
         }
-        run_lines.push(line);
+        let remaining = MAX_TOTAL_RUNNING_LINES.saturating_sub(used_lines);
+        if remaining == 0 {
+            hidden_units = hidden_units.saturating_add(total_clones);
+            continue;
+        }
+        let cap = remaining.min(MAX_CLONES_PER_GROUP);
+        if total_clones <= cap {
+            for (ci, clone) in group.active_clones.iter().enumerate() {
+                let branch = if ci + 1 == total_clones { "└" } else { "├" };
+                run_lines.push(format_running_clone_line(branch, clone, locale));
+                used_lines = used_lines.saturating_add(1);
+            }
+        } else if cap >= 2 {
+            let show_n = cap - 1;
+            let hidden = total_clones - show_n;
+            for clone in group.active_clones.iter().take(show_n) {
+                run_lines.push(format_running_clone_line("├", clone, locale));
+                used_lines = used_lines.saturating_add(1);
+            }
+            run_lines.push(match locale {
+                Locale::En => format!("└ …and {hidden} more active clone(s)"),
+                Locale::ZhCn => format!("└ …另有 {hidden} 个活跃分身"),
+            });
+            used_lines = used_lines.saturating_add(1);
+        } else {
+            run_lines.push(match locale {
+                Locale::En => format!("└ …and {total_clones} more active clone(s)"),
+                Locale::ZhCn => format!("└ …另有 {total_clones} 个活跃分身"),
+            });
+            used_lines = used_lines.saturating_add(1);
+        }
     }
-    if snap.running.len() > MAX_RUNNING_ROWS {
-        let more = snap.running.len() - MAX_RUNNING_ROWS;
+
+    if hidden_groups > 0 {
         run_lines.push(match locale {
-            Locale::En => format!("…and {more} more running"),
-            Locale::ZhCn => format!("…另有 {more} 个运行中"),
+            Locale::En => {
+                format!("…and {hidden_groups} more main channel(s) ({hidden_units} active item(s))")
+            }
+            Locale::ZhCn => {
+                format!("…另有 {hidden_groups} 个主通道（{hidden_units} 项运行中）")
+            }
+        });
+    } else if hidden_units > 0 {
+        run_lines.push(match locale {
+            Locale::En => format!("…and {hidden_units} more active clone(s)"),
+            Locale::ZhCn => format!("…另有 {hidden_units} 个活跃分身"),
         });
     }
+
     for rn in snap
         .remote_nodes
         .iter()
-        .filter(|n| n.reachable && n.active_count > 0)
+        .filter(|n| n.reachable && remote_node_active_total(n) > 0)
+        .take(4)
     {
         let actors = if rn.active_actors.is_empty() {
             String::new()
         } else {
             format!(" (`{}`)", rn.active_actors.join("`, `"))
         };
-        run_lines.push(match locale {
-            Locale::En => format!("• 🌐 `{}` · {} active{actors}", rn.node_id, rn.active_count),
-            Locale::ZhCn => format!("• 🌐 `{}` · 运行中 {}{actors}", rn.node_id, rn.active_count),
+        let has_split = rn.active_routes > 0 || rn.active_clones > 0;
+        run_lines.push(match (locale, has_split) {
+            (Locale::En, true) => format!(
+                "• 🌐 `{}` · {} main / {} clone(s) active{actors}",
+                rn.node_id, rn.active_routes, rn.active_clones
+            ),
+            (Locale::ZhCn, true) => format!(
+                "• 🌐 `{}` · 主通道 {} / 分身 {} 运行中{actors}",
+                rn.node_id, rn.active_routes, rn.active_clones
+            ),
+            (Locale::En, false) => {
+                format!("• 🌐 `{}` · {} active{actors}", rn.node_id, rn.active_count)
+            }
+            (Locale::ZhCn, false) => {
+                format!("• 🌐 `{}` · 运行中 {}{actors}", rn.node_id, rn.active_count)
+            }
         });
     }
+
     if run_lines.is_empty() {
         run_lines.push(
             locale
@@ -629,22 +1129,62 @@ pub(crate) fn render_cockpit_v2(
     }
     body_sections.push(format!("{run_hdr}\n{}", run_lines.join("\n")));
 
-    let body = body_sections.join("\n\n");
+    let body = clip_chars_with_ellipsis(&body_sections.join("\n\n"), MAX_BODY_CHARS);
 
-    // 3. Collapsed bottom drawers (single TextDisplay per item to stay well below 40 components).
+    // 3. Collapsed bottom drawers (aggregated per owner_bot to avoid flat 4000-char blowups).
     let mut items = Vec::new();
+    let idle_mains = snap.idle_groups.iter().filter(|g| !g.main_busy).count();
+    let total_idle_clones: usize = snap.idle_groups.iter().map(|g| g.idle_clones.len()).sum();
+    let allow_inline_clones = total_idle_clones <= INLINE_IDLE_CLONES_TOTAL_MAX;
+
     let idle_lines: Vec<String> = snap
-        .idle_items
+        .idle_groups
         .iter()
-        .take(MAX_IDLE_ROWS)
-        .map(|it| {
-            let dot = if it.online { "🟢" } else { "⚫" };
-            let kind = if it.is_clone {
-                locale.pick("clone", "分身")
+        .take(MAX_IDLE_OWNER_ROWS)
+        .map(|g| {
+            let dot = if g.main_busy {
+                "🔄"
+            } else if g.owner_online {
+                "🟢"
             } else {
-                locale.pick("solo", "主通道")
+                "⚫"
             };
-            format!("{dot} **{}** <#{}> · {kind}", it.label, it.channel_id)
+            let ch_chip = g
+                .main_channel_id
+                .map(|id| format!(" <#{id}>"))
+                .unwrap_or_default();
+            let m = g.idle_clones.len();
+            let state_text = if m == 0 {
+                if g.main_busy {
+                    locale.pick("running", "运行中").to_owned()
+                } else if g.owner_online {
+                    locale.pick("idle", "空闲").to_owned()
+                } else {
+                    locale.pick("offline", "离线").to_owned()
+                }
+            } else if allow_inline_clones && m <= INLINE_IDLE_CLONES_PER_OWNER_MAX {
+                let sep = locale.pick(", ", "、");
+                let links = g
+                    .idle_clones
+                    .iter()
+                    .map(|c| format!("<#{}>", c.thread_id))
+                    .collect::<Vec<_>>()
+                    .join(sep);
+                match (locale, g.main_busy) {
+                    (Locale::En, false) => format!("idle ({m} idle clone(s): {links})"),
+                    (Locale::En, true) => format!("running ({m} idle clone(s): {links})"),
+                    (Locale::ZhCn, false) => format!("空闲（名下 {m} 个空闲分身：{links}）"),
+                    (Locale::ZhCn, true) => format!("运行中（名下 {m} 个空闲分身：{links}）"),
+                }
+            } else {
+                match (locale, g.main_busy) {
+                    (Locale::En, false) => format!("idle ({m} idle clone(s))"),
+                    (Locale::En, true) => format!("running ({m} idle clone(s))"),
+                    (Locale::ZhCn, false) => format!("空闲（名下 {m} 个空闲分身）"),
+                    (Locale::ZhCn, true) => format!("运行中（名下 {m} 个空闲分身）"),
+                }
+            };
+            format!("{dot} **{}**{ch_chip} · {state_text}", g.owner_display)
         })
         .collect();
     let mut idle_text = if idle_lines.is_empty() {
@@ -652,24 +1192,28 @@ pub(crate) fn render_cockpit_v2(
     } else {
         idle_lines.join("\n")
     };
-    if snap.idle_items.len() > MAX_IDLE_ROWS {
-        let more = snap.idle_items.len() - MAX_IDLE_ROWS;
+    if snap.idle_groups.len() > MAX_IDLE_OWNER_ROWS {
+        let more = snap.idle_groups.len() - MAX_IDLE_OWNER_ROWS;
         idle_text.push_str(&match locale {
-            Locale::En => format!("\n…and {more} more"),
-            Locale::ZhCn => format!("\n…另有 {more} 个"),
+            Locale::En => format!("\n…and {more} more owner(s)"),
+            Locale::ZhCn => format!("\n…另有 {more} 个主通道"),
         });
     }
+    idle_text = clip_chars_with_ellipsis(&idle_text, MAX_IDLE_CHARS);
+
     let idle_label = match locale {
-        Locale::En => format!("🟢 Idle & Clones ({})", snap.idle_items.len()),
-        Locale::ZhCn => format!("🟢 空闲与分身总览（{}）", snap.idle_items.len()),
+        Locale::En => format!("🟢 Idle & Clones ({idle_mains} main · {total_idle_clones} clones)"),
+        Locale::ZhCn => {
+            format!("🟢 空闲与分身总览（{idle_mains} 主通道 · {total_idle_clones} 分身）")
+        }
     };
     items.push(CollapsibleItem {
         label: idle_label,
         description: Some(
             locale
                 .pick(
-                    "Tap to expand local standby channels",
-                    "点击展开本机待命频道与分身",
+                    "Grouped by main channel · tap to expand",
+                    "按主频道聚合 · 点击展开",
                 )
                 .to_owned(),
         ),
@@ -689,8 +1233,31 @@ pub(crate) fn render_cockpit_v2(
                 .iter()
                 .map(|rn| {
                     if rn.reachable && rn.healthy {
-                        match locale {
-                            Locale::En => format!(
+                        let has_split = rn.active_routes > 0 || rn.active_clones > 0;
+                        match (locale, has_split) {
+                            (Locale::En, true) => format!(
+                                "🟢 `{}` · bots {}/{} · desktop {}/{} · active {}m/{}c · ask {}",
+                                rn.node_id,
+                                rn.bots_online,
+                                rn.bots_total,
+                                rn.desktop_online,
+                                rn.desktop_total,
+                                rn.active_routes,
+                                rn.active_clones,
+                                rn.pending_ask_count
+                            ),
+                            (Locale::ZhCn, true) => format!(
+                                "🟢 `{}` · 机器人 {}/{} · 桌面 {}/{} · 运行 主{}/分{} · 待处理 {}",
+                                rn.node_id,
+                                rn.bots_online,
+                                rn.bots_total,
+                                rn.desktop_online,
+                                rn.desktop_total,
+                                rn.active_routes,
+                                rn.active_clones,
+                                rn.pending_ask_count
+                            ),
+                            (Locale::En, false) => format!(
                                 "🟢 `{}` · bots {}/{} · desktop {}/{} · active {} · ask {}",
                                 rn.node_id,
                                 rn.bots_online,
@@ -700,7 +1267,7 @@ pub(crate) fn render_cockpit_v2(
                                 rn.active_count,
                                 rn.pending_ask_count
                             ),
-                            Locale::ZhCn => format!(
+                            (Locale::ZhCn, false) => format!(
                                 "🟢 `{}` · 机器人 {}/{} · 桌面 {}/{} · 运行 {} · 待处理 {}",
                                 rn.node_id,
                                 rn.bots_online,
@@ -721,6 +1288,7 @@ pub(crate) fn render_cockpit_v2(
                 })
                 .collect()
         };
+        let fed_text = clip_chars_with_ellipsis(&fed_lines.join("\n"), MAX_FED_CHARS);
         let fed_label = match locale {
             Locale::En => format!("🌐 Cross-Host Federation ({})", snap.remote_nodes.len()),
             Locale::ZhCn => format!("🌐 跨机联邦状态（{}）", snap.remote_nodes.len()),
@@ -736,7 +1304,7 @@ pub(crate) fn render_cockpit_v2(
                     .to_owned(),
             ),
             expanded: any_remote_degraded,
-            components: vec![components_v2::text_display(fed_lines.join("\n"))],
+            components: vec![components_v2::text_display(fed_text)],
         });
     }
 
@@ -1048,6 +1616,35 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn test_total_v2_text_chars(components: &Value) -> usize {
+        match components {
+            Value::Array(arr) => arr.iter().map(test_total_v2_text_chars).sum(),
+            Value::Object(map) => {
+                let self_len = if map.get("type").and_then(Value::as_u64) == Some(10) {
+                    map.get("content")
+                        .and_then(Value::as_str)
+                        .map_or(0, |s| s.chars().count())
+                } else {
+                    0
+                } + map
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .map_or(0, |s| s.chars().count())
+                    + map
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map_or(0, |s| s.chars().count());
+                let child_len: usize = ["components", "items", "groups"]
+                    .iter()
+                    .filter_map(|k| map.get(*k))
+                    .map(test_total_v2_text_chars)
+                    .sum();
+                self_len + child_len
+            }
+            _ => 0,
+        }
+    }
+
     #[test]
     fn render_cockpit_covers_idle_active_alert_federation_and_budget() {
         let mut snap = CockpitSnapshot {
@@ -1059,13 +1656,18 @@ mod tests {
         let idle = render_cockpit_v2(&snap, Locale::ZhCn, None);
         assert_eq!(idle[0]["accent_color"], COLOR_GREEN);
         assert!(components_v2::count_v2_components(&idle) <= components_v2::MAX_V2_COMPONENTS);
+        assert!(test_total_v2_text_chars(&idle) < 4000);
         assert!(idle.to_string().contains("bb:cockpit_refresh"));
 
-        snap.running.push(CockpitRunningItem {
-            label: "Lead".to_owned(),
-            channel_id: 100,
-            started_epoch: Some(1_700_000_000),
-            note: Some("Sync docs".to_owned()),
+        snap.running_groups.push(CockpitRunningGroup {
+            owner_bot: "lead".to_owned(),
+            owner_display: "Lead".to_owned(),
+            main_channel_id: Some(100),
+            owner_online: true,
+            main_running: true,
+            main_started_epoch: Some(1_700_000_000),
+            main_note: Some("Sync docs".to_owned()),
+            active_clones: Vec::new(),
         });
         snap.federation_enabled = true;
         snap.federation_listener_bound = true;
@@ -1077,46 +1679,483 @@ mod tests {
             bots_total: 2,
             desktop_online: 2,
             desktop_total: 2,
-            active_count: 1,
+            active_routes: 1,
+            active_clones: 2,
+            active_count: 3,
             pending_ask_count: 0,
             active_actors: vec!["worker-b".to_owned()],
             error: None,
         });
-        for i in 0..30u64 {
-            snap.idle_items.push(CockpitIdleItem {
-                label: format!("Clone {i}"),
-                channel_id: 500 + i,
-                online: true,
-                is_clone: true,
-            });
-        }
+        snap.idle_groups.push(CockpitIdleGroup {
+            owner_bot: "ops".to_owned(),
+            owner_display: "Ops".to_owned(),
+            main_channel_id: Some(101),
+            owner_online: true,
+            main_busy: false,
+            idle_clones: (0..30u64)
+                .map(|i| CockpitIdleClone {
+                    clone_id: format!("c-{i}"),
+                    thread_id: 500 + i,
+                })
+                .collect(),
+        });
         let active = render_cockpit_v2(&snap, Locale::En, None);
         assert_eq!(active[0]["accent_color"], COLOR_BLUE);
         let active_s = active.to_string();
         assert!(active_s.contains("<#100>"));
         assert!(active_s.contains("<t:1700000000:R>"));
         assert!(active_s.contains("node-b"));
+        assert!(active_s.contains("1 main / 2 clone(s) active"));
         assert!(active_s.contains("worker-b"));
-        assert!(active_s.contains("…and 18 more"));
+        assert!(active_s.contains("idle (30 idle clone(s))"));
+        assert!(!active_s.contains("<#500>"));
         assert!(components_v2::count_v2_components(&active) <= components_v2::MAX_V2_COMPONENTS);
-        assert!(active_s.len() < 4000);
+        assert!(test_total_v2_text_chars(&active) < 4000);
 
-        snap.pending_asks.push(PendingAskSummary {
-            channel_id: 100,
-            message_id: Some(777),
-            actor: "ops".to_owned(),
-            title: "Approve deploy".to_owned(),
-            danger: true,
-            expires_epoch: 1_700_000_900,
+        snap.pending_asks.push(CockpitAttentionAsk {
+            ask: PendingAskSummary {
+                channel_id: 100,
+                message_id: Some(777),
+                actor: "ops".to_owned(),
+                title: "Approve deploy".to_owned(),
+                danger: true,
+                expires_epoch: 1_700_000_900,
+            },
+            owner_display: "Ops".to_owned(),
+            is_clone: false,
         });
         let alert = render_cockpit_v2(&snap, Locale::En, Some(1_700_000_100));
         assert_eq!(alert[0]["accent_color"], COLOR_RED);
         assert!(alert.to_string().contains("Approve deploy"));
+        assert!(alert.to_string().contains("**Ops** [<#100>]"));
         assert!(
             alert
                 .to_string()
                 .contains("https://discord.com/channels/3/100/777")
         );
+    }
+
+    #[test]
+    fn render_cockpit_hierarchy_main_idle_sub_busy_and_main_busy_sub_busy() {
+        let snap = CockpitSnapshot {
+            guild_id: 3,
+            bots_online: 2,
+            bots_total: 2,
+            running_groups: vec![
+                CockpitRunningGroup {
+                    owner_bot: "chief".to_owned(),
+                    owner_display: "Chief".to_owned(),
+                    main_channel_id: Some(100),
+                    owner_online: true,
+                    main_running: false,
+                    main_started_epoch: None,
+                    main_note: None,
+                    active_clones: vec![
+                        CockpitRunningClone {
+                            clone_id: "hl-1".to_owned(),
+                            thread_id: 501,
+                            runtime_tag: "codex".to_owned(),
+                            is_desktop_proxy: false,
+                            started_epoch: Some(1_700_000_010),
+                            note: Some("Run audit".to_owned()),
+                        },
+                        CockpitRunningClone {
+                            clone_id: "dpx-1".to_owned(),
+                            thread_id: 502,
+                            runtime_tag: "desktop".to_owned(),
+                            is_desktop_proxy: true,
+                            started_epoch: Some(1_700_000_020),
+                            note: None,
+                        },
+                    ],
+                },
+                CockpitRunningGroup {
+                    owner_bot: "ops".to_owned(),
+                    owner_display: "Ops".to_owned(),
+                    main_channel_id: Some(200),
+                    owner_online: true,
+                    main_running: true,
+                    main_started_epoch: Some(1_700_000_005),
+                    main_note: Some("Check alerts".to_owned()),
+                    active_clones: vec![CockpitRunningClone {
+                        clone_id: "hl-2".to_owned(),
+                        thread_id: 601,
+                        runtime_tag: "agy".to_owned(),
+                        is_desktop_proxy: false,
+                        started_epoch: None,
+                        note: Some("Draft patch".to_owned()),
+                    }],
+                },
+            ],
+            idle_groups: vec![CockpitIdleGroup {
+                owner_bot: "chief".to_owned(),
+                owner_display: "Chief".to_owned(),
+                main_channel_id: Some(100),
+                owner_online: true,
+                main_busy: false,
+                idle_clones: vec![
+                    CockpitIdleClone {
+                        clone_id: "idle-1".to_owned(),
+                        thread_id: 701,
+                    },
+                    CockpitIdleClone {
+                        clone_id: "idle-2".to_owned(),
+                        thread_id: 702,
+                    },
+                ],
+            }],
+            ..CockpitSnapshot::default()
+        };
+
+        let zh = render_cockpit_v2(&snap, Locale::ZhCn, None);
+        let zh_s = zh.to_string();
+        assert!(zh_s.contains("运行中 **4**"));
+        assert!(zh_s.contains("**Chief** <#100> · 🟢 待命（名下 2 个分身运行中）"));
+        assert!(zh_s.contains("├ 🧬 <#501> · Run audit (codex) · <t:1700000010:R>"));
+        assert!(zh_s.contains("└ 🧬 <#502> · 桌面代理 · <t:1700000020:R>"));
+        assert!(zh_s.contains("**Ops** <#200> · 🔄 运行中（Check alerts · <t:1700000005:R>）"));
+        assert!(zh_s.contains("└ 🧬 <#601> · Draft patch (agy)"));
+        // Small idle clone count fits compactly inline.
+        assert!(zh_s.contains("空闲（名下 2 个空闲分身：<#701>、<#702>）"));
+        assert!(components_v2::count_v2_components(&zh) <= components_v2::MAX_V2_COMPONENTS);
+        assert!(test_total_v2_text_chars(&zh) < 4000);
+    }
+
+    #[test]
+    fn render_cockpit_attention_breadcrumbs_for_clone_asks_and_faults() {
+        let snap = CockpitSnapshot {
+            guild_id: 3,
+            bots_online: 1,
+            bots_total: 2,
+            pending_asks: vec![CockpitAttentionAsk {
+                ask: PendingAskSummary {
+                    channel_id: 501,
+                    message_id: Some(888),
+                    actor: "hl-1".to_owned(),
+                    title: "Confirm migration".to_owned(),
+                    danger: true,
+                    expires_epoch: 1_700_000_999,
+                },
+                owner_display: "Chief".to_owned(),
+                is_clone: true,
+            }],
+            offline_waiters: vec![CockpitFaultItem {
+                key: "proxy-1".to_owned(),
+                owner_display: "Chief".to_owned(),
+                channel_id: Some(502),
+                is_clone: true,
+            }],
+            degraded_lanes: vec![CockpitFaultItem {
+                key: "ops-solo".to_owned(),
+                owner_display: "Ops".to_owned(),
+                channel_id: Some(200),
+                is_clone: false,
+            }],
+            ..CockpitSnapshot::default()
+        };
+        let zh = render_cockpit_v2(&snap, Locale::ZhCn, None);
+        let s = zh.to_string();
+        assert!(s.contains("**Chief** › 🧬 [<#501>](https://discord.com/channels/3/501/888)"));
+        assert!(s.contains("**Chief** › 🧬 <#502>"));
+        assert!(s.contains("**Ops** <#200>"));
+        assert_eq!(zh[0]["accent_color"], COLOR_RED);
+    }
+
+    #[test]
+    fn render_cockpit_large_clone_aggregation_and_4000_char_guard() {
+        let running_groups: Vec<CockpitRunningGroup> = (0..10usize)
+            .map(|gi| CockpitRunningGroup {
+                owner_bot: format!("owner-{gi}"),
+                owner_display: format!("Owner{gi}"),
+                main_channel_id: Some(100 + gi as u64),
+                owner_online: true,
+                main_running: gi % 2 == 0,
+                main_started_epoch: Some(1_700_000_000 + gi as i64),
+                main_note: Some("Processing batch workflow task details".to_owned()),
+                active_clones: (0..15u64)
+                    .map(|ci| CockpitRunningClone {
+                        clone_id: format!("c-{gi}-{ci}"),
+                        thread_id: 1000 + (gi as u64) * 100 + ci,
+                        runtime_tag: "codex".to_owned(),
+                        is_desktop_proxy: ci % 3 == 0,
+                        started_epoch: Some(1_700_000_100 + ci as i64),
+                        note: Some("Long running analysis step".to_owned()),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let idle_groups: Vec<CockpitIdleGroup> = (0..10usize)
+            .map(|gi| CockpitIdleGroup {
+                owner_bot: format!("owner-{gi}"),
+                owner_display: format!("Owner{gi}"),
+                main_channel_id: Some(100 + gi as u64),
+                owner_online: true,
+                main_busy: gi % 2 == 0,
+                idle_clones: (0..30u64)
+                    .map(|ci| CockpitIdleClone {
+                        clone_id: format!("i-{gi}-{ci}"),
+                        thread_id: 5000 + (gi as u64) * 100 + ci,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let pending_asks: Vec<CockpitAttentionAsk> = (0..8usize)
+            .map(|ai| CockpitAttentionAsk {
+                ask: PendingAskSummary {
+                    channel_id: 1000 + ai as u64,
+                    message_id: Some(9000 + ai as u64),
+                    actor: format!("c-0-{ai}"),
+                    title: "High impact production approval request".to_owned(),
+                    danger: true,
+                    expires_epoch: 1_700_001_000 + ai as i64,
+                },
+                owner_display: "Owner0".to_owned(),
+                is_clone: true,
+            })
+            .collect();
+        let remote_nodes: Vec<CockpitRemoteNode> = (0..4usize)
+            .map(|ni| CockpitRemoteNode {
+                node_id: format!("remote-node-{ni}"),
+                reachable: true,
+                healthy: ni != 3,
+                bots_online: 4,
+                bots_total: 4,
+                desktop_online: 4,
+                desktop_total: 4,
+                active_routes: 2,
+                active_clones: 5,
+                active_count: 7,
+                pending_ask_count: 1,
+                active_actors: vec!["worker-a".to_owned(), "clone-b".to_owned()],
+                error: (ni == 3).then(|| "timeout".to_owned()),
+            })
+            .collect();
+        let snap = CockpitSnapshot {
+            guild_id: 3,
+            bots_online: 10,
+            bots_total: 10,
+            running_groups,
+            pending_asks,
+            idle_groups,
+            federation_enabled: true,
+            federation_listener_bound: true,
+            remote_nodes,
+            ..CockpitSnapshot::default()
+        };
+
+        for locale in [Locale::ZhCn, Locale::En] {
+            let v = render_cockpit_v2(&snap, locale, Some(1_700_000_500));
+            let s = v.to_string();
+            assert!(
+                components_v2::count_v2_components(&v) <= components_v2::MAX_V2_COMPONENTS,
+                "components exceeded for {locale:?}"
+            );
+            assert!(
+                test_total_v2_text_chars(&v) < 4000,
+                "chars exceeded ({}) for {locale:?}",
+                test_total_v2_text_chars(&v)
+            );
+            assert!(s.contains("└ …"), "missing tree truncation for {locale:?}");
+            // Idle clones are aggregated, never flat-listed.
+            assert!(!s.contains("<#5000>"), "idle clone leaked for {locale:?}");
+        }
+    }
+
+    #[test]
+    fn collect_cockpit_snapshot_groups_headless_and_desktop_proxy_clones_by_owner() {
+        use crate::daemon::ask::{AskKind, AskPrompt};
+        use crate::daemon::clone::CloneRecord;
+        use crate::daemon::engines::ActiveEngine;
+        use crate::daemon::trace_observer::{ActiveTraceEntry, TraceRuntimeKind};
+
+        let dir = temp_dir("collect-tree");
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "cockpit": {"bot": "ops", "channel": 900},
+            "bots": [
+                {"actor_key": "ops", "bot": 40, "display_name": "Ops", "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "chief", "bot": 41, "display_name": "Chief", "keychain_service": "s", "keychain_account": "b"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "ops-solo",
+                    "channel": 100,
+                    "bot_actor": "ops",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-ops"),
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "workspace_root": dir
+                    }
+                },
+                {
+                    "lane_key": "chief-solo",
+                    "channel": 200,
+                    "bot_actor": "chief",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-chief"),
+                        "conversation": "22222222-2222-3333-4444-555555555555",
+                        "workspace_root": dir
+                    }
+                }
+            ]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "ops".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-ops")).unwrap(),
+        );
+        queues.insert(
+            "chief".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-chief")).unwrap(),
+        );
+        queues.insert(
+            "chief-proxy".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-proxy")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        let tel = DaemonTelemetry::new(&daemon);
+        tel.set_bot_online("ops", true);
+        tel.set_bot_online("chief", true);
+
+        let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+        let make_clone =
+            |id: &str, owner: &str, parent: u64, tid: u64, dpx: Option<&str>| CloneRecord {
+                clone_id: id.to_owned(),
+                owner_bot: owner.to_owned(),
+                parent_channel: parent,
+                thread_id: tid,
+                name: format!("Clone {id}"),
+                engine: ActiveEngine::Codex,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: BTreeSet::new(),
+                linked_roots: BTreeSet::new(),
+                created_epoch: 100,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: dpx.map(str::to_owned),
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                transport: None,
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::All,
+            };
+        clones
+            .insert(make_clone("ops-hl", "ops", 100, 501, None))
+            .unwrap();
+        clones
+            .insert(make_clone(
+                "chief-dpx",
+                "chief",
+                200,
+                601,
+                Some("chief-proxy"),
+            ))
+            .unwrap();
+        clones
+            .insert(make_clone("chief-idle", "chief", 200, 602, None))
+            .unwrap();
+        clones
+            .in_flight_flag("ops-hl")
+            .store(true, Ordering::Release);
+
+        let traces = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        traces.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 9001,
+            actor_key: "ops".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: 1_700_000_001,
+            is_v2: true,
+            header_note: Some("-# Sync".to_owned()),
+        });
+        traces.register(ActiveTraceEntry {
+            channel_id: 601,
+            card_msg_id: 9002,
+            actor_key: "chief-proxy".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: 1_700_000_002,
+            is_v2: true,
+            header_note: Some("-# Proxy task".to_owned()),
+        });
+
+        let asks = AskStore::new();
+        let now = Instant::now();
+        let token = asks.register(
+            AskPrompt::new(
+                String::new(),
+                "chief-dpx".to_owned(),
+                601,
+                "Ship?".to_owned(),
+                None,
+                AskKind::Confirm { danger: true },
+                Locale::ZhCn,
+                300,
+                now,
+            ),
+            now,
+        );
+        asks.set_message_id(&token, 7777);
+
+        let snap = collect_cockpit_snapshot(
+            &daemon,
+            Some(&hub),
+            &tel,
+            &clones,
+            &asks,
+            &traces,
+            None,
+            false,
+            now,
+        );
+        assert_eq!(snap.running_groups.len(), 2);
+        // `ops`: main busy + headless clone busy.
+        let ops_g = &snap.running_groups[0];
+        assert_eq!(ops_g.owner_bot, "ops");
+        assert!(ops_g.main_running);
+        assert_eq!(ops_g.active_clones.len(), 1);
+        assert_eq!(ops_g.active_clones[0].clone_id, "ops-hl");
+        assert!(!ops_g.active_clones[0].is_desktop_proxy);
+        // `chief`: main idle + desktop-proxy clone busy attributed cleanly under `chief`.
+        let chief_g = &snap.running_groups[1];
+        assert_eq!(chief_g.owner_bot, "chief");
+        assert!(!chief_g.main_running);
+        assert_eq!(chief_g.active_clones.len(), 1);
+        assert_eq!(chief_g.active_clones[0].clone_id, "chief-dpx");
+        assert!(chief_g.active_clones[0].is_desktop_proxy);
+        // Clone ask carries parent `Chief` breadcrumb.
+        assert_eq!(snap.pending_asks.len(), 1);
+        assert!(snap.pending_asks[0].is_clone);
+        assert_eq!(snap.pending_asks[0].owner_display, "Chief");
+        // Idle group keeps `chief` (standby main + 1 idle clone) and drops `ops` (main busy + 0 idle clones).
+        assert_eq!(snap.idle_groups.len(), 1);
+        assert_eq!(snap.idle_groups[0].owner_bot, "chief");
+        assert!(!snap.idle_groups[0].main_busy);
+        assert_eq!(snap.idle_groups[0].idle_clones.len(), 1);
+        assert_eq!(snap.idle_groups[0].idle_clones[0].thread_id, 602);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1254,11 +2293,15 @@ mod tests {
         assert_eq!(calls.lock().unwrap().len(), 1);
 
         // 3. Transient 500 keeps message_id and never posts duplicates.
-        snap.running.push(CockpitRunningItem {
-            label: "Ops".to_owned(),
-            channel_id: 100,
-            started_epoch: Some(1_700_000_000),
-            note: None,
+        snap.running_groups.push(CockpitRunningGroup {
+            owner_bot: "ops".to_owned(),
+            owner_display: "Ops".to_owned(),
+            main_channel_id: Some(100),
+            owner_online: true,
+            main_running: true,
+            main_started_epoch: Some(1_700_000_000),
+            main_note: None,
+            active_clones: Vec::new(),
         });
         patch_status.store(500, Ordering::Release);
         assert_eq!(

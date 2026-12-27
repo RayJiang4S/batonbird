@@ -58,6 +58,8 @@ pub(crate) struct OperationalHealthMetrics {
     pub(crate) desktop_waiters_total: usize,
     pub(crate) offline_waiters: Vec<String>,
     pub(crate) degraded_lanes: Vec<String>,
+    pub(crate) active_routes: usize,
+    pub(crate) active_clones: usize,
     pub(crate) active_count: usize,
     pub(crate) pending_ask_count: usize,
     pub(crate) active_actors: Vec<String>,
@@ -72,21 +74,29 @@ pub(crate) fn collect_operational_health_with_work(
     trace_registry: Option<&super::trace_observer::ActiveTraceRegistry>,
 ) -> OperationalHealthMetrics {
     let mut out = OperationalHealthMetrics::default();
-    let mut active_set: BTreeSet<String> = BTreeSet::new();
+    let mut active_route_set: BTreeSet<String> = BTreeSet::new();
+    let mut active_clone_set: BTreeSet<String> = BTreeSet::new();
     if let Some(hub) = hub {
         for st in hub.bot_statuses() {
             let Some(bot) = st["bot"].as_str() else {
                 continue;
             };
+            let has_in_flight = !st["in_flight"].is_null();
+            let active_trace = st["active_trace"].as_bool().unwrap_or(false);
             if !daemon.bots.contains_key(bot) {
+                if (has_in_flight || active_trace)
+                    && let Some(clones) = clones
+                {
+                    for rec in clones.find_active_by_desktop_actor(bot) {
+                        active_clone_set.insert(rec.clone_id);
+                    }
+                }
                 continue;
             }
             out.desktop_waiters_total = out.desktop_waiters_total.saturating_add(1);
             let online = st["waiter_online"].as_bool().unwrap_or(false);
-            let has_in_flight = !st["in_flight"].is_null();
-            let active_trace = st["active_trace"].as_bool().unwrap_or(false);
             if has_in_flight || active_trace {
-                active_set.insert(bot.to_owned());
+                active_route_set.insert(bot.to_owned());
             }
             let transcript = resolve_bot_transcript_path(daemon, bot);
             if is_desktop_bot_effectively_active(
@@ -104,7 +114,7 @@ pub(crate) fn collect_operational_health_with_work(
     }
     for (lane_key, lt) in &telemetry.lanes {
         if lt.is_in_flight() {
-            active_set.insert(lane_key.clone());
+            active_route_set.insert(lane_key.clone());
         }
         if lt.consecutive_errors() >= HEADLESS_CONSECUTIVE_FAIL_THRESHOLD {
             out.degraded_lanes.push(lane_key.clone());
@@ -112,18 +122,35 @@ pub(crate) fn collect_operational_health_with_work(
     }
     if let Some(clones) = clones {
         for cid in clones.in_flight_ids() {
-            active_set.insert(cid);
+            active_clone_set.insert(cid);
         }
     }
     if let Some(reg) = trace_registry {
         for entry in reg.list() {
-            if !entry.actor_key.trim().is_empty() {
-                active_set.insert(entry.actor_key);
+            let matched_clone = clones.and_then(|c| {
+                c.find_by_thread_id(entry.channel_id)
+                    .or_else(|| c.get(&entry.actor_key))
+                    .or_else(|| {
+                        c.find_active_by_desktop_actor(&entry.actor_key)
+                            .into_iter()
+                            .next()
+                    })
+            });
+            if let Some(rec) = matched_clone {
+                active_clone_set.insert(rec.clone_id);
+            } else if !entry.actor_key.trim().is_empty() {
+                active_route_set.insert(entry.actor_key);
             }
         }
     }
-    out.active_count = active_set.len();
-    out.active_actors = active_set.into_iter().take(16).collect();
+    out.active_routes = active_route_set.len();
+    out.active_clones = active_clone_set.len();
+    out.active_count = out.active_routes.saturating_add(out.active_clones);
+    out.active_actors = active_route_set
+        .into_iter()
+        .chain(active_clone_set)
+        .take(16)
+        .collect();
     if let Some(asks) = ask_store {
         out.pending_ask_count = asks.list_pending(Instant::now()).len();
     }
@@ -1046,6 +1073,174 @@ mod tests {
         // Subsequent writes continue appending cleanly on the same open fd/inode.
         f.write_all(b"after\n").unwrap();
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "after\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_operational_health_splits_active_routes_and_clones() {
+        use crate::daemon::clone::{CloneRecord, CloneRegistry, CloneStatus};
+        use crate::daemon::engines::ActiveEngine;
+        use crate::daemon::trace_observer::{
+            ActiveTraceEntry, ActiveTraceRegistry, TraceRuntimeKind,
+        };
+        use crate::daemon_config::DaemonConfig;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-wd-split-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "lead", "bot": 20, "display_name": "Lead", "keychain_service": "s", "keychain_account": "a"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-solo",
+                    "channel": 100,
+                    "bot_actor": "lead",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-lead"),
+                        "conversation": "11111111-2222-3333-4444-555555555555"
+                    }
+                }
+            ]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "lead".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-lead")).unwrap(),
+        );
+        queues.insert(
+            "proxy-worker".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-proxy")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        let tel = DaemonTelemetry::new(&daemon);
+        let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+        clones
+            .insert(CloneRecord {
+                clone_id: "clone-hl".to_owned(),
+                owner_bot: "lead".to_owned(),
+                parent_channel: 100,
+                thread_id: 501,
+                name: "Secret Headless Title".to_owned(),
+                engine: ActiveEngine::Codex,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: BTreeSet::new(),
+                linked_roots: BTreeSet::new(),
+                created_epoch: 100,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: None,
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                transport: None,
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::All,
+            })
+            .unwrap();
+        clones
+            .insert(CloneRecord {
+                clone_id: "clone-dpx".to_owned(),
+                owner_bot: "lead".to_owned(),
+                parent_channel: 100,
+                thread_id: 502,
+                name: "Secret Proxy Title".to_owned(),
+                engine: ActiveEngine::Agy,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: BTreeSet::new(),
+                linked_roots: BTreeSet::new(),
+                created_epoch: 100,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: Some("proxy-worker".to_owned()),
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                transport: None,
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::All,
+            })
+            .unwrap();
+        clones
+            .in_flight_flag("clone-hl")
+            .store(true, Ordering::Release);
+        let traces = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        traces.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 9001,
+            actor_key: "lead".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: 1_700_000_000,
+            is_v2: true,
+            header_note: None,
+        });
+        traces.register(ActiveTraceEntry {
+            channel_id: 502,
+            card_msg_id: 9002,
+            actor_key: "proxy-worker".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: 1_700_000_010,
+            is_v2: true,
+            header_note: None,
+        });
+
+        let metrics = collect_operational_health_with_work(
+            &daemon,
+            Some(&hub),
+            &tel,
+            Some(&clones),
+            None,
+            Some(&traces),
+        );
+        // `proxy-worker` must NOT inflate desktop_waiters_total or offline_waiters.
+        assert_eq!(metrics.desktop_waiters_total, 1);
+        assert_eq!(metrics.active_routes, 1);
+        assert_eq!(metrics.active_clones, 2);
+        assert_eq!(metrics.active_count, 3);
+        assert_eq!(metrics.active_actors, vec!["lead", "clone-dpx", "clone-hl"]);
+        assert!(metrics.active_actors.iter().all(|a| !a.contains("Secret")));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -374,6 +374,22 @@ pub fn watchdog_remote_desktop_offline(
     }
 }
 
+pub fn watchdog_remote_desktop_offline_detailed(
+    locale: Locale,
+    node_id: &str,
+    details: &str,
+    mins: i64,
+) -> String {
+    match locale {
+        Locale::En => format!(
+            "⚠️ **Remote desktop listener offline**: `{node_id}` offline for ~{mins}m — {details}."
+        ),
+        Locale::ZhCn => {
+            format!("⚠️ **远端桌面监听掉线**：`{node_id}` 已离线约 {mins} 分钟 — {details}。")
+        }
+    }
+}
+
 pub fn watchdog_remote_desktop_recovered(locale: Locale, node_id: &str) -> String {
     match locale {
         Locale::En => format!(

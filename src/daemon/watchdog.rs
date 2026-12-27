@@ -57,6 +57,7 @@ pub(crate) struct OperationalHealthMetrics {
     pub(crate) desktop_waiters_online: usize,
     pub(crate) desktop_waiters_total: usize,
     pub(crate) offline_waiters: Vec<String>,
+    pub(crate) api_retry_waiters: Vec<String>,
     pub(crate) degraded_lanes: Vec<String>,
     pub(crate) active_routes: usize,
     pub(crate) active_clones: usize,
@@ -108,6 +109,14 @@ pub(crate) fn collect_operational_health_with_work(
             ) {
                 out.desktop_waiters_online = out.desktop_waiters_online.saturating_add(1);
             } else {
+                if transcript.is_some_and(|p| {
+                    crate::desktop_pull::transcript_tail_has_error_loop(
+                        p,
+                        crate::desktop_pull::CONSECUTIVE_ERROR_THRESHOLD,
+                    )
+                }) {
+                    out.api_retry_waiters.push(bot.to_owned());
+                }
                 out.offline_waiters.push(bot.to_owned());
             }
         }
@@ -251,12 +260,48 @@ impl RemoteHealthTracker {
                 {
                     self.alerted_waiter_offline.insert(node_id.to_owned());
                     let mins = ((now - first_seen) / 60).max(1);
-                    alerts.push(i18n::watchdog_remote_desktop_offline(
-                        locale,
-                        node_id,
-                        &offline_waiters.join(", "),
-                        mins,
-                    ));
+                    let api_retry_set: BTreeSet<&str> = node["api_retry_waiters"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                        .unwrap_or_default();
+                    let has_retry_overlap =
+                        offline_waiters.iter().any(|w| api_retry_set.contains(w));
+                    if has_retry_overlap {
+                        let details: Vec<String> = offline_waiters
+                            .iter()
+                            .map(|w| {
+                                if api_retry_set.contains(w) {
+                                    match locale {
+                                        i18n::Locale::En => format!(
+                                            "`{w}` (API retry loop — compact/rotate context)"
+                                        ),
+                                        i18n::Locale::ZhCn => format!(
+                                            "`{w}`（云端 API 连续重试，建议压缩/轮转上下文）"
+                                        ),
+                                    }
+                                } else {
+                                    match locale {
+                                        i18n::Locale::En => format!("`{w}` (listener detached)"),
+                                        i18n::Locale::ZhCn => format!("`{w}`（监听未挂载）"),
+                                    }
+                                }
+                            })
+                            .collect();
+                        let sep = locale.pick(", ", "；");
+                        alerts.push(i18n::watchdog_remote_desktop_offline_detailed(
+                            locale,
+                            node_id,
+                            &details.join(sep),
+                            mins,
+                        ));
+                    } else {
+                        alerts.push(i18n::watchdog_remote_desktop_offline(
+                            locale,
+                            node_id,
+                            &offline_waiters.join(", "),
+                            mins,
+                        ));
+                    }
                 }
             }
 
@@ -1241,6 +1286,113 @@ mod tests {
         assert_eq!(metrics.active_count, 3);
         assert_eq!(metrics.active_actors, vec!["lead", "clone-dpx", "clone-hl"]);
         assert!(metrics.active_actors.iter().all(|a| !a.contains("Secret")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn api_retry_waiters_detected_and_reported_distinctly() {
+        use crate::daemon_config::DaemonConfig;
+        use serde_json::json;
+
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-wd-retry-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tp_retry = dir.join("retry.jsonl");
+        fs::write(
+            &tp_retry,
+            concat!(
+                r#"{"type":"ERROR_MESSAGE","error":"stream idle timeout"}"#,
+                "\n",
+                r#"{"type":"ERROR_MESSAGE","error":"stream idle timeout"}"#,
+                "\n",
+                r#"{"type":"ERROR_MESSAGE","error":"stream idle timeout"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "retry-bot", "bot": 20, "display_name": "Retry", "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "plain-bot", "bot": 21, "display_name": "Plain", "keychain_service": "s", "keychain_account": "b"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "retry-solo",
+                    "channel": 100,
+                    "bot_actor": "retry-bot",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-r"),
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "transcript_path": tp_retry
+                    }
+                },
+                {
+                    "lane_key": "plain-solo",
+                    "channel": 101,
+                    "bot_actor": "plain-bot",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-p"),
+                        "conversation": "22222222-2222-3333-4444-555555555555"
+                    }
+                }
+            ]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "retry-bot".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-r")).unwrap(),
+        );
+        queues.insert(
+            "plain-bot".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-p")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        let tel = DaemonTelemetry::new(&daemon);
+        let ops = collect_operational_health_with_work(&daemon, Some(&hub), &tel, None, None, None);
+        assert_eq!(ops.offline_waiters, vec!["plain-bot", "retry-bot"]);
+        assert_eq!(ops.api_retry_waiters, vec!["retry-bot"]);
+
+        // RemoteHealthTracker distinguishes retry-stuck vs plain detached waiter (ZhCn + En).
+        let node = [json!({
+            "node_id": "host-b",
+            "reachable": true,
+            "healthy": true,
+            "offline_waiters": ["plain-bot", "retry-bot"],
+            "api_retry_waiters": ["retry-bot"],
+            "degraded_lanes": []
+        })];
+        let mut tr_zh = RemoteHealthTracker::default();
+        assert!(tr_zh.evaluate(&node, 100, i18n::Locale::ZhCn).is_empty());
+        let zh_alerts = tr_zh.evaluate(&node, 280, i18n::Locale::ZhCn);
+        assert_eq!(zh_alerts.len(), 1);
+        assert!(zh_alerts[0].contains("云端 API 连续重试"));
+        assert!(zh_alerts[0].contains("监听未挂载"));
+
+        let mut tr_en = RemoteHealthTracker::default();
+        assert!(tr_en.evaluate(&node, 100, i18n::Locale::En).is_empty());
+        let en_alerts = tr_en.evaluate(&node, 280, i18n::Locale::En);
+        assert_eq!(en_alerts.len(), 1);
+        assert!(en_alerts[0].contains("API retry loop"));
+        assert!(en_alerts[0].contains("listener detached"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

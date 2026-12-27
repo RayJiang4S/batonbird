@@ -451,9 +451,9 @@ routes) to `daemon.json`:
 - **4-state accent & Recently Completed (`v0.10.1`)**: uses Red (`0xE74C3C`) for high-risk `danger` approvals or faults, Amber (`0xF39C12`) for normal pending prompts, Blue (`0x3498DB`) when running, and Green (`0x2ECC71`) when idle & healthy. Adds a bounded `30m` / max `8` (1 per channel/thread) default-collapsed **Recently Completed** drawer hidden when empty, and keeps a single `🔄 Refresh` button (no shared view-filter toggles or context-free approvals).
 - **Persistent `batonbird ask` store (`v0.10.1`)**: stores unexpired prompts and anti-replay resolutions atomically in `<state_dir>/asks.json` (`0600`) using `expires_epoch`, pruning expired items and failing closed on corrupt JSON across restarts.
 - **Sanitized federation metrics**: `/v1/federation/health` carries only
-  `active_routes`, `active_clones`, `active_count`, `pending_ask_count`, and
-  capped `active_actors` IDs (no remote message content, titles, or
-  `<#channel_id>` links).
+  `active_routes`, `active_clones`, `active_count`, `pending_ask_count`,
+  `api_retry_waiters`, and capped `active_actors` IDs (no remote message
+  content, titles, or `<#channel_id>` links).
 - **Unread dot vs red badge hygiene**: Discord's `SUPPRESS_NOTIFICATIONS`
   (`4096`) flag still shows unread dots. Mute noisy background/mirror channels
   individually (**Mute Channel**, never **Mute Server**) to hide L3 unread dots

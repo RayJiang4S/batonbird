@@ -41,7 +41,7 @@ When the user asks to set up or initialize BatonBird (e.g., "Help me initialize 
   - `Codex one_shot`, `Grok headless`, `desktop_pull`: `/compact` and `/cmd` fail closed (Grok headless treats `/compact` as ordinary chat; desktop users should run them inside the desktop client).
 - **macOS permissions**: `batonbird permissions check [--config <path>] [--shim <path>] [--json]`, `batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`
 - **Desktop / local-peer consumer**:
-  - `batonbird wait <actor> --replace` (auto-reconnects cleanly across daemon restarts)
+  - `batonbird wait <actor> --replace` (auto-reconnects cleanly across repeated daemon restarts; `60s` window resets after `5s` healthy hold)
   - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] --stdin`
   - `batonbird reply <actor> [--reply-to <id>] [--badge-only] [--silent] --stdin`
   - `batonbird progress <actor> [--for <msg_id>] --text "<step>"` (updates explicit or passive live trace card's ephemeral status line)

@@ -325,6 +325,7 @@ pub(crate) struct CockpitFaultItem {
     pub(crate) owner_display: String,
     pub(crate) channel_id: Option<u64>,
     pub(crate) is_clone: bool,
+    pub(crate) api_retry: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -735,6 +736,8 @@ pub(crate) fn collect_cockpit_snapshot(
         })
         .collect();
 
+    let api_retry_set: BTreeSet<String> = ops.api_retry_waiters.into_iter().collect();
+
     // Enrich degraded lanes and offline desktop waiters with owner attribution.
     let degraded_lanes: Vec<CockpitFaultItem> = ops
         .degraded_lanes
@@ -746,6 +749,7 @@ pub(crate) fn collect_cockpit_snapshot(
                     owner_display: daemon.actor_display_name(&route.bot.actor_key),
                     channel_id: Some(route.spec.channel.get()),
                     is_clone: false,
+                    api_retry: false,
                 }
             } else if let Some(rec) = clones.get(&key) {
                 CockpitFaultItem {
@@ -753,6 +757,7 @@ pub(crate) fn collect_cockpit_snapshot(
                     owner_display: daemon.actor_display_name(&rec.owner_bot),
                     channel_id: Some(rec.thread_id),
                     is_clone: true,
+                    api_retry: false,
                 }
             } else {
                 let owner_display = daemon.actor_display_name(&key);
@@ -761,6 +766,7 @@ pub(crate) fn collect_cockpit_snapshot(
                     owner_display,
                     channel_id: None,
                     is_clone: false,
+                    api_retry: false,
                 }
             }
         })
@@ -770,12 +776,14 @@ pub(crate) fn collect_cockpit_snapshot(
         .offline_waiters
         .into_iter()
         .map(|key| {
+            let api_retry = api_retry_set.contains(&key);
             if let Some(ch) = bot_solo_channel.get(&key).copied() {
                 CockpitFaultItem {
                     owner_display: daemon.actor_display_name(&key),
                     key,
                     channel_id: Some(ch),
                     is_clone: false,
+                    api_retry,
                 }
             } else if let Some(rec) = clones.find_active_by_desktop_actor(&key).into_iter().next() {
                 CockpitFaultItem {
@@ -783,6 +791,7 @@ pub(crate) fn collect_cockpit_snapshot(
                     owner_display: daemon.actor_display_name(&rec.owner_bot),
                     channel_id: Some(rec.thread_id),
                     is_clone: true,
+                    api_retry,
                 }
             } else {
                 let owner_display = daemon.actor_display_name(&key);
@@ -791,6 +800,7 @@ pub(crate) fn collect_cockpit_snapshot(
                     owner_display,
                     channel_id: None,
                     is_clone: false,
+                    api_retry,
                 }
             }
         })
@@ -917,11 +927,16 @@ fn remote_node_active_total(rn: &CockpitRemoteNode) -> usize {
     }
 }
 
-fn format_fault_breadcrumb(item: &CockpitFaultItem) -> String {
-    match item.channel_id {
+fn format_fault_breadcrumb(item: &CockpitFaultItem, locale: Locale) -> String {
+    let base = match item.channel_id {
         Some(ch) if item.is_clone => format!("**{}** › 🧬 <#{ch}>", item.owner_display),
         Some(ch) => format!("**{}** <#{ch}>", item.owner_display),
         None => format!("`{}`", item.key),
+    };
+    if item.api_retry {
+        format!("{base}{}", locale.pick(" (API retry)", "（API重试中）"))
+    } else {
+        base
     }
 }
 
@@ -1057,7 +1072,7 @@ pub(crate) fn render_cockpit_v2(
                 .degraded_lanes
                 .iter()
                 .take(4)
-                .map(format_fault_breadcrumb)
+                .map(|it| format_fault_breadcrumb(it, locale))
                 .collect::<Vec<_>>()
                 .join(", ");
             let extra_cnt = snap.degraded_lanes.len().saturating_sub(4);
@@ -1079,7 +1094,7 @@ pub(crate) fn render_cockpit_v2(
                 .offline_waiters
                 .iter()
                 .take(4)
-                .map(format_fault_breadcrumb)
+                .map(|it| format_fault_breadcrumb(it, locale))
                 .collect::<Vec<_>>()
                 .join(", ");
             let extra_cnt = snap.offline_waiters.len().saturating_sub(4);
@@ -2048,19 +2063,21 @@ mod tests {
                 owner_display: "Chief".to_owned(),
                 channel_id: Some(502),
                 is_clone: true,
+                api_retry: true,
             }],
             degraded_lanes: vec![CockpitFaultItem {
                 key: "ops-solo".to_owned(),
                 owner_display: "Ops".to_owned(),
                 channel_id: Some(200),
                 is_clone: false,
+                api_retry: false,
             }],
             ..CockpitSnapshot::default()
         };
         let zh = render_cockpit_v2(&snap, Locale::ZhCn, None);
         let s = zh.to_string();
         assert!(s.contains("**Chief** › 🧬 [<#501>](https://discord.com/channels/3/501/888)"));
-        assert!(s.contains("**Chief** › 🧬 <#502>"));
+        assert!(s.contains("**Chief** › 🧬 <#502>（API重试中）"));
         assert!(s.contains("**Ops** <#200>"));
         assert_eq!(zh[0]["accent_color"], COLOR_RED);
     }

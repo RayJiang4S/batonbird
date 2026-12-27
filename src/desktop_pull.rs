@@ -39,28 +39,25 @@ const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CONCURRENT_IPC_CONNS: usize = 32;
 const TRANSCRIPT_ACTIVE_WINDOW: Duration = Duration::from_secs(60);
 const TRANSCRIPT_ERROR_TAIL_BYTES: u64 = 16 * 1024;
-const CONSECUTIVE_ERROR_THRESHOLD: usize = 3;
+pub(crate) const CONSECUTIVE_ERROR_THRESHOLD: usize = 3;
 
-/// Return `true` when the trailing complete JSONL records in `path` end with
-/// at least `threshold` consecutive `ERROR_MESSAGE` entries and no subsequent
-/// `PLANNER_RESPONSE`, `USER_INPUT`, or `GENERIC` record. Bounded tail read.
-pub(crate) fn transcript_tail_has_error_loop(path: &Path, threshold: usize) -> bool {
-    if threshold == 0 {
-        return false;
-    }
+/// Count trailing consecutive `ERROR_MESSAGE` entries in the bounded tail of
+/// `path`, stopping at the first newer `PLANNER_RESPONSE`, `USER_INPUT`, or
+/// `GENERIC` record.
+pub(crate) fn transcript_tail_error_streak(path: &Path) -> usize {
     let Ok(mut file) = File::open(path) else {
-        return false;
+        return 0;
     };
     let Ok(meta) = file.metadata() else {
-        return false;
+        return 0;
     };
     let len = meta.len();
     if len == 0 {
-        return false;
+        return 0;
     }
     let start = len.saturating_sub(TRANSCRIPT_ERROR_TAIL_BYTES);
     if file.seek(SeekFrom::Start(start)).is_err() {
-        return false;
+        return 0;
     }
     let mut buf = Vec::new();
     if file
@@ -68,7 +65,7 @@ pub(crate) fn transcript_tail_has_error_loop(path: &Path, threshold: usize) -> b
         .read_to_end(&mut buf)
         .is_err()
     {
-        return false;
+        return 0;
     }
     let text = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = text.lines().collect();
@@ -87,17 +84,21 @@ pub(crate) fn transcript_tail_has_error_loop(path: &Path, threshold: usize) -> b
         match val["type"].as_str() {
             Some("ERROR_MESSAGE") => {
                 consecutive_errors += 1;
-                if consecutive_errors >= threshold {
-                    return true;
-                }
             }
             Some("PLANNER_RESPONSE" | "USER_INPUT" | "GENERIC") => {
-                return false;
+                break;
             }
             _ => {}
         }
     }
-    false
+    consecutive_errors
+}
+
+/// Return `true` when the trailing complete JSONL records in `path` end with
+/// at least `threshold` consecutive `ERROR_MESSAGE` entries and no subsequent
+/// `PLANNER_RESPONSE`, `USER_INPUT`, or `GENERIC` record. Bounded tail read.
+pub(crate) fn transcript_tail_has_error_loop(path: &Path, threshold: usize) -> bool {
+    threshold > 0 && transcript_tail_error_streak(path) >= threshold
 }
 
 pub(crate) fn is_transcript_recently_active(path: Option<&Path>, max_age: Duration) -> bool {
@@ -1410,7 +1411,8 @@ pub enum DesktopIpcRequest {
 
 pub const WAIT_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
 pub const WAIT_RECONNECT_MAX: Duration = Duration::from_secs(2);
-pub const WAIT_RECONNECT_WINDOW: Duration = Duration::from_secs(30);
+pub const WAIT_RECONNECT_WINDOW: Duration = Duration::from_secs(60);
+pub const WAIT_HEALTHY_CONNECTION_RESET: Duration = Duration::from_secs(5);
 
 fn is_transient_wait_ipc_error(err: &str) -> bool {
     matches!(
@@ -1421,18 +1423,25 @@ fn is_transient_wait_ipc_error(err: &str) -> bool {
 
 /// Retry loop for `batonbird wait` so daemon hot-restarts (`stopping` or brief
 /// Unix-socket drops) reconnect silently and re-attach with `replace: true`.
-pub fn wait_with_reconnect_policy<CallFn, SleepFn>(
+/// Resets the retry window and backoff whenever a prior `wait` held a healthy
+/// connection for at least `healthy_reset`, preventing later restarts from
+/// inheriting an exhausted retry budget.
+#[allow(clippy::too_many_arguments)]
+pub fn wait_with_reconnect_policy_with_clock<CallFn, SleepFn, NowFn>(
     bot: &str,
     initial_replace: bool,
     timeout_secs: Option<u64>,
     max_window: Duration,
+    healthy_reset: Duration,
     stopping: &AtomicBool,
     mut call: CallFn,
     mut sleep_fn: SleepFn,
+    mut now_fn: NowFn,
 ) -> Result<Value>
 where
     CallFn: FnMut(DesktopIpcRequest) -> Result<Value>,
     SleepFn: FnMut(Duration),
+    NowFn: FnMut() -> Instant,
 {
     let mut replace = initial_replace;
     let mut delay = WAIT_RECONNECT_INITIAL;
@@ -1447,6 +1456,7 @@ where
             replace,
             timeout_secs,
         };
+        let call_started = now_fn();
         let outcome = call(req);
         let retryable = match &outcome {
             Ok(resp) => {
@@ -1460,8 +1470,13 @@ where
         if !retryable || stopping.load(Ordering::Acquire) {
             return outcome;
         }
-        let started = *retry_started.get_or_insert_with(Instant::now);
-        let elapsed = started.elapsed();
+        let now = now_fn();
+        if now.saturating_duration_since(call_started) >= healthy_reset {
+            retry_started = None;
+            delay = WAIT_RECONNECT_INITIAL;
+        }
+        let started = *retry_started.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(started);
         if elapsed >= max_window {
             return outcome;
         }
@@ -1471,6 +1486,33 @@ where
         // Always re-attach with replace=true after a transient restart/disconnect.
         replace = true;
     }
+}
+
+/// Backward-compatible wrapper using `WAIT_HEALTHY_CONNECTION_RESET` and `Instant::now`.
+pub fn wait_with_reconnect_policy<CallFn, SleepFn>(
+    bot: &str,
+    initial_replace: bool,
+    timeout_secs: Option<u64>,
+    max_window: Duration,
+    stopping: &AtomicBool,
+    call: CallFn,
+    sleep_fn: SleepFn,
+) -> Result<Value>
+where
+    CallFn: FnMut(DesktopIpcRequest) -> Result<Value>,
+    SleepFn: FnMut(Duration),
+{
+    wait_with_reconnect_policy_with_clock(
+        bot,
+        initial_replace,
+        timeout_secs,
+        max_window,
+        WAIT_HEALTHY_CONNECTION_RESET,
+        stopping,
+        call,
+        sleep_fn,
+        Instant::now,
+    )
 }
 
 /// Default production wrapper for `batonbird wait` with seamless restart reconnect.
@@ -3385,6 +3427,93 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "desktop_ipc_encode");
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn wait_reconnect_resets_window_after_healthy_connection_across_multiple_restarts() {
+        use std::cell::Cell;
+
+        let stopping = AtomicBool::new(false);
+        let clock = Cell::new(Instant::now());
+        let mut sleeps = Vec::new();
+        let mut call_idx = 0usize;
+        let res = wait_with_reconnect_policy_with_clock(
+            "lead-main",
+            true,
+            None,
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            &stopping,
+            |_| {
+                call_idx += 1;
+                match call_idx {
+                    // Restart #1
+                    1 => Ok(json!({"ok": false, "error": "stopping"})),
+                    // Healthy wait for 10 minutes, then Restart #2
+                    2 => {
+                        clock.set(clock.get() + Duration::from_secs(600));
+                        Ok(json!({"ok": false, "error": "stopping"}))
+                    }
+                    // Brief socket drop during Restart #2 (delay doubles to 1s)
+                    3 => Err("desktop_socket_connect"),
+                    // Healthy wait for 1 hour, then Restart #3
+                    4 => {
+                        clock.set(clock.get() + Duration::from_secs(3600));
+                        Ok(json!({"ok": false, "error": "stopping"}))
+                    }
+                    // Final healthy delivery
+                    _ => Ok(json!({"ok": true, "item": {"msg_id": 99}})),
+                }
+            },
+            |dur| {
+                sleeps.push(dur);
+                clock.set(clock.get() + dur);
+            },
+            || clock.get(),
+        )
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["item"]["msg_id"], 99);
+        // Backoff resets to 500ms after every healthy long-lived connection.
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(500),
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_millis(500),
+            ]
+        );
+    }
+
+    #[test]
+    fn wait_reconnect_gives_up_when_sustained_outage_exceeds_window() {
+        use std::cell::Cell;
+
+        let stopping = AtomicBool::new(false);
+        let clock = Cell::new(Instant::now());
+        let mut sleeps = Vec::new();
+        let res = wait_with_reconnect_policy_with_clock(
+            "lead-main",
+            true,
+            None,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            &stopping,
+            |_| Ok(json!({"ok": false, "error": "stopping"})),
+            |dur| {
+                sleeps.push(dur);
+                clock.set(clock.get() + dur);
+            },
+            || clock.get(),
+        )
+        .unwrap();
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["error"], "stopping");
+        assert_eq!(
+            sleeps.iter().copied().sum::<Duration>(),
+            Duration::from_secs(5)
+        );
     }
 
     #[test]

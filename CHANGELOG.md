@@ -2,6 +2,11 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.2`
+
+- Fix `batonbird wait` multi-restart reconnect exhaustion in `wait_with_reconnect_policy`: introduce `wait_with_reconnect_policy_with_clock` and reset `retry_started` and backoff whenever a prior `wait` held a healthy connection for at least `WAIT_HEALTHY_CONNECTION_RESET` (`5s`), and extend `WAIT_RECONNECT_WINDOW` to `60s`.
+- Expose `api_retry_waiters` (actor keys only, zero transcript text/PII) in `OperationalHealthMetrics` and `/v1/federation/health`, distinguishing trailing `>= 3` `ERROR_MESSAGE` retry loops from detached listeners in bilingual Watchdog alerts and Live Cockpit breadcrumbs (`(API retry)`).
+
 ## `v0.10.1`
 
 - Add a short-lived **Recently Completed** collapsible drawer inside Live Cockpit (`30m` TTL, max `8` entries, deduped to latest `1` per channel/thread, hidden when empty, placed above Idle & Clones with parent › clone breadcrumbs and jump links, capped at `MAX_RECENT_CHARS = 600`), wired to headless main lanes, headless clones, explicit desktop replies, and surfaced passive background completions/stale collapses while excluding private unmirrored desktop chats and empty wait callbacks.

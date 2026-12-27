@@ -2,6 +2,11 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.6`
+
+- Fix `ipc_busy` control-plane deadlock when 32+ long-lived `batonbird wait` consumers are attached: raise `MAX_CONCURRENT_IPC_CONNS` from `32` to `256` and introduce split quota `MAX_WAIT_IPC_CONNS = 224` via `spawn_ipc_server_with_split_limits` so at least `32` slots remain guaranteed for `status`, `drain`, `send`, `reply`, `progress`, `peer`, `ask`, and `clone` control commands.
+- Fix Live Cockpit Unread Completions links rendering raw URLs when summaries start with `#` or Markdown markers: strip leading `-#`, `#`, `>`, `•`, `-`, `*` iteratively and sanitize `#`, `~`, `|`, and `\` inside `sanitize_markdown_link_label` (and iteratively strip markers in `extract_cockpit_summary`).
+
 ## `v0.10.5`
 
 - Fix Codex `app-server` `thread/resume` timing out with `rpc_timeout` on resumed sessions larger than `256 KiB`: pass native `"excludeTurns": true` on `thread/resume`, raise `MAX_LINE_BYTES` from `256 KiB` to `4 MiB`, and switch both Codex `app-server` and AGY `acp` readers to `read_bounded_line_checked` so oversized lines emit structured `rpc_line_overflow` logs and fail idle handshake calls fast instead of silently hanging.

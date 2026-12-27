@@ -36,7 +36,8 @@ const TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const MAX_IPC_LINE_BYTES: u64 = 256 * 1024;
 const IPC_FIRST_LINE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const MAX_CONCURRENT_IPC_CONNS: usize = 32;
+pub const MAX_CONCURRENT_IPC_CONNS: usize = 256;
+pub const MAX_WAIT_IPC_CONNS: usize = 224;
 const TRANSCRIPT_ACTIVE_WINDOW: Duration = Duration::from_secs(60);
 const TRANSCRIPT_ERROR_TAIL_BYTES: u64 = 16 * 1024;
 pub(crate) const CONSECUTIVE_ERROR_THRESHOLD: usize = 3;
@@ -2411,8 +2412,23 @@ impl Drop for ConnGuard<'_> {
     }
 }
 
+fn try_reserve_conn(counter: &AtomicUsize, cap: usize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 /// Bind a `0600` blocking Unix domain socket listener (zero idle polling) and
-/// accept single-line JSON IPC requests with bounded read timeout and concurrency.
+/// accept single-line JSON IPC requests with bounded read timeout and split
+/// concurrency quotas (`MAX_WAIT_IPC_CONNS` for long-lived `wait` calls,
+/// reserving at least `32` guaranteed slots for short control commands).
 pub fn spawn_ipc_server<F>(
     socket_path: PathBuf,
     stopping: Arc<AtomicBool>,
@@ -2421,12 +2437,13 @@ pub fn spawn_ipc_server<F>(
 where
     F: Fn(DesktopIpcRequest) -> Value + Send + Sync + 'static,
 {
-    spawn_ipc_server_with_limits(
+    spawn_ipc_server_with_split_limits(
         socket_path,
         stopping,
         handler,
         IPC_FIRST_LINE_READ_TIMEOUT,
         MAX_CONCURRENT_IPC_CONNS,
+        MAX_WAIT_IPC_CONNS,
     )
 }
 
@@ -2436,6 +2453,27 @@ pub fn spawn_ipc_server_with_limits<F>(
     handler: Arc<F>,
     read_timeout: Duration,
     max_conns: usize,
+) -> Result<thread::JoinHandle<()>>
+where
+    F: Fn(DesktopIpcRequest) -> Value + Send + Sync + 'static,
+{
+    spawn_ipc_server_with_split_limits(
+        socket_path,
+        stopping,
+        handler,
+        read_timeout,
+        max_conns,
+        max_conns,
+    )
+}
+
+pub fn spawn_ipc_server_with_split_limits<F>(
+    socket_path: PathBuf,
+    stopping: Arc<AtomicBool>,
+    handler: Arc<F>,
+    read_timeout: Duration,
+    max_conns: usize,
+    max_wait_conns: usize,
 ) -> Result<thread::JoinHandle<()>>
 where
     F: Fn(DesktopIpcRequest) -> Value + Send + Sync + 'static,
@@ -2451,7 +2489,9 @@ where
         .map_err(|_| "desktop_socket_mode")?;
 
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let active_wait_conns = Arc::new(AtomicUsize::new(0));
     let cap = max_conns.max(1);
+    let wait_cap = max_wait_conns.min(cap);
     let handle = thread::Builder::new()
         .name("desktop-ipc".to_owned())
         .spawn(move || {
@@ -2465,24 +2505,7 @@ where
                 if !peer_uid_matches(&stream) {
                     continue;
                 }
-                let reserved = {
-                    let mut cur = active_conns.load(Ordering::Acquire);
-                    loop {
-                        if cur >= cap {
-                            break false;
-                        }
-                        match active_conns.compare_exchange_weak(
-                            cur,
-                            cur + 1,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => break true,
-                            Err(next) => cur = next,
-                        }
-                    }
-                };
-                if !reserved {
+                if !try_reserve_conn(&active_conns, cap) {
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                     let _ = stream.write_all(b"{\"ok\":false,\"error\":\"ipc_busy\"}\n");
                     let _ = stream.flush();
@@ -2491,6 +2514,7 @@ where
                 }
                 let h = Arc::clone(&handler);
                 let conns = Arc::clone(&active_conns);
+                let wait_conns = Arc::clone(&active_wait_conns);
                 thread::spawn(move || {
                     let _guard = ConnGuard(&conns);
                     let Ok(cloned) = stream.try_clone() else {
@@ -2512,6 +2536,14 @@ where
                         return;
                     }
                     let reply = match serde_json::from_str::<DesktopIpcRequest>(trimmed) {
+                        Ok(req) if matches!(req, DesktopIpcRequest::Wait { .. }) => {
+                            if !try_reserve_conn(&wait_conns, wait_cap) {
+                                json!({"ok": false, "error": "ipc_busy"})
+                            } else {
+                                let _wait_guard = ConnGuard(&wait_conns);
+                                h(req)
+                            }
+                        }
                         Ok(req) => h(req),
                         Err(_) => json!({"ok": false, "error": "invalid_ipc_request"}),
                     };
@@ -3039,6 +3071,135 @@ mod tests {
 
         drop(_release_guard);
         assert_eq!(first.join().unwrap()["ok"], true);
+
+        stopping.store(true, Ordering::Release);
+        wake_ipc_server(&sock);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_server_reserves_control_slots_when_wait_quota_is_full() {
+        let dir = temp_dir("ipc-split-cap");
+        let sock = dir.join("split.sock");
+        let stopping = Arc::new(AtomicBool::new(false));
+        let wait_entered = Arc::new(AtomicBool::new(false));
+        let wait_entered_srv = Arc::clone(&wait_entered);
+        let ctrl_entered = Arc::new(AtomicUsize::new(0));
+        let ctrl_entered_srv = Arc::clone(&ctrl_entered);
+        let hold_ctrl = Arc::new(AtomicBool::new(false));
+        let hold_ctrl_srv = Arc::clone(&hold_ctrl);
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_srv = Arc::clone(&release);
+
+        let srv = spawn_ipc_server_with_split_limits(
+            sock.clone(),
+            Arc::clone(&stopping),
+            Arc::new(move |req| match req {
+                DesktopIpcRequest::Wait { .. } => {
+                    wait_entered_srv.store(true, Ordering::Release);
+                    let (lk, cv) = &*release_srv;
+                    let g = lk.lock().unwrap();
+                    drop(cv.wait_while(g, |done| !*done).unwrap());
+                    json!({"ok": true, "kind": "wait"})
+                }
+                DesktopIpcRequest::Status | DesktopIpcRequest::Drain { .. } => {
+                    if hold_ctrl_srv.load(Ordering::Acquire) {
+                        ctrl_entered_srv.fetch_add(1, Ordering::AcqRel);
+                        let (lk, cv) = &*release_srv;
+                        let g = lk.lock().unwrap();
+                        drop(cv.wait_while(g, |done| !*done).unwrap());
+                    }
+                    json!({"ok": true, "kind": "ctrl"})
+                }
+                _ => json!({"ok": true}),
+            }),
+            Duration::from_secs(2),
+            3,
+            1,
+        )
+        .unwrap();
+
+        let s_wait = sock.clone();
+        let wait_thread = thread::spawn(move || {
+            ipc_call(
+                &s_wait,
+                &DesktopIpcRequest::Wait {
+                    bot: "b1".to_owned(),
+                    replace: true,
+                    timeout_secs: Some(5),
+                },
+            )
+            .unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !wait_entered.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(wait_entered.load(Ordering::Acquire));
+
+        // 2nd Wait is rejected by wait quota (`wait_cap = 1`), while control commands still pass.
+        let wait_busy = ipc_call(
+            &sock,
+            &DesktopIpcRequest::Wait {
+                bot: "b2".to_owned(),
+                replace: true,
+                timeout_secs: Some(5),
+            },
+        )
+        .unwrap();
+        assert_eq!(wait_busy["ok"], false);
+        assert_eq!(wait_busy["error"], "ipc_busy");
+
+        assert_eq!(
+            ipc_call(&sock, &DesktopIpcRequest::Status).unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            ipc_call(
+                &sock,
+                &DesktopIpcRequest::Drain {
+                    timeout_secs: Some(5),
+                    cancel: false
+                }
+            )
+            .unwrap()["ok"],
+            true
+        );
+
+        // Filling the remaining 2 control slots hits hard cap (`max_conns = 3`) with `ipc_busy`.
+        hold_ctrl.store(true, Ordering::Release);
+        let s_c1 = sock.clone();
+        let s_c2 = sock.clone();
+        let c1 = thread::spawn(move || ipc_call(&s_c1, &DesktopIpcRequest::Status).unwrap());
+        let c2 = thread::spawn(move || {
+            ipc_call(
+                &s_c2,
+                &DesktopIpcRequest::Drain {
+                    timeout_secs: Some(5),
+                    cancel: false,
+                },
+            )
+            .unwrap()
+        });
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while ctrl_entered.load(Ordering::Acquire) < 2 && Instant::now() < deadline2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ctrl_entered.load(Ordering::Acquire), 2);
+
+        let hard_busy = ipc_call(&sock, &DesktopIpcRequest::Status).unwrap();
+        assert_eq!(hard_busy["ok"], false);
+        assert_eq!(hard_busy["error"], "ipc_busy");
+
+        {
+            let (lk, cv) = &*release;
+            *lk.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(wait_thread.join().unwrap()["ok"], true);
+        assert_eq!(c1.join().unwrap()["ok"], true);
+        assert_eq!(c2.join().unwrap()["ok"], true);
 
         stopping.store(true, Ordering::Release);
         wake_ipc_server(&sock);

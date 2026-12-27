@@ -114,20 +114,51 @@ fn persist_global_recent(items: &[RecentCompletionRecord]) {
     }
 }
 
+fn strip_leading_markdown_markers(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let next = if let Some(rest) = trimmed.strip_prefix("-#") {
+            rest
+        } else if let Some(rest) = trimmed.strip_prefix(['#', '>', '•', '-', '*']) {
+            rest
+        } else {
+            return trimmed;
+        };
+        if next.len() == s.len() {
+            return trimmed;
+        }
+        s = next;
+    }
+}
+
 /// Strip Discord Markdown link-breaking characters so titles/summaries inside
 /// `[label](url)` never corrupt link rendering.
 pub(crate) fn sanitize_markdown_link_label(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let stripped = raw.trim().strip_prefix("-# ").unwrap_or(raw.trim()).trim();
+    const HOME_PLACEHOLDER: &str = "\u{E000}";
+    let stripped = strip_leading_markdown_markers(raw).replace("~/…", HOME_PLACEHOLDER);
     let cleaned: String = stripped
         .chars()
         .map(|c| {
             if c.is_control()
                 || matches!(
                     c,
-                    '[' | ']' | '(' | ')' | '`' | '*' | '_' | '<' | '>' | '\r' | '\n'
+                    '[' | ']'
+                        | '('
+                        | ')'
+                        | '`'
+                        | '*'
+                        | '_'
+                        | '<'
+                        | '>'
+                        | '#'
+                        | '~'
+                        | '|'
+                        | '\\'
+                        | '\r'
+                        | '\n'
                 )
             {
                 ' '
@@ -138,8 +169,10 @@ pub(crate) fn sanitize_markdown_link_label(raw: &str, max_chars: usize) -> Strin
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
-        .join(" ");
-    clip_chars_with_ellipsis(&cleaned, max_chars)
+        .join(" ")
+        .replace(HOME_PLACEHOLDER, "~/…");
+    let final_clean = strip_leading_markdown_markers(&cleaned);
+    clip_chars_with_ellipsis(final_clean, max_chars)
 }
 
 fn strip_urls_and_home_paths(text: &str) -> String {
@@ -184,10 +217,17 @@ pub(crate) fn extract_cockpit_summary(text: &str, max_chars: usize) -> Option<St
     }
     let pre = strip_urls_and_home_paths(text);
     let base = crate::lane_runtime::extract_deterministic_summary(&pre, max_chars.max(48));
-    let mut s = base.trim();
-    for prefix in ["-# ", "> ", "[完结]", "[SILENT]", "[NO_MIRROR]"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim();
+    let mut s = strip_leading_markdown_markers(base.trim());
+    loop {
+        let mut changed = false;
+        for prefix in ["[完结]", "[SILENT]", "[NO_MIRROR]"] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = strip_leading_markdown_markers(rest);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
     let label = sanitize_markdown_link_label(s, max_chars);
@@ -3281,5 +3321,35 @@ mod tests {
         );
         assert_eq!(calls.lock().unwrap().len(), count_before);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_markdown_link_label_strips_hashes_markdown_markers_and_renders_valid_link() {
+        let c1 = sanitize_markdown_link_label(
+            "# 来自 🐦 接力鸟 派单 · v0.10.5 （4 项修复与体验升级）",
+            48,
+        );
+        assert!(c1.starts_with("来自 🐦 接力鸟"));
+        assert!(!c1.contains('#'));
+        let rendered = format!("[{c1}](https://discord.com/channels/3/100/200)");
+        assert!(rendered.starts_with("[来自 🐦 接力鸟"));
+        assert!(!rendered.contains('#'));
+
+        let c2 = sanitize_markdown_link_label("-# 来自 🐦 接力鸟", 48);
+        assert_eq!(c2, "来自 🐦 接力鸟");
+
+        let c3 = sanitize_markdown_link_label("### > - # ~foo~ | bar\\baz", 48);
+        for bad in ['#', '~', '|', '\\', '[', ']', '(', ')'] {
+            assert!(!c3.contains(bad), "unexpected {bad:?} in {c3:?}");
+        }
+        assert!(
+            !c3.starts_with(|c: char| c.is_whitespace() || matches!(c, '#' | '-' | '>' | '•' | '*')),
+            "unexpected leading char in {c3:?}"
+        );
+        assert_eq!(c3, "foo bar baz");
+
+        let extracted = extract_cockpit_summary("-# 来自 🐦 接力鸟 派单 · v0.10.5", 48).unwrap();
+        assert!(extracted.starts_with("来自 🐦 接力鸟"));
+        assert!(!extracted.contains('#'));
     }
 }

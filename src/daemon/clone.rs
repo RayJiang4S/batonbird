@@ -1887,6 +1887,18 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
         });
 }
 
+fn add_owner_to_clone_thread(api: &DiscordPreview, thread_id: Id, owner_id: Id, op: &str) {
+    if let Err(err) = api.add_thread_member(thread_id, owner_id) {
+        let _ = super::emit(json!({
+            "clone_thread_member_warn": true,
+            "op": op,
+            "thread_id": thread_id.get(),
+            "owner": owner_id.get(),
+            "error": err,
+        }));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_clone_spawn(
     ctx: &Arc<DesktopIpcContext>,
@@ -1942,6 +1954,7 @@ pub(crate) fn handle_clone_spawn(
         let thread_id = api
             .create_thread(inherited.parent_channel, &name, auto_archive_mins)
             .ok_or("discord_thread_create_failed")?;
+        add_owner_to_clone_thread(&api, thread_id, ctx.daemon.config.owner, "spawn");
         let clone_id = ctx.clones.generate_clone_id(&ctx.daemon, owner);
         let (model, planner, effort) = match engine {
             ActiveEngine::Agy => {
@@ -2701,6 +2714,7 @@ pub(crate) fn handle_clone_adopt(
                     if let Some(mins) = auto_archive_mins_opt {
                         let _ = client.update_thread_auto_archive(tid, mins);
                     }
+                    add_owner_to_clone_thread(client, tid, ctx.daemon.config.owner, "adopt");
                 }
                 (tid, false)
             }
@@ -2709,6 +2723,7 @@ pub(crate) fn handle_clone_adopt(
                 let tid = client
                     .create_thread(inherited.parent_channel, &name, auto_archive_mins)
                     .ok_or("discord_thread_create_failed")?;
+                add_owner_to_clone_thread(client, tid, ctx.daemon.config.owner, "adopt");
                 (tid, true)
             }
         };
@@ -3334,6 +3349,11 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((method.clone(), path.clone(), payload));
+                if method == "PUT" && path.contains("/thread-members/") {
+                    return Ok(Response::builder()
+                        .status(204)
+                        .body(Body::builder().data(Vec::new()))?);
+                }
                 if method == "POST" && path.ends_with("/threads") {
                     return Ok(Response::builder()
                         .status(201)
@@ -3497,6 +3517,19 @@ mod tests {
         assert_eq!(mode_b["clone"]["desktop_actor"], "billing-sync");
         assert_eq!(mode_b["clone"]["mirror_desktop_turns"], true);
         assert_eq!(mode_b["clone"]["mirror_scope"], "all");
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(m, p, _)| m == "PUT" && p == "/api/v10/channels/7777/thread-members/1")
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|(m, p, _)| m == "PUT" && p == "/api/v10/channels/8888/thread-members/1")
+            );
+        }
         let toggled_off = handle_clone_mirror(&ctx, "billing-sync", false, None);
         assert_eq!(toggled_off["ok"], true);
         assert_eq!(toggled_off["mirror_desktop_turns"], false);
@@ -4257,5 +4290,190 @@ mod tests {
         assert!(!en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
         let zh = build_clone_identity_prompt(&rec, "主人", crate::i18n::Locale::ZhCn);
         assert!(zh.contains("独立分身"));
+    }
+
+    #[test]
+    fn clone_spawn_and_adopt_add_owner_as_thread_member_and_tolerate_403() {
+        use std::io::Read;
+        struct MemberMock {
+            member_status: Arc<std::sync::atomic::AtomicU16>,
+            calls: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl ureq::middleware::Middleware for MemberMock {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                if path == "/api/v10/users/@me" {
+                    return Ok(ureq::http::Response::builder().status(200).body(
+                        ureq::Body::builder().data(br#"{"id":"50","bot":true}"#.to_vec()),
+                    )?);
+                }
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone()));
+                if method == "POST" && path.ends_with("/threads") {
+                    let body = if self.member_status.load(Ordering::Acquire) == 204 {
+                        br#"{"id":"9101","type":11}"#.to_vec()
+                    } else {
+                        br#"{"id":"9102","type":11}"#.to_vec()
+                    };
+                    return Ok(ureq::http::Response::builder()
+                        .status(201)
+                        .body(ureq::Body::builder().data(body))?);
+                }
+                if method == "PUT" && path.contains("/thread-members/") {
+                    let code = self.member_status.load(Ordering::Acquire);
+                    return Ok(ureq::http::Response::builder()
+                        .status(code)
+                        .body(ureq::Body::builder().data(Vec::new()))?);
+                }
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(br#"{"id":"9999"}"#.to_vec()))?)
+            }
+        }
+        let dir = temp_dir("spawn-member");
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 42,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "lead-work", "bot": 50, "display_name": "Lead", "keychain_service": "s", "keychain_account": "j"}
+            ],
+            "routes": [{
+                "lane_key": "lead-work-solo",
+                "channel": 300,
+                "bot_actor": "lead-work",
+                "trust_domain": "company",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-lead-work"),
+                    "conversation": "33333333-2222-3333-4444-555555555555",
+                    "workspace_root": dir
+                }
+            }]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let member_status = Arc::new(std::sync::atomic::AtomicU16::new(204));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(MemberMock {
+                    member_status: Arc::clone(&member_status),
+                    calls: Arc::clone(&calls),
+                }),
+                Id::new(50).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let mut clients = BTreeMap::new();
+        clients.insert("lead-work".to_owned(), api);
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: None,
+            telemetry: Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("d.sock"),
+            clients,
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::new(CloneRegistry::open(&dir.join("state")).unwrap()),
+            conv_locks: Arc::new(ConversationLocks::default()),
+            overrides: Arc::new(RuntimeOverridesStore::open(&dir.join("state"))),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+                &daemon,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(false)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        let ok_204 = handle_clone_spawn(
+            &ctx,
+            "lead-work",
+            "Spawn Ok",
+            "codex",
+            None,
+            None,
+            None,
+            None,
+            "Check sidebar",
+        );
+        assert_eq!(ok_204["ok"], true);
+        assert_eq!(ok_204["clone"]["thread_id"], 9101);
+
+        member_status.store(403, Ordering::Release);
+        let ok_403_spawn = handle_clone_spawn(
+            &ctx,
+            "lead-work",
+            "Spawn Warn",
+            "codex",
+            None,
+            None,
+            None,
+            None,
+            "Tolerate 403",
+        );
+        assert_eq!(ok_403_spawn["ok"], true);
+        assert_eq!(ok_403_spawn["clone"]["thread_id"], 9102);
+
+        let ok_403_adopt = handle_clone_adopt(
+            &ctx,
+            "lead-work",
+            "Adopt Warn",
+            Some(9200),
+            None,
+            None,
+            Some("adopt-warn"),
+            Some("codex"),
+            Some("codex-sess-1"),
+            None,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(ok_403_adopt["ok"], true);
+
+        let recorded = calls.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|(m, p)| m == "PUT" && p == "/api/v10/channels/9101/thread-members/42")
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(m, p)| m == "PUT" && p == "/api/v10/channels/9102/thread-members/42")
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|(m, p)| m == "PUT" && p == "/api/v10/channels/9200/thread-members/42")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

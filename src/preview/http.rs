@@ -657,6 +657,23 @@ impl DiscordPreview {
         parsed["id"].as_str()?.parse::<NonZeroU64>().ok()
     }
 
+    /// Add a user to a Discord Thread (`PUT /channels/{thread}/thread-members/{user}`)
+    /// so newly created or first-time adopted Clone Threads appear under Joined
+    /// immediately without sending a mention notification.
+    pub fn add_thread_member(
+        &self,
+        thread_id: NonZeroU64,
+        user_id: NonZeroU64,
+    ) -> std::result::Result<(), String> {
+        let path = format!("/channels/{thread_id}/thread-members/{user_id}");
+        let resp = self.guarded(|| self.http.send("PUT", &path, Vec::new()));
+        match resp["status"].as_u64() {
+            Some(204 | 200) => Ok(()),
+            Some(code) => Err(format!("http_{code}")),
+            None => Err("transport_error".to_owned()),
+        }
+    }
+
     /// Archive/unarchive and lock/unlock a Discord Thread. If locking returns 403
     /// (missing MANAGE_THREADS), falls back once to updating `archived` only.
     /// Returns `Some(applied_locked)` on success.
@@ -3516,6 +3533,53 @@ mod scope_tests {
         let t2 = std::thread::spawn(move || b.send_standalone_segment(ch, "hello", 0, None, &[]));
         assert!(t1.join().unwrap());
         assert_eq!(t2.join().unwrap().map(NonZeroU64::get), Some(205));
+    }
+
+    #[test]
+    fn add_thread_member_accepts_204_200_and_reports_errors() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let status = Arc::new(AtomicUsize::new(204));
+        struct SharedMw(Arc<AtomicUsize>, Arc<Mutex<Vec<(String, String)>>>);
+        impl Middleware for SharedMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path = req.uri().path().to_owned();
+                if path == "/api/v10/users/@me" {
+                    let body = json!({"id":"11","bot":true}).to_string();
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(body.into_bytes()))?);
+                }
+                self.1.lock().unwrap().push((method, path));
+                let code = self.0.load(Ordering::Acquire) as u16;
+                Ok(Response::builder()
+                    .status(code)
+                    .body(Body::builder().data(b"{}".to_vec()))?)
+            }
+        }
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(SharedMw(Arc::clone(&status), Arc::clone(&calls))),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let tid = NonZeroU64::new(7777).unwrap();
+        let uid = NonZeroU64::new(1).unwrap();
+        assert_eq!(api.add_thread_member(tid, uid), Ok(()));
+        status.store(200, Ordering::Release);
+        assert_eq!(api.add_thread_member(tid, uid), Ok(()));
+        status.store(403, Ordering::Release);
+        assert_eq!(api.add_thread_member(tid, uid), Err("http_403".to_owned()));
+        let seen = calls.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for (m, p) in seen.iter() {
+            assert_eq!(m, "PUT");
+            assert_eq!(p, "/api/v10/channels/7777/thread-members/1");
+        }
     }
 
     #[test]

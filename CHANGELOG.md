@@ -2,6 +2,10 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.9.2`
+
+- Add `DiscordPreview::add_thread_member` (`PUT /channels/{thread}/thread-members/{owner}`) and call it best-effort on `clone spawn` and first-time `clone adopt` so newly created or adopted Clone Threads appear immediately under Joined in Discord's sidebar without mentioning or notifying the owner (errors log a warning without blocking clone creation). Subsequent ordinary turns never re-add the owner, strictly preserving Discord's `Leave Thread` semantics.
+
 ## `v0.9.1`
 
 - Exclude all `schedule` tool calls (both one-shot `DurationSeconds` timers and standing `CronExpression` jobs) and `GENERIC` `Task Description: Timer:` / `Cron:` records from active execution tracking, eliminating ghost `LiveTraceCard` progress cards and false 10m stale timeouts.

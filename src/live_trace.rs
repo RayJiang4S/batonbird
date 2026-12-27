@@ -2170,6 +2170,12 @@ fn failure_status_label(locale: Locale, reason: Option<&str>, silent: Duration) 
         Some("active_wall_limit") => locale
             .pick("⚠️ Max runtime reached", "⚠️ 达总时长上限")
             .to_owned(),
+        Some("stalled_spin_limit") => locale
+            .pick(
+                "⚠️ Stopped (no progress / spin limit)",
+                "⚠️ 已中止（长时间无实质进展）",
+            )
+            .to_owned(),
         Some("compact_timeout") => locale
             .pick("⚠️ Compaction timeout", "⚠️ 压缩超时")
             .to_owned(),
@@ -3245,6 +3251,30 @@ second line";
             retry_en.starts_with("-# ⚠️ Upstream API retry limit"),
             "got: {retry_en}"
         );
+        let spin_zh = zh.render_failure_summary(
+            3600,
+            t0 + Duration::from_secs(3600),
+            Some("stalled_spin_limit"),
+        );
+        assert!(
+            spin_zh.starts_with("-# ⚠️ 已中止（长时间无实质进展）"),
+            "got: {spin_zh}"
+        );
+        let spin_en = en.render_failure_summary(
+            3600,
+            t0 + Duration::from_secs(3600),
+            Some("stalled_spin_limit"),
+        );
+        assert!(
+            spin_en.starts_with("-# ⚠️ Stopped (no progress / spin limit)"),
+            "got: {spin_en}"
+        );
+        let wall_zh = zh.render_failure_summary(
+            810,
+            t0 + Duration::from_secs(810),
+            Some("active_wall_limit"),
+        );
+        assert!(wall_zh.starts_with("-# ⚠️ 达总时长上限"), "got: {wall_zh}");
 
         let empty_zh = LiveTraceCard::with_start(None, 100, t0).with_locale(Locale::ZhCn);
         assert_eq!(

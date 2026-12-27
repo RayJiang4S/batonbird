@@ -100,6 +100,38 @@ pub enum CodexTurnMode {
     Plan,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexWatchdogKind {
+    Turn,
+    Review,
+    Compact,
+}
+
+fn codex_turn_watchdog(kind: CodexWatchdogKind, now: Instant) -> PersistentTurnWatchdog {
+    let wd = PersistentTurnWatchdog::new(now, None);
+    match kind {
+        CodexWatchdogKind::Turn | CodexWatchdogKind::Review => wd,
+        CodexWatchdogKind::Compact => wd.with_max_wall(COMPACT_MAX_WALL),
+    }
+}
+
+fn is_codex_substantive_notification(method: &str, params: &Value) -> bool {
+    if matches!(
+        method,
+        "turn/completed" | "turn/plan/updated" | "turn/diff/updated"
+    ) {
+        return true;
+    }
+    if method.starts_with("item/") {
+        return !(method == "item/started"
+            && matches!(
+                params["item"]["type"].as_str(),
+                Some("userMessage" | "user_message")
+            ));
+    }
+    false
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CodexReviewTarget {
     UncommittedChanges,
@@ -1104,8 +1136,7 @@ impl EngineSessionPool {
         let mut last_plan_message: Option<String> = None;
         let mut output_bytes: u64 = 0;
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog =
-            PersistentTurnWatchdog::new(Instant::now(), None).with_max_wall(COMPACT_MAX_WALL);
+        let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Turn, Instant::now());
 
         loop {
             let now = Instant::now();
@@ -1142,6 +1173,7 @@ impl EngineSessionPool {
                     "stage": stage,
                     "elapsed_secs": watchdog.elapsed_secs(now),
                     "silent_secs": watchdog.silent_secs(now),
+                    "no_progress_secs": watchdog.no_progress_secs(now),
                     "first_fired": watchdog.first_fired(),
                     "scope": scope_id,
                 }));
@@ -1192,6 +1224,7 @@ impl EngineSessionPool {
                                     "stage": stage,
                                     "elapsed_secs": watchdog.elapsed_secs(err_now),
                                     "silent_secs": watchdog.silent_secs(err_now),
+                                    "no_progress_secs": watchdog.no_progress_secs(err_now),
                                     "first_fired": watchdog.first_fired(),
                                     "scope": scope_id,
                                 }));
@@ -1202,7 +1235,11 @@ impl EngineSessionPool {
                         }
                         continue;
                     }
-                    watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
+                    watchdog.note_rpc_event_kind(
+                        Instant::now(),
+                        is_codex_substantive_notification(&method, &params),
+                        progress_tx.as_ref(),
+                    );
                     handle.touch();
                     match method.as_str() {
                         "item/started" => {
@@ -1416,8 +1453,7 @@ impl EngineSessionPool {
         let mut last_tokens: Option<(u64, u64)> = None;
         let mut compact_step_idx: Option<u64> = None;
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog =
-            PersistentTurnWatchdog::new(Instant::now(), None).with_max_wall(COMPACT_MAX_WALL);
+        let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Compact, Instant::now());
 
         loop {
             let now = Instant::now();
@@ -1451,6 +1487,7 @@ impl EngineSessionPool {
                     "stage": stage,
                     "elapsed_secs": watchdog.elapsed_secs(now),
                     "silent_secs": watchdog.silent_secs(now),
+                    "no_progress_secs": watchdog.no_progress_secs(now),
                     "first_fired": watchdog.first_fired(),
                     "scope": scope_id,
                 }));
@@ -1498,6 +1535,7 @@ impl EngineSessionPool {
                                     "stage": stage,
                                     "elapsed_secs": watchdog.elapsed_secs(err_now),
                                     "silent_secs": watchdog.silent_secs(err_now),
+                                    "no_progress_secs": watchdog.no_progress_secs(err_now),
                                     "first_fired": watchdog.first_fired(),
                                     "scope": scope_id,
                                 }));
@@ -1706,8 +1744,7 @@ impl EngineSessionPool {
         let mut last_review_message: Option<String> = None;
         let mut output_bytes: u64 = 0;
         let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog =
-            PersistentTurnWatchdog::new(Instant::now(), None).with_max_wall(COMPACT_MAX_WALL);
+        let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Review, Instant::now());
 
         loop {
             let now = Instant::now();
@@ -1744,6 +1781,7 @@ impl EngineSessionPool {
                     "stage": stage,
                     "elapsed_secs": watchdog.elapsed_secs(now),
                     "silent_secs": watchdog.silent_secs(now),
+                    "no_progress_secs": watchdog.no_progress_secs(now),
                     "first_fired": watchdog.first_fired(),
                     "scope": scope_id,
                 }));
@@ -1797,6 +1835,7 @@ impl EngineSessionPool {
                                     "stage": stage,
                                     "elapsed_secs": watchdog.elapsed_secs(err_now),
                                     "silent_secs": watchdog.silent_secs(err_now),
+                                    "no_progress_secs": watchdog.no_progress_secs(err_now),
                                     "first_fired": watchdog.first_fired(),
                                     "scope": scope_id,
                                 }));
@@ -1807,7 +1846,11 @@ impl EngineSessionPool {
                         }
                         continue;
                     }
-                    watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
+                    watchdog.note_rpc_event_kind(
+                        Instant::now(),
+                        is_codex_substantive_notification(&method, &params),
+                        progress_tx.as_ref(),
+                    );
                     handle.touch();
                     match method.as_str() {
                         "item/started" => {
@@ -2898,5 +2941,124 @@ for raw in sys.stdin:
         assert!(start.elapsed() < Duration::from_secs(5));
         pool2.shutdown_all();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_watchdog_policies_separate_turn_review_from_compact_and_classify_notifications() {
+        use super::super::persistent_watchdog::{DEFAULT_NO_PROGRESS_SPIN_LIMIT, TurnWallPolicy};
+        use crate::liveness::GroupSnapshot;
+
+        let t0 = Instant::now();
+        let idle = GroupSnapshot::default();
+        assert_eq!(
+            codex_turn_watchdog(CodexWatchdogKind::Turn, t0).wall_policy(),
+            TurnWallPolicy::ProgressDriven {
+                no_progress_limit: DEFAULT_NO_PROGRESS_SPIN_LIMIT
+            }
+        );
+        assert_eq!(
+            codex_turn_watchdog(CodexWatchdogKind::Review, t0).wall_policy(),
+            TurnWallPolicy::ProgressDriven {
+                no_progress_limit: DEFAULT_NO_PROGRESS_SPIN_LIMIT
+            }
+        );
+        assert_eq!(
+            codex_turn_watchdog(CodexWatchdogKind::Compact, t0).wall_policy(),
+            TurnWallPolicy::FixedWall(COMPACT_MAX_WALL)
+        );
+
+        assert!(is_codex_substantive_notification(
+            "item/started",
+            &json!({"item": {"type": "commandExecution"}})
+        ));
+        assert!(is_codex_substantive_notification(
+            "item/commandExecution/outputDelta",
+            &json!({"delta": "ok"})
+        ));
+        assert!(is_codex_substantive_notification(
+            "item/agentMessage/delta",
+            &json!({"delta": "hi"})
+        ));
+        assert!(is_codex_substantive_notification(
+            "item/completed",
+            &json!({"item": {"type": "commandExecution"}})
+        ));
+        assert!(is_codex_substantive_notification(
+            "turn/completed",
+            &json!({})
+        ));
+        assert!(!is_codex_substantive_notification(
+            "item/started",
+            &json!({"item": {"type": "userMessage"}})
+        ));
+        assert!(!is_codex_substantive_notification(
+            "thread/tokenUsage/updated",
+            &json!({})
+        ));
+        assert!(!is_codex_substantive_notification(
+            "thread/compacted",
+            &json!({})
+        ));
+        assert!(!is_codex_substantive_notification(
+            "turn/started",
+            &json!({})
+        ));
+
+        // Both Turn and Review survive past 810s and 3600s with continuous substantive Codex events.
+        for kind in [CodexWatchdogKind::Turn, CodexWatchdogKind::Review] {
+            let mut wd = codex_turn_watchdog(kind, t0);
+            wd.mark_first_fired();
+            for step in 1..=14u64 {
+                let t = t0 + Duration::from_secs(step * 300);
+                let (method, params) = match step % 3 {
+                    0 => (
+                        "item/started",
+                        json!({"item": {"type": "commandExecution"}}),
+                    ),
+                    1 => (
+                        "item/commandExecution/outputDelta",
+                        json!({"delta": "tick"}),
+                    ),
+                    _ => (
+                        "item/completed",
+                        json!({"item": {"type": "commandExecution"}}),
+                    ),
+                };
+                wd.note_rpc_event_kind(t, is_codex_substantive_notification(method, &params), None);
+                assert!(
+                    wd.poll_with_snapshot(t, &idle, 0, "codex", "scope", None)
+                        .is_ok(),
+                    "{kind:?} stopped early at {}s",
+                    step * 300
+                );
+            }
+            assert!(
+                wd.poll_with_snapshot(
+                    t0 + Duration::from_secs(810),
+                    &idle,
+                    0,
+                    "codex",
+                    "scope",
+                    None
+                )
+                .is_ok()
+            );
+        }
+
+        // Compact retains fixed 810s deadline.
+        let mut wd_compact = codex_turn_watchdog(CodexWatchdogKind::Compact, t0);
+        wd_compact.mark_first_fired();
+        wd_compact.note_rpc_event_kind(t0 + Duration::from_secs(500), true, None);
+        assert_eq!(
+            wd_compact.poll_with_snapshot(
+                t0 + Duration::from_secs(810),
+                &idle,
+                0,
+                "codex",
+                "compact",
+                None
+            ),
+            Err("active_wall_limit")
+        );
     }
 }

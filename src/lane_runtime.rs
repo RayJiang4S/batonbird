@@ -1659,8 +1659,12 @@ pub fn failure_notice_in(reason: &str, locale: crate::i18n::Locale) -> &'static 
             "子进程陷入内核不可中断等待（疑为外置卷或驱动挂起），我已停止本轮且未自动重试。请先检查权限或挂载状态。",
         ),
         "active_wall_limit" => locale.pick(
-            "Reached the maximum active runtime limit; stopped waiting without auto-retry. External task state is unconfirmed.",
-            "本轮运行已达最大总时长上限，我已停止等待且未自动重试。外部任务结果尚未确认。",
+            "Reached the fixed maximum runtime limit for this operation; stopped safely without auto-retry. Prior external actions were not replayed; please check current state before retrying.",
+            "本操作已达固定最大运行总时长上限，我已安全停止且未自动重试。已执行的外部操作不会被自动重放，请先核对当前状态。",
+        ),
+        "stalled_spin_limit" => locale.pick(
+            "Subprocess activity or heartbeats continued for an extended period with no substantive model/tool progress (possible spin loop); stopped safely without auto-retry. Prior external actions were not replayed; please check current state before retrying.",
+            "子进程或心跳长时间持续但无实质模型/工具进展（疑为空转循环），我已安全停止本轮且未自动重试。已执行的外部操作不会被自动重放，请先核对当前状态再决定是否继续。",
         ),
         "api_retry_loop" => locale.pick(
             "Upstream AI API timed out or failed repeatedly across consecutive retries; stopped this turn safely without auto-retry. Consider retrying later, running /compact if context is very large, or switching models with /model.",
@@ -3638,6 +3642,20 @@ let ignored = 1;
         let compact_en = failure_notice_in("compact_timeout", crate::i18n::Locale::En);
         assert!(compact_en.contains("Context compaction timed out"));
         assert!(compact_en.contains("15-minute"));
+
+        let wall_zh = failure_notice_in("active_wall_limit", crate::i18n::Locale::ZhCn);
+        assert!(wall_zh.contains("固定最大运行总时长"));
+        assert!(wall_zh.contains("不会被自动重放"));
+        let wall_en = failure_notice_in("active_wall_limit", crate::i18n::Locale::En);
+        assert!(wall_en.contains("fixed maximum runtime limit"));
+        assert!(wall_en.contains("not replayed"));
+
+        let spin_zh = failure_notice_in("stalled_spin_limit", crate::i18n::Locale::ZhCn);
+        assert!(spin_zh.contains("无实质模型/工具进展"));
+        assert!(spin_zh.contains("不会被自动重放"));
+        let spin_en = failure_notice_in("stalled_spin_limit", crate::i18n::Locale::En);
+        assert!(spin_en.contains("no substantive model/tool progress"));
+        assert!(spin_en.contains("not replayed"));
     }
 
     #[test]

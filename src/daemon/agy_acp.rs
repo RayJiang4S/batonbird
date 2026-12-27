@@ -801,6 +801,18 @@ fn tool_call_summary(update: &Value) -> (String, Option<String>) {
     (kind, detail)
 }
 
+fn is_agy_substantive_update(update: &Value) -> bool {
+    matches!(
+        update["sessionUpdate"].as_str().unwrap_or(""),
+        "tool_call"
+            | "tool_call_update"
+            | "agent_message_chunk"
+            | "agent_thought_chunk"
+            | "plan"
+            | "turn_completed"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_agy_turn_on_pool(
     pool: &EngineSessionPool,
@@ -1038,6 +1050,7 @@ pub(crate) fn run_agy_turn_on_pool(
                 "stage": stage,
                 "elapsed_secs": watchdog.elapsed_secs(now),
                 "silent_secs": watchdog.silent_secs(now),
+                "no_progress_secs": watchdog.no_progress_secs(now),
                 "first_fired": watchdog.first_fired(),
                 "scope": scope_id,
             }));
@@ -1065,7 +1078,11 @@ pub(crate) fn run_agy_turn_on_pool(
                 if !ev_sid.is_empty() && ev_sid != session_id {
                     continue;
                 }
-                watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
+                watchdog.note_rpc_event_kind(
+                    Instant::now(),
+                    is_agy_substantive_update(&update),
+                    progress_tx.as_ref(),
+                );
                 handle.touch();
                 let kind_tag = update["sessionUpdate"].as_str().unwrap_or("");
                 match kind_tag {

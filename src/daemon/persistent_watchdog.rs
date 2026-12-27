@@ -4,7 +4,9 @@
 use crate::{
     lane_runtime::Result,
     live_trace::LiveEvent,
-    liveness::{LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_group},
+    liveness::{
+        GroupSnapshot, LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_group,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -24,7 +26,19 @@ pub(crate) const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const FIRST_STEP_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const COMPACT_MAX_WALL: Duration = Duration::from_secs(13 * 60 + 30);
+pub(crate) const DEFAULT_NO_PROGRESS_SPIN_LIMIT: Duration = Duration::from_secs(3600);
 pub(crate) const DEFAULT_MAX_CONSECUTIVE_API_RETRIES: u32 = 6;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TurnWallPolicy {
+    /// Ordinary & review turns: no fixed total-elapsed wall cap while
+    /// substantive progress continues; stops infinite CPU/heartbeat spins
+    /// after `no_progress_limit` without substantive progress.
+    ProgressDriven { no_progress_limit: Duration },
+    /// Fixed-deadline operations such as `/compact` (`COMPACT_MAX_WALL`).
+    FixedWall(Duration),
+}
 pub(crate) const MAX_OUTPUT_CHARS: usize = 128 * 1024;
 pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_POLL_BYTES: u64 = 512 * 1024;
@@ -133,6 +147,8 @@ pub(crate) struct PersistentTurnWatchdog {
     turn_started_at: Instant,
     last_rpc_event_at: Instant,
     last_activity_at: Instant,
+    last_progress_at: Instant,
+    no_progress_limit: Option<Duration>,
     first_timeout: Duration,
     idle_timeout: Duration,
     first_fired: bool,
@@ -161,6 +177,7 @@ impl PersistentTurnWatchdog {
             IDLE_TURN_TIMEOUT,
             transcript_path,
         )
+        .with_progress_driven(DEFAULT_NO_PROGRESS_SPIN_LIMIT)
     }
 
     pub(crate) fn with_config(
@@ -181,6 +198,8 @@ impl PersistentTurnWatchdog {
             turn_started_at: now,
             last_rpc_event_at: now,
             last_activity_at: now,
+            last_progress_at: now,
+            no_progress_limit: None,
             first_timeout,
             idle_timeout,
             first_fired: false,
@@ -212,9 +231,24 @@ impl PersistentTurnWatchdog {
         self
     }
 
+    pub(crate) fn with_progress_driven(mut self, no_progress_limit: Duration) -> Self {
+        self.liveness.disable_max_wall();
+        self.no_progress_limit = Some(no_progress_limit);
+        self
+    }
+
     pub(crate) fn with_max_wall(mut self, max_wall: Duration) -> Self {
         self.liveness.set_max_wall(max_wall);
+        self.no_progress_limit = None;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wall_policy(&self) -> TurnWallPolicy {
+        match self.no_progress_limit {
+            Some(no_progress_limit) => TurnWallPolicy::ProgressDriven { no_progress_limit },
+            None => TurnWallPolicy::FixedWall(self.liveness.policy().max_wall),
+        }
     }
 
     #[cfg(test)]
@@ -223,13 +257,17 @@ impl PersistentTurnWatchdog {
         self
     }
 
-    pub(crate) fn note_rpc_event(
+    pub(crate) fn note_rpc_event_kind(
         &mut self,
         now: Instant,
+        substantive: bool,
         progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
     ) {
         self.last_rpc_event_at = now;
         self.last_activity_at = now;
+        if substantive {
+            self.last_progress_at = now;
+        }
         self.consecutive_api_retries = 0;
         if self.in_retry_state {
             self.in_retry_state = false;
@@ -237,6 +275,14 @@ impl PersistentTurnWatchdog {
                 let _ = tx.try_send(LiveEvent::UpstreamRecovered);
             }
         }
+    }
+
+    pub(crate) fn note_rpc_event(
+        &mut self,
+        now: Instant,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) {
+        self.note_rpc_event_kind(now, true, progress_tx);
     }
 
     pub(crate) fn note_upstream_retry(
@@ -350,6 +396,7 @@ impl PersistentTurnWatchdog {
             } else {
                 self.consecutive_api_retries = 0;
                 self.last_activity_at = now;
+                self.last_progress_at = now;
                 if self.in_retry_state {
                     self.in_retry_state = false;
                     if let Some(tx) = progress_tx {
@@ -454,6 +501,11 @@ impl PersistentTurnWatchdog {
             .as_secs()
     }
 
+    pub(crate) fn no_progress_secs(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.last_progress_at)
+            .as_secs()
+    }
+
     pub(crate) fn poll(
         &mut self,
         now: Instant,
@@ -463,10 +515,49 @@ impl PersistentTurnWatchdog {
         scope: &str,
         progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
     ) -> Result<()> {
+        self.poll_with_sampler(
+            now,
+            || sample_process_group(pgid, pgid as u32),
+            output_bytes,
+            engine,
+            scope,
+            progress_tx,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poll_with_snapshot(
+        &mut self,
+        now: Instant,
+        snap: &GroupSnapshot,
+        output_bytes: u64,
+        engine: &str,
+        scope: &str,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) -> Result<()> {
+        self.poll_with_sampler(
+            now,
+            || snap.clone(),
+            output_bytes,
+            engine,
+            scope,
+            progress_tx,
+        )
+    }
+
+    fn poll_with_sampler(
+        &mut self,
+        now: Instant,
+        sample_fn: impl FnOnce() -> GroupSnapshot,
+        output_bytes: u64,
+        engine: &str,
+        scope: &str,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) -> Result<()> {
         if self.liveness.is_sample_due(now) {
             self.poll_transcript(now, engine, scope, progress_tx)?;
             self.poll_retry_log(now, engine, scope, progress_tx)?;
-            let snap = sample_process_group(pgid, pgid as u32);
+            let snap = sample_fn();
             match self.liveness.evaluate(now, &snap, output_bytes) {
                 LivenessVerdict::ActiveRenew { active_cmd, .. } => {
                     self.last_activity_at = now;
@@ -496,6 +587,11 @@ impl PersistentTurnWatchdog {
             } else {
                 "first_timeout"
             });
+        }
+        if let Some(spin_limit) = self.no_progress_limit
+            && now.saturating_duration_since(self.last_progress_at) >= spin_limit
+        {
+            return Err("stalled_spin_limit");
         }
         Ok(())
     }
@@ -821,6 +917,10 @@ mod tests {
         let mut wd_wall =
             PersistentTurnWatchdog::new(t0, None).with_max_wall(Duration::from_secs(5));
         assert_eq!(
+            wd_wall.wall_policy(),
+            TurnWallPolicy::FixedWall(Duration::from_secs(5))
+        );
+        assert_eq!(
             wd_wall.poll(
                 t0 + Duration::from_secs(6),
                 999_999_999,
@@ -832,6 +932,239 @@ mod tests {
             Err("active_wall_limit")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_driven_turn_crosses_810s_and_3600s_while_compact_idle_retry_and_spin_still_stop() {
+        let t0 = Instant::now();
+        let idle_snap = GroupSnapshot::default();
+        let mk_cpu = |child_cpu_ns: u64| GroupSnapshot {
+            processes: vec![],
+            total_cpu_ns: child_cpu_ns,
+            child_cpu_ns,
+            child_live_count: 1,
+            active_child: Some("tool".to_owned()),
+            any_uninterruptible_hang: false,
+            live_count: 2,
+        };
+
+        // 1. Continuous substantive progress crosses 810s, 3600s, and reaches 5400s cleanly.
+        let mut wd = PersistentTurnWatchdog::new(t0, None);
+        assert_eq!(
+            wd.wall_policy(),
+            TurnWallPolicy::ProgressDriven {
+                no_progress_limit: DEFAULT_NO_PROGRESS_SPIN_LIMIT
+            }
+        );
+        wd.mark_first_fired();
+        for step in 1..=18u64 {
+            let t = t0 + Duration::from_secs(step * 300);
+            wd.note_rpc_event_kind(t, true, None);
+            assert!(
+                wd.poll_with_snapshot(t, &idle_snap, 0, "codex", "turn-prog", None)
+                    .is_ok(),
+                "unexpected failure at {}s",
+                step * 300
+            );
+        }
+        assert!(
+            wd.poll_with_snapshot(
+                t0 + Duration::from_secs(811),
+                &idle_snap,
+                0,
+                "codex",
+                "turn-prog",
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            wd.poll_with_snapshot(
+                t0 + Duration::from_secs(5400),
+                &idle_snap,
+                0,
+                "codex",
+                "turn-prog",
+                None
+            )
+            .is_ok()
+        );
+
+        // 2. Long silent single tool step (< 3600s) renewed by child CPU then followed by RPC progress crosses 3600s.
+        let mut wd_long_tool = PersistentTurnWatchdog::new(t0, None);
+        wd_long_tool.mark_first_fired();
+        let mut cpu = 0u64;
+        let mut now = t0;
+        for cycle in 0..4u64 {
+            // 20m of real child CPU growth without RPC events.
+            for _ in 0..80u64 {
+                now += Duration::from_secs(15);
+                cpu += 50_000_000;
+                assert!(
+                    wd_long_tool
+                        .poll_with_snapshot(now, &mk_cpu(cpu), 0, "codex", "long-tool", None)
+                        .is_ok(),
+                    "cycle {cycle} failed at {}s",
+                    now.saturating_duration_since(t0).as_secs()
+                );
+            }
+            // Tool finishes and reports substantive progress.
+            wd_long_tool.note_rpc_event_kind(now, true, None);
+        }
+        assert!(now.saturating_duration_since(t0) >= Duration::from_secs(4800));
+
+        // 3. Infinite CPU spin with ZERO substantive progress stops at no_progress_limit (3600s).
+        let mut wd_cpu_spin = PersistentTurnWatchdog::new(t0, None);
+        wd_cpu_spin.mark_first_fired();
+        let mut spin_cpu = 0u64;
+        let mut spin_res = Ok(());
+        for tick in 1..=240u64 {
+            let t = t0 + Duration::from_secs(tick * 15);
+            spin_cpu += 50_000_000;
+            let r = wd_cpu_spin.poll_with_snapshot(t, &mk_cpu(spin_cpu), 0, "codex", "spin", None);
+            if tick < 240 {
+                assert!(r.is_ok(), "CPU spin stopped too early at {}s", tick * 15);
+            } else {
+                spin_res = r;
+            }
+        }
+        assert_eq!(spin_res, Err("stalled_spin_limit"));
+
+        // 4. Heartbeat-only spin with ZERO substantive progress stops at 3600s.
+        let mut wd_hb_spin = PersistentTurnWatchdog::new(t0, None);
+        wd_hb_spin.mark_first_fired();
+        let mut hb_res = Ok(());
+        for tick in 1..=30u64 {
+            let t = t0 + Duration::from_secs(tick * 120);
+            wd_hb_spin.note_rpc_event_kind(t, false, None);
+            let r = wd_hb_spin.poll_with_snapshot(t, &idle_snap, 0, "codex", "hb-spin", None);
+            if tick < 30 {
+                assert!(
+                    r.is_ok(),
+                    "heartbeat spin stopped too early at {}s",
+                    tick * 120
+                );
+            } else {
+                hb_res = r;
+            }
+        }
+        assert_eq!(hb_res, Err("stalled_spin_limit"));
+
+        // 5. True silence still trips first_timeout / idle_timeout (NOT stalled_spin_limit).
+        let mut wd_first = PersistentTurnWatchdog::new(t0, None);
+        assert!(
+            wd_first
+                .poll_with_snapshot(
+                    t0 + Duration::from_secs(599),
+                    &idle_snap,
+                    0,
+                    "codex",
+                    "silent-first",
+                    None
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            wd_first.poll_with_snapshot(
+                t0 + Duration::from_secs(600),
+                &idle_snap,
+                0,
+                "codex",
+                "silent-first",
+                None
+            ),
+            Err("first_timeout")
+        );
+
+        let mut wd_idle = PersistentTurnWatchdog::new(t0, None);
+        wd_idle.mark_first_fired();
+        assert_eq!(
+            wd_idle.poll_with_snapshot(
+                t0 + Duration::from_secs(600),
+                &idle_snap,
+                0,
+                "codex",
+                "silent-idle",
+                None
+            ),
+            Err("idle_timeout")
+        );
+
+        // 6. Retry loop trips api_retry_loop and does NOT reset last_progress_at.
+        let mut wd_retry = PersistentTurnWatchdog::new(t0, None).with_max_consecutive_retries(2);
+        wd_retry.mark_first_fired();
+        assert!(
+            wd_retry
+                .note_upstream_retry(
+                    t0 + Duration::from_secs(100),
+                    "codex",
+                    "r",
+                    None,
+                    "timeout",
+                    None
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            wd_retry.no_progress_secs(t0 + Duration::from_secs(100)),
+            100
+        );
+        assert!(
+            wd_retry
+                .note_upstream_retry(
+                    t0 + Duration::from_secs(200),
+                    "codex",
+                    "r",
+                    None,
+                    "timeout",
+                    None
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            wd_retry.note_upstream_retry(
+                t0 + Duration::from_secs(300),
+                "codex",
+                "r",
+                None,
+                "timeout",
+                None
+            ),
+            Err("api_retry_loop")
+        );
+
+        // 7. Compact FixedWall(COMPACT_MAX_WALL) still stops on schedule at 810s even with progress.
+        let mut wd_compact = PersistentTurnWatchdog::new(t0, None).with_max_wall(COMPACT_MAX_WALL);
+        assert_eq!(
+            wd_compact.wall_policy(),
+            TurnWallPolicy::FixedWall(COMPACT_MAX_WALL)
+        );
+        wd_compact.mark_first_fired();
+        wd_compact.note_rpc_event_kind(t0 + Duration::from_secs(400), true, None);
+        wd_compact.note_rpc_event_kind(t0 + Duration::from_secs(805), true, None);
+        assert!(
+            wd_compact
+                .poll_with_snapshot(
+                    t0 + Duration::from_secs(809),
+                    &idle_snap,
+                    0,
+                    "codex",
+                    "compact",
+                    None
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            wd_compact.poll_with_snapshot(
+                t0 + Duration::from_secs(810),
+                &idle_snap,
+                0,
+                "codex",
+                "compact",
+                None
+            ),
+            Err("active_wall_limit")
+        );
     }
 
     #[test]

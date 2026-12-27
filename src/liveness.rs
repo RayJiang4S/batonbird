@@ -64,6 +64,7 @@ pub enum LivenessVerdict {
 
 pub struct LivenessTracker {
     policy: LivenessPolicy,
+    hard_wall: Option<Duration>,
     started_at: Instant,
     last_sampled_at: Instant,
     last_cpu_ns: u64,
@@ -76,6 +77,7 @@ impl LivenessTracker {
     pub fn new(policy: LivenessPolicy, started_at: Instant) -> Self {
         Self {
             policy,
+            hard_wall: Some(policy.max_wall),
             started_at,
             last_sampled_at: started_at,
             last_cpu_ns: 0,
@@ -91,12 +93,19 @@ impl LivenessTracker {
 
     pub fn set_max_wall(&mut self, max_wall: Duration) {
         self.policy.max_wall = max_wall;
+        self.hard_wall = Some(max_wall);
+    }
+
+    pub fn disable_max_wall(&mut self) {
+        self.hard_wall = None;
     }
 
     /// Return true when a process-group sample or max-wall check is due.
     pub fn is_sample_due(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_sampled_at) >= self.policy.sample_interval
-            || now.saturating_duration_since(self.started_at) >= self.policy.max_wall
+            || self
+                .hard_wall
+                .is_some_and(|w| now.saturating_duration_since(self.started_at) >= w)
     }
 
     pub fn evaluate(
@@ -106,7 +115,7 @@ impl LivenessTracker {
         output_bytes: u64,
     ) -> LivenessVerdict {
         let elapsed = now.saturating_duration_since(self.started_at);
-        if elapsed >= self.policy.max_wall {
+        if self.hard_wall.is_some_and(|w| elapsed >= w) {
             return LivenessVerdict::WallLimitExceeded;
         }
         if now.saturating_duration_since(self.last_sampled_at) < self.policy.sample_interval {
@@ -580,5 +589,50 @@ mod tests {
             tr.evaluate(t0 + Duration::from_secs(40), &mk(560_000, 20_000, 1), 0),
             LivenessVerdict::WallLimitExceeded
         );
+    }
+
+    #[test]
+    fn disable_max_wall_allows_progress_past_3600s_while_preserving_hang_detection() {
+        let t0 = Instant::now();
+        let mut tr = LivenessTracker::new(
+            LivenessPolicy {
+                child_only_cpu: true,
+                ..LivenessPolicy::default()
+            },
+            t0,
+        );
+        tr.disable_max_wall();
+        let mk = |child_cpu_ns: u64, hang: bool| GroupSnapshot {
+            processes: vec![],
+            total_cpu_ns: child_cpu_ns,
+            child_cpu_ns,
+            child_live_count: 1,
+            active_child: Some("tool".to_owned()),
+            any_uninterruptible_hang: hang,
+            live_count: 2,
+        };
+        assert_eq!(
+            tr.evaluate(t0 + Duration::from_secs(15), &mk(1_000, false), 0),
+            LivenessVerdict::IdleNoGrowth
+        );
+        // Past 3600s with real CPU growth -> ActiveRenew, NOT WallLimitExceeded.
+        assert!(matches!(
+            tr.evaluate(t0 + Duration::from_secs(3605), &mk(50_000_000, false), 0),
+            LivenessVerdict::ActiveRenew { .. }
+        ));
+        // Idle still returns IdleNoGrowth past 3600s.
+        assert_eq!(
+            tr.evaluate(t0 + Duration::from_secs(3620), &mk(50_000_000, false), 0),
+            LivenessVerdict::IdleNoGrowth
+        );
+        // Kernel I/O hang detection still trips after two consecutive samples.
+        assert_eq!(
+            tr.evaluate(t0 + Duration::from_secs(3635), &mk(50_000_000, true), 0),
+            LivenessVerdict::IdleNoGrowth
+        );
+        assert!(matches!(
+            tr.evaluate(t0 + Duration::from_secs(3650), &mk(50_000_000, true), 0),
+            LivenessVerdict::KernelIoHang { .. }
+        ));
     }
 }

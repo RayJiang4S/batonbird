@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.8.5-2563EB?style=flat-square" alt="Version v0.8.5"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.8.6-2563EB?style=flat-square" alt="Version v0.8.6"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20(arm64%2Fx64)-111827?style=flat-square&logo=apple" alt="macOS">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -56,13 +56,13 @@ Your assistant runs `batonbird init --check-env --json`, checks installed CLIs, 
 ### Option 2: 5-Minute Manual Setup
 
 ```sh
-# 1a. Fast path (Apple Silicon macOS): download prebuilt v0.8.5 binaries
+# 1a. Fast path (Apple Silicon macOS): download prebuilt v0.8.6 binaries
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.8.5-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.8.6-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.8.5-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.8.5-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.8.5-macos-arm64
+install -m 755 /tmp/batonbird-v0.8.6-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.8.6-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.8.6-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. Or build from source (~9.8 MB daemon + 484 KB TCC shim)
@@ -89,7 +89,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## Why BatonBird
 
-| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.8.5`) |
+| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.8.6`) |
 | :--- | :--- | :--- | :--- |
 | **Runtime footprint** | Local terminal session | Node.js / Python + extra deps | **Single ~9.8 MB Rust binary** (7 crates + `libc`) |
 | **Mid-turn `Steer`** | Manual Ctrl-C or wait | Cancels and restarts the turn | **Native `turn/steer`** (`codex app-server`, `agy acp`) |
@@ -137,7 +137,7 @@ Supporting mobile polish:
 - Defaults to 7-day auto-archive (`10080` mins; configurable with `--auto-archive <60|1440|4320|10080>`). Bidirectional Discord `THREAD_UPDATE` sync maps `Close Thread` to cold standby, `Lock Thread` to archive + handback, and `Unlock` to auto-revive.
 - Fast Unix-socket peer bus (`dispatch` / `followup` / `handback` / `escalate` / `notify`) enforces `trust_domain` boundaries (locking `family_restricted` / `shared_room` domains permanently) with Guardrail 2.0 loop breakers (per-chain hop/turn budgets, 60s pairwise rate limit, repeat-output detection, explicit handback deduplication, and owner brake reaction).
 
-### 5. Multi-Host Operations Built for Uptime (`v0.6.0`–`v0.8.5`)
+### 5. Multi-Host Operations Built for Uptime (`v0.6.0`–`v0.8.6`)
 - **Zero-trust cross-host federation** (optional, disabled by default): connects separate daemons over loopback, RFC1918 LAN, or Tailscale (`100.64/10`) using mutual HMAC-SHA256 signatures, nonce replay protection, directional allowlists, and SHA-256-hashed one-shot `reply_token` reply-only leases ([`docs/federation.md`](docs/federation.md)).
 - **Cold-boot & Tailscale rebind resilience (`v0.8.4`)**: if the configured private/Tailscale `listen_addr` is unavailable at boot or drops temporarily, Discord and local IPC keep running while a background listener retries binding with exponential backoff (`2s → 5s → 15s → 30s`). Both `status --json` and `federation status --json` expose `listener_bound`, `last_bind_error`, `bind_attempts`, and `rebind_count`.
 - **Zero-interruption upgrades (`batonbird drain`)**: pauses new intake, returns HTTP `503` to inbound federation dispatches, waits for active turns to finish, and latches draining for clean restarts.
@@ -243,7 +243,7 @@ cargo clippy --all-targets -- -D warnings
 TMPDIR=/tmp cargo test -- --test-threads=4
 ```
 
-The test suite includes **354 offline unit tests** (351 library + 3 `batonbird-shim`) covering protocol state machines, loopback federation attack/defense cases, streaming attachments, redaction, and safe log rotation.
+The test suite includes **355 offline unit tests** (352 library + 3 `batonbird-shim`) covering protocol state machines, loopback federation attack/defense cases, streaming attachments, redaction, and safe log rotation.
 
 ## Roadmap
 

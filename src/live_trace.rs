@@ -1105,6 +1105,69 @@ fn plan_done_count(steps: &[PlanStep]) -> usize {
         .count()
 }
 
+fn strip_provenance_subject_excerpt(header: &str) -> &str {
+    let h = header
+        .trim()
+        .strip_prefix("-# ")
+        .unwrap_or(header.trim())
+        .trim();
+    const SEP: &str = " · ";
+    if h.starts_with("From ") || h.starts_with("🌐 From ") {
+        for marker in [
+            " · dispatch · ",
+            " · follow-up · ",
+            " · handback · ",
+            " · escalation · ",
+            " · notice · ",
+            " · reply · ",
+        ] {
+            if let Some(idx) = h.find(marker) {
+                return &h[..idx + marker.len() - SEP.len()];
+            }
+        }
+        if let Some((first, rest)) = h.split_once(SEP)
+            && let Some((second, _)) = rest.split_once(SEP)
+        {
+            return &h[..first.len() + SEP.len() + second.len()];
+        }
+        return h;
+    }
+    if h.starts_with("来自 ") || h.starts_with("🌐 来自 ") {
+        for suffix in [
+            " 派单 · ",
+            " 追问 · ",
+            " 回执 · ",
+            " 升级 · ",
+            " 通知 · ",
+            " 回传 · ",
+        ] {
+            if let Some(idx) = h.find(suffix) {
+                return &h[..idx + suffix.len() - SEP.len()];
+            }
+        }
+        return h.split_once(SEP).map_or(h, |(prefix, _)| prefix);
+    }
+    if h.starts_with("🔔 来自 ")
+        || h.starts_with("🔧 来自 ")
+        || h.starts_with("🔔 Wakeup from ")
+        || h.starts_with("🔔 Local sentinel wakeup from ")
+        || h.starts_with("🔧 Dispatched from ")
+    {
+        for suffix in [
+            " 后台哨兵唤醒 · ",
+            " 唤醒 · ",
+            " 一键排查派发 · ",
+            " troubleshooting panel · ",
+        ] {
+            if let Some(idx) = h.find(suffix) {
+                return &h[..idx + suffix.len() - SEP.len()];
+            }
+        }
+        return h.split_once(SEP).map_or(h, |(prefix, _)| prefix);
+    }
+    h
+}
+
 impl LiveTraceCard {
     pub fn new(workspace_root: Option<PathBuf>) -> Self {
         Self::with_start(workspace_root, current_epoch_secs(), Instant::now())
@@ -1175,7 +1238,7 @@ impl LiveTraceCard {
         let from_header = (!self.header_is_generic)
             .then_some(self.header_note.as_deref())
             .flatten()
-            .map(|h| h.trim().strip_prefix("-# ").unwrap_or(h.trim()).trim())
+            .map(strip_provenance_subject_excerpt)
             .filter(|s| !s.is_empty());
         let raw = from_header
             .or_else(|| {
@@ -2966,11 +3029,105 @@ second line";
             .with_locale(Locale::ZhCn)
             .with_header_note(Some("-# 来自 Alpha 派单 · 同步文档".to_owned()))
             .with_prior_steps(5);
+        assert_eq!(zh.header_note(), Some("-# 来自 Alpha 派单 · 同步文档"));
         let zh_s = zh
             .render_silent_completed_summary(t0 + Duration::from_secs(12))
             .unwrap();
-        assert_eq!(zh_s, "-# ✅ 已完成 · 来自 Alpha 派单 · 同步文档 · 耗时 12s");
+        assert_eq!(zh_s, "-# ✅ 已完成 · 来自 Alpha 派单 · 耗时 12s");
+        assert!(!zh_s.contains("同步文档"));
         assert!(!zh_s.contains("5 步"));
+
+        let zh_long = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::ZhCn)
+            .with_header_note(Some(
+                "-# 来自 🐦 Bot 回执 · 发布包原子暂存及文档更新已完成并推送到远端…".to_owned(),
+            ));
+        let zh_long_s = zh_long
+            .render_silent_completed_summary(t0 + Duration::from_secs(33))
+            .unwrap();
+        assert_eq!(zh_long_s, "-# ✅ 已完成 · 来自 🐦 Bot 回执 · 耗时 33s");
+        assert!(!zh_long_s.contains('…'));
+        assert!(!zh_long_s.contains("..."));
+
+        for intent in ["dispatch", "follow-up", "handback", "escalation", "notice"] {
+            let card = LiveTraceCard::with_start(None, 100, t0)
+                .with_locale(Locale::En)
+                .with_header_note(Some(format!(
+                    "-# From Alpha · {intent} · Very long message excerpt truncated…"
+                )));
+            let s = card
+                .render_silent_completed_summary(t0 + Duration::from_secs(9))
+                .unwrap();
+            assert_eq!(s, format!("-# ✅ Completed · From Alpha · {intent} · 9s"));
+            assert!(!s.contains("Very long"));
+            assert!(!s.contains('…'));
+            assert!(!s.contains("..."));
+        }
+
+        // Display names containing ` · ` remain intact while body excerpts are stripped.
+        let zh_dot = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::ZhCn)
+            .with_header_note(Some("-# 来自 👑 · Lead 派单 · Long excerpt…".to_owned()));
+        assert_eq!(
+            zh_dot
+                .render_silent_completed_summary(t0 + Duration::from_secs(5))
+                .unwrap(),
+            "-# ✅ 已完成 · 来自 👑 · Lead 派单 · 耗时 5s"
+        );
+        let en_dot = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::En)
+            .with_header_note(Some(
+                "-# From 👑 · Lead · handback · Long excerpt…".to_owned(),
+            ));
+        assert_eq!(
+            en_dot
+                .render_silent_completed_summary(t0 + Duration::from_secs(5))
+                .unwrap(),
+            "-# ✅ Completed · From 👑 · Lead · handback · 5s"
+        );
+
+        // Federated and local_notify / `/jobs` headers keep provenance only.
+        for (locale, hdr, expected) in [
+            (
+                Locale::ZhCn,
+                "-# 🌐 来自 node-a:ops 回传 · 长摘要内容…",
+                "-# ✅ 已完成 · 🌐 来自 node-a:ops 回传 · 耗时 7s",
+            ),
+            (
+                Locale::En,
+                "-# 🌐 From node-a:ops · reply · Long remote summary…",
+                "-# ✅ Completed · 🌐 From node-a:ops · reply · 7s",
+            ),
+            (
+                Locale::ZhCn,
+                "-# 🔔 来自 watch 唤醒 · 检查队列滞留告警…",
+                "-# ✅ 已完成 · 🔔 来自 watch 唤醒 · 耗时 7s",
+            ),
+            (
+                Locale::En,
+                "-# 🔔 Wakeup from watch · Check stalled queue…",
+                "-# ✅ Completed · 🔔 Wakeup from watch · 7s",
+            ),
+            (
+                Locale::ZhCn,
+                "-# 🔧 来自 `/jobs` 一键排查派发 · 巡检异常任务…",
+                "-# ✅ 已完成 · 🔧 来自 `/jobs` 一键排查派发 · 耗时 7s",
+            ),
+            (
+                Locale::En,
+                "-# 🔧 Dispatched from `/jobs` troubleshooting panel · Inspect failing job…",
+                "-# ✅ Completed · 🔧 Dispatched from `/jobs` troubleshooting panel · 7s",
+            ),
+        ] {
+            let card = LiveTraceCard::with_start(None, 100, t0)
+                .with_locale(locale)
+                .with_header_note(Some(hdr.to_owned()));
+            let out = card
+                .render_silent_completed_summary(t0 + Duration::from_secs(7))
+                .unwrap();
+            assert_eq!(out, expected);
+            assert!(!out.contains('…'));
+        }
 
         let mut en = LiveTraceCard::with_start(None, 100, t0)
             .with_locale(Locale::En)

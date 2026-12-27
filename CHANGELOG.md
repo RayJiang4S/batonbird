@@ -2,6 +2,10 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.8`
+
+- Simplify silent `peer_bus`, `federation`, and `local_notify` completion footprints to a clean single-line receipt (`-# ✅ Completed · From <actor> · <intent> · <dur>`) using pure deterministic string stripping (0-Token), eliminating truncated message excerpts and ellipses while keeping `header_note` intact for active running cards, failure cards, and Live Cockpit summaries.
+
 ## `v0.10.7`
 
 - Rename Live Cockpit's conditional unread-clear button from `Clear read` to `Mark all read` (`✓ Mark all read`), keeping `custom_id = "bb:cockpit_clear_recent"`, owner-only access, and `0` buttons when caught up.

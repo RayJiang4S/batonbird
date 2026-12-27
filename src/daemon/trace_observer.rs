@@ -11,8 +11,8 @@ use super::clone::CloneRegistry;
 use crate::{
     daemon_config::{DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
     desktop_pull::{
-        DesktopHub, classify_generic_background_task, is_self_relay_command_str,
-        parse_transcript_record,
+        DesktopHub, classify_generic_background_task, is_self_relay_command_str, is_uuid_like,
+        parse_system_message_envelope, parse_transcript_record,
     },
     lane_runtime::{PROGRESS_PATCH_INTERVAL, Result, ensure_private_dir},
     live_trace::{LiveEvent, LiveTraceCard, PlanStep, now_epoch_secs},
@@ -339,30 +339,51 @@ pub struct ObservedTranscriptEvent {
     pub recovered: bool,
     pub turn_finished: bool,
     pub subagent_waits: Vec<Option<String>>,
-    pub has_schedule_wait: bool,
     pub has_non_self_run_command: bool,
+    pub last_non_self_cmd_label: Option<String>,
     pub has_self_wait: bool,
     pub has_self_reply_or_send: bool,
     pub generic_background_running: bool,
     pub generic_background_explicit: bool,
+    pub generic_background_label: Option<String>,
 }
 
 /// Classify a `SYSTEM_MESSAGE` strictly by structural markers (never copies body text).
 pub fn classify_system_message_trigger(content: &str) -> crate::i18n::PassiveTriggerKind {
+    classify_system_message_trigger_ex("", content)
+}
+
+pub fn classify_system_message_trigger_ex(
+    sender: &str,
+    body: &str,
+) -> crate::i18n::PassiveTriggerKind {
     use crate::i18n::PassiveTriggerKind;
-    let lower = content.to_ascii_lowercase();
-    if content.contains("[PEER_BUS") || lower.contains("peer_bus") {
+    let lower_body = body.to_ascii_lowercase();
+    let lower_sender = sender.to_ascii_lowercase();
+    if body.contains("[PEER_BUS") || lower_body.contains("peer_bus") {
         PassiveTriggerKind::PeerBus
-    } else if content.contains("[LOCAL_NOTIFY") || lower.contains("local_notify") {
+    } else if body.contains("[LOCAL_NOTIFY") || lower_body.contains("local_notify") {
         PassiveTriggerKind::LocalNotify
-    } else if lower.contains("subagent")
-        || lower.contains("sender=")
-        || lower.contains("conversation://")
+    } else if is_uuid_like(sender)
+        || lower_body.contains("subagent")
+        || lower_body.contains("conversation://")
     {
         PassiveTriggerKind::SubagentCallback
-    } else if lower.contains("background task") || lower.contains("task id") {
+    } else if lower_body.contains("finished with result")
+        || lower_body.contains("background task")
+        || lower_body.contains("task id")
+    {
         PassiveTriggerKind::BackgroundTaskCallback
-    } else if lower.contains("cron") || lower.contains("timer") || lower.contains("schedule") {
+    } else if sender.contains("/task-")
+        || lower_sender.contains("cron")
+        || lower_sender.contains("timer")
+        || lower_sender.contains("schedule")
+        || lower_body.starts_with("cron:")
+        || lower_body.starts_with("timer:")
+        || lower_body.contains("cron")
+        || lower_body.contains("timer")
+        || lower_body.contains("schedule")
+    {
         PassiveTriggerKind::ScheduledTrigger
     } else {
         PassiveTriggerKind::GenericSystem
@@ -423,13 +444,14 @@ impl TranscriptParser for AgyTranscriptParser {
                 origin_change: Some(TurnOrigin::User),
                 ..ObservedTranscriptEvent::default()
             },
-            Some("SYSTEM_MESSAGE") => ObservedTranscriptEvent {
-                origin_change: Some(TurnOrigin::SystemMessage),
-                trigger_kind: Some(classify_system_message_trigger(
-                    val["content"].as_str().unwrap_or(""),
-                )),
-                ..ObservedTranscriptEvent::default()
-            },
+            Some("SYSTEM_MESSAGE") => {
+                let env = parse_system_message_envelope(&val);
+                ObservedTranscriptEvent {
+                    origin_change: Some(TurnOrigin::SystemMessage),
+                    trigger_kind: Some(classify_system_message_trigger_ex(&env.sender, &env.body)),
+                    ..ObservedTranscriptEvent::default()
+                }
+            }
             Some("ERROR_MESSAGE") => ObservedTranscriptEvent {
                 api_retry: Some(crate::live_trace::parse_upstream_retry_error(
                     val["error"].as_str().unwrap_or(""),
@@ -437,10 +459,12 @@ impl TranscriptParser for AgyTranscriptParser {
                 ..ObservedTranscriptEvent::default()
             },
             Some("GENERIC") => {
+                let rec = parse_transcript_record(trimmed);
                 let (running, explicit) = classify_generic_background_task(&val);
                 ObservedTranscriptEvent {
                     generic_background_running: running,
                     generic_background_explicit: explicit,
+                    generic_background_label: rec.generic_background_label,
                     ..ObservedTranscriptEvent::default()
                 }
             }
@@ -452,7 +476,8 @@ impl TranscriptParser for AgyTranscriptParser {
                     calls.iter().any(|c| {
                         let cmdline = c["args"]["CommandLine"].as_str().unwrap_or("");
                         let summary = c["args"]["toolSummary"].as_str().unwrap_or("");
-                        is_self_relay_command_str(cmdline)
+                        c["name"].as_str() == Some("schedule")
+                            || is_self_relay_command_str(cmdline)
                             || is_self_relay_command_str(summary)
                             || crate::desktop_pull::arg_is_true(&c["args"]["IsDaemon"])
                     })
@@ -471,12 +496,13 @@ impl TranscriptParser for AgyTranscriptParser {
                     recovered: true,
                     turn_finished,
                     subagent_waits: rec.subagent_waits,
-                    has_schedule_wait: rec.has_schedule_wait,
                     has_non_self_run_command: rec.has_non_self_run_command,
+                    last_non_self_cmd_label: rec.last_non_self_cmd_label,
                     has_self_wait: rec.has_self_wait,
                     has_self_reply_or_send: rec.has_self_reply_or_send,
                     generic_background_running: false,
                     generic_background_explicit: false,
+                    generic_background_label: None,
                 }
             }
             _ => ObservedTranscriptEvent::default(),
@@ -566,14 +592,14 @@ enum ObserverTaskState {
 pub(crate) fn format_waiting_label(
     locale: crate::i18n::Locale,
     pending_subagents: &[Option<String>],
-    _pending_background_task: bool,
+    pending_background_label: Option<&str>,
 ) -> String {
     if pending_subagents.len() > 1 {
         crate::i18n::waiting_subagent_multi(locale, pending_subagents.len())
     } else if let Some(first) = pending_subagents.first() {
         crate::i18n::waiting_subagent_single(locale, first.as_deref())
     } else {
-        crate::i18n::waiting_background_task(locale).to_owned()
+        crate::i18n::waiting_background_task_detail(locale, pending_background_label)
     }
 }
 
@@ -600,7 +626,9 @@ pub(crate) struct PassiveObserverState {
     last_activity_at: Instant,
     pending_subagents: Vec<Option<String>>,
     pending_background_task: bool,
+    pending_background_label: Option<String>,
     last_had_non_self_cmd: bool,
+    last_non_self_cmd_label: Option<String>,
     last_batch_had_self_wait: bool,
     suppress_new_cards_this_turn: bool,
     recent_wait_fold_at: Option<Instant>,
@@ -729,7 +757,9 @@ impl PassiveObserverState {
             last_activity_at: now,
             pending_subagents: Vec::new(),
             pending_background_task: false,
+            pending_background_label: None,
             last_had_non_self_cmd: false,
+            last_non_self_cmd_label: None,
             last_batch_had_self_wait: false,
             suppress_new_cards_this_turn: false,
             recent_wait_fold_at: None,
@@ -768,7 +798,9 @@ impl PassiveObserverState {
         self.task_state = ObserverTaskState::Idle;
         self.pending_subagents.clear();
         self.pending_background_task = false;
+        self.pending_background_label = None;
         self.last_had_non_self_cmd = false;
+        self.last_non_self_cmd_label = None;
         self.last_batch_had_self_wait = false;
     }
 
@@ -842,40 +874,62 @@ impl PassiveObserverState {
         }
     }
 
+    fn current_wait_target(&self) -> Option<String> {
+        let named: Vec<&str> = self
+            .pending_subagents
+            .iter()
+            .filter_map(|s| s.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+            .collect();
+        if !named.is_empty() {
+            return Some(named.join(", "));
+        }
+        if self.pending_subagents.len() > 1 {
+            return Some(format!("{} subagents", self.pending_subagents.len()));
+        }
+        if !self.pending_subagents.is_empty() {
+            return Some("subagent".to_owned());
+        }
+        self.pending_background_label.clone()
+    }
+
     fn collapse_stale(
         &mut self,
         api: &DiscordPreview,
         registry: &ActiveTraceRegistry,
+        is_waiting: bool,
         now: Instant,
     ) {
         if let Some(card_id) = self.active_card.take() {
+            let wait_target = self.current_wait_target();
+            let loc = crate::i18n::process_locale();
+            let fallback_notice = if is_waiting {
+                crate::i18n::stale_wait_quiet_notice(loc)
+            } else {
+                crate::i18n::stale_active_stalled_notice(loc)
+            };
             if self.active_card_is_v2 {
                 let card_v2 = self
                     .trace
                     .as_ref()
-                    .map(|t| t.render_stale_v2_card(now))
-                    .unwrap_or_else(|| {
-                        crate::components_v2::collapsed_subtext(
-                            crate::i18n::stale_timeout_collapsed_notice(
-                                crate::i18n::process_locale(),
-                            ),
-                        )
-                    });
+                    .map(|t| {
+                        t.render_stale_v2_card_with_mode(now, is_waiting, wait_target.as_deref())
+                    })
+                    .unwrap_or_else(|| crate::components_v2::collapsed_subtext(fallback_notice));
                 let _ = api.trace_finalize_v2_by_id(self.channel, card_id, &card_v2);
             } else {
                 let summary = self
                     .trace
                     .as_ref()
-                    .map(|t| t.render_stale_summary(now))
-                    .unwrap_or_else(|| {
-                        crate::i18n::stale_timeout_collapsed_notice(crate::i18n::process_locale())
-                            .to_owned()
-                    });
+                    .map(|t| {
+                        t.render_stale_summary_with_mode(now, is_waiting, wait_target.as_deref())
+                    })
+                    .unwrap_or_else(|| fallback_notice.to_owned());
                 let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
             }
             super::telemetry::record_trace_stale_collapsed();
             let _ = super::emit(serde_json::json!({
                 "trace_stale_collapsed": self.bot_key,
+                "mode": if is_waiting { "waiting_quiet" } else { "active_stalled" },
             }));
             registry.unregister(card_id.get());
         }
@@ -1093,7 +1147,9 @@ impl PassiveObserverState {
                                 self.last_activity_at = now;
                                 self.pending_subagents.clear();
                                 self.pending_background_task = false;
+                                self.pending_background_label = None;
                                 self.last_had_non_self_cmd = false;
+                                self.last_non_self_cmd_label = None;
                                 self.last_batch_had_self_wait = false;
                                 continue;
                             }
@@ -1142,6 +1198,10 @@ impl PassiveObserverState {
                                     || ev.generic_background_explicit)
                             {
                                 self.pending_background_task = true;
+                                self.pending_background_label = self
+                                    .last_non_self_cmd_label
+                                    .clone()
+                                    .or(ev.generic_background_label);
                                 self.last_activity_at = now;
                             }
                             continue;
@@ -1150,6 +1210,7 @@ impl PassiveObserverState {
                         let saw_tools = !ev.tool_calls.is_empty();
                         if saw_planner_progress {
                             self.last_had_non_self_cmd = ev.has_non_self_run_command;
+                            self.last_non_self_cmd_label = ev.last_non_self_cmd_label;
                             self.last_batch_had_self_wait = ev.has_self_wait;
                             if ev.has_self_reply_or_send {
                                 self.suppress_new_cards_this_turn = true;
@@ -1158,10 +1219,6 @@ impl PassiveObserverState {
                         }
                         if !ev.subagent_waits.is_empty() {
                             self.pending_subagents.extend(ev.subagent_waits);
-                            self.last_activity_at = now;
-                        }
-                        if ev.has_schedule_wait {
-                            self.pending_background_task = true;
                             self.last_activity_at = now;
                         }
                         let next_step_base = self.step_seq;
@@ -1220,7 +1277,7 @@ impl PassiveObserverState {
                                 let wait_label = format_waiting_label(
                                     crate::i18n::process_locale(),
                                     &self.pending_subagents,
-                                    self.pending_background_task,
+                                    self.pending_background_label.as_deref(),
                                 );
                                 let trace = self.ensure_trace(now);
                                 trace.apply(
@@ -1254,7 +1311,7 @@ impl PassiveObserverState {
             && now.saturating_duration_since(since.max(self.last_activity_at))
                 >= self.stale_wait_timeout
         {
-            self.collapse_stale(api, registry, now);
+            self.collapse_stale(api, registry, true, now);
             return;
         }
 
@@ -1263,7 +1320,7 @@ impl PassiveObserverState {
             && !explicit_active
             && now.saturating_duration_since(self.last_activity_at) >= self.stale_active_timeout
         {
-            self.collapse_stale(api, registry, now);
+            self.collapse_stale(api, registry, false, now);
             return;
         }
 
@@ -2079,10 +2136,14 @@ mod tests {
             assert_eq!(last.0, "PATCH");
             let comp0 = &last.2["components"][0];
             assert_eq!(comp0["type"], 17);
+            assert_eq!(
+                comp0["accent_color"],
+                crate::live_trace::TRACE_WAITING_COLLAPSE_COLOR
+            );
             let txt = comp0["components"][0]["content"].as_str().unwrap();
             assert!(
-                txt.contains("⏸️"),
-                "stale collapse must be honest timeout, got: {txt}"
+                txt.contains("⏳"),
+                "waiting quiet collapse must be calm honest notice, got: {txt}"
             );
             assert!(!txt.contains("✅"));
             assert!(
@@ -2094,11 +2155,20 @@ mod tests {
             );
         }
 
-        // 6. USER_INPUT arriving during Waiting collapses immediately (privacy gate).
+        // 6. Real background task (with Timer alongside) enters Waiting with readable label,
+        //    and USER_INPUT arriving during Waiting collapses immediately (privacy gate).
         append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"cron"}"#);
         append_line(
             &tp,
-            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"schedule","args":{"DurationSeconds":60}}]}"#,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"python3 upload.py","toolSummary":"\"Upload batch\""}},{"name":"schedule","args":{"DurationSeconds":900}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: c/t-1\nTask Description: python3 upload.py\n"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: c/t-2\nTask Description: Timer: 15m, Prompt: check\n"}"#,
         );
         append_line(
             &tp,
@@ -2107,6 +2177,17 @@ mod tests {
         obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(42));
         assert!(obs.active_card.is_some());
         assert!(matches!(obs.task_state, ObserverTaskState::Waiting { .. }));
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            let body_txt = v2_container(&last.2)["components"][0]["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                body_txt.contains("Upload batch"),
+                "expected readable background task label, got: {body_txt}"
+            );
+        }
 
         append_line(&tp, r#"{"type":"USER_INPUT","content":"local chat"}"#);
         obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(43));
@@ -2573,6 +2654,17 @@ mod tests {
             PassiveTriggerKind::ScheduledTrigger
         );
         assert_eq!(
+            classify_system_message_trigger_ex("conv-1/task-7110", "check rollout progress"),
+            PassiveTriggerKind::ScheduledTrigger
+        );
+        assert_eq!(
+            classify_system_message_trigger_ex(
+                "12345678-1234-1234-1234-1234567890ab",
+                "subagent finished"
+            ),
+            PassiveTriggerKind::SubagentCallback
+        );
+        assert_eq!(
             classify_system_message_trigger("completely opaque secret text"),
             PassiveTriggerKind::GenericSystem
         );
@@ -2886,10 +2978,14 @@ mod tests {
         let last_payload = calls.lock().unwrap().last().unwrap().2.clone();
         let comp0 = &last_payload["components"][0];
         assert_eq!(comp0["type"], 17);
+        assert_eq!(
+            comp0["accent_color"],
+            crate::live_trace::TRACE_RETRY_EMBED_COLOR
+        );
         let txt = comp0["components"][0]["content"].as_str().unwrap();
         assert!(
-            txt.contains("⏸️"),
-            "expected stale timeout collapse, got: {txt}"
+            txt.contains("⚠️") && txt.contains("15m"),
+            "expected active stalled collapse, got: {txt}"
         );
         assert!(
             comp0["components"]
@@ -3034,7 +3130,7 @@ mod tests {
         assert_eq!(obs3.task_state, ObserverTaskState::Idle);
         assert_eq!(calls.lock().unwrap().last().unwrap().0, "DELETE");
 
-        // Case 4: Standing `schedule` cron with `"IsDaemon": "true"` -> 0 cards, Idle.
+        // Case 4: Standing `schedule` cron AND one-shot `schedule` Timer with `batonbird wait` -> 0 cards, Idle.
         calls.lock().unwrap().clear();
         let tp4 = dir.join("c4.jsonl");
         fs::write(&tp4, "").unwrap();
@@ -3060,6 +3156,45 @@ mod tests {
             r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
         );
         obs4.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        assert!(obs4.active_card.is_none());
+        assert_eq!(obs4.task_state, ObserverTaskState::Idle);
+        assert!(calls.lock().unwrap().is_empty());
+
+        // Case 5: `batonbird wait` + one-shot `schedule(DurationSeconds=900)` + `GENERIC Timer: 15m` -> 0 cards, Idle even after 15m.
+        append_line(
+            &tp4,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[Message] timestamp=2026-12-27T03:00:00Z sender=conv-1/task-9 priority=MESSAGE_PRIORITY_HIGH content=check"}"#,
+        );
+        append_line(
+            &tp4,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird wait worker --replace"}},{"name":"schedule","args":{"DurationSeconds":900,"Prompt":"check progress"}}]}"#,
+        );
+        append_line(
+            &tp4,
+            r#"{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: conv-1/task-99\nTask Description: Timer: 15m, Prompt: check progress\n"}"#,
+        );
+        append_line(
+            &tp4,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs4.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(1),
+        );
+        obs4.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(905),
+        );
         assert!(obs4.active_card.is_none());
         assert_eq!(obs4.task_state, ObserverTaskState::Idle);
         assert!(calls.lock().unwrap().is_empty());

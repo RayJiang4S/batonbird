@@ -580,8 +580,17 @@ pub fn mirror_collab_wakeup_header(
     sender: Option<&str>,
     is_handback: bool,
 ) -> String {
+    mirror_collab_wakeup_header_with_subject(locale, sender, is_handback, None)
+}
+
+pub fn mirror_collab_wakeup_header_with_subject(
+    locale: Locale,
+    sender: Option<&str>,
+    is_handback: bool,
+    subject: Option<&str>,
+) -> String {
     let clean = sender.and_then(sanitize_header_sender);
-    match (locale, is_handback, clean) {
+    let mut hdr = match (locale, is_handback, clean) {
         (Locale::En, true, Some(s)) => format!("-# 🔄 Collab handback · from {s}"),
         (Locale::En, false, Some(s)) => format!("-# 🔄 Collab wakeup · from {s}"),
         (Locale::En, true, None) => "-# 🔄 Collab handback".to_owned(),
@@ -590,15 +599,83 @@ pub fn mirror_collab_wakeup_header(
         (Locale::ZhCn, false, Some(s)) => format!("-# 🔄 协作唤醒 · 来自 {s}"),
         (Locale::ZhCn, true, None) => "-# 🔄 协作回传".to_owned(),
         (Locale::ZhCn, false, None) => "-# 🔄 协作唤醒".to_owned(),
+    };
+    if let Some(subj) = subject.and_then(sanitize_header_subject) {
+        hdr.push_str(&format!(" · {subj}"));
     }
+    hdr
+}
+
+fn sanitize_header_subject(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    let truncated: String = clean.chars().take(72).collect();
+    Some(truncated)
+}
+
+pub fn mirror_local_notify_header(
+    locale: Locale,
+    sender: Option<&str>,
+    subject: Option<&str>,
+) -> String {
+    let clean_sender = sender.and_then(sanitize_header_sender);
+    let mut hdr = match (locale, clean_sender) {
+        (Locale::En, Some(s)) => format!("-# 🔔 Background notice · from {s}"),
+        (Locale::En, None) => "-# 🔔 Background notice".to_owned(),
+        (Locale::ZhCn, Some(s)) => format!("-# 🔔 后台通知 · 来自 {s}"),
+        (Locale::ZhCn, None) => "-# 🔔 后台通知".to_owned(),
+    };
+    if let Some(subj) = subject.and_then(sanitize_header_subject) {
+        hdr.push_str(&format!(" · {subj}"));
+    }
+    hdr
 }
 
 pub fn mirror_bg_task_header(locale: Locale) -> &'static str {
     locale.pick("-# ⚙️ Background task finished", "-# ⚙️ 后台任务完成")
 }
 
+pub fn mirror_bg_task_header_with_label(locale: Locale, label: Option<&str>) -> String {
+    let clean = label.and_then(sanitize_header_subject);
+    match (locale, clean) {
+        (Locale::En, Some(l)) => format!("-# ⚙️ Background task finished · {l}"),
+        (Locale::ZhCn, Some(l)) => format!("-# ⚙️ 后台任务完成 · {l}"),
+        _ => mirror_bg_task_header(locale).to_owned(),
+    }
+}
+
+pub fn mirror_subagent_wakeup_header(locale: Locale, role: Option<&str>) -> String {
+    let clean = role.and_then(sanitize_header_sender);
+    match (locale, clean) {
+        (Locale::En, Some(r)) => format!("-# 🤖 Subagent reply · {r}"),
+        (Locale::En, None) => "-# 🤖 Subagent reply".to_owned(),
+        (Locale::ZhCn, Some(r)) => format!("-# 🤖 子代理回传 · {r}"),
+        (Locale::ZhCn, None) => "-# 🤖 子代理回传".to_owned(),
+    }
+}
+
 pub fn mirror_scheduled_wakeup_header(locale: Locale) -> &'static str {
-    locale.pick("-# ⏱️ Scheduled wakeup", "-# ⏱️ 定时唤醒")
+    locale.pick("-# ⏰ Scheduled wakeup", "-# ⏰ 定时唤醒")
+}
+
+pub fn mirror_scheduled_wakeup_header_with_subject(
+    locale: Locale,
+    subject: Option<&str>,
+) -> String {
+    let clean = subject.and_then(sanitize_header_subject);
+    match (locale, clean) {
+        (Locale::En, Some(s)) => format!("-# ⏰ Scheduled check · {s}"),
+        (Locale::ZhCn, Some(s)) => format!("-# ⏰ 定时巡检 · {s}"),
+        _ => mirror_scheduled_wakeup_header(locale).to_owned(),
+    }
 }
 
 pub fn mirror_system_wakeup_header(locale: Locale) -> &'static str {
@@ -626,11 +703,40 @@ pub fn waiting_background_task(locale: Locale) -> &'static str {
     locale.pick("⏳ Waiting for background task…", "⏳ 等待后台任务返回…")
 }
 
-pub fn stale_timeout_collapsed_notice(locale: Locale) -> &'static str {
+pub fn waiting_background_task_detail(locale: Locale, label: Option<&str>) -> String {
+    let clean: Option<String> = label.and_then(|raw| {
+        let s: String = raw
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!s.is_empty()).then(|| s.chars().take(48).collect())
+    });
+    match (locale, clean) {
+        (Locale::En, Some(lbl)) => format!("⏳ Waiting for background task ({lbl})…"),
+        (Locale::ZhCn, Some(lbl)) => format!("⏳ 等待后台任务（{lbl}）返回…"),
+        _ => waiting_background_task(locale).to_owned(),
+    }
+}
+
+pub fn stale_wait_quiet_notice(locale: Locale) -> &'static str {
     locale.pick(
-        "-# ⏸️ Background wait timed out (collapsed)",
-        "-# ⏸️ 后台等待超时已收起",
+        "-# ⏳ Background wait quiet for 10m — card collapsed (completion still notifies)",
+        "-# ⏳ 后台等待静默超 10m，进度卡已收起（完成后仍会通知）",
     )
+}
+
+pub fn stale_active_stalled_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "-# ⚠️ No new activity for 15m — card collapsed",
+        "-# ⚠️ 任务超 15m 无新进展，进度卡已收起",
+    )
+}
+
+pub fn stale_timeout_collapsed_notice(locale: Locale) -> &'static str {
+    stale_wait_quiet_notice(locale)
 }
 
 pub fn overflow_attached_notice(locale: Locale, char_count: usize) -> String {
@@ -1032,8 +1138,37 @@ mod tests {
         );
         assert!(waiting_background_task(Locale::En).contains("background"));
         assert!(waiting_background_task(Locale::ZhCn).contains("后台任务"));
-        assert!(stale_timeout_collapsed_notice(Locale::En).contains("timed out"));
-        assert!(stale_timeout_collapsed_notice(Locale::ZhCn).contains("超时已收起"));
+        assert_eq!(
+            waiting_background_task_detail(Locale::En, Some("upload batch")),
+            "⏳ Waiting for background task (upload batch)…"
+        );
+        assert_eq!(
+            waiting_background_task_detail(Locale::ZhCn, Some("上传批次")),
+            "⏳ 等待后台任务（上传批次）返回…"
+        );
+        assert!(stale_wait_quiet_notice(Locale::En).contains("quiet for 10m"));
+        assert!(stale_wait_quiet_notice(Locale::ZhCn).contains("静默超 10m"));
+        assert!(stale_active_stalled_notice(Locale::En).contains("15m"));
+        assert!(stale_active_stalled_notice(Locale::ZhCn).contains("15m"));
+        assert!(stale_timeout_collapsed_notice(Locale::En).contains("collapsed"));
+        assert!(stale_timeout_collapsed_notice(Locale::ZhCn).contains("已收起"));
+        assert!(mirror_scheduled_wakeup_header(Locale::En).contains("⏰"));
+        assert!(
+            mirror_scheduled_wakeup_header_with_subject(Locale::ZhCn, Some("检查 CI"))
+                .contains("⏰ 定时巡检 · 检查 CI")
+        );
+        assert!(
+            mirror_local_notify_header(Locale::ZhCn, Some("sentry"), Some("告警"))
+                .contains("🔔 后台通知 · 来自 sentry · 告警")
+        );
+        assert!(
+            mirror_bg_task_header_with_label(Locale::En, Some("cargo build"))
+                .contains("cargo build")
+        );
+        assert!(
+            mirror_subagent_wakeup_header(Locale::ZhCn, Some("Browser"))
+                .contains("🤖 子代理回传 · Browser")
+        );
         assert!(trace_initial_phase(Locale::En, false, true).contains("Resumed"));
         assert!(trace_initial_phase(Locale::ZhCn, false, true).contains("恢复进度追踪"));
         assert!(trace_initial_phase(Locale::En, true, false).contains("dispatch"));

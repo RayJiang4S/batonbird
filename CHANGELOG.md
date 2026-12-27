@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.9.1`
+
+- Exclude all `schedule` tool calls (both one-shot `DurationSeconds` timers and standing `CronExpression` jobs) and `GENERIC` `Task Description: Timer:` / `Cron:` records from active execution tracking, eliminating ghost `LiveTraceCard` progress cards and false 10m stale timeouts.
+- Surface concise human-readable background task labels (from `toolSummary` or redacted `Task Description`) in `⏳ Waiting for background task (<label>)…` banners instead of generic waiting copy, and split stale collapses into two honest states: calm slate (`0x64748B`) `⏳` for quiet 10m background waits and amber `⚠️` for 15m stalled active turns.
+- Add shared `parse_system_message_envelope` in `desktop_pull` to extract embedded `sender=<id>` and unwrapped `content=` from Antigravity `[Message]` envelopes (fixing `sender=` false `SubagentCallback` triggers in `trace_observer` and missed timer/subagent correlation in `desktop_mirror`).
+- Upgrade `desktop_mirror` (`mirror_scope: "all"`) with bounded 0-token correlation maps (32 entries each) to emit semantic wakeup headers (`⏰ Scheduled check · <subject>`, `⚙️ Background task finished · <label>`, `🤖 Subagent reply · <role>`, `🔔 Background notice · from <sender> · <subject>`, and `🔄 Collab wakeup/handback · from <sender> · <subject>`), and support explicit `[SILENT]` / `[NO_MIRROR]` first/last-line opt-out tokens on `SystemWakeup` replies without affecting human desktop replies.
+
 ## `v0.9.0`
 
 - Add Components V2 builders for `Section (9)`, `Collapsible (24)`, `Overflow Menu (25)`, and `Menu Action Item (26)`, backed by a recursive 40-component hard budget guard (`enforce_component_budget`), and extend `parse_button_interaction` to route `component_type == 26` clicks through existing `bb:*` owner auth.

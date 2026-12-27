@@ -20,12 +20,17 @@
 use crate::{
     daemon_config::MirrorScope,
     desktop_pull::{
-        classify_generic_background_task, is_self_reply_or_send_command_str, unquote_json_string,
+        classify_generic_background_task, extract_generic_task_description,
+        extract_schedule_task_label, is_passive_schedule_description,
+        is_self_reply_or_send_command_str, is_uuid_like, parse_system_message_envelope,
+        unquote_json_string,
     },
     discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
     i18n::{
-        Locale, mirror_bg_task_header, mirror_collab_wakeup_header, mirror_desktop_prompt_header,
-        mirror_desktop_reply_header, mirror_scheduled_wakeup_header, mirror_system_wakeup_header,
+        Locale, mirror_bg_task_header_with_label, mirror_collab_wakeup_header_with_subject,
+        mirror_desktop_prompt_header, mirror_desktop_reply_header, mirror_local_notify_header,
+        mirror_scheduled_wakeup_header_with_subject, mirror_subagent_wakeup_header,
+        mirror_system_wakeup_header,
     },
     lane_runtime::{Result, ensure_private_dir},
     presentation::{RenderContext, RenderEngine, render_for_discord_delivery},
@@ -53,6 +58,7 @@ const SAME_TICK_PACE_MS: u64 = 150;
 const ASYNC_ANCHOR_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_ASYNC_REPLIES_PER_TURN: u32 = 3;
 const MAX_PENDING_IDS: usize = 64;
+const MAX_CORRELATION_ENTRIES: usize = 32;
 const BG_TASK_SPAWN_MARKER: &str = "Tool is running as a background task with task id:";
 const CREATED_SUBAGENT_MARKER: &str = "Created the following subagent:";
 
@@ -443,6 +449,42 @@ fn is_silent_reply_marker(text: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
 }
 
+fn line_has_silent_directive(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(low.as_str(), "no_reply" | "silent") {
+        return true;
+    }
+    for tag in ["[silent]", "[no_mirror]"] {
+        if let Some(rest) = low.strip_prefix(tag)
+            && (rest.is_empty()
+                || rest.starts_with(|c: char| {
+                    c.is_whitespace() || matches!(c, ':' | '：' | '-' | '·' | '|' | ',' | '，')
+                }))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Explicit opt-out token (`[SILENT]` / `[NO_MIRROR]`) on the first or last
+/// non-empty line of a `SystemWakeup` reply so internal deferral memos never
+/// spam Discord while desktop session history stays intact.
+fn is_explicit_silent_directive(raw: &str) -> bool {
+    let mut non_empty = raw.lines().map(str::trim).filter(|l| !l.is_empty());
+    let Some(first) = non_empty.next() else {
+        return true;
+    };
+    if line_has_silent_directive(first) {
+        return true;
+    }
+    non_empty.next_back().is_some_and(line_has_silent_directive)
+}
+
 fn is_listener_heartbeat_reply(raw: &str) -> bool {
     if is_silent_reply_marker(raw) {
         return true;
@@ -491,23 +533,6 @@ fn extract_finished_task_id(content: &str) -> Option<String> {
     (tail.trim_start().starts_with("finished") && !clean.is_empty()).then(|| clean.to_owned())
 }
 
-fn is_uuid_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 36 {
-        return false;
-    }
-    for (i, &ch) in b.iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if ch != b'-' {
-                return false;
-            }
-        } else if !ch.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
-}
-
 fn sanitize_sender_label(raw: &str) -> Option<String> {
     let clean: String = raw
         .chars()
@@ -519,7 +544,29 @@ fn sanitize_sender_label(raw: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.chars().take(40).collect())
 }
 
-fn parse_envelope_sender_and_handback(text: &str) -> Option<(Option<String>, bool)> {
+fn extract_clean_mirror_subject(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+    max_cols: usize,
+) -> Option<String> {
+    let filtered: Vec<&str> = raw
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !(t.starts_with("[PEER_BUS")
+                || t.starts_with("[LOCAL_NOTIFY")
+                || t.starts_with("[FEDERATION")
+                || t.starts_with("（提示：此消息来自")
+                || t.starts_with("（投递说明："))
+        })
+        .collect();
+    let joined = filtered.join("\n");
+    let redacted = redact_mirror_text(joined.trim(), workspace_root, home_dir);
+    crate::live_trace::extract_task_subject(&redacted, workspace_root, max_cols)
+}
+
+fn parse_envelope_meta(text: &str) -> Option<(Option<String>, bool, bool, Option<String>)> {
     let trimmed = text.trim_start();
     let is_bus = trimmed.starts_with("[PEER_BUS")
         || trimmed.starts_with("[LOCAL_NOTIFY")
@@ -539,8 +586,9 @@ fn parse_envelope_sender_and_handback(text: &str) -> Option<(Option<String>, boo
                 || t.starts_with("[FEDERATION")
         })
         .unwrap_or(trimmed);
-    let inner = header_line
-        .trim_start()
+    let header_trim = header_line.trim_start();
+    let is_local_notify = header_trim.starts_with("[LOCAL_NOTIFY");
+    let inner = header_trim
         .trim_start_matches('[')
         .split(']')
         .next()
@@ -563,7 +611,8 @@ fn parse_envelope_sender_and_handback(text: &str) -> Option<(Option<String>, boo
             is_handback = true;
         }
     }
-    Some((sender, is_handback))
+    let raw_body = (!text.trim().is_empty()).then(|| text.to_owned());
+    Some((sender, is_handback, is_local_notify, raw_body))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -573,6 +622,8 @@ enum WaitSystemKind {
     BusWakeup {
         sender: Option<String>,
         is_handback: bool,
+        is_local_notify: bool,
+        prompt_body: Option<String>,
     },
 }
 
@@ -604,7 +655,8 @@ fn classify_wait_system_message(content: &str) -> Option<WaitSystemKind> {
     {
         let prompt = item["prompt"].as_str().unwrap_or("");
         let one_way = item["one_way_wakeup"].as_bool().unwrap_or(false);
-        if let Some((env_sender, is_handback)) = parse_envelope_sender_and_handback(prompt) {
+        if let Some((env_sender, is_handback, is_local_notify, body)) = parse_envelope_meta(prompt)
+        {
             let sender = item["sender_label"]
                 .as_str()
                 .and_then(sanitize_sender_label)
@@ -617,6 +669,8 @@ fn classify_wait_system_message(content: &str) -> Option<WaitSystemKind> {
             return Some(WaitSystemKind::BusWakeup {
                 sender,
                 is_handback,
+                is_local_notify,
+                prompt_body: body,
             });
         }
         if one_way {
@@ -631,6 +685,8 @@ fn classify_wait_system_message(content: &str) -> Option<WaitSystemKind> {
             return Some(WaitSystemKind::BusWakeup {
                 sender,
                 is_handback: false,
+                is_local_notify: false,
+                prompt_body: (!prompt.trim().is_empty()).then(|| prompt.to_owned()),
             });
         }
         if item.get("msg_id").is_some() && item.get("channel").is_some() {
@@ -644,12 +700,25 @@ fn is_scheduled_system_message(sender: &str, content: &str) -> bool {
     let low_sender = sender.to_ascii_lowercase();
     let trimmed = content.trim_start();
     trimmed.starts_with("Cron:")
+        || trimmed.starts_with("Timer:")
         || trimmed.starts_with("[SCHEDULE")
         || content.contains("\nCron:")
         || content.contains("[SCHEDULE |")
         || content.contains("scheduled task")
         || low_sender.contains("cron")
+        || low_sender.contains("timer")
         || low_sender.contains("schedule")
+}
+
+fn bounded_insert_map<V>(map: &mut BTreeMap<String, V>, key: String, value: V) {
+    if !map.contains_key(&key) {
+        while map.len() >= MAX_CORRELATION_ENTRIES {
+            if map.pop_first().is_none() {
+                break;
+            }
+        }
+    }
+    map.insert(key, value);
 }
 
 fn bounded_insert(set: &mut BTreeSet<String>, value: String) {
@@ -873,6 +942,11 @@ pub struct DesktopMirrorState {
     awaiting_async_finish: bool,
     async_anchor_at: Option<Instant>,
     async_replies_mirrored: u32,
+    last_cmd_summary: Option<String>,
+    last_subagent_role: Option<String>,
+    scheduled_tasks: BTreeMap<String, Option<String>>,
+    bg_task_labels: BTreeMap<String, String>,
+    subagent_roles: BTreeMap<String, String>,
 }
 
 impl DesktopMirrorState {
@@ -908,6 +982,11 @@ impl DesktopMirrorState {
             awaiting_async_finish: false,
             async_anchor_at: None,
             async_replies_mirrored: 0,
+            last_cmd_summary: None,
+            last_subagent_role: None,
+            scheduled_tasks: BTreeMap::new(),
+            bg_task_labels: BTreeMap::new(),
+            subagent_roles: BTreeMap::new(),
         }
     }
 
@@ -1084,23 +1163,50 @@ impl DesktopMirrorState {
                     }
                 }
                 Some("GENERIC") => {
-                    if self.in_user_turn || self.awaiting_async_finish {
-                        let content = val["content"].as_str().unwrap_or("");
-                        if classify_generic_background_task(&val).0 {
-                            if let Some(tid) = extract_background_task_id(content) {
-                                bounded_insert(&mut self.pending_task_ids, tid);
+                    let content = val["content"].as_str().unwrap_or("");
+                    if let Some(tid) = extract_background_task_id(content) {
+                        if let Some(desc) = extract_generic_task_description(content) {
+                            if is_passive_schedule_description(&desc) {
+                                bounded_insert_map(
+                                    &mut self.scheduled_tasks,
+                                    tid.clone(),
+                                    extract_schedule_task_label(&desc),
+                                );
+                            } else if classify_generic_background_task(&val).0 {
+                                let label = self.last_cmd_summary.take().unwrap_or_else(|| {
+                                    let red = crate::live_trace::redact_and_clip(&desc, None, 48);
+                                    crate::live_trace::format_command_step_detail(&red)
+                                });
+                                if !label.trim().is_empty() {
+                                    bounded_insert_map(
+                                        &mut self.bg_task_labels,
+                                        tid.clone(),
+                                        label,
+                                    );
+                                }
                             }
+                        }
+                        if (self.in_user_turn || self.awaiting_async_finish)
+                            && classify_generic_background_task(&val).0
+                        {
+                            bounded_insert(&mut self.pending_task_ids, tid);
                             self.has_async_delegation = true;
                         }
-                        if let Some(cid) = extract_created_subagent_id(content) {
+                    }
+                    if let Some(cid) = extract_created_subagent_id(content) {
+                        if let Some(role) = self.last_subagent_role.take() {
+                            bounded_insert_map(&mut self.subagent_roles, cid.clone(), role);
+                        }
+                        if self.in_user_turn || self.awaiting_async_finish {
                             bounded_insert(&mut self.pending_subagent_ids, cid);
                             self.has_async_delegation = true;
                         }
                     }
                 }
                 Some("SYSTEM_MESSAGE") => {
-                    let sender = val["sender"].as_str().unwrap_or("");
-                    let content = val["content"].as_str().unwrap_or("");
+                    let env = parse_system_message_envelope(&val);
+                    let sender = env.sender.as_str();
+                    let content = env.body.as_str();
                     // Rule 1: hard cancel / server restart always drops pending state.
                     if content.contains("stopped due to server restart")
                         || content.contains("stopped due to user force cancellation")
@@ -1136,18 +1242,37 @@ impl DesktopMirrorState {
                             WaitSystemKind::BusWakeup {
                                 sender: lbl,
                                 is_handback,
+                                is_local_notify,
+                                prompt_body,
                             } => {
                                 self.clear_async_anchor();
                                 if self.scope == MirrorScope::All {
+                                    let subj = prompt_body.as_deref().and_then(|b| {
+                                        extract_clean_mirror_subject(
+                                            b,
+                                            self.workspace_root.as_deref(),
+                                            self.home_dir.as_deref(),
+                                            72,
+                                        )
+                                    });
                                     self.in_user_turn = true;
                                     self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
                                     self.self_sent_in_turn = false;
                                     self.turn_start_reply_gen = current_reply_gen;
-                                    self.active_wakeup_header = Some(mirror_collab_wakeup_header(
-                                        locale,
-                                        lbl.as_deref(),
-                                        is_handback,
-                                    ));
+                                    self.active_wakeup_header = Some(if is_local_notify {
+                                        mirror_local_notify_header(
+                                            locale,
+                                            lbl.as_deref(),
+                                            subj.as_deref(),
+                                        )
+                                    } else {
+                                        mirror_collab_wakeup_header_with_subject(
+                                            locale,
+                                            lbl.as_deref(),
+                                            is_handback,
+                                            subj.as_deref(),
+                                        )
+                                    });
                                 } else {
                                     self.reset_active_turn();
                                 }
@@ -1156,18 +1281,33 @@ impl DesktopMirrorState {
                         continue;
                     }
                     // Rule 5: direct bus/collab wakeup envelope.
-                    if let Some((lbl, is_handback)) = parse_envelope_sender_and_handback(content) {
+                    if let Some((lbl, is_handback, is_local_notify, body)) =
+                        parse_envelope_meta(content)
+                    {
                         self.clear_async_anchor();
                         if self.scope == MirrorScope::All {
+                            let subj = body.as_deref().and_then(|b| {
+                                extract_clean_mirror_subject(
+                                    b,
+                                    self.workspace_root.as_deref(),
+                                    self.home_dir.as_deref(),
+                                    72,
+                                )
+                            });
                             self.in_user_turn = true;
                             self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
                             self.self_sent_in_turn = false;
                             self.turn_start_reply_gen = current_reply_gen;
-                            self.active_wakeup_header = Some(mirror_collab_wakeup_header(
-                                locale,
-                                lbl.as_deref(),
-                                is_handback,
-                            ));
+                            self.active_wakeup_header = Some(if is_local_notify {
+                                mirror_local_notify_header(locale, lbl.as_deref(), subj.as_deref())
+                            } else {
+                                mirror_collab_wakeup_header_with_subject(
+                                    locale,
+                                    lbl.as_deref(),
+                                    is_handback,
+                                    subj.as_deref(),
+                                )
+                            });
                         } else {
                             self.reset_active_turn();
                         }
@@ -1179,15 +1319,38 @@ impl DesktopMirrorState {
                         .as_ref()
                         .is_some_and(|tid| self.pending_task_ids.contains(tid));
                     // Rule 6: cron / schedule wakeups (unless matching an owned one-shot task ID).
-                    if !owned_by_pending_task && is_scheduled_system_message(sender, content) {
+                    let tracked_sched = finished_tid
+                        .as_deref()
+                        .and_then(|tid| self.scheduled_tasks.get(tid).cloned());
+                    let is_untracked_timer_fire = sender.contains("/task-")
+                        && !content.contains("finished with result")
+                        && !content.contains("Command output:")
+                        && !owned_by_pending_task
+                        && !self.bg_task_labels.contains_key(sender);
+                    if !owned_by_pending_task
+                        && (tracked_sched.is_some()
+                            || is_untracked_timer_fire
+                            || is_scheduled_system_message(sender, content))
+                    {
                         if self.scope == MirrorScope::All {
                             self.clear_async_anchor();
+                            let sched_subject = tracked_sched.flatten().or_else(|| {
+                                extract_clean_mirror_subject(
+                                    content,
+                                    self.workspace_root.as_deref(),
+                                    self.home_dir.as_deref(),
+                                    64,
+                                )
+                            });
                             self.in_user_turn = true;
                             self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
                             self.self_sent_in_turn = false;
                             self.turn_start_reply_gen = current_reply_gen;
                             self.active_wakeup_header =
-                                Some(mirror_scheduled_wakeup_header(locale).to_owned());
+                                Some(mirror_scheduled_wakeup_header_with_subject(
+                                    locale,
+                                    sched_subject.as_deref(),
+                                ));
                         } else {
                             self.reset_active_turn();
                             self.clear_async_anchor();
@@ -1238,10 +1401,12 @@ impl DesktopMirrorState {
                         self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
                         self.self_sent_in_turn = false;
                         self.turn_start_reply_gen = current_reply_gen;
-                        self.active_wakeup_header = Some(if finished_tid.is_some() {
-                            mirror_bg_task_header(locale).to_owned()
+                        self.active_wakeup_header = Some(if let Some(ref tid) = finished_tid {
+                            let label = self.bg_task_labels.get(tid).map(String::as_str);
+                            mirror_bg_task_header_with_label(locale, label)
                         } else if is_uuid_like(sender) {
-                            mirror_collab_wakeup_header(locale, None, false)
+                            let role = self.subagent_roles.get(sender).map(String::as_str);
+                            mirror_subagent_wakeup_header(locale, role)
                         } else {
                             mirror_system_wakeup_header(locale).to_owned()
                         });
@@ -1257,12 +1422,50 @@ impl DesktopMirrorState {
                     }
                 }
                 Some("PLANNER_RESPONSE") => {
-                    if !self.in_user_turn {
-                        continue;
-                    }
                     if let Some(calls) = val["tool_calls"].as_array()
                         && !calls.is_empty()
                     {
+                        for call in calls {
+                            let name = call["name"].as_str().unwrap_or("");
+                            let args = &call["args"];
+                            if name == "invoke_subagent" {
+                                let role = args["Role"]
+                                    .as_str()
+                                    .or_else(|| args["TypeName"].as_str())
+                                    .map(unquote_json_string)
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty());
+                                if role.is_some() {
+                                    self.last_subagent_role = role;
+                                }
+                            } else if name == "run_command" {
+                                let cmdline = args["CommandLine"]
+                                    .as_str()
+                                    .map(unquote_json_string)
+                                    .unwrap_or_default();
+                                if !is_self_reply_or_send_command_str(&cmdline)
+                                    && !cmdline.contains("batonbird wait")
+                                    && !cmdline.contains("agent-relay wait")
+                                {
+                                    let sum = args["toolSummary"]
+                                        .as_str()
+                                        .map(unquote_json_string)
+                                        .map(|s| s.trim().to_owned())
+                                        .filter(|s| !s.is_empty() && s != "run_command");
+                                    self.last_cmd_summary = sum.or_else(|| {
+                                        (!cmdline.trim().is_empty()).then(|| {
+                                            let red = crate::live_trace::redact_and_clip(
+                                                &cmdline, None, 48,
+                                            );
+                                            crate::live_trace::format_command_step_detail(&red)
+                                        })
+                                    });
+                                }
+                            }
+                        }
+                        if !self.in_user_turn {
+                            continue;
+                        }
                         let tracks_async = matches!(
                             self.turn_kind,
                             Some(MirrorTurnKind::UserExplicit | MirrorTurnKind::AsyncContinuation)
@@ -1287,6 +1490,9 @@ impl DesktopMirrorState {
                                 self.self_sent_in_turn = true;
                             }
                         }
+                        continue;
+                    }
+                    if !self.in_user_turn {
                         continue;
                     }
                     if val["status"].as_str() != Some("DONE") {
@@ -1330,7 +1536,8 @@ impl DesktopMirrorState {
                     }
                     if is_silent_reply_marker(&raw)
                         || (kind == MirrorTurnKind::SystemWakeup
-                            && is_listener_heartbeat_reply(&raw))
+                            && (is_listener_heartbeat_reply(&raw)
+                                || is_explicit_silent_directive(&raw)))
                     {
                         super::telemetry::record_mirror_skipped();
                         if tracks_async && self.has_pending_async_work() {
@@ -2137,12 +2344,30 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             .filter_map(|(_, _, p)| p["content"].as_str())
             .collect();
         assert_eq!(contents.len(), 3, "got: {contents:?}");
-        assert!(contents[0].starts_with("-# 🔄 Collab wakeup · from Peer Bot\nLogs look healthy."));
+        assert!(
+            contents[0].starts_with(
+                "-# 🔄 Collab wakeup · from Peer Bot · Please check logs.\nLogs look healthy."
+            ),
+            "got: {:?}",
+            contents[0]
+        );
         assert!(!contents[0].contains("[PEER_BUS"));
         assert!(
-            contents[1].starts_with("-# 🔄 Collab handback · from Peer Bot\nIntegrated handback.")
+            contents[1]
+                .starts_with("-# 🔄 Collab handback · from Peer Bot · Done\nIntegrated handback."),
+            "got: {:?}",
+            contents[1]
         );
-        assert!(contents[2].starts_with("-# ⏱️ Scheduled wakeup\nAll green."));
+        assert!(
+            contents[2].starts_with("-# ⏰ Scheduled check ·"),
+            "got: {:?}",
+            contents[2]
+        );
+        assert!(
+            contents[2].ends_with("\nAll green."),
+            "got: {:?}",
+            contents[2]
+        );
         for (_, _, p) in sent.iter() {
             assert_eq!(p["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
         }
@@ -2204,6 +2429,132 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         let sent = calls.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].2["content"], "-# 💻 桌面端提问\n> 选A吧");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn envelope_correlation_rich_headers_and_explicit_silent_directive() {
+        let dir = temp_dir("env-corr");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut st = DesktopMirrorState::new(
+            "route:test".to_owned(),
+            Id::new(100).unwrap(),
+            tp.clone(),
+            Some(dir.clone()),
+            &cursors,
+            0,
+        );
+        let t0 = Instant::now();
+
+        // 1. Real Antigravity timer spawn + fire (top-level sender=null) -> Scheduled check + subject.
+        append_line(
+            &tp,
+            &json!({"step_index": 1, "type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv-1/task-55\nTask Description: Timer: 15m, Prompt: Check CI progress"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 2, "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T03:00:00Z sender=conv-1/task-55 priority=MESSAGE_PRIORITY_HIGH content=Check CI progress\n</SYSTEM_MESSAGE>"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "CI is still building."}).to_string(),
+        );
+
+        // 2. Same timer firing with `[SILENT]` internal deferral memo -> suppressed!
+        append_line(
+            &tp,
+            &json!({"step_index": 4, "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T03:15:00Z sender=conv-1/task-55 priority=MESSAGE_PRIORITY_HIGH content=Check CI progress\n</SYSTEM_MESSAGE>"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "[SILENT] af7a300 still waiting, deferring."}).to_string(),
+        );
+
+        // 3. Background command completion -> Background task finished + toolSummary label.
+        append_line(
+            &tp,
+            &json!({"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "cargo build --release", "toolSummary": "Release build"}}]}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 7, "type": "GENERIC", "status": "DONE", "content": "Tool is running as a background task with task id: conv-1/task-60\nTask Description: cargo build --release"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 8, "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T03:20:00Z sender=conv-1/task-60 priority=MESSAGE_PRIORITY_HIGH content=Task id \"conv-1/task-60\" finished with result: ok\n</SYSTEM_MESSAGE>"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 9, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Build succeeded."}).to_string(),
+        );
+
+        // 4. Subagent callback correlation -> Subagent reply + Role.
+        let sid = "12345678-1234-1234-1234-1234567890ab";
+        append_line(
+            &tp,
+            &json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Browser QA", "Prompt": "secret"}}]}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 11, "type": "GENERIC", "status": "DONE", "content": format!("Created the following subagent: {{\"conversationId\":\"{sid}\"}}")}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 12, "type": "SYSTEM_MESSAGE", "content": format!("<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T03:21:00Z sender={sid} priority=MESSAGE_PRIORITY_HIGH content=done\n</SYSTEM_MESSAGE>")}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 13, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "QA passed."}).to_string(),
+        );
+
+        // 5. `[LOCAL_NOTIFY]` header + subject.
+        append_line(
+            &tp,
+            &json!({"step_index": 14, "type": "SYSTEM_MESSAGE", "content": "[LOCAL_NOTIFY | from=monitor(Health Monitor)]\nDisk usage above 90%"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 15, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Cleaned old logs."}).to_string(),
+        );
+
+        // 6. `[SILENT]` inside a human desktop reply MUST NOT suppress it.
+        append_line(
+            &tp,
+            &json!({"step_index": 16, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "<USER_REQUEST>\nExplain the token\n</USER_REQUEST>"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 17, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "[SILENT] suppresses wakeup mirrors only."}).to_string(),
+        );
+
+        st.tick_at(&api, &cursors, 0, Locale::ZhCn, t0);
+        let sent = calls.lock().unwrap();
+        let contents: Vec<&str> = sent
+            .iter()
+            .filter_map(|(_, _, p)| p["content"].as_str())
+            .collect();
+        assert_eq!(contents.len(), 6, "got: {contents:?}");
+        assert_eq!(
+            contents[0],
+            "-# ⏰ 定时巡检 · Check CI progress\nCI is still building."
+        );
+        assert_eq!(
+            contents[1],
+            "-# ⚙️ 后台任务完成 · Release build\nBuild succeeded."
+        );
+        assert_eq!(contents[2], "-# 🤖 子代理回传 · Browser QA\nQA passed.");
+        assert!(contents[3].starts_with(
+            "-# 🔔 后台通知 · 来自 Health Monitor · Disk usage above 90%\nCleaned old logs."
+        ));
+        assert_eq!(contents[4], "-# 💻 桌面端提问\n> Explain the token");
+        assert_eq!(
+            contents[5],
+            "-# 💻 桌面端回复\n[SILENT] suppresses wakeup mirrors only."
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

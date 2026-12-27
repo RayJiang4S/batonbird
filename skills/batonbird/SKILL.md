@@ -43,6 +43,7 @@ When the user asks to set up or initialize BatonBird (e.g., "Help me initialize 
   - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] --stdin`
   - `batonbird reply <actor> [--reply-to <id>] [--badge-only] [--silent] --stdin`
   - `batonbird progress <actor> [--for <msg_id>] --text "<step>"` (updates explicit or passive live trace card's ephemeral status line)
+  - In `mirror_scope: "all"` desktop sessions, prefix or suffix an internal wakeup-only deferral memo with `[SILENT]` or `[NO_MIRROR]` to keep desktop history without mirroring noise to Discord (never suppresses human desktop replies).
 - **Structured local peer bus** (always use single-quoted heredoc `<<'EOF'` + `--stdin` when body contains backticks or `$VAR`):
   - `batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] --stdin`
   - `handback`, `notify`, and `escalate` close the chain and wake the initiator once.

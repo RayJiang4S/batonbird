@@ -422,12 +422,75 @@ pub struct TranscriptRecord {
     pub api_retry: Option<(Option<u32>, String)>,
     pub has_progress: bool,
     pub subagent_waits: Vec<Option<String>>,
-    pub has_schedule_wait: bool,
     pub has_non_self_run_command: bool,
+    pub last_non_self_cmd_label: Option<String>,
     pub has_self_wait: bool,
     pub has_self_reply_or_send: bool,
     pub generic_background_running: bool,
     pub generic_background_explicit: bool,
+    pub generic_background_label: Option<String>,
+}
+
+/// Extracted `sender` and unwrapped `body` from a `SYSTEM_MESSAGE` record.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ParsedSystemMessage {
+    pub sender: String,
+    pub body: String,
+}
+
+pub(crate) fn is_uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse Antigravity `SYSTEM_MESSAGE` records where top-level `"sender"` is
+/// often `null` and the real `sender=... content=...` envelope lives inside
+/// `content` after `[Message]`.
+pub(crate) fn parse_system_message_envelope(val: &Value) -> ParsedSystemMessage {
+    let top_sender = val["sender"].as_str().unwrap_or("").trim();
+    let raw = val["content"].as_str().unwrap_or("");
+    let mut env_sender = None;
+    let mut env_body = None;
+    if let Some(msg_pos) = raw.find("[Message] ") {
+        let after = &raw[msg_pos + "[Message] ".len()..];
+        if let Some(c_pos) = after.find("content=") {
+            let header = &after[..c_pos];
+            for tok in header.split_whitespace() {
+                if let Some(s) = tok.strip_prefix("sender=") {
+                    let clean = s.trim();
+                    if !clean.is_empty() {
+                        env_sender = Some(clean.to_owned());
+                    }
+                    break;
+                }
+            }
+            let body_raw = after[c_pos + "content=".len()..].trim();
+            let stripped = body_raw
+                .strip_suffix("</SYSTEM_MESSAGE>")
+                .unwrap_or(body_raw)
+                .trim();
+            env_body = Some(stripped.to_owned());
+        }
+    }
+    let sender = if !top_sender.is_empty() {
+        top_sender.to_owned()
+    } else {
+        env_sender.unwrap_or_default()
+    };
+    let body = env_body.unwrap_or_else(|| raw.trim().to_owned());
+    ParsedSystemMessage { sender, body }
 }
 
 fn parse_steps_arg(val: &Value) -> Option<Vec<PlanStep>> {
@@ -467,30 +530,49 @@ fn parse_steps_arg(val: &Value) -> Option<Vec<PlanStep>> {
     (!steps.is_empty()).then_some(steps)
 }
 
-fn format_schedule_detail(args: &Value) -> String {
-    let dur = args["DurationSeconds"].as_u64().or_else(|| {
-        args["DurationSeconds"]
-            .as_str()
-            .and_then(|s| unquote_json_string(s).parse::<u64>().ok())
-    });
-    if let Some(secs) = dur {
-        return if secs >= 60 && secs.is_multiple_of(60) {
-            format!("{}m timer", secs / 60)
-        } else {
-            format!("{secs}s timer")
-        };
-    }
-    if let Some(cron) = args["CronExpression"]
-        .as_str()
-        .map(unquote_json_string)
+const BACKGROUND_TASK_MARKER: &str = "Tool is running as a background task with task id:";
+
+pub(crate) fn extract_generic_task_description(content: &str) -> Option<String> {
+    content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Task Description:"))
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-    {
-        return format!("cron {cron}");
-    }
-    "schedule".to_owned()
+        .map(str::to_owned)
 }
 
-const BACKGROUND_TASK_MARKER: &str = "Tool is running as a background task with task id:";
+pub(crate) fn is_passive_schedule_description(desc: &str) -> bool {
+    let low = desc.trim().to_ascii_lowercase();
+    low.starts_with("timer:") || low.starts_with("cron:")
+}
+
+pub(crate) fn extract_schedule_task_label(desc: &str) -> Option<String> {
+    let trimmed = desc.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let raw = trimmed
+        .split_once("Prompt:")
+        .map(|(_, p)| p.trim())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(trimmed);
+    let clean = crate::live_trace::redact_and_clip(raw, None, 64);
+    (!clean.trim().is_empty()).then_some(clean)
+}
+
+fn extract_background_task_label(val: &Value) -> Option<String> {
+    let content = val["content"].as_str().unwrap_or("");
+    let desc = extract_generic_task_description(content)?;
+    if is_self_relay_command_str(&desc)
+        || is_self_wait_command_str(&desc)
+        || is_passive_schedule_description(&desc)
+    {
+        return None;
+    }
+    let redacted = crate::live_trace::redact_and_clip(&desc, None, 48);
+    let cleaned = crate::live_trace::format_command_step_detail(&redacted);
+    (!cleaned.trim().is_empty()).then_some(cleaned)
+}
 
 pub(crate) fn classify_generic_background_task(val: &Value) -> (bool, bool) {
     let status_running = val["status"].as_str() == Some("RUNNING");
@@ -499,10 +581,8 @@ pub(crate) fn classify_generic_background_task(val: &Value) -> (bool, bool) {
     if !status_running && !has_bg_marker {
         return (false, false);
     }
-    if let Some(desc_line) = content
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("Task Description:"))
-        && is_self_relay_command_str(desc_line.trim())
+    if let Some(desc) = extract_generic_task_description(content)
+        && (is_self_relay_command_str(&desc) || is_passive_schedule_description(&desc))
     {
         return (false, false);
     }
@@ -534,6 +614,9 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         return TranscriptRecord {
             generic_background_running: running,
             generic_background_explicit: explicit,
+            generic_background_label: running
+                .then(|| extract_background_task_label(&val))
+                .flatten(),
             ..TranscriptRecord::default()
         };
     }
@@ -548,8 +631,8 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
     let mut steps = None;
     let mut tool_calls = Vec::new();
     let mut subagent_waits = Vec::new();
-    let mut has_schedule_wait = false;
     let mut has_non_self_run_command = false;
+    let mut last_non_self_cmd_label = None;
     let mut has_self_wait = false;
     let mut has_self_reply_or_send = false;
     if let Some(calls) = val["tool_calls"].as_array() {
@@ -599,19 +682,8 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
                 continue;
             }
             if name == "schedule" {
-                let is_daemon = arg_is_true(&args["IsDaemon"]);
-                if is_daemon {
-                    continue;
-                }
-                let has_dur = args["DurationSeconds"].as_u64().is_some()
-                    || args["DurationSeconds"]
-                        .as_str()
-                        .and_then(|s| unquote_json_string(s).parse::<u64>().ok())
-                        .is_some();
-                if has_dur {
-                    has_schedule_wait = true;
-                }
-                tool_calls.push((name.to_owned(), format_schedule_detail(args)));
+                // Both one-shot timers (`DurationSeconds`) and standing crons are
+                // passive durable sleeps, never active execution steps.
                 continue;
             }
             if name == "run_command" && arg_is_true(&args["IsDaemon"]) {
@@ -646,6 +718,20 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
             }
             if name == "run_command" {
                 has_non_self_run_command = true;
+                let summary_label = args["toolSummary"]
+                    .as_str()
+                    .map(unquote_json_string)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty() && s != "run_command");
+                let cmd_label = summary_label.or_else(|| {
+                    (!cmdline.trim().is_empty()).then(|| {
+                        let red = crate::live_trace::redact_and_clip(&cmdline, None, 48);
+                        crate::live_trace::format_command_step_detail(&red)
+                    })
+                });
+                if cmd_label.as_deref().is_some_and(|s| !s.is_empty()) {
+                    last_non_self_cmd_label = cmd_label;
+                }
             }
             tool_calls.push((name.to_owned(), effective_detail));
         }
@@ -658,12 +744,13 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         api_retry: None,
         has_progress: true,
         subagent_waits,
-        has_schedule_wait,
         has_non_self_run_command,
+        last_non_self_cmd_label,
         has_self_wait,
         has_self_reply_or_send,
         generic_background_running: false,
         generic_background_explicit: false,
+        generic_background_label: None,
     }
 }
 
@@ -922,7 +1009,9 @@ impl DesktopTraceSession {
             let mut step_seq = 0u64;
             let mut pending_subagents: Vec<Option<String>> = Vec::new();
             let mut pending_background_task = false;
+            let mut pending_background_label: Option<String> = None;
             let mut last_had_non_self_cmd = false;
+            let mut last_non_self_cmd_label: Option<String> = None;
 
             // If the transcript already exists at turn start, seek to EOF so prior turns never replay.
             let mut tail_offset = transcript_path
@@ -970,6 +1059,9 @@ impl DesktopTraceSession {
                                 if rec.generic_background_running {
                                     if last_had_non_self_cmd {
                                         pending_background_task = true;
+                                        pending_background_label = last_non_self_cmd_label
+                                            .clone()
+                                            .or(rec.generic_background_label);
                                     }
                                     continue;
                                 }
@@ -982,13 +1074,11 @@ impl DesktopTraceSession {
                                 }
                                 if rec.has_progress {
                                     last_had_non_self_cmd = rec.has_non_self_run_command;
+                                    last_non_self_cmd_label = rec.last_non_self_cmd_label;
                                     trace.apply(LiveEvent::UpstreamRecovered, Instant::now());
                                 }
                                 if !rec.subagent_waits.is_empty() {
                                     pending_subagents.extend(rec.subagent_waits);
-                                }
-                                if rec.has_schedule_wait {
-                                    pending_background_task = true;
                                 }
                                 if let Some(model) = rec.model {
                                     trace.apply(LiveEvent::ModelInfo { model }, Instant::now());
@@ -1020,7 +1110,7 @@ impl DesktopTraceSession {
                                         crate::daemon::trace_observer::format_waiting_label(
                                             loc,
                                             &pending_subagents,
-                                            pending_background_task,
+                                            pending_background_label.as_deref(),
                                         );
                                     trace.apply(
                                         LiveEvent::EphemeralStatus {
@@ -3091,13 +3181,8 @@ mod tests {
                 },
             ])
         );
-        assert_eq!(
-            rec.tool_calls,
-            vec![
-                ("schedule".to_owned(), "12m timer".to_owned()),
-                ("schedule".to_owned(), "25s timer".to_owned()),
-            ]
-        );
+        assert!(rec.tool_calls.is_empty());
+        assert!(rec.last_non_self_cmd_label.is_none());
     }
 
     #[test]
@@ -3341,12 +3426,23 @@ mod tests {
         let sched = parse_transcript_record(
             r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":120}}]}"#,
         );
-        assert!(sched.has_schedule_wait);
+        assert!(sched.tool_calls.is_empty());
 
         let daemon_sched = parse_transcript_record(
             r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"CronExpression":"\"0 9 * * *\"","IsDaemon":true}}]}"#,
         );
-        assert!(!daemon_sched.has_schedule_wait);
+        assert!(daemon_sched.tool_calls.is_empty());
+
+        let gen_timer = parse_transcript_record(
+            r#"{"type":"GENERIC","status":"RUNNING","content":"Created At: 2026-12-27\nTool is running as a background task with task id: abc/task-99\nTask Description: Timer: 15m, Prompt: check progress\n"}"#,
+        );
+        assert!(!gen_timer.generic_background_running);
+        assert!(gen_timer.generic_background_label.is_none());
+
+        let gen_cron = parse_transcript_record(
+            r#"{"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: abc/task-100\nTask Description: Cron: 0 9 * * *, Prompt: digest\n"}"#,
+        );
+        assert!(!gen_cron.generic_background_running);
 
         let gen_run = parse_transcript_record(r#"{"type":"GENERIC","status":"RUNNING"}"#);
         assert!(gen_run.generic_background_running);
@@ -3355,6 +3451,10 @@ mod tests {
             r#"{"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-26\nTool is running as a background task with task id: abc/task-1\nTask Description: python3 upload.py\n"}"#,
         );
         assert!(gen_done_bg.generic_background_running);
+        assert_eq!(
+            gen_done_bg.generic_background_label.as_deref(),
+            Some("python3 upload.py")
+        );
 
         let gen_done_self = parse_transcript_record(
             r#"{"type":"GENERIC","status":"DONE","content":"Created At: 2026-12-26\nTool is running as a background task with task id: abc/task-2\nTask Description: batonbird wait lead-main --replace\n"}"#,
@@ -3924,6 +4024,13 @@ mod tests {
             r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"CronExpression":"\"0 9 * * *\"","IsDaemon":"true"}}]}"#,
         );
         assert!(daemon_sched.tool_calls.is_empty());
-        assert!(!daemon_sched.has_schedule_wait);
+
+        let env_val = json!({
+            "type": "SYSTEM_MESSAGE",
+            "content": "The following is a <SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-27T03:00:00Z sender=conv-1/task-7110 priority=MESSAGE_PRIORITY_HIGH content=Check CI status\n</SYSTEM_MESSAGE>"
+        });
+        let env = parse_system_message_envelope(&env_val);
+        assert_eq!(env.sender, "conv-1/task-7110");
+        assert_eq!(env.body, "Check CI status");
     }
 }

@@ -384,7 +384,7 @@ window between checking `status --json` (`idle == true`) and running
   posting, or unreplied desktop wakeups) delete their transient progress card
   (falling back to a collapsed 1-line summary if `DELETE` fails).
 
-## Desktop Native Turn Mirroring (`v0.8.2` / `v0.8.7` / `v0.9.0`)
+## Desktop Native Turn Mirroring (`v0.8.2` / `v0.8.7` / `v0.9.0` / `v0.9.1`)
 
 - **Opt-in & fail-closed**: Set `"mirror_desktop_turns": true` (and optional
   `"mirror_scope": "all" | "user_only"`, default `"all"` since `v0.9.0`) on a
@@ -396,18 +396,22 @@ window between checking `status --json` (`idle == true`) and running
   `family_restricted`, `shared_room`, and `private_collab` surfaces.
 - **0-token, async-aware, anti-loop**: Unwraps desktop XML envelopes
   (`<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`) before
-  slash-command and bus-envelope filtering. In `"all"` mode (default), mirrors
-  native desktop `USER_INPUT` turns, attributed async completions, and
-  substantive collaboration, subagent, background-task, and scheduled wakeups
-  L3 silent with a compressed 1-line gray subtext header (filtering listener
-  churn and pure listener-resume acks). `"user_only"` keeps mirroring focused on
-  human `USER_INPUT` turns plus attributed async completions within a 30m TTL
-  and 3-reply cap. Looks up sibling `transcript_full.jsonl` by `step_index`
-  when `"content"` is truncated, suppresses assistant reply mirroring whenever
-  the turn sent via `batonbird reply`/`send` or bumped `channel_reply_gen`,
-  starts at EOF (`backfill = 0`) with `0600` persisted cursors
-  (`mirror-cursors.json`), scrubs multi-line secrets and local paths, and
-  delivers strictly L3 silent (`flags: 4096`, `replied_user: false`).
+  slash-command and bus-envelope filtering, and extracts embedded
+  `sender=<id>` / `content=` from Antigravity `[Message]` `SYSTEM_MESSAGE`
+  envelopes. In `"all"` mode (default), mirrors native desktop `USER_INPUT`
+  turns, attributed async completions, and substantive collaboration,
+  subagent, background-task, and scheduled wakeups L3 silent with semantic
+  1-line gray subtext headers (filtering listener churn, pure listener-resume
+  acks, and `SystemWakeup` replies whose first or last non-empty line carries
+  an explicit `[SILENT]` or `[NO_MIRROR]` directive — human `USER_INPUT`
+  replies are never suppressed by those tokens). `"user_only"` keeps mirroring
+  focused on human `USER_INPUT` turns plus attributed async completions within
+  a 30m TTL and 3-reply cap. Looks up sibling `transcript_full.jsonl` by
+  `step_index` when `"content"` is truncated, suppresses assistant reply
+  mirroring whenever the turn sent via `batonbird reply`/`send` or bumped
+  `channel_reply_gen`, starts at EOF (`backfill = 0`) with `0600` persisted
+  cursors (`mirror-cursors.json`), scrubs multi-line secrets and local paths,
+  and delivers strictly L3 silent (`flags: 4096`, `replied_user: false`).
 - **Zero-restart dynamic desktop clones**: Passing `--conversation <uuid>`
   and/or `--transcript <path>` with `clone adopt --desktop-actor <actor>`
   registers the durable queue in `DesktopHub` immediately without editing

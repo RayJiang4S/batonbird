@@ -9,6 +9,7 @@ use std::{
 
 pub const TRACE_EMBED_COLOR: u32 = 0x3498DB;
 pub const TRACE_RETRY_EMBED_COLOR: u32 = 0xF39C12;
+pub const TRACE_WAITING_COLLAPSE_COLOR: u32 = 0x64748B;
 const MAX_RETRY_REASON_COLS: usize = 44;
 const MAX_TRACE_STEPS_RENDER: usize = 7;
 const MAX_TRACE_STEPS_WITH_PLAN: usize = 4;
@@ -1855,17 +1856,40 @@ impl LiveTraceCard {
     /// Render an honest collapsed subtext line when a background wait exceeds
     /// the stale timeout — never claims completion.
     pub fn render_stale_summary(&self, now: Instant) -> String {
-        let mut line = crate::i18n::stale_timeout_collapsed_notice(self.locale).to_owned();
+        self.render_stale_summary_with_mode(now, true, None)
+    }
+
+    pub fn render_stale_summary_with_mode(
+        &self,
+        now: Instant,
+        is_waiting: bool,
+        wait_target: Option<&str>,
+    ) -> String {
+        let mut line = if is_waiting {
+            crate::i18n::stale_wait_quiet_notice(self.locale).to_owned()
+        } else {
+            crate::i18n::stale_active_stalled_notice(self.locale).to_owned()
+        };
         if let Some(ctx) = self.summary_context() {
             line.push_str(&format!(" · {ctx}"));
         }
-        let count = self.prior_steps_count.saturating_add(self.steps.len());
+        let target = wait_target
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| clip_by_display_width(s, MAX_FAILURE_LAST_STEP_COLS))
+            .or_else(|| {
+                self.steps.last().map(|step| {
+                    let raw = format_step_display(&step.kind, &step.detail, self.locale);
+                    clip_by_display_width(&raw, MAX_FAILURE_LAST_STEP_COLS)
+                })
+            });
+        if let Some(t) = target {
+            line.push_str(&format!(" · {t}"));
+        }
         let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
-        if count > 0 {
-            match self.locale {
-                Locale::En => line.push_str(&format!(" · {count} steps · {dur}")),
-                Locale::ZhCn => line.push_str(&format!(" · {count} 步 · 耗时 {dur}")),
-            }
+        match self.locale {
+            Locale::En => line.push_str(&format!(" · {dur}")),
+            Locale::ZhCn => line.push_str(&format!(" · 耗时 {dur}")),
         }
         clip_utf16(line, MAX_RENDER_UTF16)
     }
@@ -1977,27 +2001,68 @@ impl LiveTraceCard {
         )
     }
 
-    /// Build a compact amber Components V2 stale-wait card with a
+    /// Build a compact Components V2 stale-wait card with a
     /// default-collapsed diagnostic trajectory when metadata exists.
     pub fn render_stale_v2_card(&self, now: Instant) -> Value {
-        if self.steps.is_empty() && self.plan_steps.is_empty() && self.focus.is_none() {
-            return crate::components_v2::collapsed_subtext(&self.render_stale_summary(now));
+        self.render_stale_v2_card_with_mode(now, true, None)
+    }
+
+    pub fn render_stale_v2_card_with_mode(
+        &self,
+        now: Instant,
+        is_waiting: bool,
+        wait_target: Option<&str>,
+    ) -> Value {
+        let clean_target = wait_target
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| clip_by_display_width(s, MAX_FAILURE_LAST_STEP_COLS));
+        if self.steps.is_empty()
+            && self.plan_steps.is_empty()
+            && self.focus.is_none()
+            && clean_target.is_none()
+        {
+            return crate::components_v2::collapsed_subtext(&self.render_stale_summary_with_mode(
+                now,
+                is_waiting,
+                wait_target,
+            ));
         }
-        let title = crate::i18n::stale_timeout_collapsed_notice(self.locale)
-            .strip_prefix("-# ")
-            .unwrap_or("⏸️ Background wait timed out");
+        let base_notice = if is_waiting {
+            crate::i18n::stale_wait_quiet_notice(self.locale)
+        } else {
+            crate::i18n::stale_active_stalled_notice(self.locale)
+        };
+        let title = base_notice.strip_prefix("-# ").unwrap_or(base_notice);
+        let accent = if is_waiting {
+            TRACE_WAITING_COLLAPSE_COLOR
+        } else {
+            TRACE_RETRY_EMBED_COLOR
+        };
         let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
         let count = self.prior_steps_count.saturating_add(self.steps.len());
-        let body = self
-            .summary_context()
-            .map(|c| format!("{c} · {dur}"))
-            .unwrap_or_else(|| dur.clone());
-        let diag_label = match self.locale {
-            Locale::En => format!("🔍 Execution trace & diagnostics ({count} steps · {dur})"),
-            Locale::ZhCn => format!("🔍 执行轨迹与诊断（最近 {count} 步 · 耗时 {dur}）"),
-        };
-        let diag_body = self.build_diagnostic_lines().join("\n");
-        let extra =
+        let mut parts = Vec::new();
+        if let Some(ctx) = self.summary_context() {
+            parts.push(ctx);
+        }
+        if let Some(t) = clean_target.or_else(|| {
+            self.steps.last().map(|step| {
+                let raw = format_step_display(&step.kind, &step.detail, self.locale);
+                clip_by_display_width(&raw, MAX_FAILURE_LAST_STEP_COLS)
+            })
+        }) {
+            parts.push(t);
+        }
+        parts.push(dur.clone());
+        let body = parts.join(" · ");
+        let diag_lines = self.build_diagnostic_lines();
+        let extra = if diag_lines.is_empty() {
+            Vec::new()
+        } else {
+            let diag_label = match self.locale {
+                Locale::En => format!("🔍 Execution trace & diagnostics ({count} steps · {dur})"),
+                Locale::ZhCn => format!("🔍 执行轨迹与诊断（最近 {count} 步 · 耗时 {dur}）"),
+            };
             crate::components_v2::collapsible(vec![crate::components_v2::CollapsibleItem {
                 label: diag_label,
                 description: Some(
@@ -2006,20 +2071,12 @@ impl LiveTraceCard {
                         .to_owned(),
                 ),
                 expanded: false,
-                components: vec![crate::components_v2::text_display(diag_body)],
+                components: vec![crate::components_v2::text_display(diag_lines.join("\n"))],
             }])
             .into_iter()
-            .collect();
-        crate::components_v2::card_container_v2(
-            TRACE_RETRY_EMBED_COLOR,
-            None,
-            title,
-            &body,
-            None,
-            extra,
-            None,
-            &[],
-        )
+            .collect()
+        };
+        crate::components_v2::card_container_v2(accent, None, title, &body, None, extra, None, &[])
     }
 }
 
@@ -2893,7 +2950,12 @@ second line";
 
         let stale = dispatched.render_stale_summary(t0 + Duration::from_secs(30));
         assert!(stale.contains("From Alpha · Sync v0.8.1"), "got: {stale}");
-        assert!(stale.contains("4 steps"), "got: {stale}");
+        assert!(stale.contains("⏳"), "got: {stale}");
+        assert!(!stale.contains("4 steps"), "got: {stale}");
+        let active_stale =
+            dispatched.render_stale_summary_with_mode(t0 + Duration::from_secs(900), false, None);
+        assert!(active_stale.contains("⚠️"), "got: {active_stale}");
+        assert!(active_stale.contains("15m"), "got: {active_stale}");
     }
 
     #[test]
@@ -3057,10 +3119,21 @@ second line";
 
         let diag_stale = en.render_stale_v2_card(t0 + Duration::from_secs(600));
         assert_eq!(diag_stale[0]["type"], 17);
-        assert_eq!(diag_stale[0]["accent_color"], TRACE_RETRY_EMBED_COLOR);
+        assert_eq!(diag_stale[0]["accent_color"], TRACE_WAITING_COLLAPSE_COLOR);
         assert!(
             crate::components_v2::count_v2_components(&diag_stale)
                 <= crate::components_v2::MAX_V2_COMPONENTS
+        );
+
+        let diag_active =
+            en.render_stale_v2_card_with_mode(t0 + Duration::from_secs(900), false, None);
+        assert_eq!(diag_active[0]["type"], 17);
+        assert_eq!(diag_active[0]["accent_color"], TRACE_RETRY_EMBED_COLOR);
+        assert!(
+            diag_active[0]["components"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("⚠️")
         );
 
         // Widened subtext retains long subjects without premature 56-column truncation.

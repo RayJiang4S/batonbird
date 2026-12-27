@@ -121,6 +121,9 @@ pub enum ButtonAction {
     },
     CockpitRefresh,
     CockpitClearRecent,
+    CockpitBrowseClones {
+        owner_bot: String,
+    },
     CloneArchive {
         clone_id: String,
     },
@@ -142,6 +145,15 @@ fn valid_page_token(s: &str) -> bool {
 
 fn valid_lane_key(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && !s.chars().any(char::is_control)
+}
+
+fn valid_owner_actor_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && !s.contains("..")
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
 }
 
 fn valid_quota_view(s: &str) -> bool {
@@ -249,6 +261,13 @@ pub fn parse_button_interaction(
                 view: view.to_owned(),
                 owner: owner.to_owned(),
                 job_id: value.to_owned(),
+            }
+        } else if custom_id == "bb:cockpit_browse_clones" {
+            if !valid_owner_actor_key(value) {
+                return None;
+            }
+            ButtonAction::CockpitBrowseClones {
+                owner_bot: value.to_owned(),
             }
         } else {
             let view = custom_id.strip_prefix("bb:jobs_owner:")?;
@@ -801,5 +820,44 @@ mod tests {
         .unwrap();
         assert_eq!(clr_parsed.action, ButtonAction::CockpitClearRecent);
         assert!(clr_parsed.is_owner);
+
+        let browse_parsed = parse_button_interaction(
+            &btn_frame(3, "bb:cockpit_browse_clones", json!(["ops"]), "1"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            browse_parsed.action,
+            ButtonAction::CockpitBrowseClones {
+                owner_bot: "ops".to_owned(),
+            }
+        );
+        assert!(browse_parsed.is_owner);
+
+        assert!(
+            parse_button_interaction(
+                &btn_frame(3, "bb:cockpit_browse_clones", json!([]), "1"),
+                guild,
+                owner,
+            )
+            .is_none()
+        );
+        assert!(
+            parse_button_interaction(
+                &btn_frame(3, "bb:cockpit_browse_clones", json!(["../bad"]), "1"),
+                guild,
+                owner,
+            )
+            .is_none()
+        );
+        assert!(
+            parse_button_interaction(
+                &btn_frame(2, "bb:cockpit_browse_clones", json!(["ops"]), "1"),
+                guild,
+                owner,
+            )
+            .is_none()
+        );
     }
 }

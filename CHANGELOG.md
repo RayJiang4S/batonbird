@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.7`
+
+- Rename Live Cockpit's conditional unread-clear button from `Clear read` to `Mark all read` (`✓ Mark all read`), keeping `custom_id = "bb:cockpit_clear_recent"`, owner-only access, and `0` buttons when caught up.
+- Add a 1-row native String Select (`bb:cockpit_browse_clones`, owner-only, max `25` options) at the bottom of Live Cockpit's `Idle` collapsible whenever at least one main assistant owns idle clones; selecting an assistant replies ephemerally (`flags: 64`, `<= 1950` chars) with clickable `<#thread_id>` links ordered by recent activity (`created_epoch`, snowflake `watermark`, transcript mtime), leaving zero clutter in the Cockpit channel.
+- Strictly separate local work from cross-host federation in Live Cockpit (zero extra network calls): top `Running` KPI and `Running Now` count/list local assistants and local clones only; bottom `Federation` collapsible (collapsed by default) renders a compact 2-line per-node summary (`node_id`, `version`, `bots_online/bots_total`, listener/health alerts, and non-zero load/pending/degraded counts) with zero internal `active_actors` lists.
+- Polish 390px mobile layout: drop redundant `**owner_display**` prefixes before `<#main_channel_id>` on main-channel lines (retaining `**owner_display** › 🧬 <#thread_id>` for clones) and remove static `· tap to expand` collapsible subtitles.
+
 ## `v0.10.6`
 
 - Fix `ipc_busy` control-plane deadlock when 32+ long-lived `batonbird wait` consumers are attached: raise `MAX_CONCURRENT_IPC_CONNS` from `32` to `256` and introduce split quota `MAX_WAIT_IPC_CONNS = 224` via `spawn_ipc_server_with_split_limits` so at least `32` slots remain guaranteed for `status`, `drain`, `send`, `reply`, `progress`, `peer`, `ask`, and `clone` control commands.

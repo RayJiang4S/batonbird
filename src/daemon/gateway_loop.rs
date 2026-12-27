@@ -1390,6 +1390,22 @@ fn run_bot_gateway(
                             ck.request_immediate_sync();
                         }
                     }
+                    ButtonAction::CockpitBrowseClones { owner_bot } => {
+                        let trace_reg = super::trace_observer::global_trace_registry();
+                        let content = super::cockpit::render_idle_clones_ephemeral(
+                            &daemon,
+                            &spec.clones,
+                            spec.desktop_hub.as_deref(),
+                            trace_reg.as_deref(),
+                            &owner_bot,
+                            locale,
+                        );
+                        let _ = spec.api.respond_interaction_ephemeral(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                            &content,
+                        );
+                    }
                     ButtonAction::QuotaView { .. }
                     | ButtonAction::QuotaRefresh { .. }
                     | ButtonAction::ModelSelect { .. }

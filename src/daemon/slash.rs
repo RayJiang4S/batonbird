@@ -404,7 +404,8 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
         | ButtonAction::OpenCloneModal { .. }
         | ButtonAction::AskAnswer { .. }
         | ButtonAction::CockpitRefresh
-        | ButtonAction::CockpitClearRecent => false,
+        | ButtonAction::CockpitClearRecent
+        | ButtonAction::CockpitBrowseClones { .. } => false,
     }
 }
 
@@ -3534,6 +3535,11 @@ pub(crate) mod tests {
         assert!(!is_readonly_component_action(&ButtonAction::CockpitRefresh));
         assert!(!is_readonly_component_action(
             &ButtonAction::CockpitClearRecent
+        ));
+        assert!(!is_readonly_component_action(
+            &ButtonAction::CockpitBrowseClones {
+                owner_bot: "ops".to_owned(),
+            }
         ));
         let _ = fs::remove_dir_all(&dir);
     }

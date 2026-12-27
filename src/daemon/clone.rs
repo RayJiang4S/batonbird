@@ -1515,7 +1515,7 @@ pub(crate) fn execute_clone_turn(
         let t = out.text.trim();
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
-    let progress_card = progress.finish_with_receipt(run_result.is_ok());
+    let progress_card = progress.finish_with_outcome(run_result.as_ref().err().copied());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !cancel_flag.load(Ordering::Acquire);

@@ -2130,11 +2130,37 @@ fn peer_uid_matches(stream: &UnixStream) -> bool {
     euid == unsafe { libc::geteuid() }
 }
 
+#[cfg(target_os = "linux")]
+fn peer_uid_matches(stream: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: valid socket fd, `ucred` buffer, and matching byte length.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || (len as usize) < std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    cred.uid == unsafe { libc::geteuid() }
+}
+
 #[cfg(not(any(
     target_os = "macos",
     target_os = "freebsd",
     target_os = "openbsd",
-    target_os = "netbsd"
+    target_os = "netbsd",
+    target_os = "linux"
 )))]
 fn peer_uid_matches(_stream: &UnixStream) -> bool {
     false

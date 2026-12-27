@@ -789,7 +789,7 @@ pub(crate) fn execute_local_notify_agy(
         let t = out.text.trim();
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
-    let progress_card = progress.finish_with_receipt(run_result.is_ok());
+    let progress_card = progress.finish_with_outcome(run_result.as_ref().err().copied());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
@@ -933,7 +933,7 @@ pub(crate) fn execute_peer_bus_headless(
         let t = out.text.trim();
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
-    let progress_card = progress.finish_with_receipt(run_result.is_ok());
+    let progress_card = progress.finish_with_outcome(run_result.as_ref().err().copied());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
@@ -1275,7 +1275,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
             let _ = super::emit(json!({"first_step": msg.id, "lane": lane_key}));
         },
     );
-    let progress_card = progress.finish(engine_res.is_ok());
+    let progress_card = progress.finish_err(engine_res.as_ref().err().copied());
     let (run_result, render_engine) = match engine_res {
         Ok((out, re)) => (Ok(out.text), re),
         Err(e) => (

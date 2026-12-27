@@ -221,19 +221,14 @@ fn local_ymd_to_epoch(year: i64, month: i64, day: i64, hour: i64, min: i64) -> O
     {
         return None;
     }
-    let mut tm = libc::tm {
-        tm_sec: 0,
-        tm_min: i32::try_from(min).ok()?,
-        tm_hour: i32::try_from(hour).ok()?,
-        tm_mday: i32::try_from(day).ok()?,
-        tm_mon: i32::try_from(month - 1).ok()?,
-        tm_year: i32::try_from(year - 1900).ok()?,
-        tm_wday: 0,
-        tm_yday: 0,
-        tm_isdst: -1,
-        tm_gmtoff: 0,
-        tm_zone: std::ptr::null_mut(),
-    };
+    // SAFETY: all-zero `libc::tm` is valid across macOS, Linux glibc, and musl; fields are set below.
+    let mut tm: libc::tm = unsafe { std::mem::MaybeUninit::<libc::tm>::zeroed().assume_init() };
+    tm.tm_min = i32::try_from(min).ok()?;
+    tm.tm_hour = i32::try_from(hour).ok()?;
+    tm.tm_mday = i32::try_from(day).ok()?;
+    tm.tm_mon = i32::try_from(month - 1).ok()?;
+    tm.tm_year = i32::try_from(year - 1900).ok()?;
+    tm.tm_isdst = -1;
     // SAFETY: `tm` is fully initialized with valid calendar fields and `tm_isdst = -1`.
     let t = unsafe { libc::mktime(&mut tm) };
     if t == -1 {

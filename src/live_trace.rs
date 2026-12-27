@@ -1052,6 +1052,7 @@ pub struct LiveTraceCard {
     #[allow(dead_code)]
     started_epoch: i64,
     started_at: Instant,
+    last_event_at: Instant,
     focus: Option<String>,
     plan_steps: Vec<PlanStep>,
     steer_events: Vec<String>,
@@ -1114,6 +1115,7 @@ impl LiveTraceCard {
             prior_steps_count: 0,
             started_epoch,
             started_at,
+            last_event_at: started_at,
             focus: None,
             plan_steps: Vec::new(),
             steer_events: Vec::new(),
@@ -1241,6 +1243,7 @@ impl LiveTraceCard {
     }
 
     pub fn apply(&mut self, event: LiveEvent, now: Instant) {
+        self.last_event_at = now;
         match event {
             LiveEvent::StepStart {
                 step_index,
@@ -1736,22 +1739,16 @@ impl LiveTraceCard {
 
     /// Render the collapsed single-line deterministic subtext summary (0 tokens).
     /// Always returns 1 clean gray subtext line (`-# ...`), clearing any Embed bloat.
-    pub fn render_final_summary(&self, _ended_epoch: i64, now: Instant, succeeded: bool) -> String {
-        let status = match (self.locale, succeeded) {
-            (Locale::En, true) => "✅ Completed",
-            (Locale::En, false) => "⚠️ Failed",
-            (Locale::ZhCn, true) => "✅ 已完成",
-            (Locale::ZhCn, false) => "⚠️ 执行异常",
+    pub fn render_final_summary(&self, ended_epoch: i64, now: Instant, succeeded: bool) -> String {
+        if !succeeded {
+            return self.render_failure_summary(ended_epoch, now, None);
+        }
+        let status = match self.locale {
+            Locale::En => "✅ Completed",
+            Locale::ZhCn => "✅ 已完成",
         };
         let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
         let count = self.prior_steps_count.saturating_add(self.steps.len());
-        let ctx_part = if !succeeded {
-            self.summary_context()
-                .map(|c| format!(" · {c}"))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
         let progress_part = if !self.plan_steps.is_empty() {
             let done = plan_done_count(&self.plan_steps);
             format!(" {done}/{}", self.plan_steps.len())
@@ -1764,8 +1761,71 @@ impl LiveTraceCard {
             String::new()
         };
         let mut line = match self.locale {
-            Locale::En => format!("{status}{ctx_part}{progress_part} · {dur}"),
-            Locale::ZhCn => format!("{status}{ctx_part}{progress_part} · 耗时 {dur}"),
+            Locale::En => format!("{status}{progress_part} · {dur}"),
+            Locale::ZhCn => format!("{status}{progress_part} · 耗时 {dur}"),
+        };
+        if let Some(ref model) = self.model_name {
+            line.push_str(&format!(" · {model}"));
+        }
+        if self.renew_count > 0 {
+            match self.locale {
+                Locale::En => line.push_str(&format!(" · renewed {}×", self.renew_count)),
+                Locale::ZhCn => line.push_str(&format!(" · 续期 {} 次", self.renew_count)),
+            }
+        }
+        if self.retry_count > 0 {
+            line.push_str(&format!(
+                " · {}",
+                crate::i18n::final_summary_retries(self.locale, self.retry_count)
+            ));
+        }
+        clip_utf16(to_subtext(&line), MAX_RENDER_UTF16)
+    }
+
+    /// Render a single-line failure summary including concrete error/timeout
+    /// reason, silent duration (for `idle_timeout`), and last observed step.
+    pub fn render_failure_summary(
+        &self,
+        _ended_epoch: i64,
+        now: Instant,
+        reason: Option<&str>,
+    ) -> String {
+        let silent = now.saturating_duration_since(self.last_event_at);
+        let status = failure_status_label(self.locale, reason, silent);
+        let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
+        let count = self.prior_steps_count.saturating_add(self.steps.len());
+        let ctx_part = self
+            .summary_context()
+            .map(|c| format!(" · {c}"))
+            .unwrap_or_default();
+        let progress_part = if !self.plan_steps.is_empty() {
+            let done = plan_done_count(&self.plan_steps);
+            format!(" {done}/{}", self.plan_steps.len())
+        } else if count > 0 {
+            match self.locale {
+                Locale::En => format!(" · {count} steps"),
+                Locale::ZhCn => format!(" · {count} 步"),
+            }
+        } else {
+            String::new()
+        };
+        let last_step_part = self
+            .steps
+            .last()
+            .map(|step| {
+                let raw = format_step_display(&step.kind, &step.detail, self.locale);
+                let short = clip_by_display_width(&raw, 36);
+                match self.locale {
+                    Locale::En => format!(" · last: {short}"),
+                    Locale::ZhCn => format!(" · 最后：{short}"),
+                }
+            })
+            .unwrap_or_default();
+        let mut line = match self.locale {
+            Locale::En => format!("{status}{ctx_part}{progress_part}{last_step_part} · {dur}"),
+            Locale::ZhCn => {
+                format!("{status}{ctx_part}{progress_part}{last_step_part} · 耗时 {dur}")
+            }
         };
         if let Some(ref model) = self.model_name {
             line.push_str(&format!(" · {model}"));
@@ -1801,6 +1861,45 @@ impl LiveTraceCard {
             }
         }
         clip_utf16(line, MAX_RENDER_UTF16)
+    }
+}
+
+fn failure_status_label(locale: Locale, reason: Option<&str>, silent: Duration) -> String {
+    match reason.map(str::trim).filter(|s| !s.is_empty()) {
+        Some("idle_timeout") => {
+            if silent.as_secs() >= 1 {
+                let d = format_duration_compact(silent);
+                match locale {
+                    Locale::En => format!("⚠️ Timed out ({d} silent)"),
+                    Locale::ZhCn => format!("⚠️ 执行超时（静默 {d}）"),
+                }
+            } else {
+                locale
+                    .pick("⚠️ Timed out (idle)", "⚠️ 执行超时（无新进展）")
+                    .to_owned()
+            }
+        }
+        Some("first_timeout") => locale
+            .pick("⚠️ First-step timeout", "⚠️ 首步超时")
+            .to_owned(),
+        Some("api_retry_loop") => locale
+            .pick("⚠️ Upstream API retry limit", "⚠️ 上游接口持续失败")
+            .to_owned(),
+        Some("kernel_io_hang") => locale
+            .pick("⚠️ Subprocess I/O hang", "⚠️ 子进程 I/O 挂起")
+            .to_owned(),
+        Some("active_wall_limit") => locale
+            .pick("⚠️ Max runtime reached", "⚠️ 达总时长上限")
+            .to_owned(),
+        Some("compact_timeout") => locale
+            .pick("⚠️ Compaction timeout", "⚠️ 压缩超时")
+            .to_owned(),
+        Some("cancelled") => locale.pick("⚠️ Cancelled", "⚠️ 已中止").to_owned(),
+        Some(other) => match locale {
+            Locale::En => format!("⚠️ Failed ({other})"),
+            Locale::ZhCn => format!("⚠️ 执行异常（{other}）"),
+        },
+        None => locale.pick("⚠️ Failed", "⚠️ 执行异常").to_owned(),
     }
 }
 
@@ -2700,5 +2799,87 @@ second line";
             .render_silent_completed_summary(t0 + Duration::from_secs(8))
             .unwrap();
         assert_eq!(plan_s, "-# ✅ 已完成 · 巡检队列健康 · 耗时 8s");
+    }
+
+    #[test]
+    fn failure_summary_surfaces_reason_silent_duration_and_last_step() {
+        let t0 = Instant::now();
+        let mut zh = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::ZhCn)
+            .with_header_note(Some("-# 来自 Alpha 回传 · 同步 CI".to_owned()));
+        zh.apply(
+            LiveEvent::StepStart {
+                step_index: Some(1),
+                kind: "execute".to_owned(),
+                detail: Some("gh run watch 51990030937".to_owned()),
+            },
+            t0 + Duration::from_secs(226),
+        );
+        let idle_zh =
+            zh.render_failure_summary(926, t0 + Duration::from_secs(826), Some("idle_timeout"));
+        assert!(
+            idle_zh.starts_with("-# ⚠️ 执行超时（静默 10m00s）"),
+            "got: {idle_zh}"
+        );
+        assert!(
+            idle_zh.contains("来自 Alpha 回传 · 同步 CI"),
+            "got: {idle_zh}"
+        );
+        assert!(idle_zh.contains("最后："), "got: {idle_zh}");
+        assert!(idle_zh.contains("gh run watch"), "got: {idle_zh}");
+
+        let mut en = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::En)
+            .with_header_note(Some("-# From Alpha handback · Sync CI".to_owned()));
+        en.apply(
+            LiveEvent::StepStart {
+                step_index: Some(1),
+                kind: "execute".to_owned(),
+                detail: Some("gh run watch 51990030937".to_owned()),
+            },
+            t0 + Duration::from_secs(226),
+        );
+
+        let idle_en =
+            en.render_failure_summary(926, t0 + Duration::from_secs(826), Some("idle_timeout"));
+        assert!(
+            idle_en.starts_with("-# ⚠️ Timed out (10m00s silent)"),
+            "got: {idle_en}"
+        );
+        assert!(idle_en.contains("last:"), "got: {idle_en}");
+
+        let first_zh =
+            zh.render_failure_summary(180, t0 + Duration::from_secs(180), Some("first_timeout"));
+        assert!(first_zh.starts_with("-# ⚠️ 首步超时"), "got: {first_zh}");
+        let first_en =
+            en.render_failure_summary(180, t0 + Duration::from_secs(180), Some("first_timeout"));
+        assert!(
+            first_en.starts_with("-# ⚠️ First-step timeout"),
+            "got: {first_en}"
+        );
+
+        let retry_zh =
+            zh.render_failure_summary(200, t0 + Duration::from_secs(200), Some("api_retry_loop"));
+        assert!(
+            retry_zh.starts_with("-# ⚠️ 上游接口持续失败"),
+            "got: {retry_zh}"
+        );
+        let retry_en =
+            en.render_failure_summary(200, t0 + Duration::from_secs(200), Some("api_retry_loop"));
+        assert!(
+            retry_en.starts_with("-# ⚠️ Upstream API retry limit"),
+            "got: {retry_en}"
+        );
+
+        let empty_zh = LiveTraceCard::with_start(None, 100, t0).with_locale(Locale::ZhCn);
+        assert_eq!(
+            empty_zh.render_final_summary(112, t0 + Duration::from_secs(12), false),
+            "-# ⚠️ 执行异常 · 耗时 12s"
+        );
+        let empty_en = LiveTraceCard::with_start(None, 100, t0).with_locale(Locale::En);
+        assert_eq!(
+            empty_en.render_final_summary(112, t0 + Duration::from_secs(12), false),
+            "-# ⚠️ Failed · 12s"
+        );
     }
 }

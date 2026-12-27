@@ -1262,7 +1262,7 @@ pub(crate) fn handle_compact_slash(
                 ActiveEngine::Grok => Err("grok_unsupported"),
             };
 
-            let progress_card = progress.finish(result.is_ok());
+            let progress_card = progress.finish_err(result.as_ref().err().copied());
             if let Some((card, ref summary)) = progress_card {
                 if result.is_ok() {
                     let _ = target_api.trace_delete_or_collapse_v2_by_id(target_ch, card, summary);
@@ -1598,7 +1598,7 @@ pub(crate) fn handle_cmd_slash(
                 ActiveEngine::Grok => Err("grok_unsupported"),
             };
 
-            let progress_card = progress.finish(run_res.is_ok());
+            let progress_card = progress.finish_err(run_res.as_ref().err().copied());
             if let Some((card, ref summary)) = progress_card {
                 if run_res.is_ok() {
                     let _ = target_api.trace_delete_or_collapse_v2_by_id(target_ch, card, summary);

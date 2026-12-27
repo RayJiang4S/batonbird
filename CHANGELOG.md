@@ -2,6 +2,10 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.9`
+
+- Fix persistent Codex (`app-server`) and AGY (`acp`) turns and reviews being killed after 13m30s (`active_wall_limit`) or 60m while actively making progress: decouple `TurnWallPolicy::ProgressDriven` (used by normal turns and `/cmd review`, keeping silence timeouts, retry-loop detection, cancellation, and a 3,600s no-substantive-progress spin guard `stalled_spin_limit`) from `TurnWallPolicy::FixedWall(810s)` (retained exclusively for `/compact`), with virtual-clock regression tests covering 90-minute active runs and silence/spin guards.
+
 ## `v0.10.8`
 
 - Simplify silent `peer_bus`, `federation`, and `local_notify` completion footprints to a clean single-line receipt (`-# ✅ Completed · From <actor> · <intent> · <dur>`) using pure deterministic string stripping (0-Token), eliminating truncated message excerpts and ellipses while keeping `header_note` intact for active running cards, failure cards, and Live Cockpit summaries.

@@ -24,6 +24,12 @@ const MAX_FILE_DETAIL_COLS: usize = 24;
 const MAX_DETAIL_CHARS: usize = 256;
 const MAX_PREVIEW_CHARS: usize = 220;
 const MAX_RENDER_UTF16: usize = 1800;
+pub const DEFAULT_TASK_SUBJECT_COLS: usize = 96;
+const MAX_CONTEXT_NOTICE_COLS: usize = 140;
+const MAX_CONCRETE_SUBJECT_COLS: usize = 140;
+const MAX_SUMMARY_CONTEXT_COLS: usize = 120;
+const MAX_FAILURE_LAST_STEP_COLS: usize = 64;
+const MAX_EPHEMERAL_STATUS_COLS: usize = 100;
 
 /// Normalized task-list item across AGY (`update_steps`), Codex (`todo_list`),
 /// and Grok Build (`TodoWrite`).
@@ -1009,7 +1015,8 @@ pub fn extract_task_subject(
         if cleaned.is_empty() {
             continue;
         }
-        let redacted = redact_and_clip(cleaned, workspace_root, 120);
+        let redacted =
+            redact_and_clip(cleaned, workspace_root, max_cols.saturating_mul(2).max(160));
         let clipped = clip_by_display_width(redacted.trim(), max_cols);
         if !clipped.trim().is_empty() {
             return Some(clipped);
@@ -1038,7 +1045,7 @@ pub fn format_notice_with_context(notice: &str, header_note: Option<&str>) -> St
     else {
         return notice.to_owned();
     };
-    let clipped_ctx = clip_by_display_width(ctx, 56);
+    let clipped_ctx = clip_by_display_width(ctx, MAX_CONTEXT_NOTICE_COLS);
     clip_utf16(format!("{notice} · {clipped_ctx}"), MAX_RENDER_UTF16)
 }
 
@@ -1182,7 +1189,7 @@ impl LiveTraceCard {
                     .map(|s| s.title.trim())
                     .filter(|s| !s.is_empty())
             })?;
-        let clipped = clip_by_display_width(raw, 56);
+        let clipped = clip_by_display_width(raw, MAX_CONCRETE_SUBJECT_COLS);
         (!clipped.trim().is_empty()).then_some(clipped)
     }
 
@@ -1226,7 +1233,7 @@ impl LiveTraceCard {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })?;
-        let clipped = clip_by_display_width(raw, 48);
+        let clipped = clip_by_display_width(raw, MAX_SUMMARY_CONTEXT_COLS);
         (!clipped.trim().is_empty()).then_some(clipped)
     }
 
@@ -1528,7 +1535,7 @@ impl LiveTraceCard {
         }
 
         if let Some(ref eph) = self.ephemeral_status {
-            desc_lines.push(clip_by_display_width(eph, 72));
+            desc_lines.push(clip_by_display_width(eph, MAX_EPHEMERAL_STATUS_COLS));
         }
 
         if let Some((attempt, ref reason)) = self.active_retry {
@@ -1708,7 +1715,7 @@ impl LiveTraceCard {
         }
 
         if let Some(ref eph) = self.ephemeral_status {
-            lines.push(clip_by_display_width(eph, 72));
+            lines.push(clip_by_display_width(eph, MAX_EPHEMERAL_STATUS_COLS));
         }
 
         if let Some((attempt, ref reason)) = self.active_retry {
@@ -1814,7 +1821,7 @@ impl LiveTraceCard {
             .last()
             .map(|step| {
                 let raw = format_step_display(&step.kind, &step.detail, self.locale);
-                let short = clip_by_display_width(&raw, 36);
+                let short = clip_by_display_width(&raw, MAX_FAILURE_LAST_STEP_COLS);
                 match self.locale {
                     Locale::En => format!(" · last: {short}"),
                     Locale::ZhCn => format!(" · 最后：{short}"),
@@ -1861,6 +1868,158 @@ impl LiveTraceCard {
             }
         }
         clip_utf16(line, MAX_RENDER_UTF16)
+    }
+
+    fn build_diagnostic_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(ref f) = self.focus
+            && !f.trim().is_empty()
+        {
+            lines.push(match self.locale {
+                Locale::En => format!("**Focus**: {}", clip_by_display_width(f.trim(), 120)),
+                Locale::ZhCn => format!("**当前聚焦**：{}", clip_by_display_width(f.trim(), 120)),
+            });
+        }
+        if !self.plan_steps.is_empty() {
+            let done = plan_done_count(&self.plan_steps);
+            lines.push(match self.locale {
+                Locale::En => format!("**Plan**: {done}/{} completed", self.plan_steps.len()),
+                Locale::ZhCn => format!("**计划进度**：{done}/{} 已完成", self.plan_steps.len()),
+            });
+        }
+        let start = self.steps.len().saturating_sub(8);
+        for step in &self.steps[start..] {
+            let icon = match step.ok {
+                Some(true) => "✓",
+                Some(false) => "✕",
+                None => "▸",
+            };
+            let raw = format_step_display(&step.kind, &step.detail, self.locale);
+            let detail = clip_by_display_width(&raw, 80);
+            let dur = format_duration_compact(
+                step.finished_at
+                    .unwrap_or(self.last_event_at)
+                    .saturating_duration_since(step.started_at),
+            );
+            lines.push(format!("{icon} {detail} ({dur})"));
+        }
+        lines
+    }
+
+    /// Build a compact Components V2 alert card with a default-collapsed
+    /// diagnostic trajectory when steps/focus/plan exist; otherwise returns
+    /// a bare 1-line subtext notice.
+    pub fn render_failure_v2_card(
+        &self,
+        ended_epoch: i64,
+        now: Instant,
+        reason: Option<&str>,
+    ) -> Value {
+        if self.steps.is_empty() && self.plan_steps.is_empty() && self.focus.is_none() {
+            return crate::components_v2::collapsed_subtext(&self.render_failure_summary(
+                ended_epoch,
+                now,
+                reason,
+            ));
+        }
+        let silent = now.saturating_duration_since(self.last_event_at);
+        let status = failure_status_label(self.locale, reason, silent);
+        let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
+        let count = self.prior_steps_count.saturating_add(self.steps.len());
+        let mut meta = Vec::new();
+        if let Some(ctx) = self.summary_context() {
+            meta.push(ctx);
+        }
+        if let Some(ref model) = self.model_name {
+            meta.push(model.clone());
+        }
+        if self.retry_count > 0 {
+            meta.push(crate::i18n::final_summary_retries(
+                self.locale,
+                self.retry_count,
+            ));
+        }
+        let body = if meta.is_empty() {
+            match self.locale {
+                Locale::En => format!("Elapsed {dur}"),
+                Locale::ZhCn => format!("总耗时 {dur}"),
+            }
+        } else {
+            format!("{} · {dur}", meta.join(" · "))
+        };
+        let diag_label = match self.locale {
+            Locale::En => format!("🔍 Execution trace & diagnostics ({count} steps · {dur})"),
+            Locale::ZhCn => format!("🔍 执行轨迹与诊断（最近 {count} 步 · 耗时 {dur}）"),
+        };
+        let diag_body = self.build_diagnostic_lines().join("\n");
+        let extra =
+            crate::components_v2::collapsible(vec![crate::components_v2::CollapsibleItem {
+                label: diag_label,
+                description: Some(
+                    self.locale
+                        .pick("Tap to expand · 0-Token", "点击展开查看明细 · 0-Token")
+                        .to_owned(),
+                ),
+                expanded: false,
+                components: vec![crate::components_v2::text_display(diag_body)],
+            }])
+            .into_iter()
+            .collect();
+        crate::components_v2::card_container_v2(
+            0xE74C3C,
+            None,
+            &status,
+            &body,
+            None,
+            extra,
+            None,
+            &[],
+        )
+    }
+
+    /// Build a compact amber Components V2 stale-wait card with a
+    /// default-collapsed diagnostic trajectory when metadata exists.
+    pub fn render_stale_v2_card(&self, now: Instant) -> Value {
+        if self.steps.is_empty() && self.plan_steps.is_empty() && self.focus.is_none() {
+            return crate::components_v2::collapsed_subtext(&self.render_stale_summary(now));
+        }
+        let title = crate::i18n::stale_timeout_collapsed_notice(self.locale)
+            .strip_prefix("-# ")
+            .unwrap_or("⏸️ Background wait timed out");
+        let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
+        let count = self.prior_steps_count.saturating_add(self.steps.len());
+        let body = self
+            .summary_context()
+            .map(|c| format!("{c} · {dur}"))
+            .unwrap_or_else(|| dur.clone());
+        let diag_label = match self.locale {
+            Locale::En => format!("🔍 Execution trace & diagnostics ({count} steps · {dur})"),
+            Locale::ZhCn => format!("🔍 执行轨迹与诊断（最近 {count} 步 · 耗时 {dur}）"),
+        };
+        let diag_body = self.build_diagnostic_lines().join("\n");
+        let extra =
+            crate::components_v2::collapsible(vec![crate::components_v2::CollapsibleItem {
+                label: diag_label,
+                description: Some(
+                    self.locale
+                        .pick("Tap to expand · 0-Token", "点击展开查看明细 · 0-Token")
+                        .to_owned(),
+                ),
+                expanded: false,
+                components: vec![crate::components_v2::text_display(diag_body)],
+            }])
+            .into_iter()
+            .collect();
+        crate::components_v2::card_container_v2(
+            TRACE_RETRY_EMBED_COLOR,
+            None,
+            title,
+            &body,
+            None,
+            extra,
+            None,
+            &[],
+        )
     }
 }
 
@@ -2877,6 +3036,39 @@ second line";
         assert_eq!(
             empty_en.render_final_summary(112, t0 + Duration::from_secs(12), false),
             "-# ⚠️ Failed · 12s"
+        );
+
+        // Diagnostic V2 cards stay flat when empty and use default-collapsed Collapsible (24) when populated.
+        let flat_fail = empty_en.render_failure_v2_card(112, t0 + Duration::from_secs(12), None);
+        assert_eq!(flat_fail.as_array().unwrap().len(), 1);
+        assert_eq!(flat_fail[0]["type"], 10);
+
+        let diag_fail =
+            en.render_failure_v2_card(926, t0 + Duration::from_secs(826), Some("idle_timeout"));
+        assert_eq!(diag_fail[0]["type"], 17);
+        assert_eq!(diag_fail[0]["accent_color"], 0xE74C3C);
+        let fail_coll = diag_fail[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == 24)
+            .expect("expected failure diagnostic collapsible");
+        assert_eq!(fail_coll["items"][0]["expanded"], false);
+
+        let diag_stale = en.render_stale_v2_card(t0 + Duration::from_secs(600));
+        assert_eq!(diag_stale[0]["type"], 17);
+        assert_eq!(diag_stale[0]["accent_color"], TRACE_RETRY_EMBED_COLOR);
+        assert!(
+            crate::components_v2::count_v2_components(&diag_stale)
+                <= crate::components_v2::MAX_V2_COMPONENTS
+        );
+
+        // Widened subtext retains long subjects without premature 56-column truncation.
+        let long_ctx = "-# From Lead · Complete desktop_mirror async attribution and mirror_scope rollout check";
+        let notice = format_notice_with_context("-# ✅ Done", Some(long_ctx));
+        assert!(
+            notice.contains("mirror_scope rollout check"),
+            "got: {notice}"
         );
     }
 }

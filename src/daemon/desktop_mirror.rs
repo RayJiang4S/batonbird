@@ -738,13 +738,59 @@ fn match_step_content(line: &str, step_index: u64, expected_type: &str) -> Optio
     val["content"].as_str().map(str::to_owned)
 }
 
+fn strip_xml_blocks(input: &str, tag: &str) -> (String, bool) {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut cur = input.to_owned();
+    let mut changed = false;
+    while let Some(start) = cur.find(&open) {
+        changed = true;
+        let after_open = start + open.len();
+        if let Some(rel_end) = cur[after_open..].find(&close) {
+            let end = after_open + rel_end + close.len();
+            cur.replace_range(start..end, "");
+        } else {
+            cur.truncate(start);
+            break;
+        }
+    }
+    (cur, changed)
+}
+
+/// Strip Antigravity desktop XML wrapper envelopes (`<USER_REQUEST>`,
+/// `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`) from raw `USER_INPUT`
+/// records while leaving ordinary prose and inline XML code blocks intact.
+pub fn strip_desktop_user_input_wrappers(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let starts_with_wrapper = trimmed.starts_with("<USER_REQUEST>")
+        || trimmed.starts_with("<ADDITIONAL_METADATA>")
+        || trimmed.starts_with("<USER_SETTINGS_CHANGE>");
+    if !starts_with_wrapper {
+        return trimmed.to_owned();
+    }
+
+    let (without_meta, _) = strip_xml_blocks(trimmed, "ADDITIONAL_METADATA");
+    let (without_sys, _) = strip_xml_blocks(&without_meta, "USER_SETTINGS_CHANGE");
+    let candidate = without_sys.trim();
+    if let Some(inner) = candidate.strip_prefix("<USER_REQUEST>") {
+        let body = if let Some((paired, _)) = inner.split_once("</USER_REQUEST>") {
+            paired
+        } else {
+            inner
+        };
+        return body.trim().to_owned();
+    }
+    candidate.to_owned()
+}
+
 pub fn format_mirrored_user_prompt(
     raw: &str,
     workspace_root: Option<&Path>,
     home_dir: Option<&Path>,
     locale: Locale,
 ) -> String {
-    let cleaned = redact_mirror_text(raw.trim(), workspace_root, home_dir);
+    let unwrapped = strip_desktop_user_input_wrappers(raw);
+    let cleaned = redact_mirror_text(unwrapped.trim(), workspace_root, home_dir);
     let quoted = cleaned
         .lines()
         .map(|l| {
@@ -847,7 +893,7 @@ impl DesktopMirrorState {
             transcript_path,
             workspace_root,
             home_dir,
-            scope: MirrorScope::UserOnly,
+            scope: MirrorScope::default(),
             tail_offset,
             partial: String::new(),
             in_user_turn: false,
@@ -986,9 +1032,10 @@ impl DesktopMirrorState {
                         val["content"].as_str().map(str::to_owned)
                     }
                     .unwrap_or_default();
-                    if raw.trim().is_empty()
-                        || is_slash_control_command(&raw)
-                        || is_pasted_bus_envelope(&raw)
+                    let cleaned = strip_desktop_user_input_wrappers(&raw);
+                    if cleaned.trim().is_empty()
+                        || is_slash_control_command(&cleaned)
+                        || is_pasted_bus_envelope(&cleaned)
                     {
                         super::telemetry::record_mirror_skipped();
                         self.reset_active_turn();
@@ -1004,7 +1051,7 @@ impl DesktopMirrorState {
                     self.async_anchor_at = Some(now);
                     if step_index > self.last_mirrored_step {
                         let formatted = format_mirrored_user_prompt(
-                            &raw,
+                            &cleaned,
                             self.workspace_root.as_deref(),
                             self.home_dir.as_deref(),
                             locale,
@@ -1457,7 +1504,8 @@ mod tests {
             None,
             &cursors,
             0,
-        );
+        )
+        .with_scope(MirrorScope::UserOnly);
 
         // System message turn, slash command, checkpoint, canceled reply, intermediate tool call must all stay dark.
         append_line(
@@ -1567,7 +1615,8 @@ mod tests {
             None,
             &cursors,
             0,
-        );
+        )
+        .with_scope(MirrorScope::UserOnly);
         append_line(
             &tp,
             r#"{"step_index":20,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"trunc...","truncated_fields":["content"]}"#,
@@ -1661,7 +1710,8 @@ mod tests {
             None,
             &cursors,
             0,
-        );
+        )
+        .with_scope(MirrorScope::UserOnly);
         mirror.tick(&api, &cursors, 0, Locale::En);
         assert!(calls.lock().unwrap().is_empty());
 
@@ -1734,7 +1784,8 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             Some(dir.clone()),
             &cursors,
             0,
-        );
+        )
+        .with_scope(MirrorScope::UserOnly);
         let t0 = Instant::now();
 
         // 1. Human prompt -> background GENERIC task -> empty parent reply -> still-running heartbeat -> task finish -> reply.
@@ -1840,7 +1891,8 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             Some(dir.clone()),
             &cursors,
             0,
-        );
+        )
+        .with_scope(MirrorScope::UserOnly);
         let t0 = Instant::now();
 
         // Human prompt + background task, then wait/peer_bus/cron must NOT leak.
@@ -2094,6 +2146,64 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         for (_, _, p) in sent.iter() {
             assert_eq!(p["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_xml_wrappers_and_filter_wrapped_slash_or_bus_inputs() {
+        let paired = "<USER_REQUEST>\n选A吧\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-27T06:49:37+08:00.\n</ADDITIONAL_METADATA>";
+        assert_eq!(strip_desktop_user_input_wrappers(paired), "选A吧");
+
+        let truncated = "<USER_REQUEST>\nCheck logs\n<ADDITIONAL_METADATA>\nlocal time...";
+        assert_eq!(strip_desktop_user_input_wrappers(truncated), "Check logs");
+
+        let settings_only = "<USER_SETTINGS_CHANGE>\n{\"model\":\"x\"}\n</USER_SETTINGS_CHANGE>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>";
+        assert_eq!(strip_desktop_user_input_wrappers(settings_only), "");
+
+        let prose_with_xml =
+            "Please parse ```xml\n<USER_REQUEST>example</USER_REQUEST>\n``` cleanly.";
+        assert_eq!(
+            strip_desktop_user_input_wrappers(prose_with_xml),
+            prose_with_xml
+        );
+
+        let dir = temp_dir("xml-wrap");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut st = DesktopMirrorState::new(
+            "route:test".to_owned(),
+            Id::new(100).unwrap(),
+            tp.clone(),
+            Some(dir.clone()),
+            &cursors,
+            0,
+        );
+        assert_eq!(st.scope(), MirrorScope::All);
+
+        append_line(
+            &tp,
+            &json!({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "<USER_REQUEST>\n/compact\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "<USER_REQUEST>\n[PEER_BUS | from=a]\nhi\n</USER_REQUEST>"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 3, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": settings_only}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 4, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": paired}).to_string(),
+        );
+        st.tick_at(&api, &cursors, 0, Locale::ZhCn, Instant::now());
+
+        let sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].2["content"], "-# 💻 桌面端提问\n> 选A吧");
         let _ = fs::remove_dir_all(&dir);
     }
 }

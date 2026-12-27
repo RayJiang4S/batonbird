@@ -1227,6 +1227,36 @@ impl DiscordPreview {
         ok
     }
 
+    /// Finalize a Components V2 trace card with an arbitrary V2 payload (e.g.
+    /// a failure/stale diagnostic card containing a default-collapsed trace).
+    pub fn trace_finalize_v2(
+        &self,
+        channel: NonZeroU64,
+        original: NonZeroU64,
+        card: NonZeroU64,
+        components: &Value,
+    ) -> bool {
+        let ok = self.trace_patch_v2(channel, original, card, components);
+        if ok {
+            crate::daemon::trace_observer::unregister_global_trace(card.get());
+        }
+        ok
+    }
+
+    /// Finalize a Components V2 trace card by `(channel, card)` with a full V2 payload.
+    pub fn trace_finalize_v2_by_id(
+        &self,
+        channel: NonZeroU64,
+        card: NonZeroU64,
+        components: &Value,
+    ) -> bool {
+        let ok = self.trace_patch_v2_by_id(channel, card, components);
+        if ok {
+            crate::daemon::trace_observer::unregister_global_trace(card.get());
+        }
+        ok
+    }
+
     /// Delete a transient trace card cleanly; if DELETE fails, fall back to collapsing it.
     pub fn trace_delete_or_collapse_by_id(
         &self,

@@ -91,6 +91,12 @@ pub enum ButtonAction {
     ModelFastToggle {
         lane_key: String,
     },
+    LaneCompact {
+        lane_key: String,
+    },
+    LaneRotate {
+        lane_key: String,
+    },
     JobsOwner {
         view: String,
         owner: String,
@@ -175,8 +181,9 @@ pub struct ParsedButtonInteraction {
     pub action: ButtonAction,
 }
 
-/// Parse a Discord `INTERACTION_CREATE` (`type=3`, button `component_type=2`
-/// or string-select `component_type=3`) frame matching our `bb:*` custom IDs.
+/// Parse a Discord `INTERACTION_CREATE` (`type=3`, button `component_type=2`,
+/// string-select `component_type=3`, or menu action item `component_type=26`)
+/// frame matching our `bb:*` custom IDs.
 pub fn parse_button_interaction(
     frame: &Value,
     expected_guild: Id,
@@ -187,7 +194,7 @@ pub fn parse_button_interaction(
     }
     let d = &frame["d"];
     let comp_type = d["data"]["component_type"].as_u64()?;
-    if d["type"].as_u64() != Some(3) || !matches!(comp_type, 2 | 3) {
+    if d["type"].as_u64() != Some(3) || !matches!(comp_type, 2 | 3 | 26) {
         return None;
     }
     let guild_id = d["guild_id"].as_str()?.parse::<u64>().ok()?;
@@ -361,6 +368,20 @@ pub fn parse_button_interaction(
             return None;
         }
         ButtonAction::ModelReset {
+            lane_key: lane.to_owned(),
+        }
+    } else if let Some(lane) = custom_id.strip_prefix("bb:lane_compact:") {
+        if !valid_lane_key(lane) {
+            return None;
+        }
+        ButtonAction::LaneCompact {
+            lane_key: lane.to_owned(),
+        }
+    } else if let Some(lane) = custom_id.strip_prefix("bb:lane_rotate:") {
+        if !valid_lane_key(lane) {
+            return None;
+        }
+        ButtonAction::LaneRotate {
             lane_key: lane.to_owned(),
         }
     } else if let Some(lane) = custom_id.strip_prefix("bb:model_fast:") {
@@ -710,5 +731,51 @@ mod tests {
             arch_card[0]["components"][2]["components"][0]["custom_id"],
             "bb:clone_arch:clone-1"
         );
+
+        // Overflow Menu Action Item (component_type = 26) reuses bb:* routing.
+        for (cid, expected) in [
+            (
+                "bb:model_reset:lane-a",
+                ButtonAction::ModelReset {
+                    lane_key: "lane-a".to_owned(),
+                },
+            ),
+            (
+                "bb:lane_compact:lane-a",
+                ButtonAction::LaneCompact {
+                    lane_key: "lane-a".to_owned(),
+                },
+            ),
+            (
+                "bb:lane_rotate:lane-a",
+                ButtonAction::LaneRotate {
+                    lane_key: "lane-a".to_owned(),
+                },
+            ),
+            (
+                "bb:clone_arch:c-1",
+                ButtonAction::CloneArchive {
+                    clone_id: "c-1".to_owned(),
+                },
+            ),
+        ] {
+            let frame = json!({
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "9010",
+                    "application_id": "40",
+                    "token": "tok26",
+                    "type": 3,
+                    "guild_id": "3",
+                    "channel_id": "200",
+                    "message": {"id": "777", "flags": 32768},
+                    "member": {"user": {"id": "1", "bot": false}},
+                    "data": {"component_type": 26, "custom_id": cid}
+                }
+            });
+            let parsed = parse_button_interaction(&frame, guild, owner).expect(cid);
+            assert_eq!(parsed.action, expected);
+            assert!(parsed.is_owner);
+        }
     }
 }

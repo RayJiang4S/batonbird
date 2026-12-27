@@ -1340,6 +1340,8 @@ fn run_bot_gateway(
                     | ButtonAction::ModelEffort { .. }
                     | ButtonAction::ModelReset { .. }
                     | ButtonAction::ModelFastToggle { .. }
+                    | ButtonAction::LaneCompact { .. }
+                    | ButtonAction::LaneRotate { .. }
                     | ButtonAction::JobsOwner { .. }
                     | ButtonAction::JobsView { .. }
                     | ButtonAction::JobsRefresh { .. }

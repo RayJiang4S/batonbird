@@ -224,8 +224,8 @@ pub enum DaemonRuntimeSpec {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MirrorScope {
-    #[default]
     UserOnly,
+    #[default]
     All,
 }
 
@@ -2421,23 +2421,23 @@ mod tests {
             ok.routes[0].spec.runtime,
             DaemonRuntimeSpec::DesktopPull {
                 mirror_desktop_turns: true,
-                mirror_scope: MirrorScope::UserOnly,
+                mirror_scope: MirrorScope::All,
                 ..
             }
         ));
 
-        // Explicit mirror_scope: "all" deserializes cleanly on private_solo.
-        let mut all_doc = make(json!({"kind": "private_solo"}), "personal", Some(true));
-        all_doc["routes"][0]["runtime"]["mirror_scope"] = json!("all");
-        let all_cfg = ValidatedDaemon::compile(
-            DaemonConfig::from_json_bytes(&serde_json::to_vec(&all_doc).unwrap()).unwrap(),
+        // Explicit mirror_scope: "user_only" deserializes cleanly on private_solo.
+        let mut user_only_doc = make(json!({"kind": "private_solo"}), "personal", Some(true));
+        user_only_doc["routes"][0]["runtime"]["mirror_scope"] = json!("user_only");
+        let user_only_cfg = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&user_only_doc).unwrap()).unwrap(),
         )
         .unwrap();
         assert!(matches!(
-            all_cfg.routes[0].spec.runtime,
+            user_only_cfg.routes[0].spec.runtime,
             DaemonRuntimeSpec::DesktopPull {
                 mirror_desktop_turns: true,
-                mirror_scope: MirrorScope::All,
+                mirror_scope: MirrorScope::UserOnly,
                 ..
             }
         ));

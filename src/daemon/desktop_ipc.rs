@@ -1110,8 +1110,11 @@ fn handle_local_notify(
                     crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 唤醒"),
                 }
             };
-            let subject =
-                crate::live_trace::extract_task_subject(text, workspace_root.as_deref(), 36);
+            let subject = crate::live_trace::extract_task_subject(
+                text,
+                workspace_root.as_deref(),
+                crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
+            );
             let header_note =
                 crate::live_trace::compose_header_note(&base_header, subject.as_deref());
             let item = DesktopQueueItem {

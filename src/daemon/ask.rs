@@ -339,7 +339,53 @@ pub fn build_ask_v2_card(prompt: &AskPrompt, resolved: Option<&AskResolution>) -
 
     let title = crate::live_trace::shorten_long_paths_in_text(&prompt.title);
     let body = crate::live_trace::shorten_long_paths_in_text(prompt.body.as_deref().unwrap_or(""));
-    let mut card = components_v2::card_container(color, None, &title, &body, Some(&footer), &[row]);
+    let body_trimmed = body.trim();
+    let line_count = body_trimmed.lines().count();
+    let is_long_body = body_trimmed.chars().count() > 280 || line_count > 5;
+    let mut card = if is_long_body {
+        let preview_src = body_trimmed
+            .split_once("\n\n")
+            .map(|(first, _)| first)
+            .unwrap_or_else(|| body_trimmed);
+        let preview_lines: Vec<&str> = preview_src.lines().take(3).collect();
+        let preview_joined = preview_lines.join("\n");
+        let preview = if preview_joined.chars().count() > 220 {
+            let mut s: String = preview_joined.chars().take(219).collect();
+            s.push('…');
+            s
+        } else {
+            preview_joined
+        };
+        let label = match prompt.locale {
+            Locale::En => format!("📄 View full details ({line_count} lines)"),
+            Locale::ZhCn => format!("📄 查看完整详情（共 {line_count} 行）"),
+        };
+        let extra = components_v2::collapsible(vec![components_v2::CollapsibleItem {
+            label,
+            description: Some(
+                prompt
+                    .locale
+                    .pick("Tap to expand · 0-Token", "点击展开 · 0-Token 本地切换")
+                    .to_owned(),
+            ),
+            expanded: false,
+            components: vec![components_v2::text_display(body_trimmed.to_owned())],
+        }])
+        .into_iter()
+        .collect();
+        components_v2::card_container_v2(
+            color,
+            None,
+            &title,
+            &preview,
+            None,
+            extra,
+            Some(&footer),
+            &[row],
+        )
+    } else {
+        components_v2::card_container(color, None, &title, &body, Some(&footer), &[row])
+    };
     if resolved.is_none()
         && let Some(uid) = prompt.mention_owner
         && let Some(arr) = card.as_array_mut()
@@ -897,5 +943,46 @@ mod tests {
         );
         assert!(!rendered.contains("/Users/alice/"));
         assert!(rendered.contains("https://example.com/a/b/c/d/very/long/page"));
+
+        // 6. Long body keeps summary preview outside and puts full text in default-collapsed Collapsible (24).
+        let long_body = (1..=8)
+            .map(|i| {
+                format!("Line {i}: checking deployment safety constraint and verification output.")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tok_l = store.register(
+            AskPrompt::new(
+                String::new(),
+                "demo".to_owned(),
+                100,
+                "Approve production rollout?".to_owned(),
+                Some(long_body.clone()),
+                AskKind::Confirm { danger: true },
+                Locale::En,
+                60,
+                t0,
+            ),
+            t0,
+        );
+        let p_l = store.prompts.lock().unwrap().get(&tok_l).cloned().unwrap();
+        let card_l = build_ask_v2_card(&p_l, None);
+        let inner = card_l[0]["components"].as_array().unwrap();
+        let coll = inner
+            .iter()
+            .find(|c| c["type"] == 24)
+            .expect("expected collapsible");
+        assert_eq!(coll["items"][0]["expanded"], false);
+        assert!(
+            coll["items"][0]["components"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Line 8:")
+        );
+        assert!(
+            inner.iter().any(|c| c["type"] == 1),
+            "approve/reject ActionRow must stay outside collapsible"
+        );
+        assert!(components_v2::count_v2_components(&card_l) <= components_v2::MAX_V2_COMPONENTS);
     }
 }

@@ -622,6 +622,7 @@ pub(crate) struct FederationManager {
     secret_overrides: BTreeMap<String, Vec<u8>>,
     listener_state: Mutex<FederationListenerState>,
     listener_wake: Condvar,
+    last_probe: Mutex<Option<(i64, Vec<Value>)>>,
 }
 
 impl FederationManager {
@@ -680,6 +681,7 @@ impl FederationManager {
             secret_overrides,
             listener_state: Mutex::new(FederationListenerState::default()),
             listener_wake: Condvar::new(),
+            last_probe: Mutex::new(None),
         })
     }
 
@@ -1091,12 +1093,37 @@ impl FederationManager {
 
     pub(crate) fn probe_all_nodes_health(&self) -> Vec<Value> {
         let node_list: Vec<&FederationNodeConfig> = self.nodes.values().collect();
-        thread::scope(|s| {
+        let probed: Vec<Value> = thread::scope(|s| {
             let handles: Vec<_> = node_list
                 .into_iter()
                 .map(|n| s.spawn(move || self.probe_node_health(n)))
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        if let Ok(mut guard) = self.last_probe.lock() {
+            *guard = Some((now_epoch_secs(), probed.clone()));
+        }
+        probed
+    }
+
+    /// Non-blocking snapshot for interactive `/status all` panels.
+    pub(crate) fn cached_status_summary(&self) -> Value {
+        let st = self.listener_snapshot();
+        let (probed_epoch, nodes) = self
+            .last_probe
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| (0, Vec::new()));
+        json!({
+            "enabled": true,
+            "node_id": self.config.node_id,
+            "listener_bound": st.bound,
+            "last_bind_error": st.last_bind_error,
+            "rebind_count": st.rebind_count,
+            "probed_epoch": probed_epoch,
+            "configured_nodes": self.nodes.len(),
+            "nodes": nodes,
         })
     }
 
@@ -1177,7 +1204,11 @@ fn deliver_inbound_message(
     let now_epoch = now_epoch_secs();
     let sender_label = format!("{from_node}:{from_actor}");
     let loc = ctx.daemon.default_locale;
-    let subject = crate::live_trace::extract_task_subject(text, None, 36);
+    let subject = crate::live_trace::extract_task_subject(
+        text,
+        None,
+        crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
+    );
     let base_header = format_federated_header(
         from_node,
         from_actor,

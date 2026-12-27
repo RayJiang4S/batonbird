@@ -849,17 +849,28 @@ impl PassiveObserverState {
         now: Instant,
     ) {
         if let Some(card_id) = self.active_card.take() {
-            let summary = self
-                .trace
-                .as_ref()
-                .map(|t| t.render_stale_summary(now))
-                .unwrap_or_else(|| {
-                    crate::i18n::stale_timeout_collapsed_notice(crate::i18n::process_locale())
-                        .to_owned()
-                });
             if self.active_card_is_v2 {
-                let _ = api.trace_collapse_v2_by_id(self.channel, card_id, &summary);
+                let card_v2 = self
+                    .trace
+                    .as_ref()
+                    .map(|t| t.render_stale_v2_card(now))
+                    .unwrap_or_else(|| {
+                        crate::components_v2::collapsed_subtext(
+                            crate::i18n::stale_timeout_collapsed_notice(
+                                crate::i18n::process_locale(),
+                            ),
+                        )
+                    });
+                let _ = api.trace_finalize_v2_by_id(self.channel, card_id, &card_v2);
             } else {
+                let summary = self
+                    .trace
+                    .as_ref()
+                    .map(|t| t.render_stale_summary(now))
+                    .unwrap_or_else(|| {
+                        crate::i18n::stale_timeout_collapsed_notice(crate::i18n::process_locale())
+                            .to_owned()
+                    });
                 let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
             }
             super::telemetry::record_trace_stale_collapsed();
@@ -2066,12 +2077,21 @@ mod tests {
             let recorded = calls.lock().unwrap();
             let last = recorded.last().unwrap();
             assert_eq!(last.0, "PATCH");
-            let txt = last.2["components"][0]["content"].as_str().unwrap();
+            let comp0 = &last.2["components"][0];
+            assert_eq!(comp0["type"], 17);
+            let txt = comp0["components"][0]["content"].as_str().unwrap();
             assert!(
                 txt.contains("⏸️"),
                 "stale collapse must be honest timeout, got: {txt}"
             );
             assert!(!txt.contains("✅"));
+            assert!(
+                comp0["components"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["type"] == 24 && c["items"][0]["expanded"] == false)
+            );
         }
 
         // 6. USER_INPUT arriving during Waiting collapses immediately (privacy gate).
@@ -2863,13 +2883,20 @@ mod tests {
         );
         assert!(obs.active_card.is_none());
         assert_eq!(obs.task_state, ObserverTaskState::Idle);
-        let txt = calls.lock().unwrap().last().unwrap().2["components"][0]["content"]
-            .as_str()
-            .unwrap()
-            .to_owned();
+        let last_payload = calls.lock().unwrap().last().unwrap().2.clone();
+        let comp0 = &last_payload["components"][0];
+        assert_eq!(comp0["type"], 17);
+        let txt = comp0["components"][0]["content"].as_str().unwrap();
         assert!(
             txt.contains("⏸️"),
             "expected stale timeout collapse, got: {txt}"
+        );
+        assert!(
+            comp0["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == 24 && c["items"][0]["expanded"] == false)
         );
         let _ = fs::remove_dir_all(&dir);
     }

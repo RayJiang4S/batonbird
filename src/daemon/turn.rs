@@ -753,7 +753,11 @@ pub(crate) fn execute_local_notify_agy(
             crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 后台哨兵唤醒"),
         }
     };
-    let subject = crate::live_trace::extract_task_subject(text, Some(cwd), 36);
+    let subject = crate::live_trace::extract_task_subject(
+        text,
+        Some(cwd),
+        crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
+    );
     let note = crate::live_trace::compose_header_note(&base_note, subject.as_deref());
     let progress = ProgressHandle::start_standalone_with_stop(
         Arc::clone(&ctx.api),
@@ -789,11 +793,11 @@ pub(crate) fn execute_local_notify_agy(
         let t = out.text.trim();
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
-    let progress_card = progress.finish_with_outcome(run_result.as_ref().err().copied());
+    let progress_card = progress.finish_with_v2_outcome(run_result.as_ref().err().copied());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
-    if let Some((card, ref summary, ref silent_receipt)) = progress_card {
+    if let Some((card, ref summary, ref silent_receipt, ref failure_v2)) = progress_card {
         if run_result.is_ok() {
             if is_silent_no_reply && let Some(receipt) = silent_receipt.as_deref() {
                 let _ = ctx.api.trace_collapse_v2(channel, synth_id, card, receipt);
@@ -802,6 +806,8 @@ pub(crate) fn execute_local_notify_agy(
                     .api
                     .trace_delete_or_collapse_v2_by_id(channel, card, summary);
             }
+        } else if !interrupted_by_restart && let Some(v2) = failure_v2 {
+            let _ = ctx.api.trace_finalize_v2(channel, synth_id, card, v2);
         } else {
             let collapse_summary = select_collapse_summary_with_context(
                 summary,
@@ -933,11 +939,11 @@ pub(crate) fn execute_peer_bus_headless(
         let t = out.text.trim();
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
-    let progress_card = progress.finish_with_outcome(run_result.as_ref().err().copied());
+    let progress_card = progress.finish_with_v2_outcome(run_result.as_ref().err().copied());
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
-    if let Some((card, ref summary, ref silent_receipt)) = progress_card {
+    if let Some((card, ref summary, ref silent_receipt, ref failure_v2)) = progress_card {
         if run_result.is_ok() {
             if is_silent_no_reply && let Some(receipt) = silent_receipt.as_deref() {
                 let _ = ctx.api.trace_collapse_v2(channel, synth_id, card, receipt);
@@ -946,6 +952,8 @@ pub(crate) fn execute_peer_bus_headless(
                     .api
                     .trace_delete_or_collapse_v2_by_id(channel, card, summary);
             }
+        } else if !interrupted_by_restart && let Some(v2) = failure_v2 {
+            let _ = ctx.api.trace_finalize_v2(channel, synth_id, card, v2);
         } else {
             let collapse_summary = select_collapse_summary_with_context(
                 summary,

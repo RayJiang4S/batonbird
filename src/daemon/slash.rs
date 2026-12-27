@@ -53,7 +53,7 @@ use super::quota::{LOW_QUOTA_PCT, WARN_QUOTA_PCT, format_pool_detail_value_in, p
 pub use super::slash_model::{
     apply_engine_switch, apply_model_command, build_model_autocomplete_choices,
     build_model_autocomplete_choices_in, build_model_panel, build_model_panel_in,
-    validate_grok_model_switch,
+    build_model_v2_panel_in, validate_grok_model_switch,
 };
 
 pub(crate) fn human_bot_title(bot: &BotSpec) -> String {
@@ -397,6 +397,8 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
         | ButtonAction::ModelEffort { .. }
         | ButtonAction::ModelReset { .. }
         | ButtonAction::ModelFastToggle { .. }
+        | ButtonAction::LaneCompact { .. }
+        | ButtonAction::LaneRotate { .. }
         | ButtonAction::JobsDispatch { .. }
         | ButtonAction::CloneArchive { .. }
         | ButtonAction::OpenCloneModal { .. }
@@ -929,6 +931,420 @@ pub(crate) fn build_status_embed_with_quota_in(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn build_status_v2_panel_in(
+    daemon: &ValidatedDaemon,
+    live_routes: &[CompiledRoute],
+    clones: Option<&Arc<super::clone::CloneRegistry>>,
+    telemetry: &DaemonTelemetry,
+    desktop_hub: Option<&Arc<DesktopHub>>,
+    overrides: &RuntimeOverridesStore,
+    model_catalog: &ModelCatalogStore,
+    socket_path: &Path,
+    channel_id: u64,
+    scope: &str,
+    quota: Option<&QuotaSnapshot>,
+    now_epoch: i64,
+    locale: Locale,
+    is_owner: bool,
+    status_rows: &Value,
+    federation_summary: Option<&Value>,
+) -> Value {
+    let embed = build_status_embed_with_quota_in(
+        daemon,
+        live_routes,
+        clones,
+        telemetry,
+        desktop_hub,
+        overrides,
+        model_catalog,
+        socket_path,
+        channel_id,
+        scope,
+        quota,
+        now_epoch,
+        locale,
+    );
+    let color = embed["color"].as_u64().unwrap_or(COLOR_GREEN as u64) as u32;
+    let title = embed["title"].as_str().unwrap_or("");
+    let footer = embed.pointer("/footer/text").and_then(Value::as_str);
+    let rows = status_rows.as_array().map(Vec::as_slice).unwrap_or(&[]);
+
+    if scope == "all" {
+        let snap = telemetry.snapshot(daemon, desktop_hub.map(Arc::as_ref), socket_path);
+        let catalog = model_catalog.cached_agy();
+        let uptime = snap["uptime_secs"].as_u64().unwrap_or(0);
+        let healthy = snap["healthy"] == true;
+        let mut head_lines = vec![match locale {
+            Locale::En => format!(
+                "{} · Uptime {}",
+                if healthy {
+                    "🟢 All local healthy"
+                } else {
+                    "🔴 Offline member detected"
+                },
+                locale.format_uptime(uptime)
+            ),
+            Locale::ZhCn => format!(
+                "{} · 已持续运行 {}",
+                if healthy {
+                    "🟢 本机全部正常"
+                } else {
+                    "🔴 存在离线成员"
+                },
+                locale.format_uptime(uptime)
+            ),
+        }];
+        if let Some(q) = quota {
+            let badges: Vec<String> = [
+                QuotaPool::Gemini,
+                QuotaPool::Claude,
+                QuotaPool::Codex,
+                QuotaPool::Grok,
+            ]
+            .into_iter()
+            .filter_map(|p| {
+                let b = format_pool_badge(q, p)?;
+                let w = if is_pool_low(q, p) { " ⚠️" } else { "" };
+                Some(format!("{b}{w}"))
+            })
+            .collect();
+            if !badges.is_empty() {
+                head_lines.push(badges.join(" "));
+            }
+        }
+
+        let mut seen_bots = std::collections::BTreeSet::new();
+        let mut bot_lines = Vec::new();
+        let mut local_online = 0usize;
+        let mut local_total = 0usize;
+        for route in &daemon.routes {
+            if !seen_bots.insert(route.bot.actor_key.clone()) {
+                continue;
+            }
+            local_total += 1;
+            let bot_online = snap["bots"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|b| b["actor_key"].as_str() == Some(&route.bot.actor_key))
+                })
+                .is_some_and(|b| b["online"] == true);
+            if bot_online {
+                local_online += 1;
+            }
+            let lane_busy = snap["lanes"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().find(|l| {
+                        l["bot"].as_str() == Some(&route.bot.actor_key)
+                            && (l["in_flight"] == true || l["queued"].as_u64().unwrap_or(0) > 0)
+                    })
+                })
+                .is_some();
+            let dot = if !bot_online {
+                "🔴"
+            } else if lane_busy {
+                "🟡"
+            } else {
+                "🟢"
+            };
+            let state_text = if !bot_online {
+                locale.pick("Offline", "离线")
+            } else if lane_busy {
+                locale.pick("Running", "执行中")
+            } else {
+                locale.pick("Idle", "空闲")
+            };
+            let ov = overrides.get(&route.spec.lane_key);
+            let (_, model_label, _, _, _) =
+                effective_lane_model_and_pool(route, ov.as_ref(), &catalog, locale);
+            bot_lines.push(format!(
+                "{dot} **{}** · {state_text} · `{model_label}`",
+                human_bot_title(&route.bot)
+            ));
+        }
+
+        let mut coll_items = vec![crate::components_v2::CollapsibleItem {
+            label: match locale {
+                Locale::En => format!("🖥️ Local Assistants · {local_online}/{local_total} online"),
+                Locale::ZhCn => format!("🖥️ 本机主力 · {local_online}/{local_total} 在线"),
+            },
+            description: None,
+            expanded: local_online < local_total,
+            components: vec![crate::components_v2::text_display(
+                crate::live_trace::shorten_long_paths_in_text(&bot_lines.join("\n")),
+            )],
+        }];
+
+        if let Some(reg) = clones {
+            let active = reg.list(None, false);
+            if !active.is_empty() {
+                let total_clones = active.len();
+                let mut c_lines: Vec<String> = active
+                    .iter()
+                    .take(12)
+                    .map(|c| {
+                        let mode = if c.desktop_actor.is_some() {
+                            "desktop"
+                        } else {
+                            c.engine.as_str()
+                        };
+                        format!(
+                            "• **{}** <#{}> · `{}` · `{mode}`",
+                            c.name, c.thread_id, c.owner_bot
+                        )
+                    })
+                    .collect();
+                if total_clones > 12 {
+                    c_lines.push(match locale {
+                        Locale::En => format!("-# …and {} more", total_clones - 12),
+                        Locale::ZhCn => format!("-# …另有 {} 个活跃分身", total_clones - 12),
+                    });
+                }
+                coll_items.push(crate::components_v2::CollapsibleItem {
+                    label: match locale {
+                        Locale::En => format!("🧬 Active Clones · {total_clones}"),
+                        Locale::ZhCn => format!("🧬 活跃分身 · {total_clones} 个"),
+                    },
+                    description: None,
+                    expanded: false,
+                    components: vec![crate::components_v2::text_display(c_lines.join("\n"))],
+                });
+            }
+        }
+
+        if let Some(fed) = federation_summary
+            && fed["enabled"] == true
+        {
+            let nodes = fed["nodes"].as_array().cloned().unwrap_or_default();
+            let probed_epoch = fed["probed_epoch"].as_i64().unwrap_or(0);
+            let configured = fed["configured_nodes"]
+                .as_u64()
+                .unwrap_or(nodes.len() as u64) as usize;
+            let bound = fed["listener_bound"].as_bool().unwrap_or(false);
+            let healthy_nodes = nodes
+                .iter()
+                .filter(|n| n["reachable"] == true && n["healthy"] == true)
+                .count();
+            let mut fed_lines = vec![match (locale, bound) {
+                (Locale::En, true) => "Listener: 🟢 bound".to_owned(),
+                (Locale::En, false) => "Listener: 🔴 unbound (retrying)".to_owned(),
+                (Locale::ZhCn, true) => "本机监听：🟢 已绑定".to_owned(),
+                (Locale::ZhCn, false) => "本机监听：🔴 未绑定（退避重连中）".to_owned(),
+            }];
+            if nodes.is_empty() && probed_epoch == 0 {
+                fed_lines.push(
+                    locale
+                        .pick("⏳ Pending first health probe.", "⏳ 待首次健康巡检。")
+                        .to_owned(),
+                );
+            } else {
+                for n in &nodes {
+                    let nid = n["node_id"].as_str().unwrap_or("-");
+                    let ok = n["reachable"] == true && n["healthy"] == true;
+                    let ver = n["version"].as_str().unwrap_or("-");
+                    let dot = if ok { "🟢" } else { "🔴" };
+                    if ok {
+                        fed_lines.push(format!("{dot} `{nid}` · `v{ver}`"));
+                    } else {
+                        let err = n["error"].as_str().unwrap_or("unreachable");
+                        fed_lines.push(format!("{dot} `{nid}` · `{err}`"));
+                    }
+                }
+            }
+            let any_degraded = !bound || (probed_epoch > 0 && healthy_nodes < configured);
+            coll_items.push(crate::components_v2::CollapsibleItem {
+                label: match (locale, probed_epoch > 0) {
+                    (Locale::En, true) => {
+                        format!("🌐 Federation · {healthy_nodes}/{configured} healthy")
+                    }
+                    (Locale::En, false) => {
+                        format!("🌐 Federation · {configured} node(s) · pending probe")
+                    }
+                    (Locale::ZhCn, true) => {
+                        format!("🌐 跨机联邦 · {healthy_nodes}/{configured} 正常")
+                    }
+                    (Locale::ZhCn, false) => format!("🌐 跨机联邦 · {configured} 节点 · 待巡检"),
+                },
+                description: None,
+                expanded: any_degraded,
+                components: vec![crate::components_v2::text_display(fed_lines.join("\n"))],
+            });
+        }
+
+        let extra = crate::components_v2::collapsible(coll_items)
+            .into_iter()
+            .collect();
+        return crate::components_v2::card_container_v2(
+            color,
+            None,
+            title,
+            &head_lines.join("\n\n"),
+            None,
+            extra,
+            footer,
+            rows,
+        );
+    }
+
+    // Single-lane `/status`: attach Overflow Menu + collapsible active clone list.
+    let mut body_parts = Vec::new();
+    if let Some(desc) = embed["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body_parts.push(desc.to_owned());
+    }
+    if let Some(fields) = embed["fields"].as_array() {
+        for field in fields {
+            let name = field["name"].as_str().unwrap_or("").trim();
+            let val = field["value"].as_str().unwrap_or("").trim();
+            if !name.is_empty() || !val.is_empty() {
+                body_parts.push(if name.is_empty() {
+                    val.to_owned()
+                } else {
+                    format!("**{name}**\n{val}")
+                });
+            }
+        }
+    }
+
+    let mut header_accessory = None;
+    let mut extra_blocks = Vec::new();
+    if let Some(target) = find_target_route_or_clone(daemon, live_routes, clones, channel_id) {
+        let is_restricted = is_restricted_shared_domain(&target.spec.trust_domain)
+            || matches!(target.spec.surface, RouteSurfaceSpec::SharedLocked { .. });
+        let is_desktop = matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. });
+        let clone_rec = clones.and_then(|reg| reg.get(&target.spec.lane_key));
+
+        if is_owner && !is_restricted {
+            let mut ops_items = Vec::new();
+            if !is_desktop {
+                ops_items.push(crate::components_v2::MenuActionItem {
+                    style: crate::components_v2::OVERFLOW_STYLE_DEFAULT,
+                    label: locale
+                        .pick("🧹 Compact context (/compact)", "🧹 压缩上下文 (/compact)")
+                        .to_owned(),
+                    description: Some(
+                        locale
+                            .pick(
+                                "Summarize long history to free context",
+                                "压缩长对话释放上下文",
+                            )
+                            .to_owned(),
+                    ),
+                    custom_id: Some(format!("bb:lane_compact:{}", target.spec.lane_key)),
+                    url: None,
+                    disabled: false,
+                });
+                ops_items.push(crate::components_v2::MenuActionItem {
+                    style: crate::components_v2::OVERFLOW_STYLE_DANGER,
+                    label: locale
+                        .pick("🔄 Rotate session", "🔄 无损轮转会话")
+                        .to_owned(),
+                    description: Some(
+                        locale
+                            .pick(
+                                "Start a fresh session (keeps old file)",
+                                "换新会话（保留旧历史）",
+                            )
+                            .to_owned(),
+                    ),
+                    custom_id: Some(format!("bb:lane_rotate:{}", target.spec.lane_key)),
+                    url: None,
+                    disabled: false,
+                });
+            }
+            if let Some(ref c) = clone_rec
+                && c.status == super::clone::CloneStatus::Active
+            {
+                ops_items.push(crate::components_v2::MenuActionItem {
+                    style: crate::components_v2::OVERFLOW_STYLE_DANGER,
+                    label: locale.pick("📦 Archive clone", "📦 归档分身").to_owned(),
+                    description: Some(
+                        locale
+                            .pick(
+                                "Soft-archive & lock this thread",
+                                "软归档并锁定话题（可复活）",
+                            )
+                            .to_owned(),
+                    ),
+                    custom_id: Some(format!("bb:clone_arch:{}", c.clone_id)),
+                    url: None,
+                    disabled: false,
+                });
+            }
+            if !ops_items.is_empty() {
+                header_accessory = crate::components_v2::overflow_menu(vec![
+                    crate::components_v2::MenuActionGroup {
+                        label: Some(locale.pick("Maintenance", "运维操作").to_owned()),
+                        items: ops_items,
+                    },
+                ]);
+            }
+        }
+
+        if clone_rec.is_none()
+            && matches!(target.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            && !is_restricted
+            && let Some(reg) = clones
+        {
+            let owned = reg.list(Some(&target.bot.actor_key), false);
+            if !owned.is_empty() {
+                let n = owned.len();
+                let mut lines: Vec<String> = owned
+                    .iter()
+                    .take(12)
+                    .map(|c| {
+                        let mode = if c.desktop_actor.is_some() {
+                            "desktop"
+                        } else {
+                            c.engine.as_str()
+                        };
+                        format!("• **{}** <#{}> · `{mode}`", c.name, c.thread_id)
+                    })
+                    .collect();
+                if n > 12 {
+                    lines.push(match locale {
+                        Locale::En => format!("-# …and {} more", n - 12),
+                        Locale::ZhCn => format!("-# …另有 {} 个", n - 12),
+                    });
+                }
+                if let Some(coll) =
+                    crate::components_v2::collapsible(vec![crate::components_v2::CollapsibleItem {
+                        label: match locale {
+                            Locale::En => format!("🧬 Active Clones ({n})"),
+                            Locale::ZhCn => format!("🧬 名下活跃分身 ({n})"),
+                        },
+                        description: Some(
+                            locale
+                                .pick("Tap to jump to threads", "点击展开直达分身话题")
+                                .to_owned(),
+                        ),
+                        expanded: false,
+                        components: vec![crate::components_v2::text_display(lines.join("\n"))],
+                    }])
+                {
+                    extra_blocks.push(coll);
+                }
+            }
+        }
+    }
+
+    crate::components_v2::card_container_v2(
+        color,
+        None,
+        title,
+        &body_parts.join("\n\n"),
+        header_accessory,
+        extra_blocks,
+        footer,
+        rows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_status_quota_refresh(
     ctx: &SlashContext<'_>,
     thread_name: &str,
@@ -938,6 +1354,7 @@ fn spawn_status_quota_refresh(
     application_id: &str,
     token: &str,
     locale: Locale,
+    is_owner: bool,
 ) {
     let api = Arc::clone(ctx.api);
     let daemon = Arc::clone(ctx.daemon);
@@ -948,6 +1365,10 @@ fn spawn_status_quota_refresh(
     let overrides = Arc::clone(ctx.overrides);
     let quota_store = Arc::clone(ctx.quota_store);
     let model_catalog = Arc::clone(ctx.model_catalog);
+    let fed_summary = ctx
+        .ipc_ctx
+        .and_then(|c| c.federation.as_ref())
+        .map(|f| f.cached_status_summary());
     let socket_path = ctx.socket_path.to_path_buf();
     let scope_owned = scope.to_owned();
     let app_id = application_id.to_owned();
@@ -956,7 +1377,7 @@ fn spawn_status_quota_refresh(
         .name(thread_name.to_owned())
         .spawn(move || {
             let fresh = quota_store.get_or_refresh();
-            let fresh_embed = build_status_embed_with_quota_in(
+            let fresh_v2 = build_status_v2_panel_in(
                 &daemon,
                 &live_routes,
                 clones_bg.as_ref(),
@@ -970,8 +1391,10 @@ fn spawn_status_quota_refresh(
                 Some(&fresh),
                 now_epoch_secs(),
                 locale,
+                is_owner,
+                &status_rows,
+                fed_summary.as_ref(),
             );
-            let fresh_v2 = crate::components_v2::embed_to_v2_components(&fresh_embed, &status_rows);
             let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
         });
 }
@@ -1058,9 +1481,13 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
             } else {
                 json!([])
             };
+            let fed_summary = ctx
+                .ipc_ctx
+                .and_then(|c| c.federation.as_ref())
+                .map(|f| f.cached_status_summary());
             match ctx.quota_store.cached_latest() {
                 Some((snap, true)) => {
-                    let embed = build_status_embed_with_quota_in(
+                    let v2 = build_status_v2_panel_in(
                         ctx.daemon,
                         ctx.live_routes,
                         ctx.clones,
@@ -1074,8 +1501,10 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         Some(&snap),
                         now_epoch_secs(),
                         locale,
+                        parsed.is_owner,
+                        &status_rows,
+                        fed_summary.as_ref(),
                     );
-                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &status_rows);
                     let _ = ctx.api.respond_interaction_ephemeral_v2(
                         &parsed.interaction_id,
                         &parsed.token,
@@ -1083,7 +1512,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                     );
                 }
                 Some((stale, false)) => {
-                    let embed = build_status_embed_with_quota_in(
+                    let v2 = build_status_v2_panel_in(
                         ctx.daemon,
                         ctx.live_routes,
                         ctx.clones,
@@ -1097,8 +1526,10 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         Some(&stale),
                         now_epoch_secs(),
                         locale,
+                        parsed.is_owner,
+                        &status_rows,
+                        fed_summary.as_ref(),
                     );
-                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &status_rows);
                     if !ctx.api.respond_interaction_ephemeral_v2(
                         &parsed.interaction_id,
                         &parsed.token,
@@ -1115,6 +1546,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         &parsed.application_id,
                         &parsed.token,
                         locale,
+                        parsed.is_owner,
                     );
                 }
                 None => {
@@ -1133,6 +1565,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                         &parsed.application_id,
                         &parsed.token,
                         locale,
+                        parsed.is_owner,
                     );
                 }
             }
@@ -1188,14 +1621,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
         }
         "quota" => {
             if let Some(cached) = ctx.quota_store.cached_if_fresh() {
-                let comps = build_quota_view_components_for_snapshot_in(
-                    &cached,
-                    QuotaView::Overview,
-                    false,
-                    locale,
-                );
-                let embed = build_quota_embed_in(&cached, QuotaView::Overview, locale);
-                let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+                let v2 = super::quota::build_quota_v2_panel_in(&cached, locale);
                 let _ = ctx.api.respond_interaction_ephemeral_v2(
                     &parsed.interaction_id,
                     &parsed.token,
@@ -1217,14 +1643,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .name("quota-refresh".to_owned())
                 .spawn(move || {
                     let snap = store.get_or_refresh();
-                    let embed = build_quota_embed_in(&snap, QuotaView::Overview, locale);
-                    let comps = build_quota_view_components_for_snapshot_in(
-                        &snap,
-                        QuotaView::Overview,
-                        false,
-                        locale,
-                    );
-                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+                    let v2 = super::quota::build_quota_v2_panel_in(&snap, locale);
                     let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
                 });
         }
@@ -1426,12 +1845,76 @@ pub(crate) fn handle_component_interaction(
                 .name("quota-btn-refresh".to_owned())
                 .spawn(move || {
                     let snap = store.force_refresh();
-                    let embed = build_quota_embed_in(&snap, qv, locale);
-                    let comps =
-                        build_quota_view_components_for_snapshot_in(&snap, qv, false, locale);
-                    let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
+                    let v2 = if qv == QuotaView::Overview {
+                        super::quota::build_quota_v2_panel_in(&snap, locale)
+                    } else {
+                        let embed = build_quota_embed_in(&snap, qv, locale);
+                        let comps =
+                            build_quota_view_components_for_snapshot_in(&snap, qv, false, locale);
+                        crate::components_v2::embed_to_v2_components(&embed, &comps)
+                    };
                     let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
                 });
+        }
+        ButtonAction::LaneCompact { lane_key } => {
+            super::slash_exec::handle_compact_button(
+                ctx,
+                &parsed.interaction_id,
+                &parsed.application_id,
+                &parsed.token,
+                &lane_key,
+                locale,
+            );
+        }
+        ButtonAction::LaneRotate { lane_key } => {
+            let Some(ipc_ctx) = ctx.ipc_ctx else {
+                let card = crate::components_v2::status_notice_card(
+                    COLOR_RED,
+                    locale.pick("⚠️ Unavailable", "⚠️ 暂不可用"),
+                    locale.pick("Runtime IPC context unavailable.", "运行时上下文暂不可用。"),
+                    locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+                );
+                let _ = ctx.api.respond_interaction_ephemeral_v2(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    &card,
+                );
+                return;
+            };
+            let res = super::desktop_ipc::handle_session_rotate(ipc_ctx, &lane_key, None);
+            let card = if res["ok"] == true {
+                let msg = match locale {
+                    Locale::En => format!(
+                        "✅ Session rotated for `{lane_key}`. Next message starts fresh (old history preserved on disk)."
+                    ),
+                    Locale::ZhCn => format!(
+                        "✅ 已为 `{lane_key}` 完成无损会话轮转，下一条消息启用全新会话（旧历史保留在磁盘）。"
+                    ),
+                };
+                crate::components_v2::status_notice_card(
+                    COLOR_GREEN,
+                    locale.pick("🔄 Session Rotated", "🔄 会话已轮转"),
+                    &msg,
+                    locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+                )
+            } else {
+                let err = res["error"].as_str().unwrap_or("rotate_failed");
+                let msg = match locale {
+                    Locale::En => format!("⚠️ Failed to rotate `{lane_key}`: `{err}`"),
+                    Locale::ZhCn => format!("⚠️ `{lane_key}` 会话轮转失败：`{err}`"),
+                };
+                crate::components_v2::status_notice_card(
+                    COLOR_RED,
+                    locale.pick("⚠️ Rotate Failed", "⚠️ 轮转失败"),
+                    &msg,
+                    locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+                )
+            };
+            let _ = ctx.api.respond_interaction_ephemeral_v2(
+                &parsed.interaction_id,
+                &parsed.token,
+                &card,
+            );
         }
         ButtonAction::ModelEngine { lane_key, engine } => {
             let Some(target) = find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, &lane_key)
@@ -2155,17 +2638,27 @@ pub(crate) mod tests {
         assert_eq!(m_embed["title"], "接力鸟 · 模型配置");
         assert_eq!(m_comps.as_array().unwrap().len(), 3);
         let eng_btns = m_comps[0]["components"].as_array().unwrap();
-        assert_eq!(eng_btns.len(), 4);
+        assert_eq!(eng_btns.len(), 3);
         assert!(
             eng_btns
                 .iter()
                 .any(|b| b["label"] == "💎 AGY" && b["style"] == 1)
         );
-        assert!(
-            eng_btns
-                .iter()
-                .any(|b| b["label"] == "恢复默认" && b["disabled"] == true)
+        let m_v2 = build_model_v2_panel_in(
+            bb_solo,
+            None,
+            &model_catalog,
+            Some(&q_snap),
+            false,
+            None,
+            now_epoch_secs(),
+            Locale::ZhCn,
         );
+        assert_eq!(m_v2[0]["components"][0]["type"], 9);
+        let reset_item = &m_v2[0]["components"][0]["accessory"]["groups"][0]["components"][0];
+        assert_eq!(reset_item["type"], 26);
+        assert_eq!(reset_item["label"], "🔄 恢复默认");
+        assert_eq!(reset_item["disabled"], true);
         assert_eq!(m_comps[1]["components"][0]["type"], 3);
         let opts = m_comps[1]["components"][0]["options"].as_array().unwrap();
         assert!(
@@ -2937,6 +3430,105 @@ pub(crate) mod tests {
         );
         drop(calls);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_v2_panels_add_collapsibles_overflow_menu_and_guard_mutating_actions() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-slash-v090-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let daemon = Arc::new(sample_daemon(&dir));
+        let live_routes: Vec<CompiledRoute> = daemon
+            .routes
+            .iter()
+            .filter(|r| r.spec.mode.is_live())
+            .cloned()
+            .collect();
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        let overrides = Arc::new(RuntimeOverridesStore::open(&dir.join("state")));
+        let model_catalog = Arc::new(ModelCatalogStore::new(Duration::from_secs(60), None));
+        let fed_summary = json!({
+            "enabled": true,
+            "node_id": "host-a",
+            "listener_bound": true,
+            "probed_epoch": 1_700_000_000,
+            "configured_nodes": 1,
+            "nodes": [{"node_id": "host-b", "reachable": false, "healthy": false, "error": "timeout"}]
+        });
+        let all_v2 = build_status_v2_panel_in(
+            &daemon,
+            &live_routes,
+            None,
+            &telemetry,
+            None,
+            &overrides,
+            &model_catalog,
+            &dir.join("d.sock"),
+            100,
+            "all",
+            None,
+            1_700_000_000,
+            Locale::En,
+            true,
+            &json!([]),
+            Some(&fed_summary),
+        );
+        assert!(
+            crate::components_v2::count_v2_components(&all_v2)
+                <= crate::components_v2::MAX_V2_COMPONENTS
+        );
+        let coll = all_v2[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == 24)
+            .expect("expected /status all collapsible");
+        let items = coll["items"].as_array().unwrap();
+        assert_eq!(items[0]["expanded"], true, "offline local bots auto-expand");
+        assert_eq!(
+            items[1]["expanded"], true,
+            "degraded federation auto-expands"
+        );
+
+        // Single-lane owner headless status exposes top-right Overflow Menu with Compact + Rotate.
+        let cur_v2 = build_status_v2_panel_in(
+            &daemon,
+            &live_routes,
+            None,
+            &telemetry,
+            None,
+            &overrides,
+            &model_catalog,
+            &dir.join("d.sock"),
+            100,
+            "current",
+            None,
+            1_700_000_000,
+            Locale::En,
+            true,
+            &json!([]),
+            None,
+        );
+        assert_eq!(cur_v2[0]["components"][0]["type"], 9);
+        let menu_items = cur_v2[0]["components"][0]["accessory"]["groups"][0]["components"]
+            .as_array()
+            .unwrap();
+        assert_eq!(menu_items[0]["custom_id"], "bb:lane_compact:batonbird-solo");
+        assert_eq!(menu_items[1]["custom_id"], "bb:lane_rotate:batonbird-solo");
+        assert_eq!(menu_items[1]["style"], 2);
+
+        // Readonly viewers cannot execute LaneCompact or LaneRotate.
+        assert!(!is_readonly_component_action(&ButtonAction::LaneCompact {
+            lane_key: "batonbird-solo".to_owned(),
+        }));
+        assert!(!is_readonly_component_action(&ButtonAction::LaneRotate {
+            lane_key: "batonbird-solo".to_owned(),
+        }));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -434,8 +434,8 @@ fn saved_sessions_summary(
 fn build_engine_row_in(
     target: &CompiledRoute,
     active_engine: ActiveEngine,
-    has_override: bool,
-    locale: Locale,
+    _has_override: bool,
+    _locale: Locale,
 ) -> Value {
     let eng_btn = |eng: ActiveEngine, label: &str| {
         json!({
@@ -451,15 +451,85 @@ fn build_engine_row_in(
             eng_btn(ActiveEngine::Agy, "💎 AGY"),
             eng_btn(ActiveEngine::Codex, "⚡ Codex"),
             eng_btn(ActiveEngine::Grok, "🚀 Grok"),
-            {
-                "type": 2,
-                "style": 2,
-                "label": locale.pick("Reset", "恢复默认"),
-                "custom_id": format!("bb:model_reset:{}", target.spec.lane_key),
-                "disabled": !has_override
-            }
         ]
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_model_v2_panel_in(
+    target: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+    model_catalog: &ModelCatalogStore,
+    quota: Option<&QuotaSnapshot>,
+    in_flight: bool,
+    notice: Option<&str>,
+    now_epoch: i64,
+    locale: Locale,
+) -> Value {
+    let (embed, comps) = build_model_panel_in(
+        target,
+        ov,
+        model_catalog,
+        quota,
+        in_flight,
+        notice,
+        now_epoch,
+        locale,
+    );
+    let is_desktop = matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. });
+    if is_desktop {
+        return crate::components_v2::embed_to_v2_components(&embed, &comps);
+    }
+    let override_active = has_active_override(target, ov);
+    let menu = crate::components_v2::overflow_menu(vec![crate::components_v2::MenuActionGroup {
+        label: Some(locale.pick("Model Actions", "模型维护").to_owned()),
+        items: vec![crate::components_v2::MenuActionItem {
+            style: crate::components_v2::OVERFLOW_STYLE_DEFAULT,
+            label: locale.pick("🔄 Reset to default", "🔄 恢复默认").to_owned(),
+            description: Some(
+                locale
+                    .pick("Restore baseline engine & model", "恢复配置默认引擎与模型")
+                    .to_owned(),
+            ),
+            custom_id: Some(format!("bb:model_reset:{}", target.spec.lane_key)),
+            url: None,
+            disabled: !override_active,
+        }],
+    }]);
+    let color = embed["color"].as_u64().unwrap_or(0x3498DB) as u32;
+    let title = embed["title"].as_str().unwrap_or("");
+    let mut body_parts = Vec::new();
+    if let Some(d) = embed["description"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        body_parts.push(d.trim().to_owned());
+    }
+    if let Some(fields) = embed["fields"].as_array() {
+        for f in fields {
+            let n = f["name"].as_str().unwrap_or("").trim();
+            let v = f["value"].as_str().unwrap_or("").trim();
+            if !n.is_empty() || !v.is_empty() {
+                body_parts.push(if n.is_empty() {
+                    v.to_owned()
+                } else {
+                    format!("**{n}**\n{v}")
+                });
+            }
+        }
+    }
+    let footer = embed.pointer("/footer/text").and_then(Value::as_str);
+    let rows = comps.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    crate::components_v2::card_container_v2(
+        color,
+        None,
+        title,
+        &body_parts.join("\n\n"),
+        menu,
+        Vec::new(),
+        footer,
+        rows,
+    )
 }
 
 fn build_catalog_select_options(
@@ -1138,7 +1208,7 @@ fn spawn_model_panel_refresh(
         .spawn(move || {
             let fresh = quota_store.get_or_refresh();
             let latest_ov = overrides.get(&target_owned.spec.lane_key);
-            let (fresh_embed, fresh_comps) = build_model_panel_in(
+            let fresh_v2 = build_model_v2_panel_in(
                 &target_owned,
                 latest_ov.as_ref(),
                 &catalog,
@@ -1148,7 +1218,6 @@ fn spawn_model_panel_refresh(
                 now_epoch_secs(),
                 locale,
             );
-            let fresh_v2 = crate::components_v2::embed_to_v2_components(&fresh_embed, &fresh_comps);
             let _ = api.patch_interaction_original_v2(&app_id, &tok, &fresh_v2);
         });
 }
@@ -1169,7 +1238,7 @@ pub(crate) fn respond_model_panel_with_swr_in(
     let updated_ov = ctx.overrides.get(&target.spec.lane_key);
     match cached {
         Some((snap, true)) => {
-            let (embed, comps) = build_model_panel_in(
+            let v2 = build_model_v2_panel_in(
                 target,
                 updated_ov.as_ref(),
                 ctx.model_catalog,
@@ -1179,7 +1248,6 @@ pub(crate) fn respond_model_panel_with_swr_in(
                 now_epoch_secs(),
                 locale,
             );
-            let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
             if is_component_update {
                 let _ = ctx.api.respond_interaction_update_v2(
                     interaction_id,
@@ -1194,7 +1262,7 @@ pub(crate) fn respond_model_panel_with_swr_in(
             }
         }
         Some((stale, false)) => {
-            let (embed, comps) = build_model_panel_in(
+            let v2 = build_model_v2_panel_in(
                 target,
                 updated_ov.as_ref(),
                 ctx.model_catalog,
@@ -1204,7 +1272,6 @@ pub(crate) fn respond_model_panel_with_swr_in(
                 now_epoch_secs(),
                 locale,
             );
-            let v2 = crate::components_v2::embed_to_v2_components(&embed, &comps);
             let sent = if is_component_update {
                 ctx.api.respond_interaction_update_v2(
                     interaction_id,

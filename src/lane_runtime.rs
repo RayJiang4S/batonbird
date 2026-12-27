@@ -2514,13 +2514,14 @@ fn reposition_trace_card_on_steer(
 }
 
 pub type ProgressFinishOutcome = (Id, String, Option<String>);
+pub type ProgressFinishV2Outcome = (Id, String, Option<String>, Option<Value>);
 
 pub struct ProgressHandle {
     done: Arc<AtomicBool>,
     succeeded: Arc<AtomicBool>,
     failure_reason: Arc<std::sync::Mutex<Option<String>>>,
     tx: Option<mpsc::SyncSender<LiveEvent>>,
-    thread: Option<thread::JoinHandle<Option<ProgressFinishOutcome>>>,
+    thread: Option<thread::JoinHandle<Option<ProgressFinishV2Outcome>>>,
 }
 
 impl ProgressHandle {
@@ -2719,16 +2720,19 @@ impl ProgressHandle {
             }
             let now = Instant::now();
             let ok = succeeded_bg.load(Ordering::Acquire);
+            let ended_epoch = now_epoch_secs();
+            let reason = failure_reason_bg.lock().ok().and_then(|g| g.clone());
             let summary = if ok {
-                trace.render_final_summary(now_epoch_secs(), now, true)
+                trace.render_final_summary(ended_epoch, now, true)
             } else {
-                let reason = failure_reason_bg.lock().ok().and_then(|g| g.clone());
-                trace.render_failure_summary(now_epoch_secs(), now, reason.as_deref())
+                trace.render_failure_summary(ended_epoch, now, reason.as_deref())
             };
             let silent_receipt = ok
                 .then(|| trace.render_silent_completed_summary(now))
                 .flatten();
-            card.map(|id| (id, summary, silent_receipt))
+            let failure_v2 =
+                (!ok).then(|| trace.render_failure_v2_card(ended_epoch, now, reason.as_deref()));
+            card.map(|id| (id, summary, silent_receipt, failure_v2))
         });
         Self {
             done,
@@ -2754,9 +2758,17 @@ impl ProgressHandle {
     }
 
     pub fn finish_with_outcome(
-        mut self,
+        self,
         failure_reason: Option<&str>,
     ) -> Option<ProgressFinishOutcome> {
+        self.finish_with_v2_outcome(failure_reason)
+            .map(|(id, summary, receipt, _)| (id, summary, receipt))
+    }
+
+    pub fn finish_with_v2_outcome(
+        mut self,
+        failure_reason: Option<&str>,
+    ) -> Option<ProgressFinishV2Outcome> {
         if let Some(reason) = failure_reason
             && let Ok(mut guard) = self.failure_reason.lock()
         {
@@ -2773,7 +2785,10 @@ impl ProgressHandle {
         self.succeeded.store(succeeded, Ordering::Release);
         self.done.store(true, Ordering::Release);
         drop(self.tx.take());
-        self.thread.take().and_then(|h| h.join().ok().flatten())
+        self.thread
+            .take()
+            .and_then(|h| h.join().ok().flatten())
+            .map(|(id, summary, receipt, _)| (id, summary, receipt))
     }
 }
 

@@ -828,12 +828,13 @@ pub fn read_latest_transcript_model(path: &Path) -> Option<String> {
 /// Background 0-token live trace driver fed by manual `progress` events and
 /// optional Antigravity `transcript.jsonl` tailing (seeked to EOF on start).
 pub type TraceFinishOutcome = (Id, String, Option<String>);
+pub type TraceFinishV2Outcome = (Id, String, Option<String>, Option<Value>);
 
 pub struct DesktopTraceSession {
     done: Arc<AtomicBool>,
     succeeded: Arc<AtomicBool>,
     tx: mpsc::SyncSender<LiveEvent>,
-    thread: Option<thread::JoinHandle<Option<TraceFinishOutcome>>>,
+    thread: Option<thread::JoinHandle<Option<TraceFinishV2Outcome>>>,
 }
 
 impl DesktopTraceSession {
@@ -1096,7 +1097,8 @@ impl DesktopTraceSession {
             let silent_receipt = ok
                 .then(|| trace.render_silent_completed_summary(now))
                 .flatten();
-            card.map(|id| (id, summary, silent_receipt))
+            let failure_v2 = (!ok).then(|| trace.render_failure_v2_card(ended_epoch, now, None));
+            card.map(|id| (id, summary, silent_receipt, failure_v2))
         });
 
         Self {
@@ -1118,7 +1120,15 @@ impl DesktopTraceSession {
             .map(|(id, summary, _)| (id, summary))
     }
 
-    pub fn finish_with_receipt(mut self, succeeded: bool) -> Option<(Id, String, Option<String>)> {
+    pub fn finish_with_receipt(self, succeeded: bool) -> Option<(Id, String, Option<String>)> {
+        self.finish_with_v2_receipt(succeeded)
+            .map(|(id, summary, receipt, _)| (id, summary, receipt))
+    }
+
+    pub fn finish_with_v2_receipt(
+        mut self,
+        succeeded: bool,
+    ) -> Option<(Id, String, Option<String>, Option<Value>)> {
         self.succeeded.store(succeeded, Ordering::Release);
         self.done.store(true, Ordering::Release);
         self.thread.take().and_then(|h| h.join().ok().flatten())
@@ -1438,7 +1448,7 @@ fn finish_trace_session(
     succeeded: bool,
     replied_in_channel: bool,
 ) -> Option<(Id, Id, String)> {
-    let (card_id, summary, silent_receipt) = sess.finish_with_receipt(succeeded)?;
+    let (card_id, summary, silent_receipt, failure_v2) = sess.finish_with_v2_receipt(succeeded)?;
     let api = api?;
     let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
         return None;
@@ -1449,6 +1459,8 @@ fn finish_trace_session(
         } else {
             let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
         }
+    } else if let Some(ref v2) = failure_v2 {
+        let _ = api.trace_finalize_v2(ch, orig, card_id, v2);
     } else {
         let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
     }

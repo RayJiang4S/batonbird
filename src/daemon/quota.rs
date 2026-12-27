@@ -1612,6 +1612,144 @@ pub fn build_quota_embed(snap: &QuotaSnapshot, view: QuotaView) -> Value {
     build_quota_embed_at_in(snap, view, now_epoch_secs(), Locale::ZhCn)
 }
 
+pub fn build_quota_v2_panel_in(snap: &QuotaSnapshot, locale: Locale) -> Value {
+    build_quota_v2_panel_at_in(snap, now_epoch_secs(), locale)
+}
+
+pub fn build_quota_v2_panel_at_in(snap: &QuotaSnapshot, now_epoch: i64, locale: Locale) -> Value {
+    let age = now_epoch.saturating_sub(snap.fetched_epoch).max(0);
+    let footer = match locale {
+        Locale::En => format!("Cached {age}s · 0-Token · Only visible to you"),
+        Locale::ZhCn => format!("缓存 {age}s · 0-Token · 仅自己可见"),
+    };
+    let mut visible_pools = Vec::new();
+    if snap.has_agy() {
+        visible_pools.push(QuotaPool::Gemini);
+        visible_pools.push(QuotaPool::Claude);
+    }
+    if snap.has_codex() {
+        visible_pools.push(QuotaPool::Codex);
+    }
+    if snap.has_grok() {
+        visible_pools.push(QuotaPool::Grok);
+    }
+    let refresh_row = json!({
+        "type": 1,
+        "components": [{
+            "type": 2,
+            "style": 2,
+            "label": locale.pick("🔄 Refresh", "🔄 刷新"),
+            "custom_id": "bb:quota_refresh:overview"
+        }]
+    });
+    let title = locale.pick("📊 Live Quota Overview", "📊 实时额度总览");
+    if visible_pools.is_empty() {
+        return crate::components_v2::card_container_v2(
+            COLOR_AMBER,
+            None,
+            title,
+            locale.pick(
+                "⚪ No installed AI CLI (AGY / Codex / Grok) or local quota cache detected on this host.",
+                "⚪ 本机未检测到已安装的 AI CLI（AGY / Codex / Grok）或本地额度缓存。",
+            ),
+            None,
+            Vec::new(),
+            Some(&footer),
+            &[refresh_row],
+        );
+    }
+    let mins: Vec<u8> = visible_pools
+        .iter()
+        .filter_map(|&p| pool_min_pct(snap, p))
+        .collect();
+    let color = if snap.agy_error.is_some() || mins.iter().any(|&m| m < LOW_QUOTA_PCT) {
+        COLOR_RED
+    } else if (snap.has_codex() && snap.codex_stale)
+        || (snap.has_grok() && snap.grok_stale)
+        || mins.iter().any(|&m| m < WARN_QUOTA_PCT)
+    {
+        COLOR_AMBER
+    } else {
+        COLOR_GREEN
+    };
+    let badges: Vec<String> = visible_pools
+        .iter()
+        .filter_map(|&p| {
+            let b = format_pool_badge(snap, p)?;
+            let warn = if is_pool_low(snap, p) { " ⚠️" } else { "" };
+            Some(format!("{b}{warn}"))
+        })
+        .collect();
+    let mut header_lines = Vec::new();
+    if !badges.is_empty() {
+        header_lines.push(badges.join("  "));
+    }
+    if snap.has_agy() {
+        if let Some(hint) = alternate_healthy_pool_hint_in(snap, QuotaPool::Gemini, locale) {
+            header_lines.push(match locale {
+                Locale::En => format!("⚠️ Gemini pool low {hint}"),
+                Locale::ZhCn => format!("⚠️ Gemini 池偏低{hint}"),
+            });
+        } else if let Some(hint) = alternate_healthy_pool_hint_in(snap, QuotaPool::Claude, locale) {
+            header_lines.push(match locale {
+                Locale::En => format!("⚠️ Claude pool low {hint}"),
+                Locale::ZhCn => format!("⚠️ Claude 池偏低{hint}"),
+            });
+        }
+    }
+    let items: Vec<crate::components_v2::CollapsibleItem> = visible_pools
+        .iter()
+        .map(|&p| {
+            let min_pct = pool_min_pct(snap, p);
+            let is_stale = match p {
+                QuotaPool::Codex => snap.codex_stale,
+                QuotaPool::Grok => snap.grok_stale,
+                _ => false,
+            };
+            let is_err =
+                matches!(p, QuotaPool::Gemini | QuotaPool::Claude) && snap.agy_error.is_some();
+            let expanded = is_err || is_stale || min_pct.is_some_and(|m| m < WARN_QUOTA_PCT);
+            let heading = format_pool_badge(snap, p).unwrap_or_else(|| match p {
+                QuotaPool::Gemini => "Gemini".to_owned(),
+                QuotaPool::Claude => "Claude".to_owned(),
+                QuotaPool::Codex => "Codex".to_owned(),
+                QuotaPool::Grok => "Grok".to_owned(),
+            });
+            let status_tag = if is_err {
+                locale.pick("Error", "异常")
+            } else if is_stale {
+                locale.pick("Stale", "待刷新")
+            } else if min_pct.is_some_and(|m| m < LOW_QUOTA_PCT) {
+                locale.pick("Low", "偏低")
+            } else if min_pct.is_some_and(|m| m < WARN_QUOTA_PCT) {
+                locale.pick("Watch", "留意")
+            } else {
+                locale.pick("Healthy", "充足")
+            };
+            let detail = format_pool_detail_value_in(snap, p, now_epoch, locale);
+            crate::components_v2::CollapsibleItem {
+                label: format!("{heading} · {status_tag}"),
+                description: None,
+                expanded,
+                components: vec![crate::components_v2::text_display(detail)],
+            }
+        })
+        .collect();
+    let extra = crate::components_v2::collapsible(items)
+        .into_iter()
+        .collect();
+    crate::components_v2::card_container_v2(
+        color,
+        None,
+        title,
+        &header_lines.join("\n"),
+        None,
+        extra,
+        Some(&footer),
+        &[refresh_row],
+    )
+}
+
 pub fn build_quota_embed_in(snap: &QuotaSnapshot, view: QuotaView, locale: Locale) -> Value {
     build_quota_embed_at_in(snap, view, now_epoch_secs(), locale)
 }
@@ -2517,5 +2655,69 @@ mod tests {
         );
         assert_eq!(snap.grok_weekly.as_ref().map(|b| b.remaining_pct), Some(64));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn quota_v2_panel_auto_expands_low_pools_and_collapses_healthy_ones() {
+        let now = 1_700_000_000;
+        let snap = QuotaSnapshot {
+            fetched_epoch: now - 10,
+            agy_detected: true,
+            codex_detected: true,
+            grok_detected: true,
+            agy_gemini_5h: Some(QuotaBucket {
+                remaining_pct: 12,
+                reset_time: None,
+                reset_epoch: Some(now + 3600),
+                window_mins: Some(300),
+            }),
+            agy_gemini_weekly: None,
+            agy_claude_5h: Some(QuotaBucket {
+                remaining_pct: 85,
+                reset_time: None,
+                reset_epoch: Some(now + 3600),
+                window_mins: Some(300),
+            }),
+            agy_claude_weekly: None,
+            agy_error: None,
+            grok_weekly: Some(QuotaBucket {
+                remaining_pct: 90,
+                reset_time: None,
+                reset_epoch: Some(now + 86400),
+                window_mins: Some(10080),
+            }),
+            grok_observed_at: None,
+            grok_observed_epoch: Some(now),
+            grok_plan: None,
+            grok_stale: true,
+            codex_primary: Some(QuotaBucket {
+                remaining_pct: 70,
+                reset_time: None,
+                reset_epoch: Some(now + 3600),
+                window_mins: Some(300),
+            }),
+            codex_secondary: None,
+            codex_plan: None,
+            codex_observed_at: None,
+            codex_observed_epoch: Some(now),
+            codex_stale: false,
+        };
+        let v2 = build_quota_v2_panel_at_in(&snap, now, Locale::En);
+        assert!(
+            crate::components_v2::count_v2_components(&v2)
+                <= crate::components_v2::MAX_V2_COMPONENTS
+        );
+        let coll = v2[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == 24)
+            .expect("expected quota collapsible");
+        let items = coll["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["expanded"], true, "low gemini pool expands");
+        assert_eq!(items[1]["expanded"], false, "healthy claude collapses");
+        assert_eq!(items[2]["expanded"], false, "healthy codex collapses");
+        assert_eq!(items[3]["expanded"], true, "stale grok pool expands");
     }
 }

@@ -752,7 +752,11 @@ pub(crate) fn dispatch_peer_send_inner(
             .cloned()
             .ok_or("clone_owner_offline")?;
         let target_tid = Id::new(target_clone.thread_id).ok_or("clone_thread_invalid")?;
-        let subject = crate::live_trace::extract_task_subject(text, Some(&target_clone.cwd), 36);
+        let subject = crate::live_trace::extract_task_subject(
+            text,
+            Some(&target_clone.cwd),
+            crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
+        );
         let header_note = format_foreground_header(
             &from_label,
             intent,
@@ -1039,7 +1043,11 @@ pub(crate) fn dispatch_peer_send_inner(
             Some(cwd.as_path())
         }
     };
-    let subject = crate::live_trace::extract_task_subject(text, ws_for_subj, 36);
+    let subject = crate::live_trace::extract_task_subject(
+        text,
+        ws_for_subj,
+        crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
+    );
     let header_note = format_foreground_header(
         &from_label,
         intent,

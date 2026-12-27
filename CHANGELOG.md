@@ -2,6 +2,15 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.9.0`
+
+- Add Components V2 builders for `Section (9)`, `Collapsible (24)`, `Overflow Menu (25)`, and `Menu Action Item (26)`, backed by a recursive 40-component hard budget guard (`enforce_component_budget`), and extend `parse_button_interaction` to route `component_type == 26` clicks through existing `bb:*` owner auth.
+- Add P0 smart collapsibles: `batonbird ask` collapses long bodies (`> 280` chars or `> 5` lines) below a short preview so Approve/Reject buttons stay on the first mobile screen; `/quota` expands low/warning/stale/errored pools and collapses healthy ones; `/status all` groups local assistants, active clones, and non-blocking cached federation status (auto-expanding degraded groups); failure and stale-wait `LiveTraceCard` alerts include a default-collapsed diagnostic trace (clean completed turns keep deleting or leaving a 1-line gray receipt).
+- Add P1 overflow menus: single-lane `/status` adds a top-right `⋯` menu (`Compact`, Danger `Rotate`, and Danger `Archive` on active clones) plus a default-collapsed active clones list on solo channels; `/model` moves low-frequency `Reset` into a top-right `⋯` menu so Engine buttons stay compact (primary controls like `Stop` and `ask` approvals never hide in menus).
+- Widen subtext (`-# `) display limits across 10 sites (`DEFAULT_TASK_SUBJECT_COLS = 96`, `format_notice_with_context` & `concrete_subject` `140`, `summary_context` `120`, failure last step `64`, `ephemeral_status` `100`) so mobile gray summaries remain readable.
+- Strip Antigravity desktop XML wrapper tags (`<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, `<USER_SETTINGS_CHANGE>`) in `desktop_mirror` before slash-command and bus-envelope filtering, and leave ordinary prose and XML code blocks untouched.
+- Default `mirror_scope` to `"all"` when opt-in `mirror_desktop_turns: true` is enabled on `private_solo` routes or desktop clones (`mirror_desktop_turns` itself stays `false` by default and remains forbidden on restricted/shared surfaces).
+
 ## `v0.8.7`
 
 - Add configurable `mirror_scope` (`"user_only"` default, or `"all"`) on `desktop_pull` routes and desktop Clone Threads so opt-in mirroring can stay human-turn-focused or provide full L3-silent visibility across collaboration, subagent, background-task, and scheduled wakeups with compressed 1-line subtext headers.

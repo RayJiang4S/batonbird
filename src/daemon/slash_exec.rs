@@ -1035,21 +1035,72 @@ pub(crate) fn handle_compact_slash(
     parsed: ParsedSlashInteraction,
     locale: Locale,
 ) {
+    let target = find_exact_target_for_channel(ctx.daemon, ctx.clones, parsed.channel_id);
+    let focus_arg = parsed.string_options.get("focus").map(String::as_str);
+    handle_compact_for_target(
+        ctx,
+        &parsed.interaction_id,
+        &parsed.application_id,
+        &parsed.token,
+        target,
+        focus_arg,
+        locale,
+    );
+}
+
+pub(crate) fn handle_compact_button(
+    ctx: &SlashContext<'_>,
+    interaction_id: &str,
+    application_id: &str,
+    token: &str,
+    lane_key: &str,
+    locale: Locale,
+) {
+    let target = ctx
+        .daemon
+        .routes
+        .iter()
+        .find(|r| r.spec.mode.is_live() && r.spec.lane_key == lane_key)
+        .cloned()
+        .map(|r| ExactSlashTarget::Route(Box::new(r)))
+        .or_else(|| {
+            ctx.clones
+                .and_then(|reg| reg.get(lane_key))
+                .map(|c| ExactSlashTarget::Clone(Box::new(c)))
+        });
+    handle_compact_for_target(
+        ctx,
+        interaction_id,
+        application_id,
+        token,
+        target,
+        None,
+        locale,
+    );
+}
+
+fn handle_compact_for_target(
+    ctx: &SlashContext<'_>,
+    interaction_id: &str,
+    application_id: &str,
+    token: &str,
+    target: Option<ExactSlashTarget>,
+    focus_arg: Option<&str>,
+    locale: Locale,
+) {
     let Some(ipc_ctx) = ctx.ipc_ctx else {
         respond_error_card(
             ctx.api,
-            &parsed.interaction_id,
-            &parsed.token,
+            interaction_id,
+            token,
             locale.pick("Runtime IPC context unavailable.", "运行时上下文暂不可用。"),
             locale,
         );
         return;
     };
-    let target = find_exact_target_for_channel(ctx.daemon, ctx.clones, parsed.channel_id);
     let in_flight = target
         .as_ref()
         .is_some_and(|t| is_target_busy(ctx, ipc_ctx, t));
-    let focus_arg = parsed.string_options.get("focus").map(String::as_str);
     let plan = match validate_compact_request(
         target.as_ref(),
         ctx.overrides,
@@ -1059,7 +1110,7 @@ pub(crate) fn handle_compact_slash(
     ) {
         Ok(p) => p,
         Err(msg) => {
-            respond_error_card(ctx.api, &parsed.interaction_id, &parsed.token, &msg, locale);
+            respond_error_card(ctx.api, interaction_id, token, &msg, locale);
             return;
         }
     };
@@ -1068,7 +1119,7 @@ pub(crate) fn handle_compact_slash(
     };
     if !ctx
         .api
-        .respond_interaction_deferred_ephemeral(&parsed.interaction_id, &parsed.token)
+        .respond_interaction_deferred_ephemeral(interaction_id, token)
     {
         return;
     }
@@ -1096,10 +1147,9 @@ pub(crate) fn handle_compact_slash(
             .map(|lc| Arc::clone(&lc.active_cancelled))
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
     };
-    let app_id = parsed.application_id;
-    let tok = parsed.token;
-    let synth_id = parsed
-        .interaction_id
+    let app_id = application_id.to_owned();
+    let tok = token.to_owned();
+    let synth_id = interaction_id
         .parse::<u64>()
         .ok()
         .and_then(Id::new)

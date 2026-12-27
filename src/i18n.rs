@@ -228,7 +228,7 @@ pub fn resume_button_label(locale: Locale) -> &'static str {
 }
 
 pub fn steer_injected_label(locale: Locale) -> &'static str {
-    locale.pick("↪️ Steered with owner follow-up", "↪️ 已融入主人新指令")
+    locale.pick("↪️ Steered with follow-up", "↪️ 已融入新指令")
 }
 
 pub fn upstream_retry_banner(locale: Locale, attempt: u32, reason: &str) -> String {
@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(final_summary_retries(Locale::ZhCn, 4), "重试 4 次");
         assert_eq!(
             semantic_tool_label("steer", Locale::ZhCn),
-            "↪️ 已融入主人新指令"
+            "↪️ 已融入新指令"
         );
         assert!(watchdog_desktop_offline(Locale::En, "Bot", "b", 5).contains("~5m"));
         assert!(watchdog_desktop_offline(Locale::ZhCn, "Bot", "b", 5).contains("5 分钟"));

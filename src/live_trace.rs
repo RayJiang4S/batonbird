@@ -1981,7 +1981,7 @@ mod tests {
             s_zh["description"]
                 .as_str()
                 .unwrap()
-                .contains("↪️ 已融入主人新指令 · also check docs")
+                .contains("↪️ 已融入新指令 · also check docs")
         );
         let steer_en = steer_card.with_locale(Locale::En);
         let (_, s_en) = steer_en.render_running_embed(t0 + Duration::from_secs(7));
@@ -1989,7 +1989,7 @@ mod tests {
             s_en["description"]
                 .as_str()
                 .unwrap()
-                .contains("↪️ Steered with owner follow-up · also check docs")
+                .contains("↪️ Steered with follow-up · also check docs")
         );
     }
 
@@ -2023,17 +2023,14 @@ mod tests {
         assert_eq!(card.step_count(), 6);
         let (_, embed) = card.render_running_embed(t0 + Duration::from_secs(10));
         let desc = embed["description"].as_str().unwrap();
-        assert_eq!(
-            desc.matches("↪️ 已融入主人新指令 · 补查 6 张附图").count(),
-            1
-        );
+        assert_eq!(desc.matches("↪️ 已融入新指令 · 补查 6 张附图").count(), 1);
         assert!(desc.contains("cmd-6"));
         assert!(!desc.contains("cmd-1"));
         let v2 = card.render_running_v2(t0 + Duration::from_secs(10), &[]);
         let v2_str = serde_json::to_string(&v2).unwrap();
-        assert!(v2_str.contains("↪️ 已融入主人新指令 · 补查 6 张附图"));
+        assert!(v2_str.contains("↪️ 已融入新指令 · 补查 6 张附图"));
         let plain = card.render_running(t0 + Duration::from_secs(10));
-        assert!(plain.contains("↪️ 已融入主人新指令 · 补查 6 张附图"));
+        assert!(plain.contains("↪️ 已融入新指令 · 补查 6 张附图"));
     }
 
     #[test]

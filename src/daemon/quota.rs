@@ -2032,11 +2032,18 @@ mod tests {
         assert!(card.contains("⚡ **Codex**"));
         assert!(card.contains("𝕏 **Grok（ultra）**"));
         assert!(card.contains("🟩🟩🟩🟩🟩🟩🟩⬜⬜⬜"));
-        assert!(card.contains("12-27 08:48 重置 · 还剩 1天11小时"));
+        let weekly_ep = parse_iso8601_utc_epoch("2026-12-27T00:48:01Z").unwrap();
+        let h5_ep = parse_iso8601_utc_epoch("2026-12-25T14:28:00Z").unwrap();
+        let weekly_dash = format_local_mmdd_hhmm(weekly_ep);
+        let weekly_slash = format_local_slash_mmdd_hhmm(weekly_ep);
+        let h5_compact = format_local_compact_reset(h5_ep, now);
+        assert!(card.contains(&format!("{weekly_dash} 重置 · 还剩 1天11小时")));
         assert!(!card.contains("00:48:01Z"));
         let embed = build_quota_embed_at(&snap, QuotaView::Overview, now);
         let desc = embed["description"].as_str().unwrap();
-        assert!(desc.contains("**💎 Gemini（AGY） · 周额度**\n🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜ **79%**\n12/27 08:48 重置 · 还剩 1天11小时\n5小时：71% · 22:28 重置"));
+        assert!(desc.contains(&format!(
+            "**💎 Gemini（AGY） · 周额度**\n🟩🟩🟩🟩🟩🟩🟩🟩⬜⬜ **79%**\n{weekly_slash} 重置 · 还剩 1天11小时\n5小时：71% · {h5_compact} 重置"
+        )));
         assert!(desc.contains("**🚀 Grok ultra · 周额度**"));
         let comps = build_quota_refresh_components(false);
         assert_eq!(
@@ -2166,7 +2173,8 @@ mod tests {
         assert_eq!(format_pool_badge(&stale_snap, QuotaPool::Grok), None);
         assert_eq!(format_pool_badge(&stale_snap, QuotaPool::Codex), None);
         let stale_card = format_quota_card_at(&stale_snap, now);
-        assert!(stale_card.contains("⚪ 快照已过期（12-16 00:47，待重新采样）"));
+        let old_obs_local = format_local_mmdd_hhmm(old_obs);
+        assert!(stale_card.contains(&format!("⚪ 快照已过期（{old_obs_local}，待重新采样）")));
         assert!(!stale_card.contains("91%"));
         assert!(!stale_card.contains("50%"));
     }

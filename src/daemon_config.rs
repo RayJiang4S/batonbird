@@ -508,6 +508,8 @@ impl Default for WatchdogConfig {
     }
 }
 
+pub const MAX_TRUSTED_ADMIN_BOTS: usize = 2;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
@@ -518,6 +520,8 @@ pub struct DaemonConfig {
     pub owner: Id,
     #[serde(default)]
     pub guild_owner: Option<Id>,
+    #[serde(default)]
+    pub trusted_admin_bots: Vec<Id>,
     #[serde(default = "default_true")]
     pub notify_replied_user: bool,
     pub state_dir: PathBuf,
@@ -551,6 +555,20 @@ impl DaemonConfig {
         self.guild_owner.unwrap_or(self.owner)
     }
 
+    /// Canonical sorted set of explicitly pinned managed-bot administrator IDs.
+    /// Empty by default (zero relaxation).
+    pub fn trusted_admin_bot_set(&self) -> BTreeSet<u64> {
+        self.trusted_admin_bots.iter().map(|id| id.get()).collect()
+    }
+
+    /// Canonical sorted decimal string list for audit surfacing.
+    pub fn trusted_admin_bot_strings(&self) -> Vec<String> {
+        self.trusted_admin_bot_set()
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect()
+    }
+
     /// Parse a native multi-bot `DaemonConfig` (`version: 1`).
     pub fn from_json_bytes(raw: &[u8]) -> Result<Self> {
         serde_json::from_slice(raw).map_err(|_| "config_schema")
@@ -581,6 +599,20 @@ impl ValidatedDaemon {
         }
         if cfg.guild_owner == Some(cfg.guild) {
             return Err("daemon_guild_owner_config");
+        }
+        if cfg.trusted_admin_bots.len() > MAX_TRUSTED_ADMIN_BOTS {
+            return Err("daemon_trusted_admin_bots_config");
+        }
+        let effective_guild_owner = cfg.effective_guild_owner();
+        let mut trusted_admin_set = BTreeSet::new();
+        for admin_bot in &cfg.trusted_admin_bots {
+            if *admin_bot == cfg.guild
+                || *admin_bot == cfg.owner
+                || *admin_bot == effective_guild_owner
+                || !trusted_admin_set.insert(admin_bot.get())
+            {
+                return Err("daemon_trusted_admin_bots_config");
+            }
         }
         let locale_setting = crate::i18n::LocaleSetting::parse_config(&cfg.locale)?;
         let default_locale = locale_setting.resolve_background();
@@ -750,6 +782,9 @@ impl ValidatedDaemon {
                 || cfg.guild_owner == Some(spec.channel)
             {
                 return Err("daemon_route_config");
+            }
+            if trusted_admin_set.contains(&spec.channel.get()) {
+                return Err("daemon_trusted_admin_bots_config");
             }
             let Some(bot) = bots.get(&spec.bot_actor) else {
                 return Err("daemon_route_unknown_bot");
@@ -927,33 +962,36 @@ impl ValidatedDaemon {
         }
 
         // Validate optional single-message Live Cockpit config (strictly dedicated PrivateSolo channel).
-        if let Some(ref ck) = cfg.cockpit
-            && ck.enabled
-        {
-            let bot_key = ck.bot.trim();
-            let Some(bot_spec) = bots.get(bot_key) else {
-                return Err("daemon_cockpit_config");
-            };
-            if !bot_spec.enabled
-                || !(1..=60).contains(&ck.debounce_secs)
-                || !(15..=600).contains(&ck.refresh_interval_secs)
-                || ck.channel == cfg.guild
-                || ck.channel == cfg.owner
-                || bots.values().any(|b| b.bot == ck.channel)
-            {
-                return Err("daemon_cockpit_config");
+        if let Some(ref ck) = cfg.cockpit {
+            if trusted_admin_set.contains(&ck.channel.get()) {
+                return Err("daemon_trusted_admin_bots_config");
             }
-            for r in &routes {
-                if r.spec.channel == ck.channel {
-                    if matches!(
-                        r.spec.surface,
-                        RouteSurfaceSpec::SharedLocked { .. }
-                            | RouteSurfaceSpec::PrivateCollab { .. }
-                    ) || is_restricted_shared_domain(&r.spec.trust_domain)
-                    {
-                        return Err("cockpit_channel_forbidden");
+            if ck.enabled {
+                let bot_key = ck.bot.trim();
+                let Some(bot_spec) = bots.get(bot_key) else {
+                    return Err("daemon_cockpit_config");
+                };
+                if !bot_spec.enabled
+                    || !(1..=60).contains(&ck.debounce_secs)
+                    || !(15..=600).contains(&ck.refresh_interval_secs)
+                    || ck.channel == cfg.guild
+                    || ck.channel == cfg.owner
+                    || bots.values().any(|b| b.bot == ck.channel)
+                {
+                    return Err("daemon_cockpit_config");
+                }
+                for r in &routes {
+                    if r.spec.channel == ck.channel {
+                        if matches!(
+                            r.spec.surface,
+                            RouteSurfaceSpec::SharedLocked { .. }
+                                | RouteSurfaceSpec::PrivateCollab { .. }
+                        ) || is_restricted_shared_domain(&r.spec.trust_domain)
+                        {
+                            return Err("cockpit_channel_forbidden");
+                        }
+                        return Err("cockpit_channel_conflict");
                     }
-                    return Err("cockpit_channel_conflict");
                 }
             }
         }
@@ -2527,5 +2565,90 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, "desktop_mirror_surface_forbidden");
         }
+    }
+
+    #[test]
+    fn trusted_admin_bots_defaults_empty_allows_local_or_external_and_enforces_limits() {
+        let base = |admins: Option<Value>, cockpit: Option<Value>| {
+            let mut doc = json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "guild_owner": 9,
+                "state_dir": "/tmp/batonbird-admin-cfg",
+                "bots": [
+                    {"actor_key": "lead", "bot": 2, "keychain_service": "s", "keychain_account": "a"}
+                ],
+                "routes": [{
+                    "lane_key": "lead-solo",
+                    "channel": 100,
+                    "bot_actor": "lead",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": "/tmp/batonbird-admin-q",
+                        "conversation": "11111111-2222-3333-4444-555555555555"
+                    }
+                }]
+            });
+            if let Some(a) = admins {
+                doc["trusted_admin_bots"] = a;
+            }
+            if let Some(c) = cockpit {
+                doc["cockpit"] = c;
+            }
+            doc
+        };
+        let compile = |doc: Value| {
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap())
+                .and_then(ValidatedDaemon::compile)
+        };
+
+        let def = compile(base(None, None)).unwrap();
+        assert!(def.config.trusted_admin_bots.is_empty());
+        assert!(def.config.trusted_admin_bot_set().is_empty());
+        assert!(def.config.trusted_admin_bot_strings().is_empty());
+
+        // Single local bot ID and pair with external shared-guild bot ID both succeed.
+        let one_local = compile(base(Some(json!([2])), None)).unwrap();
+        assert_eq!(one_local.config.trusted_admin_bot_strings(), vec!["2"]);
+
+        let two_mixed = compile(base(Some(json!([77, 2])), None)).unwrap();
+        assert_eq!(
+            two_mixed.config.trusted_admin_bot_strings(),
+            vec!["2", "77"]
+        );
+
+        let one_external = compile(base(Some(json!([77])), None)).unwrap();
+        assert_eq!(one_external.config.trusted_admin_bot_strings(), vec!["77"]);
+
+        // > 2 entries, duplicates, and collisions with guild/owner/guild_owner/route/cockpit fail closed.
+        for bad in [
+            base(Some(json!([2, 77, 88])), None),
+            base(Some(json!([77, 77])), None),
+            base(Some(json!([3])), None),
+            base(Some(json!([1])), None),
+            base(Some(json!([9])), None),
+            base(Some(json!([100])), None),
+            base(
+                Some(json!([500])),
+                Some(json!({"enabled": true, "bot": "lead", "channel": 500})),
+            ),
+            base(
+                Some(json!([500])),
+                Some(json!({"enabled": false, "bot": "lead", "channel": 500})),
+            ),
+        ] {
+            assert_eq!(
+                compile(bad).unwrap_err(),
+                "daemon_trusted_admin_bots_config"
+            );
+        }
+
+        // Zero ID is rejected during schema parse.
+        assert_eq!(
+            compile(base(Some(json!([0])), None)).unwrap_err(),
+            "config_schema"
+        );
     }
 }

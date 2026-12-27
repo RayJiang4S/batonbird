@@ -76,6 +76,10 @@ pub(crate) fn enter_daemon_serve_mode() -> ServeModeGuard {
     ServeModeGuard
 }
 
+pub(crate) fn is_daemon_serve_mode() -> bool {
+    DAEMON_SERVE_MODE.load(Ordering::Acquire)
+}
+
 pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

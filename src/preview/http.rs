@@ -28,6 +28,7 @@ pub(crate) struct ScopeCacheKey {
     pub(crate) guild_owner: u64,
     pub(crate) bot: u64,
     pub(crate) allowed_bots: Vec<u64>,
+    pub(crate) trusted_admin_bots: Vec<u64>,
 }
 
 pub(crate) enum ScopeGetOutcome {
@@ -50,6 +51,28 @@ pub(crate) enum ScopeFetchError {
     RateLimited,
     Denied,
     Transient,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScopeCheckFailure {
+    InvalidInput,
+    Fetch(ScopeFetchError),
+    Audience(crate::gateway::audience::ScopeDenyReason),
+}
+
+#[cfg(unix)]
+impl ScopeCheckFailure {
+    pub(crate) fn to_diagnostic_json(&self) -> Value {
+        match self {
+            Self::InvalidInput => json!({"reason": "invalid_input"}),
+            Self::Fetch(ScopeFetchError::InvalidInput) => json!({"reason": "fetch_invalid_input"}),
+            Self::Fetch(ScopeFetchError::RateLimited) => json!({"reason": "fetch_rate_limited"}),
+            Self::Fetch(ScopeFetchError::Denied) => json!({"reason": "fetch_denied"}),
+            Self::Fetch(ScopeFetchError::Transient) => json!({"reason": "fetch_transient"}),
+            Self::Audience(reason) => reason.to_diagnostic_json(),
+        }
+    }
 }
 
 pub struct PreviewHttp {
@@ -2124,40 +2147,58 @@ impl DiscordPreview {
         guild_owner: u64,
         bot: u64,
     ) -> bool {
-        if [guild, channel, owner, guild_owner, bot].contains(&0) {
-            return false;
+        self.check_gateway_scope_with_policy(
+            guild,
+            channel,
+            owner,
+            bot,
+            crate::gateway::audience::AudiencePolicy::strict(guild_owner),
+        )
+        .is_ok()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn check_gateway_scope_with_policy(
+        &self,
+        guild: u64,
+        channel: u64,
+        owner: u64,
+        bot: u64,
+        policy: crate::gateway::audience::AudiencePolicy<'_>,
+    ) -> Result<(), ScopeCheckFailure> {
+        if [guild, channel, owner, policy.guild_owner, bot].contains(&0) {
+            return Err(ScopeCheckFailure::InvalidInput);
         }
         let key = ScopeCacheKey {
             guild,
             channel,
             owner,
-            guild_owner,
+            guild_owner: policy.guild_owner,
             bot,
             allowed_bots: Vec::new(),
+            trusted_admin_bots: policy.trusted_admin_bots.iter().copied().collect(),
         };
         if self.scope_cache_hit(&key) {
-            return true;
+            return Ok(());
         }
         match self.gateway_scope_checked(guild, channel, bot) {
-            Ok([server, member, room])
-                if crate::gateway::audience::channel_with_guild_owner(
-                    guild,
-                    channel,
-                    owner,
-                    guild_owner,
-                    bot,
-                    &server,
-                    &member,
-                    &room,
-                )
-                .is_some() =>
-            {
-                self.scope_cache_store(key);
-                true
+            Ok([server, member, room]) => {
+                match crate::gateway::audience::channel_with_policy_diagnosed(
+                    guild, channel, owner, bot, policy, &server, &member, &room,
+                ) {
+                    Ok(_) => {
+                        self.scope_cache_store(key);
+                        Ok(())
+                    }
+                    Err(reason) => {
+                        self.invalidate_scope_channel(guild, channel);
+                        Err(ScopeCheckFailure::Audience(reason))
+                    }
+                }
             }
-            Ok(_) | Err(_) => {
+            Err(err) => {
                 self.invalidate_scope_channel(guild, channel);
-                false
+                Err(ScopeCheckFailure::Fetch(err))
             }
         }
     }
@@ -2195,44 +2236,72 @@ impl DiscordPreview {
         self_bot: u64,
         allowed_bots: &std::collections::BTreeSet<u64>,
     ) -> bool {
-        if [guild, channel, owner, guild_owner, self_bot].contains(&0)
+        self.check_collab_scope_with_policy(
+            guild,
+            channel,
+            owner,
+            self_bot,
+            allowed_bots,
+            crate::gateway::audience::AudiencePolicy::strict(guild_owner),
+        )
+        .is_ok()
+    }
+
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_collab_scope_with_policy(
+        &self,
+        guild: u64,
+        channel: u64,
+        owner: u64,
+        self_bot: u64,
+        allowed_bots: &std::collections::BTreeSet<u64>,
+        policy: crate::gateway::audience::AudiencePolicy<'_>,
+    ) -> Result<(), ScopeCheckFailure> {
+        if [guild, channel, owner, policy.guild_owner, self_bot].contains(&0)
             || allowed_bots.len() < 2
             || !allowed_bots.contains(&self_bot)
         {
-            return false;
+            return Err(ScopeCheckFailure::InvalidInput);
         }
         let key = ScopeCacheKey {
             guild,
             channel,
             owner,
-            guild_owner,
+            guild_owner: policy.guild_owner,
             bot: self_bot,
             allowed_bots: allowed_bots.iter().copied().collect(),
+            trusted_admin_bots: policy.trusted_admin_bots.iter().copied().collect(),
         };
         if self.scope_cache_hit(&key) {
-            return true;
+            return Ok(());
         }
         match self.gateway_scope_checked(guild, channel, self_bot) {
-            Ok([server, member, room])
-                if crate::gateway::audience::private_collab_channel_with_guild_owner(
+            Ok([server, member, room]) => {
+                match crate::gateway::audience::private_collab_channel_with_policy_diagnosed(
                     guild,
                     channel,
                     owner,
-                    guild_owner,
                     self_bot,
                     allowed_bots,
+                    policy,
                     &server,
                     &member,
                     &room,
-                )
-                .is_some() =>
-            {
-                self.scope_cache_store(key);
-                true
+                ) {
+                    Ok(_) => {
+                        self.scope_cache_store(key);
+                        Ok(())
+                    }
+                    Err(reason) => {
+                        self.invalidate_scope_channel(guild, channel);
+                        Err(ScopeCheckFailure::Audience(reason))
+                    }
+                }
             }
-            Ok(_) | Err(_) => {
+            Err(err) => {
                 self.invalidate_scope_channel(guild, channel);
-                false
+                Err(ScopeCheckFailure::Fetch(err))
             }
         }
     }
@@ -3525,6 +3594,163 @@ mod scope_tests {
         // Different guild_owner = 1 misses cache, fetches fresh guild, and fails closed.
         assert!(!api.check_gateway_scope_with_guild_owner(3, 50, 1, 1, 2));
         assert_eq!(hits.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn scope_cache_separates_trusted_admin_bots_and_invalidates_on_denial() {
+        use crate::gateway::audience::{AudiencePolicy, ScopeDenyReason};
+        use std::collections::BTreeSet;
+
+        struct AdminBotFixture {
+            guild_hits: Arc<AtomicUsize>,
+        }
+        impl Middleware for AdminBotFixture {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                let body = match path.as_str() {
+                    "/api/v10/users/@me" => json!({"id":"2","bot":true}),
+                    "/api/v10/guilds/3" => {
+                        self.guild_hits.fetch_add(1, Ordering::AcqRel);
+                        json!({
+                            "id": "3",
+                            "owner_id": "1",
+                            "roles": [
+                                {"id": "3", "permissions": "0"},
+                                {
+                                    "id": "501",
+                                    "permissions": "8",
+                                    "managed": true,
+                                    "tags": {"bot_id": "88"}
+                                }
+                            ]
+                        })
+                    }
+                    "/api/v10/guilds/3/members/2" => {
+                        json!({"user":{"id":"2","bot":true},"roles":[]})
+                    }
+                    "/api/v10/channels/50" => json!({
+                        "id":"50",
+                        "guild_id":"3",
+                        "type":0,
+                        "permission_overwrites":[
+                            {"id":"3","type":0,"deny":"1024","allow":"0"},
+                            {"id":"2","type":1,"allow":"68608","deny":"0"}
+                        ]
+                    }),
+                    _ => json!({}),
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(body.to_string().into_bytes()))?)
+            }
+        }
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(AdminBotFixture {
+                guild_hits: Arc::clone(&hits),
+            }),
+            NonZeroU64::new(2).unwrap(),
+            |_| false,
+        )
+        .unwrap()
+        .with_scope_tuning(Duration::from_secs(60), Duration::ZERO);
+
+        let pinned_88 = BTreeSet::from([88]);
+        let pinned_99 = BTreeSet::from([99]);
+        let empty = BTreeSet::new();
+
+        // Pinned {88} passes and caches.
+        assert!(
+            api.check_gateway_scope_with_policy(
+                3,
+                50,
+                1,
+                2,
+                AudiencePolicy {
+                    guild_owner: 1,
+                    trusted_admin_bots: &pinned_88,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+        assert!(
+            api.check_gateway_scope_with_policy(
+                3,
+                50,
+                1,
+                2,
+                AudiencePolicy {
+                    guild_owner: 1,
+                    trusted_admin_bots: &pinned_88,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+
+        // Changing policy to empty set misses cache and fails closed with exact reason.
+        assert_eq!(
+            api.check_gateway_scope_with_policy(
+                3,
+                50,
+                1,
+                2,
+                AudiencePolicy {
+                    guild_owner: 1,
+                    trusted_admin_bots: &empty,
+                },
+            )
+            .unwrap_err(),
+            ScopeCheckFailure::Audience(ScopeDenyReason::UnpinnedAdminRole {
+                role_id: 501,
+                managed: true,
+                bot_id: Some(88),
+            })
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 2);
+
+        // Changing policy to {99} also fails closed and leaves no stale {88} cache entry.
+        assert_eq!(
+            api.check_gateway_scope_with_policy(
+                3,
+                50,
+                1,
+                2,
+                AudiencePolicy {
+                    guild_owner: 1,
+                    trusted_admin_bots: &pinned_99,
+                },
+            )
+            .unwrap_err(),
+            ScopeCheckFailure::Audience(ScopeDenyReason::UnpinnedAdminRole {
+                role_id: 501,
+                managed: true,
+                bot_id: Some(88),
+            })
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 3);
+
+        // Re-running {88} must re-fetch because prior denial invalidated the channel cache.
+        assert!(
+            api.check_gateway_scope_with_policy(
+                3,
+                50,
+                1,
+                2,
+                AudiencePolicy {
+                    guild_owner: 1,
+                    trusted_admin_bots: &pinned_88,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 4);
     }
 
     #[test]

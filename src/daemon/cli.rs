@@ -1194,6 +1194,10 @@ pub(crate) fn format_federation_status_human(resp: &Value) -> String {
                             extra.push_str(&format!(" degraded_lanes=[{}]", list.join(",")));
                         }
                     }
+                    let admin_count = n["trusted_admin_bot_count"].as_u64().unwrap_or(0);
+                    if admin_count > 0 {
+                        extra.push_str(&format!(" admin_bots={admin_count}"));
+                    }
                     lines.push(format!(
                         "  - {id} ({url}): reachable {health} v{ver} uptime={up} bots={online}/{total}{extra}"
                     ));
@@ -1319,6 +1323,14 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
         ),
         format!("socket: {}", resp["socket"].as_str().unwrap_or("-")),
     ];
+    if let Some(admins) = resp["trusted_admin_bots"].as_array()
+        && !admins.is_empty()
+    {
+        let list: Vec<&str> = admins.iter().filter_map(Value::as_str).collect();
+        if !list.is_empty() {
+            lines.push(format!("trusted_admin_bots: {}", list.join(", ")));
+        }
+    }
     if let Some(fed) = resp.get("federation")
         && fed["enabled"] == true
     {

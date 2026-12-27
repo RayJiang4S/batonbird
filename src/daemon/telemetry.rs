@@ -452,6 +452,7 @@ impl DaemonTelemetry {
             !in_flight_lanes.is_empty() || !in_flight_clones.is_empty() || desktop_in_flight;
         let idle = total_queued == 0 && !any_in_flight && !desktop_busy;
         let healthy = legacy_guard_ok && all_live_bots_online;
+        let trusted_admin_bots = daemon.config.trusted_admin_bot_strings();
         json!({
             "ok": true,
             "pid": std::process::id(),
@@ -464,6 +465,8 @@ impl DaemonTelemetry {
             "in_flight_lanes": in_flight_lanes,
             "in_flight_clones": in_flight_clones,
             "legacy_guard_ok": legacy_guard_ok,
+            "trusted_admin_bot_count": trusted_admin_bots.len(),
+            "trusted_admin_bots": trusted_admin_bots,
             "socket": socket_path.to_string_lossy(),
             "bots": bots_json,
             "lanes": lanes_json,
@@ -618,6 +621,8 @@ mod tests {
         assert_eq!(s0["any_in_flight"], false);
         assert_eq!(s0["in_flight_lanes"], json!([]));
         assert_eq!(s0["in_flight_clones"], json!([]));
+        assert_eq!(s0["trusted_admin_bot_count"], 0);
+        assert_eq!(s0["trusted_admin_bots"], json!([]));
 
         // Only clone in flight -> idle=false, any_in_flight=true.
         let clones = vec!["clone-1".to_owned()];

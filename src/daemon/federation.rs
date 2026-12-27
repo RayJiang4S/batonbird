@@ -1086,6 +1086,16 @@ impl FederationManager {
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default(),
+                "trusted_admin_bot_count": val["trusted_admin_bot_count"].as_u64().unwrap_or(0),
+                "trusted_admin_bots": val["trusted_admin_bots"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .take(8)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default(),
                 "draining": val["draining"].as_bool().unwrap_or(false),
                 "rebind_count": val["rebind_count"].as_u64().unwrap_or(0),
             }),
@@ -1668,6 +1678,7 @@ fn handle_connection(
                 Some(&ctx.ask_store),
                 trace_reg.as_deref(),
             );
+            let trusted_admin_bots = ctx.daemon.config.trusted_admin_bot_strings();
             write_http_json(
                 &mut stream,
                 200,
@@ -1690,6 +1701,8 @@ fn handle_connection(
                     "active_count": ops.active_count,
                     "pending_ask_count": ops.pending_ask_count,
                     "active_actors": ops.active_actors,
+                    "trusted_admin_bot_count": trusted_admin_bots.len(),
+                    "trusted_admin_bots": trusted_admin_bots,
                     "draining": ctx.telemetry.is_draining(),
                     "rebind_count": fed.listener_snapshot().rebind_count,
                     "runtime_stats": super::telemetry::runtime_counters_snapshot(),
@@ -2826,6 +2839,8 @@ mod tests {
         assert!(ok_health["desktop_waiters_total"].is_u64());
         assert!(ok_health["offline_waiters"].is_array());
         assert!(ok_health["degraded_lanes"].is_array());
+        assert!(ok_health["trusted_admin_bot_count"].is_u64());
+        assert!(ok_health["trusted_admin_bots"].is_array());
         let (dup_n, dup_json) = raw_signed_request(
             b.addr,
             &secret,

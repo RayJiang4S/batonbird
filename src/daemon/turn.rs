@@ -1033,11 +1033,10 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     }
     if route_to_home
         && let Some(home) = &ctx.home
-        && !ctx.api.check_gateway_scope_with_guild_owner(
-            guild.get(),
+        && !super::check::check_solo_channel_scope(
+            &ctx.daemon,
+            &ctx.api,
             home.channel.get(),
-            owner.get(),
-            ctx.daemon.config.effective_guild_owner().get(),
             bot_id.get(),
         )
     {
@@ -1873,7 +1872,6 @@ fn deliver_collab_to_home(
     active: &dyn Fn() -> bool,
 ) -> Result<()> {
     let guild = ctx.daemon.config.guild;
-    let owner = ctx.daemon.config.owner;
     let bot_id = ctx.route.bot.bot;
     let route = collab_route.ok_or("validation")?;
     let home = ctx.home.as_ref().ok_or("validation")?;
@@ -2164,11 +2162,10 @@ fn deliver_collab_to_home(
             seg_attachments,
             || {
                 active()
-                    && ctx.api.check_gateway_scope_with_guild_owner(
-                        guild.get(),
+                    && super::check::check_solo_channel_scope(
+                        &ctx.daemon,
+                        &ctx.api,
                         home.channel.get(),
-                        owner.get(),
-                        ctx.daemon.config.effective_guild_owner().get(),
                         bot_id.get(),
                     )
                     && super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route)

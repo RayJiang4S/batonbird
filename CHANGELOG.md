@@ -2,6 +2,12 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.4`
+
+- Add opt-in `trusted_admin_bots` (`Vec<Id>`, default `[]`, hard cap `2`, zero relaxation by default) so explicitly pinned coordinator bots holding Discord `Administrator` (`managed: true` + `tags.bot_id` only) can manage guild channels without breaking `PrivateSolo`, `PrivateCollab`, `PrivateCollabThread`, or `Live Cockpit` scope checks.
+- Enforce 6 fail-closed invariants across `src/gateway/audience.rs` (non-`@everyone`, `managed == true`, exact `tags.bot_id` match, no non-bot managed tag keys, unique managed role per bot, and immediate canary rejection of any unpinned `ADMIN` role), reject `allow & ADMIN` and extra `VIEW` overwrites unconditionally, keep `@everyone deny VIEW` mandatory, validate member managed-role ownership (allowing pinned admin bots to access their own solo channels), exempt verified pinned managed admin roles from the guild-wide `MANAGE_THREADS` rejection in `private_collab_thread_with_policy_diagnosed` (keeping parent channel overwrites strict), and include canonical sorted `trusted_admin_bots` in `ScopeCacheKey`.
+- Route `check_cockpit_scope`, `check_route_scope`, and both `deliver_to_home` checks in `src/daemon/turn.rs` through a single `check::check_solo_channel_scope` helper, emit structured non-sensitive `scope_denied` diagnostics (`ScopeDenyReason` / `ScopeCheckFailure`) in serve logs and `--check` output, and expose `trusted_admin_bots` / `trusted_admin_bot_count` in `--offline-check`, `--check`, `status --json`, and sanitized `/v1/federation/health`.
+
 ## `v0.10.3`
 
 - Fix Live Cockpit showing all online bots as offline by adding typed `DaemonTelemetry::bot_online_map` (reading `AtomicBool` directly instead of the mismatched JSON key).

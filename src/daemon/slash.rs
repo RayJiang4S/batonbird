@@ -403,7 +403,8 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
         | ButtonAction::CloneArchive { .. }
         | ButtonAction::OpenCloneModal { .. }
         | ButtonAction::AskAnswer { .. }
-        | ButtonAction::CockpitRefresh => false,
+        | ButtonAction::CockpitRefresh
+        | ButtonAction::CockpitClearRecent => false,
     }
 }
 
@@ -3531,6 +3532,9 @@ pub(crate) mod tests {
             lane_key: "batonbird-solo".to_owned(),
         }));
         assert!(!is_readonly_component_action(&ButtonAction::CockpitRefresh));
+        assert!(!is_readonly_component_action(
+            &ButtonAction::CockpitClearRecent
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

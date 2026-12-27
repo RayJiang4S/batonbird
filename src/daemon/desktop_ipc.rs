@@ -1044,6 +1044,7 @@ pub(crate) fn handle_desktop_send_ex(
     {
         ctx.clones.update_watermark(&rec.clone_id, last.get());
     }
+    let desktop_summary = super::cockpit::extract_cockpit_summary(&formatted, 36);
     if let Some(ref rec) = clone_rec {
         if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
             super::cockpit::record_recent_completion(
@@ -1052,7 +1053,7 @@ pub(crate) fn handle_desktop_send_ex(
                 sent_ids.first().copied().map(Id::get),
                 true,
                 true,
-                None,
+                desktop_summary.as_deref(),
             );
         }
     } else if replied_in_home {
@@ -1062,7 +1063,7 @@ pub(crate) fn handle_desktop_send_ex(
             sent_ids.first().copied().map(Id::get),
             false,
             true,
-            None,
+            desktop_summary.as_deref(),
         );
     }
     hub.bump_passive_fold_with_reply(bot, replied_in_home);

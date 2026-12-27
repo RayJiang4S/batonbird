@@ -1641,13 +1641,16 @@ pub(crate) fn execute_clone_turn(
         || trimmed.eq_ignore_ascii_case("SILENT")
     {
         if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+            let note = header_note
+                .as_deref()
+                .and_then(|h| super::cockpit::extract_cockpit_summary(h, 36));
             super::cockpit::record_recent_completion(
                 &rec.owner_bot,
                 rec.thread_id,
                 None,
                 true,
                 true,
-                header_note.as_deref(),
+                note.as_deref(),
             );
         }
         return Ok((trimmed.to_owned(), None));
@@ -1685,13 +1688,18 @@ pub(crate) fn execute_clone_turn(
     )?;
     let first_sent_id = sent_ids.first().copied();
     if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+        let summary = super::cockpit::extract_cockpit_summary(trimmed, 36).or_else(|| {
+            header_note
+                .as_deref()
+                .and_then(|h| super::cockpit::extract_cockpit_summary(h, 36))
+        });
         super::cockpit::record_recent_completion(
             &rec.owner_bot,
             rec.thread_id,
             first_sent_id.map(Id::get),
             true,
             true,
-            header_note.as_deref(),
+            summary.as_deref(),
         );
     }
     if let Some(last) = sent_ids.last() {

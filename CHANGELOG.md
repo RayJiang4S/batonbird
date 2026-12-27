@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.3`
+
+- Fix Live Cockpit showing all online bots as offline by adding typed `DaemonTelemetry::bot_online_map` (reading `AtomicBool` directly instead of the mismatched JSON key).
+- Fix broken `[<#channel_id>](url)` nested Markdown links in both pending approvals and completed items by rendering `<#channel_id> · [summary](url)` with `sanitize_markdown_link_label`, line-aware `join_lines_within_char_budget` (never slicing URLs mid-link), and 0-token `extract_cockpit_summary` wired into all 4 completion hooks.
+- Upgrade Live Cockpit's recent drawer to a persistent Linear-style **Unread Completions** inbox (`24h` TTL, max `12` entries, deduped per channel, persisted atomically in `<state_dir>/cockpit.json` `0600`), add **Smart Auto-Read** (`mark_channel_seen` on Owner inbound messages and `ask` resolutions), and replace the persistent `🔄 Refresh` button with a conditional owner-only `✓ Clear read` (`bb:cockpit_clear_recent`) button (0 buttons when idle & caught up; keeps `bb:cockpit_refresh` compatibility handler).
+- Polish 390px mobile copy (hide `0` attention counts on green idle state, hide zero-noise federation fields, remove developer jargon such as `0-Token` / in-place edit hints) and hash business content before attaching the `Updated <t:{epoch}:R>` footer to preserve strict `0 PATCH` steady state.
+
 ## `v0.10.2`
 
 - Fix `batonbird wait` multi-restart reconnect exhaustion in `wait_with_reconnect_policy`: introduce `wait_with_reconnect_policy_with_clock` and reset `retry_started` and backoff whenever a prior `wait` held a healthy connection for at least `WAIT_HEALTHY_CONNECTION_RESET` (`5s`), and extend `WAIT_RECONNECT_WINDOW` to `60s`.

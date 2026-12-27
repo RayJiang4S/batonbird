@@ -277,6 +277,13 @@ impl DaemonTelemetry {
         }
     }
 
+    pub(crate) fn bot_online_map(&self) -> BTreeMap<String, bool> {
+        self.bots
+            .iter()
+            .map(|(k, b)| (k.clone(), b.online.load(Ordering::Acquire)))
+            .collect()
+    }
+
     pub(crate) fn inc_bot_reconnects(&self, actor_key: &str) {
         if let Some(b) = self.bots.get(actor_key) {
             b.reconnects.fetch_add(1, Ordering::AcqRel);

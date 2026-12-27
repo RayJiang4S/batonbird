@@ -137,8 +137,8 @@ batonbird --serve ~/.config/batonbird/daemon.json
 - 默认 7 天自动隐藏（`10080` 分钟，支持 `--auto-archive <60|1440|4320|10080>`）。双向同步 Discord 原生 `THREAD_UPDATE`：`Close Thread` 保持冷备 `Active`，`Lock Thread` 自动归档并回传本尊，`Unlock` 自动复活恢复原会话。
 - 本机 Unix Socket 结构化总线（`dispatch` / `followup` / `handback` / `escalate` / `notify`）按 `trust_domain` 强隔离（永久锁死 `family_restricted` / `shared_room`），配套护栏 2.0（按链核算跳数与轮次、60s 乒乓熔断、重复输出检测、显式回传去重与急刹反应）。
 
-### 5. 面向长期稳态的多主机运维（`v0.6.0`–`v0.10.2`）
-- **实时运行中枢 Live Cockpit（`v0.10.0`–`v0.10.1`）**：可选单消息 Components V2 原地刷新看板（独立私有频道，**0 未读黑点、0 推送、空闲 0 `PATCH`**），支持红/琥珀/蓝/绿四态语义色条、按**「主频道 → 名下分身」树状层级**（`├`/`└` 缩进，含 headless 与桌面代理分身）外露运行中任务与待主人处理审批（`asks.json` `0600` 重启持久化、附父级归属路径与直达跳转），配 30 分钟/上限 8 条「近期完成」折叠抽屉、按主频道聚合的空闲分身总览，以及跨机联邦脱敏 `active_routes` / `active_clones` 计数。
+### 5. 面向长期稳态的多主机运维（`v0.6.0`–`v0.10.3`）
+- **实时运行中枢 Live Cockpit（`v0.10.0`–`v0.10.3`）**：可选单消息 Components V2 原地刷新看板（独立私有频道，**0 未读黑点、0 推送、空闲 0 `PATCH`**），支持红/琥珀/蓝/绿四态语义色条、按**「主频道 → 名下分身」树状层级**（`├`/`└` 缩进，含 headless 与桌面代理分身）外露运行中任务与待主人处理审批（`asks.json` `0600` 重启持久化、附父级归属路径与直达摘要链接），配 24 小时/上限 12 条持久化「待查看完成」收件箱（回复自动消项、仅非空时显示 `✓ 清空已看`，闲时 0 按钮）、紧凑空闲总览与跨机联邦 `active_routes` / `active_clones` 计数。
 - **未读黑点与小红点治理建议**：Discord 协议层 `SUPPRESS_NOTIFICATIONS`（`4096`）无法隐藏未读黑点；建议对后台/镜像频道使用 **Mute Channel（按频道静音，切勿 Mute Server 静音整个服务器）**，即可彻底隐藏 L3 普通小黑点，同时 100% 保留 L1（`replied_user: true`）与 L2（`<@owner>`）带数字小红点。
 - **跨机零信任单向联邦**（默认关闭）：通过回环、RFC1918 私网或 Tailscale（`100.64/10`）连接多台 `batonbird-daemon`，采用双向 HMAC-SHA256 验签、Nonce 防重放、有向角色白名单及仅存 SHA-256 摘要的一次性 `reply_token` 仅可回复租约（详见 [`docs/federation.md`](docs/federation.md)）。
 - **冷启动与 Tailscale 闪断抗性（`v0.8.4`）**：合法私网/Tailscale `listen_addr` 暂不可绑时，主进程与 Discord 通道照常运行，后台独立监听线程按 `2s → 5s → 15s → 30s` 指数退避自动重绑；`status --json` 与 `federation status --json` 如实暴露 `listener_bound`、`last_bind_error`、`bind_attempts`、`rebind_count`。

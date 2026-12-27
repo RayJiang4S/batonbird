@@ -2365,13 +2365,14 @@ fn deliver_collab_to_home(
             "stage": reason,
         }));
     }
+    let home_summary = super::cockpit::extract_cockpit_summary(&summary_text, 36);
     super::cockpit::record_recent_completion(
         &ctx.route.bot.actor_key,
         home.channel.get(),
         first_home_id.map(Id::get),
         false,
         true,
-        None,
+        home_summary.as_deref(),
     );
     mark("sent")?;
     bump_watermark(&ctx.watermark, &ctx.state_dir, rid);
@@ -2848,13 +2849,16 @@ fn deliver_inline_turn(
         }));
     }
     if matches!(ctx.route.spec.surface, RouteSurfaceSpec::PrivateSolo) {
+        let reply_summary = deliver_parts
+            .first()
+            .and_then(|p| super::cockpit::extract_cockpit_summary(p, 36));
         super::cockpit::record_recent_completion(
             &ctx.route.bot.actor_key,
             msg.channel.get(),
             first_reply_id.map(Id::get),
             false,
             true,
-            None,
+            reply_summary.as_deref(),
         );
     }
     mark("sent")?;

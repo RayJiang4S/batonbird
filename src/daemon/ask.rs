@@ -433,6 +433,7 @@ impl AskStore {
         let cloned = prompt.clone();
         self.persist_snapshot(&map, now);
         drop(map);
+        super::cockpit::mark_channel_seen(cloned.channel_id);
         super::cockpit::notify_cockpit_dirty();
         Ok((cloned, resolution))
     }

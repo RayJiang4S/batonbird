@@ -52,36 +52,208 @@ const COLOR_GREEN: u32 = 0x2ECC71;
 const COLOR_BLUE: u32 = 0x3498DB;
 const COLOR_AMBER: u32 = 0xF39C12;
 const COLOR_RED: u32 = 0xE74C3C;
-const RECENT_COMPLETION_TTL_SECS: i64 = 30 * 60;
-const MAX_RECENT_COMPLETIONS: usize = 8;
+const RECENT_COMPLETION_TTL_SECS: i64 = 24 * 3600;
+const MAX_RECENT_COMPLETIONS: usize = 12;
+const MAX_RECENT_SUMMARY_CHARS: usize = 36;
 const MAX_RUNNING_GROUPS: usize = 8;
 const MAX_CLONES_PER_GROUP: usize = 6;
 const MAX_TOTAL_RUNNING_LINES: usize = 18;
 const MAX_IDLE_OWNER_ROWS: usize = 16;
 const INLINE_IDLE_CLONES_TOTAL_MAX: usize = 6;
 const INLINE_IDLE_CLONES_PER_OWNER_MAX: usize = 3;
-const MAX_BODY_CHARS: usize = 1750;
-const MAX_RECENT_CHARS: usize = 600;
-const MAX_IDLE_CHARS: usize = 750;
-const MAX_FED_CHARS: usize = 400;
+const MAX_BODY_CHARS: usize = 1600;
+const MAX_RECENT_CHARS: usize = 1050;
+const MAX_IDLE_CHARS: usize = 700;
+const MAX_FED_CHARS: usize = 350;
 const MAX_NOTE_COLS: usize = 48;
 const MAX_TITLE_COLS: usize = 56;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RecentCompletionRecord {
     owner_bot: String,
     channel_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     message_id: Option<u64>,
+    #[serde(default)]
     is_clone: bool,
+    #[serde(default = "default_recent_ok")]
     ok: bool,
     ended_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     summary: Option<String>,
 }
 
+fn default_recent_ok() -> bool {
+    true
+}
+
 static RECENT_COMPLETIONS: OnceLock<Mutex<VecDeque<RecentCompletionRecord>>> = OnceLock::new();
+static COCKPIT_STORE: OnceLock<Mutex<Option<Arc<CockpitStateStore>>>> = OnceLock::new();
 
 fn recent_completions_ring() -> &'static Mutex<VecDeque<RecentCompletionRecord>> {
     RECENT_COMPLETIONS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn global_store_slot() -> &'static Mutex<Option<Arc<CockpitStateStore>>> {
+    COCKPIT_STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn bind_global_store(store: Arc<CockpitStateStore>) {
+    if let Ok(mut slot) = global_store_slot().lock() {
+        *slot = Some(store);
+    }
+}
+
+fn persist_global_recent(items: &[RecentCompletionRecord]) {
+    let store = global_store_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone());
+    if let Some(store) = store {
+        let _ = store.set_recent_completions(items);
+    }
+}
+
+/// Strip Discord Markdown link-breaking characters so titles/summaries inside
+/// `[label](url)` never corrupt link rendering.
+pub(crate) fn sanitize_markdown_link_label(raw: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let stripped = raw.trim().strip_prefix("-# ").unwrap_or(raw.trim()).trim();
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '[' | ']' | '(' | ')' | '`' | '*' | '_' | '<' | '>' | '\r' | '\n'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    clip_chars_with_ellipsis(&cleaned, max_chars)
+}
+
+fn strip_urls_and_home_paths(text: &str) -> String {
+    let mut out_lines = Vec::new();
+    for line in text.lines() {
+        let mut s = line.to_owned();
+        // Unwrap Markdown links `[label](http...)` -> `label`.
+        while let Some(mid) = s.find("](http") {
+            if let Some(open) = s[..mid].rfind('[')
+                && let Some(close_rel) = s[mid + 2..].find(')')
+            {
+                let close = mid + 2 + close_rel;
+                let label = s[open + 1..mid].to_owned();
+                s.replace_range(open..=close, &label);
+            } else {
+                break;
+            }
+        }
+        let mut tokens = Vec::new();
+        for tok in s.split_whitespace() {
+            let bare = tok.trim_matches(|c| matches!(c, '(' | ')' | '`' | ',' | ';' | '。' | '，'));
+            if bare.starts_with("http://") || bare.starts_with("https://") {
+                continue;
+            }
+            if bare.starts_with("/Users/") || bare.starts_with("/home/") {
+                tokens.push("~/…");
+            } else {
+                tokens.push(tok);
+            }
+        }
+        out_lines.push(tokens.join(" "));
+    }
+    out_lines.join("\n")
+}
+
+/// Pure 0-token single-line summary extractor for Live Cockpit link labels.
+/// Strips headings/code/URLs/noise markers and returns `None` for empty or
+/// pure-ack bodies (`ok`, `done`, `NO_REPLY`, `SILENT`, etc.).
+pub(crate) fn extract_cockpit_summary(text: &str, max_chars: usize) -> Option<String> {
+    if max_chars == 0 {
+        return None;
+    }
+    let pre = strip_urls_and_home_paths(text);
+    let base = crate::lane_runtime::extract_deterministic_summary(&pre, max_chars.max(48));
+    let mut s = base.trim();
+    for prefix in ["-# ", "> ", "[完结]", "[SILENT]", "[NO_MIRROR]"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+        }
+    }
+    let label = sanitize_markdown_link_label(s, max_chars);
+    let low = label.to_ascii_lowercase();
+    if label.is_empty()
+        || matches!(
+            low.as_str(),
+            "ok" | "done" | "no reply" | "noreply" | "silent" | "received"
+        )
+        || matches!(
+            label.as_str(),
+            "已收到" | "收到" | "好的" | "完成" | "已完成"
+        )
+    {
+        return None;
+    }
+    Some(label)
+}
+
+/// Join whole lines within `budget` characters, NEVER slicing mid-URL.
+/// Overflow lines collapse cleanly into `-# 其余 N 项已折叠` / `-# N more folded`.
+fn join_lines_within_char_budget(lines: &[String], budget: usize, locale: Locale) -> String {
+    if lines.is_empty() || budget == 0 {
+        return String::new();
+    }
+    let full = lines.join("\n");
+    if full.chars().count() <= budget {
+        return full;
+    }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let sep = usize::from(!kept.is_empty());
+        let line_len = line.chars().count();
+        let remaining = lines.len().saturating_sub(idx + 1);
+        let overflow_note = if remaining > 0 {
+            match locale {
+                Locale::En => format!("\n-# {remaining} more folded"),
+                Locale::ZhCn => format!("\n-# 其余 {remaining} 项已折叠"),
+            }
+        } else {
+            String::new()
+        };
+        let reserve = overflow_note.chars().count();
+        if used + sep + line_len + reserve > budget {
+            break;
+        }
+        kept.push(line.as_str());
+        used += sep + line_len;
+    }
+    let omitted = lines.len().saturating_sub(kept.len());
+    if kept.is_empty() {
+        let note = match locale {
+            Locale::En => format!("-# {omitted} item(s) folded"),
+            Locale::ZhCn => format!("-# {omitted} 项已折叠"),
+        };
+        return clip_chars_with_ellipsis(&note, budget);
+    }
+    let mut out = kept.join("\n");
+    if omitted > 0 {
+        out.push_str(&match locale {
+            Locale::En => format!("\n-# {omitted} more folded"),
+            Locale::ZhCn => format!("\n-# 其余 {omitted} 项已折叠"),
+        });
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -100,6 +272,12 @@ fn push_recent_completion_at(
     }
     let cutoff = now_epoch.saturating_sub(RECENT_COMPLETION_TTL_SECS);
     ring.retain(|r| r.ended_epoch > cutoff && r.channel_id != channel_id);
+    let clean_summary = summary.and_then(|s| {
+        extract_cockpit_summary(s, MAX_RECENT_SUMMARY_CHARS).or_else(|| {
+            let fallback = sanitize_markdown_link_label(s, MAX_RECENT_SUMMARY_CHARS);
+            (!fallback.is_empty()).then_some(fallback)
+        })
+    });
     ring.push_front(RecentCompletionRecord {
         owner_bot: owner_bot.to_owned(),
         channel_id,
@@ -107,15 +285,34 @@ fn push_recent_completion_at(
         is_clone,
         ok,
         ended_epoch: now_epoch,
-        summary: summary.and_then(|s| sanitize_note(s, MAX_NOTE_COLS)),
+        summary: clean_summary,
     });
     while ring.len() > MAX_RECENT_COMPLETIONS {
         ring.pop_back();
     }
 }
 
-/// Record a bounded 30m recent-completion receipt for the Live Cockpit
-/// `✅ Recently Completed` drawer (deduped per channel/thread, capped at 8).
+fn mark_channel_seen_in(
+    ring: &mut VecDeque<RecentCompletionRecord>,
+    channel_id: u64,
+    now_epoch: i64,
+) -> bool {
+    let cutoff = now_epoch.saturating_sub(RECENT_COMPLETION_TTL_SECS);
+    let before = ring.len();
+    ring.retain(|r| r.ended_epoch > cutoff && r.channel_id != channel_id);
+    ring.len() != before
+}
+
+fn clear_recent_in(ring: &mut VecDeque<RecentCompletionRecord>) -> bool {
+    if ring.is_empty() {
+        return false;
+    }
+    ring.clear();
+    true
+}
+
+/// Record a persistent 24h unread-completion entry for the Live Cockpit
+/// `📬 Unread Completions` inbox (deduped per channel/thread, capped at 12).
 pub(crate) fn record_recent_completion(
     owner_bot: &str,
     channel_id: u64,
@@ -127,7 +324,7 @@ pub(crate) fn record_recent_completion(
     if channel_id == 0 {
         return;
     }
-    if let Ok(mut ring) = recent_completions_ring().lock() {
+    let snapshot = if let Ok(mut ring) = recent_completions_ring().lock() {
         push_recent_completion_at(
             &mut ring,
             owner_bot,
@@ -138,8 +335,49 @@ pub(crate) fn record_recent_completion(
             summary,
             now_epoch_secs(),
         );
+        Some(ring.iter().cloned().collect::<Vec<_>>())
+    } else {
+        None
+    };
+    if let Some(items) = snapshot {
+        persist_global_recent(&items);
     }
     notify_cockpit_dirty();
+}
+
+/// Smart Auto-Read: remove any unread completion for `channel_id` once the
+/// Owner posts a new message or resolves an `ask` card in that channel.
+pub(crate) fn mark_channel_seen(channel_id: u64) {
+    if channel_id == 0 {
+        return;
+    }
+    let changed = if let Ok(mut ring) = recent_completions_ring().lock() {
+        if mark_channel_seen_in(&mut ring, channel_id, now_epoch_secs()) {
+            Some(ring.iter().cloned().collect::<Vec<_>>())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(items) = changed {
+        persist_global_recent(&items);
+        notify_cockpit_dirty();
+    }
+}
+
+/// Clear all unread completions (`✓ Clear read` button).
+pub(crate) fn clear_recent_completions() -> bool {
+    let cleared = if let Ok(mut ring) = recent_completions_ring().lock() {
+        clear_recent_in(&mut ring)
+    } else {
+        false
+    };
+    if cleared {
+        persist_global_recent(&[]);
+        notify_cockpit_dirty();
+    }
+    cleared
 }
 
 fn collect_recent_items_from_ring(
@@ -223,6 +461,10 @@ struct CockpitPersistedState {
     message_id: Option<u64>,
     #[serde(default)]
     updated_epoch: i64,
+    #[serde(default)]
+    last_change_epoch: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recent_completions: Vec<RecentCompletionRecord>,
 }
 
 /// Atomic `0600` persistence for `<state_dir>/cockpit.json`.
@@ -261,11 +503,25 @@ impl CockpitStateStore {
             .and_then(|s| s.message_id.and_then(Id::new))
     }
 
-    pub(crate) fn set_message_id(&self, msg_id: Option<u64>) -> Result<()> {
-        let mut st = self.state.lock().map_err(|_| "cockpit_state_lock")?;
+    pub(crate) fn last_change_epoch(&self) -> i64 {
+        self.state
+            .lock()
+            .ok()
+            .map(|s| s.last_change_epoch)
+            .unwrap_or(0)
+    }
+
+    fn recent_completions(&self) -> Vec<RecentCompletionRecord> {
+        self.state
+            .lock()
+            .ok()
+            .map(|s| s.recent_completions.clone())
+            .unwrap_or_default()
+    }
+
+    fn save_locked(&self, st: &mut CockpitPersistedState) -> Result<()> {
         st.version = 1;
         st.channel_id = self.channel_id;
-        st.message_id = msg_id;
         st.updated_epoch = now_epoch_secs();
         let parent = self.path.parent().ok_or("cockpit_state_path")?;
         ensure_private_dir(parent)?;
@@ -287,6 +543,25 @@ impl CockpitStateStore {
             let _ = fs::remove_file(&tmp);
             "cockpit_state_rename"
         })
+    }
+
+    pub(crate) fn set_message_and_change_epoch(
+        &self,
+        msg_id: Option<u64>,
+        last_change_epoch: i64,
+    ) -> Result<()> {
+        let mut st = self.state.lock().map_err(|_| "cockpit_state_lock")?;
+        if let Some(id) = msg_id {
+            st.message_id = Some(id);
+        }
+        st.last_change_epoch = last_change_epoch;
+        self.save_locked(&mut st)
+    }
+
+    fn set_recent_completions(&self, items: &[RecentCompletionRecord]) -> Result<()> {
+        let mut st = self.state.lock().map_err(|_| "cockpit_state_lock")?;
+        st.recent_completions = items.to_vec();
+        self.save_locked(&mut st)
     }
 }
 
@@ -543,22 +818,7 @@ pub(crate) fn collect_cockpit_snapshot(
         }
     }
 
-    let bot_online_map: BTreeMap<String, bool> = {
-        let snap = telemetry.snapshot(daemon, hub, &daemon.resolved_desktop_socket());
-        snap["bots"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|b| {
-                        Some((
-                            b["actor"].as_str()?.to_owned(),
-                            b["online"].as_bool().unwrap_or(false),
-                        ))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
+    let bot_online_map = telemetry.bot_online_map();
 
     let mut groups_map: BTreeMap<String, CockpitRunningGroup> = BTreeMap::new();
     let mut busy_main_bots: BTreeSet<String> = BTreeSet::new();
@@ -1011,50 +1271,87 @@ pub(crate) fn render_cockpit_v2(
     };
 
     let title = locale.pick("📡 Live Cockpit", "📡 实时运行中枢");
-    let kpi = match locale {
-        Locale::En => format!(
-            "🔄 Running **{total_running}** · 🔴 Attention **{total_pending_attention}** · 🟢 Online **{}/{}**",
-            snap.bots_online, snap.bots_total
-        ),
-        Locale::ZhCn => format!(
-            "🔄 运行中 **{total_running}** · 🔴 待处理 **{total_pending_attention}** · 🟢 在线 **{}/{}**",
-            snap.bots_online, snap.bots_total
-        ),
-    };
-
-    let mut body_sections = Vec::new();
-    body_sections.push(kpi);
-
-    // 1. Attention block (pending owner asks with parent › clone breadcrumbs + faults).
+    let mut kpi_parts = vec![match locale {
+        Locale::En => format!("🔄 Running **{total_running}**"),
+        Locale::ZhCn => format!("🔄 运行 **{total_running}**"),
+    }];
     if total_pending_attention > 0 {
-        let mut att_lines = Vec::new();
+        let dot = if has_danger_or_fault { "🔴" } else { "🟠" };
+        kpi_parts.push(match locale {
+            Locale::En => {
+                if has_danger_or_fault {
+                    format!("{dot} Attention **{total_pending_attention}**")
+                } else {
+                    format!("{dot} Pending **{total_pending_attention}**")
+                }
+            }
+            Locale::ZhCn => {
+                if has_danger_or_fault {
+                    format!("{dot} 待处理 **{total_pending_attention}**")
+                } else {
+                    format!("{dot} 待确认 **{total_pending_attention}**")
+                }
+            }
+        });
+    }
+    if !snap.recent_completions.is_empty() {
+        let unread_n = snap.recent_completions.len();
+        kpi_parts.push(match locale {
+            Locale::En => format!("📬 Unread **{unread_n}**"),
+            Locale::ZhCn => format!("📬 待看 **{unread_n}**"),
+        });
+    }
+    kpi_parts.push(match locale {
+        Locale::En => format!("🟢 Online **{}/{}**", snap.bots_online, snap.bots_total),
+        Locale::ZhCn => format!("🟢 在线 **{}/{}**", snap.bots_online, snap.bots_total),
+    });
+    let kpi = kpi_parts.join(" · ");
+
+    let mut body_lines = vec![kpi];
+
+    // 1. Attention block (pending owner asks with `<#ch> · [title](url)` links + faults).
+    if total_pending_attention > 0 {
+        body_lines.push(String::new());
+        let att_hdr = if has_danger_or_fault {
+            locale.pick("**🔴 Needs Attention**", "**🔴 待主人处理**")
+        } else {
+            locale.pick("**🟠 Pending Input**", "**🟠 待主人确认**")
+        };
+        body_lines.push(att_hdr.to_owned());
         for item in snap.pending_asks.iter().take(6) {
             let ask = &item.ask;
             let icon = if ask.danger { "🚨" } else { "❓" };
-            let title_clip = sanitize_note(&ask.title, MAX_TITLE_COLS).unwrap_or_default();
-            let link = if let Some(mid) = ask.message_id {
+            let title_label = {
+                let cleaned = sanitize_markdown_link_label(&ask.title, MAX_TITLE_COLS);
+                if cleaned.is_empty() {
+                    locale.pick("View prompt", "查看确认").to_owned()
+                } else {
+                    cleaned
+                }
+            };
+            let title_link = if let Some(mid) = ask.message_id {
                 format!(
-                    "[<#{}>](https://discord.com/channels/{}/{}/{})",
-                    ask.channel_id, snap.guild_id, ask.channel_id, mid
+                    "[{title_label}](https://discord.com/channels/{}/{}/{})",
+                    snap.guild_id, ask.channel_id, mid
                 )
             } else {
-                format!("<#{}>", ask.channel_id)
+                title_label
             };
             let target = if item.is_clone {
-                format!("**{}** › 🧬 {link}", item.owner_display)
+                format!("**{}** › 🧬 <#{}>", item.owner_display, ask.channel_id)
             } else {
-                format!("**{}** {link}", item.owner_display)
+                format!("**{}** <#{}>", item.owner_display, ask.channel_id)
             };
-            att_lines.push(match locale {
+            body_lines.push(match locale {
                 Locale::En => {
                     format!(
-                        "{icon} {target} · {title_clip} · expires <t:{}:R>",
+                        "{icon} {target} · {title_link} · expires <t:{}:R>",
                         ask.expires_epoch
                     )
                 }
                 Locale::ZhCn => {
                     format!(
-                        "{icon} {target} · {title_clip} · <t:{}:R> 过期",
+                        "{icon} {target} · {title_link} · <t:{}:R> 过期",
                         ask.expires_epoch
                     )
                 }
@@ -1062,7 +1359,7 @@ pub(crate) fn render_cockpit_v2(
         }
         if snap.pending_asks.len() > 6 {
             let more = snap.pending_asks.len() - 6;
-            att_lines.push(match locale {
+            body_lines.push(match locale {
                 Locale::En => format!("…and {more} more pending prompt(s)"),
                 Locale::ZhCn => format!("…另有 {more} 项待确认"),
             });
@@ -1084,7 +1381,7 @@ pub(crate) fn render_cockpit_v2(
             } else {
                 String::new()
             };
-            att_lines.push(match locale {
+            body_lines.push(match locale {
                 Locale::En => format!("⚠️ Degraded lane(s): {lanes}{suffix}"),
                 Locale::ZhCn => format!("⚠️ 连续异常车道：{lanes}{suffix}"),
             });
@@ -1106,7 +1403,7 @@ pub(crate) fn render_cockpit_v2(
             } else {
                 String::new()
             };
-            att_lines.push(match locale {
+            body_lines.push(match locale {
                 Locale::En => format!("⚠️ Desktop listener offline: {waiters}{suffix}"),
                 Locale::ZhCn => format!("⚠️ 桌面监听离线：{waiters}{suffix}"),
             });
@@ -1117,7 +1414,7 @@ pub(crate) fn render_cockpit_v2(
             .filter(|n| n.reachable && n.pending_ask_count > 0)
             .take(4)
         {
-            att_lines.push(match locale {
+            body_lines.push(match locale {
                 Locale::En => format!(
                     "🌐 `{}` · {} pending approval(s)",
                     rn.node_id, rn.pending_ask_count
@@ -1130,7 +1427,7 @@ pub(crate) fn render_cockpit_v2(
         }
         if any_remote_degraded {
             if !snap.federation_listener_bound {
-                att_lines.push(
+                body_lines.push(
                     locale
                         .pick(
                             "🌐 Federation listener rebinding…",
@@ -1146,22 +1443,21 @@ pub(crate) fn render_cockpit_v2(
                 .take(4)
             {
                 let err = rn.error.as_deref().unwrap_or("degraded");
-                att_lines.push(match locale {
+                body_lines.push(match locale {
                     Locale::En => format!("🌐 `{}` · unreachable/degraded (`{err}`)", rn.node_id),
                     Locale::ZhCn => format!("🌐 `{}` · 失联或降级（`{err}`）", rn.node_id),
                 });
             }
         }
-        let att_hdr = if has_danger_or_fault {
-            locale.pick("**🔴 Needs Attention**", "**🔴 待主人处理**")
-        } else {
-            locale.pick("**🟠 Pending Input**", "**🟠 待主人确认**")
-        };
-        body_sections.push(format!("{att_hdr}\n{}", att_lines.join("\n")));
     }
 
     // 2. Hierarchical Running block (owner_bot -> subordinate Clone Threads tree).
-    let run_hdr = locale.pick("**🔄 Running Now**", "**🔄 正在运行**");
+    body_lines.push(String::new());
+    body_lines.push(
+        locale
+            .pick("**🔄 Running Now**", "**🔄 正在运行**")
+            .to_owned(),
+    );
     let mut run_lines = Vec::new();
     let mut used_lines = 0usize;
     let mut hidden_groups = 0usize;
@@ -1297,11 +1593,11 @@ pub(crate) fn render_cockpit_v2(
                 .to_owned(),
         );
     }
-    body_sections.push(format!("{run_hdr}\n{}", run_lines.join("\n")));
+    body_lines.extend(run_lines);
 
-    let body = clip_chars_with_ellipsis(&body_sections.join("\n\n"), MAX_BODY_CHARS);
+    let body = join_lines_within_char_budget(&body_lines, MAX_BODY_CHARS, locale);
 
-    // 3. Collapsed bottom drawers (optional Recently Completed above Idle & Clones).
+    // 3. Collapsed bottom drawers (optional Unread Completions above Idle & Federation).
     let mut items = Vec::new();
     if !snap.recent_completions.is_empty() {
         let recent_lines: Vec<String> = snap
@@ -1310,41 +1606,49 @@ pub(crate) fn render_cockpit_v2(
             .take(MAX_RECENT_COMPLETIONS)
             .map(|it| {
                 let icon = if it.ok { "✅" } else { "❌" };
-                let link = if let Some(mid) = it.message_id {
+                let label = it
+                    .summary
+                    .as_deref()
+                    .map(|s| sanitize_markdown_link_label(s, MAX_RECENT_SUMMARY_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        if it.ok {
+                            locale.pick("View reply", "查看回复").to_owned()
+                        } else {
+                            locale.pick("View error", "查看异常").to_owned()
+                        }
+                    });
+                let summary_link = if let Some(mid) = it.message_id {
                     format!(
-                        "[<#{}>](https://discord.com/channels/{}/{}/{})",
-                        it.channel_id, snap.guild_id, it.channel_id, mid
+                        "[{label}](https://discord.com/channels/{}/{}/{})",
+                        snap.guild_id, it.channel_id, mid
                     )
                 } else {
-                    format!("<#{}>", it.channel_id)
+                    label
                 };
                 let target = if it.is_clone {
-                    format!("**{}** › 🧬 {link}", it.owner_display)
+                    format!("**{}** › 🧬 <#{}>", it.owner_display, it.channel_id)
                 } else {
-                    format!("**{}** {link}", it.owner_display)
+                    format!("**{}** <#{}>", it.owner_display, it.channel_id)
                 };
-                let mut line = format!("{icon} {target}");
-                if let Some(ref s) = it.summary
-                    && !s.is_empty()
-                {
-                    line.push_str(&format!(" · {s}"));
-                }
-                line.push_str(&format!(" · <t:{}:R>", it.ended_epoch));
-                line
+                format!(
+                    "{icon} {target} · {summary_link} · <t:{}:R>",
+                    it.ended_epoch
+                )
             })
             .collect();
-        let recent_text = clip_chars_with_ellipsis(&recent_lines.join("\n"), MAX_RECENT_CHARS);
+        let recent_text = join_lines_within_char_budget(&recent_lines, MAX_RECENT_CHARS, locale);
         let recent_label = match locale {
-            Locale::En => format!("✅ Recently Completed ({})", snap.recent_completions.len()),
-            Locale::ZhCn => format!("✅ 近期完成（{}）", snap.recent_completions.len()),
+            Locale::En => format!("📬 Unread Completions ({})", snap.recent_completions.len()),
+            Locale::ZhCn => format!("📬 待查看完成（{}）", snap.recent_completions.len()),
         };
         items.push(CollapsibleItem {
             label: recent_label,
             description: Some(
                 locale
                     .pick(
-                        "Last 30m (max 8, 1 per channel) · tap to expand",
-                        "近 30 分钟（上限 8 条 · 每频道仅留最新）· 点击展开",
+                        "Tap summary to jump · auto-clears on reply",
+                        "点击摘要直达 · 回复后自动消项",
                     )
                     .to_owned(),
             ),
@@ -1356,7 +1660,7 @@ pub(crate) fn render_cockpit_v2(
     let total_idle_clones: usize = snap.idle_groups.iter().map(|g| g.idle_clones.len()).sum();
     let allow_inline_clones = total_idle_clones <= INLINE_IDLE_CLONES_TOTAL_MAX;
 
-    let idle_lines: Vec<String> = snap
+    let mut idle_lines: Vec<String> = snap
         .idle_groups
         .iter()
         .take(MAX_IDLE_OWNER_ROWS)
@@ -1390,40 +1694,39 @@ pub(crate) fn render_cockpit_v2(
                     .collect::<Vec<_>>()
                     .join(sep);
                 match (locale, g.main_busy) {
-                    (Locale::En, false) => format!("idle ({m} idle clone(s): {links})"),
-                    (Locale::En, true) => format!("running ({m} idle clone(s): {links})"),
-                    (Locale::ZhCn, false) => format!("空闲（名下 {m} 个空闲分身：{links}）"),
-                    (Locale::ZhCn, true) => format!("运行中（名下 {m} 个空闲分身：{links}）"),
+                    (Locale::En, false) => format!("idle · {m} clones: {links}"),
+                    (Locale::En, true) => format!("running · {m} idle: {links}"),
+                    (Locale::ZhCn, false) => format!("空闲 · {m} 分身：{links}"),
+                    (Locale::ZhCn, true) => format!("运行中 · {m} 空闲：{links}"),
                 }
             } else {
                 match (locale, g.main_busy) {
-                    (Locale::En, false) => format!("idle ({m} idle clone(s))"),
-                    (Locale::En, true) => format!("running ({m} idle clone(s))"),
-                    (Locale::ZhCn, false) => format!("空闲（名下 {m} 个空闲分身）"),
-                    (Locale::ZhCn, true) => format!("运行中（名下 {m} 个空闲分身）"),
+                    (Locale::En, false) => format!("idle · {m} clones"),
+                    (Locale::En, true) => format!("running · {m} idle"),
+                    (Locale::ZhCn, false) => format!("空闲 · {m} 分身"),
+                    (Locale::ZhCn, true) => format!("运行中 · {m} 空闲"),
                 }
             };
             format!("{dot} **{}**{ch_chip} · {state_text}", g.owner_display)
         })
         .collect();
-    let mut idle_text = if idle_lines.is_empty() {
-        locale.pick("None idle.", "无空闲会话。").to_owned()
-    } else {
-        idle_lines.join("\n")
-    };
     if snap.idle_groups.len() > MAX_IDLE_OWNER_ROWS {
         let more = snap.idle_groups.len() - MAX_IDLE_OWNER_ROWS;
-        idle_text.push_str(&match locale {
-            Locale::En => format!("\n…and {more} more owner(s)"),
-            Locale::ZhCn => format!("\n…另有 {more} 个主通道"),
+        idle_lines.push(match locale {
+            Locale::En => format!("…and {more} more owner(s)"),
+            Locale::ZhCn => format!("…另有 {more} 个主通道"),
         });
     }
-    idle_text = clip_chars_with_ellipsis(&idle_text, MAX_IDLE_CHARS);
+    let idle_text = if idle_lines.is_empty() {
+        locale.pick("None idle.", "无空闲会话。").to_owned()
+    } else {
+        join_lines_within_char_budget(&idle_lines, MAX_IDLE_CHARS, locale)
+    };
 
     let idle_label = match locale {
-        Locale::En => format!("🟢 Idle & Clones ({idle_mains} main · {total_idle_clones} clones)"),
+        Locale::En => format!("🟢 Idle ({idle_mains} main · {total_idle_clones} clones)"),
         Locale::ZhCn => {
-            format!("🟢 空闲与分身总览（{idle_mains} 主通道 · {total_idle_clones} 分身）")
+            format!("🟢 空闲总览（{idle_mains} 主 · {total_idle_clones} 分身）")
         }
     };
     items.push(CollapsibleItem {
@@ -1444,7 +1747,7 @@ pub(crate) fn render_cockpit_v2(
         let fed_lines: Vec<String> = if snap.remote_nodes.is_empty() {
             vec![
                 locale
-                    .pick("⏳ Pending first health probe.", "⏳ 待首次健康巡检。")
+                    .pick("⏳ Pending first health check.", "⏳ 待首次健康检查。")
                     .to_owned(),
             ]
         } else {
@@ -1452,51 +1755,48 @@ pub(crate) fn render_cockpit_v2(
                 .iter()
                 .map(|rn| {
                     if rn.reachable && rn.healthy {
-                        let has_split = rn.active_routes > 0 || rn.active_clones > 0;
-                        match (locale, has_split) {
-                            (Locale::En, true) => format!(
-                                "🟢 `{}` · bots {}/{} · desktop {}/{} · active {}m/{}c · ask {}",
-                                rn.node_id,
-                                rn.bots_online,
-                                rn.bots_total,
-                                rn.desktop_online,
-                                rn.desktop_total,
-                                rn.active_routes,
-                                rn.active_clones,
-                                rn.pending_ask_count
-                            ),
-                            (Locale::ZhCn, true) => format!(
-                                "🟢 `{}` · 机器人 {}/{} · 桌面 {}/{} · 运行 主{}/分{} · 待处理 {}",
-                                rn.node_id,
-                                rn.bots_online,
-                                rn.bots_total,
-                                rn.desktop_online,
-                                rn.desktop_total,
-                                rn.active_routes,
-                                rn.active_clones,
-                                rn.pending_ask_count
-                            ),
-                            (Locale::En, false) => format!(
-                                "🟢 `{}` · bots {}/{} · desktop {}/{} · active {} · ask {}",
-                                rn.node_id,
-                                rn.bots_online,
-                                rn.bots_total,
-                                rn.desktop_online,
-                                rn.desktop_total,
-                                rn.active_count,
-                                rn.pending_ask_count
-                            ),
-                            (Locale::ZhCn, false) => format!(
-                                "🟢 `{}` · 机器人 {}/{} · 桌面 {}/{} · 运行 {} · 待处理 {}",
-                                rn.node_id,
-                                rn.bots_online,
-                                rn.bots_total,
-                                rn.desktop_online,
-                                rn.desktop_total,
-                                rn.active_count,
-                                rn.pending_ask_count
-                            ),
+                        let mut parts = match locale {
+                            Locale::En => vec![
+                                format!("🟢 `{}`", rn.node_id),
+                                format!("{}/{} online", rn.bots_online, rn.bots_total),
+                            ],
+                            Locale::ZhCn => vec![
+                                format!("🟢 `{}`", rn.node_id),
+                                format!("{}/{} 在线", rn.bots_online, rn.bots_total),
+                            ],
+                        };
+                        if rn.desktop_total > 0 {
+                            parts.push(match locale {
+                                Locale::En => {
+                                    format!("desktop {}/{}", rn.desktop_online, rn.desktop_total)
+                                }
+                                Locale::ZhCn => {
+                                    format!("桌面 {}/{}", rn.desktop_online, rn.desktop_total)
+                                }
+                            });
                         }
+                        if rn.active_routes > 0 || rn.active_clones > 0 {
+                            parts.push(match locale {
+                                Locale::En => {
+                                    format!("active {}m/{}c", rn.active_routes, rn.active_clones)
+                                }
+                                Locale::ZhCn => {
+                                    format!("运行 主{}/分{}", rn.active_routes, rn.active_clones)
+                                }
+                            });
+                        } else if rn.active_count > 0 {
+                            parts.push(match locale {
+                                Locale::En => format!("active {}", rn.active_count),
+                                Locale::ZhCn => format!("运行 {}", rn.active_count),
+                            });
+                        }
+                        if rn.pending_ask_count > 0 {
+                            parts.push(match locale {
+                                Locale::En => format!("pending {}", rn.pending_ask_count),
+                                Locale::ZhCn => format!("待处理 {}", rn.pending_ask_count),
+                            });
+                        }
+                        parts.join(" · ")
                     } else {
                         let err = rn.error.as_deref().unwrap_or("degraded");
                         match locale {
@@ -1507,52 +1807,58 @@ pub(crate) fn render_cockpit_v2(
                 })
                 .collect()
         };
-        let fed_text = clip_chars_with_ellipsis(&fed_lines.join("\n"), MAX_FED_CHARS);
+        let fed_text = join_lines_within_char_budget(&fed_lines, MAX_FED_CHARS, locale);
         let fed_label = match locale {
-            Locale::En => format!("🌐 Cross-Host Federation ({})", snap.remote_nodes.len()),
-            Locale::ZhCn => format!("🌐 跨机联邦状态（{}）", snap.remote_nodes.len()),
+            Locale::En => format!("🌐 Federation ({})", snap.remote_nodes.len()),
+            Locale::ZhCn => format!("🌐 跨机联邦（{}）", snap.remote_nodes.len()),
+        };
+        let bad_nodes = snap
+            .remote_nodes
+            .iter()
+            .filter(|n| !n.reachable || !n.healthy)
+            .count();
+        let ok_nodes = snap.remote_nodes.len().saturating_sub(bad_nodes);
+        let fed_desc = if snap.remote_nodes.is_empty() {
+            locale.pick("Connecting…", "连接中…").to_owned()
+        } else if bad_nodes > 0 {
+            match locale {
+                Locale::En => format!("{bad_nodes} unhealthy · tap to expand"),
+                Locale::ZhCn => format!("{bad_nodes} 台异常 · 点击展开"),
+            }
+        } else {
+            match locale {
+                Locale::En => format!("{ok_nodes} online · tap to expand"),
+                Locale::ZhCn => format!("{ok_nodes} 台在线 · 点击展开"),
+            }
         };
         items.push(CollapsibleItem {
             label: fed_label,
-            description: Some(
-                locale
-                    .pick(
-                        "Sanitized metadata only · 0-Token",
-                        "仅脱敏计数与角色名 · 0-Token",
-                    )
-                    .to_owned(),
-            ),
+            description: Some(fed_desc),
             expanded: any_remote_degraded,
             components: vec![components_v2::text_display(fed_text)],
         });
     }
 
     let extra: Vec<Value> = components_v2::collapsible(items).into_iter().collect();
-    let footer = manual_refreshed_epoch.map(|ep| match locale {
-        Locale::En => format!("0-Token · In-place edit (0 unread dot) · Refreshed <t:{ep}:R>"),
-        Locale::ZhCn => format!("0-Token · 原地刷新（0 未读黑点）· 手动刷新 <t:{ep}:R>"),
+    let footer_owned = manual_refreshed_epoch.map(|ep| match locale {
+        Locale::En => format!("Updated <t:{ep}:R>"),
+        Locale::ZhCn => format!("上次变动 <t:{ep}:R>"),
     });
-    let fallback_footer;
-    let footer_ref = match footer.as_deref() {
-        Some(f) => Some(f),
-        None => {
-            fallback_footer = locale.pick(
-                "0-Token · In-place edit (0 unread dot) · Mute channel to hide background dots",
-                "0-Token · 原地刷新（0 未读黑点）· 建议按频道静音后台频道",
-            );
-            Some(fallback_footer)
-        }
-    };
+    let footer_ref = footer_owned.as_deref();
 
-    let rows = vec![json!({
-        "type": 1,
-        "components": [{
-            "type": 2,
-            "style": 2,
-            "label": locale.pick("🔄 Refresh", "🔄 刷新"),
-            "custom_id": "bb:cockpit_refresh"
-        }]
-    })];
+    let rows = if snap.recent_completions.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "type": 1,
+            "components": [{
+                "type": 2,
+                "style": 2,
+                "label": locale.pick("✓ Clear read", "✓ 清空已看"),
+                "custom_id": "bb:cockpit_clear_recent"
+            }]
+        })]
+    };
 
     enforce_component_budget(components_v2::card_container_v2(
         accent, None, title, &body, None, extra, footer_ref, &rows,
@@ -1561,12 +1867,13 @@ pub(crate) fn render_cockpit_v2(
 
 #[derive(Default)]
 pub(crate) struct CockpitSyncState {
-    pub(crate) last_sent: Option<Value>,
-    pub(crate) manual_refreshed_epoch: Option<i64>,
+    pub(crate) last_content: Option<Value>,
+    pub(crate) last_change_epoch: Option<i64>,
 }
 
-/// Perform one fail-closed sync cycle (scope check -> render -> hash-dedupe ->
-/// `PATCH` or recreate on `404` -> persist `cockpit.json`).
+/// Perform one fail-closed sync cycle (scope check -> content-hash dedupe
+/// BEFORE attaching footer timestamp -> `PATCH` or recreate on `404` ->
+/// persist `cockpit.json`).
 pub(crate) fn sync_cockpit_once(
     daemon: &ValidatedDaemon,
     cfg: &CockpitConfig,
@@ -1580,17 +1887,18 @@ pub(crate) fn sync_cockpit_once(
         let _ = super::emit(json!({"cockpit_scope_denied": cfg.channel.get()}));
         return "scope_denied";
     }
-    if force_refresh {
-        sync.manual_refreshed_epoch = Some(now_epoch_secs());
-    }
-    let rendered = render_cockpit_v2(snap, daemon.default_locale, sync.manual_refreshed_epoch);
-    if !force_refresh && sync.last_sent.as_ref() == Some(&rendered) {
+    let content_fingerprint = render_cockpit_v2(snap, daemon.default_locale, None);
+    if !force_refresh && sync.last_content.as_ref() == Some(&content_fingerprint) {
         return "unchanged";
     }
+    let change_ep = now_epoch_secs();
+    let rendered = render_cockpit_v2(snap, daemon.default_locale, Some(change_ep));
     if let Some(msg_id) = store.message_id() {
         match api.patch_v2_message_checked(cfg.channel, msg_id, &rendered) {
             PatchV2Outcome::Ok => {
-                sync.last_sent = Some(rendered);
+                sync.last_content = Some(content_fingerprint);
+                sync.last_change_epoch = Some(change_ep);
+                let _ = store.set_message_and_change_epoch(None, change_ep);
                 return "patched";
             }
             PatchV2Outcome::NotFound => {
@@ -1603,8 +1911,9 @@ pub(crate) fn sync_cockpit_once(
         }
     }
     if let Some(new_id) = api.trace_post_standalone_v2_unanchored(cfg.channel, &rendered) {
-        let _ = store.set_message_id(Some(new_id.get()));
-        sync.last_sent = Some(rendered);
+        let _ = store.set_message_and_change_epoch(Some(new_id.get()), change_ep);
+        sync.last_content = Some(content_fingerprint);
+        sync.last_change_epoch = Some(change_ep);
         let _ = super::emit(json!({
             "cockpit_posted": new_id.get(),
             "channel": cfg.channel.get(),
@@ -1624,6 +1933,15 @@ impl CockpitController {
         let (lock, cvar) = signal_pair();
         if let Ok(mut st) = lock.lock() {
             st.force_gen = st.force_gen.saturating_add(1);
+            st.dirty_gen = st.dirty_gen.saturating_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    /// Request an immediate sync without probing remote federation (e.g. `✓ Clear read`).
+    pub(crate) fn request_immediate_sync(&self) {
+        let (lock, cvar) = signal_pair();
+        if let Ok(mut st) = lock.lock() {
             st.dirty_gen = st.dirty_gen.saturating_add(1);
             cvar.notify_all();
         }
@@ -1648,12 +1966,33 @@ pub(crate) fn spawn_cockpit(
     }
     let api = clients.get(cfg.bot.trim()).cloned()?;
     let store = match CockpitStateStore::open(&daemon.config.state_dir, cfg.channel.get()) {
-        Ok(s) => s,
+        Ok(s) => Arc::new(s),
         Err(e) => {
             let _ = super::emit(json!({"cockpit_init_failed": e}));
             return None;
         }
     };
+    // Seed unread-completions ring from disk (pruning >24h entries on startup).
+    let now_ep = now_epoch_secs();
+    let cutoff = now_ep.saturating_sub(RECENT_COMPLETION_TTL_SECS);
+    let loaded_recent = store.recent_completions();
+    let pruned_recent: Vec<RecentCompletionRecord> = loaded_recent
+        .iter()
+        .filter(|r| r.ended_epoch > cutoff && r.channel_id != 0)
+        .take(MAX_RECENT_COMPLETIONS)
+        .cloned()
+        .collect();
+    if let Ok(mut ring) = recent_completions_ring().lock() {
+        ring.clear();
+        for item in &pruned_recent {
+            ring.push_back(item.clone());
+        }
+    }
+    if pruned_recent.len() != loaded_recent.len() {
+        let _ = store.set_recent_completions(&pruned_recent);
+    }
+    bind_global_store(Arc::clone(&store));
+
     let _ = signal_pair();
     let controller = Arc::new(CockpitController);
     let debounce = Duration::from_secs(cfg.debounce_secs);
@@ -1662,7 +2001,11 @@ pub(crate) fn spawn_cockpit(
     let handle = thread::Builder::new()
         .name("live-cockpit".to_owned())
         .spawn(move || {
-            let mut sync = CockpitSyncState::default();
+            let saved_change = store.last_change_epoch();
+            let mut sync = CockpitSyncState {
+                last_content: None,
+                last_change_epoch: (saved_change > 0).then_some(saved_change),
+            };
             let mut seen_dirty = 0u64;
             let mut seen_force = 0u64;
             // Initial render/sync on boot.
@@ -1876,7 +2219,13 @@ mod tests {
         assert_eq!(idle[0]["accent_color"], COLOR_GREEN);
         assert!(components_v2::count_v2_components(&idle) <= components_v2::MAX_V2_COMPONENTS);
         assert!(test_total_v2_text_chars(&idle) < 4000);
-        assert!(idle.to_string().contains("bb:cockpit_refresh"));
+        let idle_s = idle.to_string();
+        // Idle & caught up: 0 buttons, no jargon, hides `待处理 0`.
+        assert!(!idle_s.contains("bb:cockpit_refresh"));
+        assert!(!idle_s.contains("bb:cockpit_clear_recent"));
+        assert!(!idle_s.contains("0-Token"));
+        assert!(!idle_s.contains("原地刷新"));
+        assert!(!idle_s.contains("待处理 **0**"));
 
         snap.running_groups.push(CockpitRunningGroup {
             owner_bot: "lead".to_owned(),
@@ -1926,7 +2275,9 @@ mod tests {
         assert!(active_s.contains("node-b"));
         assert!(active_s.contains("1 main / 2 clone(s) active"));
         assert!(active_s.contains("worker-b"));
-        assert!(active_s.contains("idle (30 idle clone(s))"));
+        assert!(active_s.contains("idle · 30 clones"));
+        assert!(!active_s.contains("pending 0"));
+        assert!(!active_s.contains("Sanitized"));
         assert!(!active_s.contains("<#500>"));
         assert!(components_v2::count_v2_components(&active) <= components_v2::MAX_V2_COMPONENTS);
         assert!(test_total_v2_text_chars(&active) < 4000);
@@ -1936,7 +2287,7 @@ mod tests {
                 channel_id: 100,
                 message_id: Some(777),
                 actor: "ops".to_owned(),
-                title: "Approve deploy".to_owned(),
+                title: "Approve [v0.10.3] deploy".to_owned(),
                 danger: true,
                 expires_epoch: 1_700_000_900,
             },
@@ -1944,14 +2295,13 @@ mod tests {
             is_clone: false,
         });
         let alert = render_cockpit_v2(&snap, Locale::En, Some(1_700_000_100));
+        let alert_s = alert.to_string();
         assert_eq!(alert[0]["accent_color"], COLOR_RED);
-        assert!(alert.to_string().contains("Approve deploy"));
-        assert!(alert.to_string().contains("**Ops** [<#100>]"));
-        assert!(
-            alert
-                .to_string()
-                .contains("https://discord.com/channels/3/100/777")
-        );
+        assert!(!alert_s.contains("[<#"));
+        assert!(alert_s.contains(
+            "**Ops** <#100> · [Approve v0.10.3 deploy](https://discord.com/channels/3/100/777)"
+        ));
+        assert!(alert_s.contains("Updated <t:1700000100:R>"));
     }
 
     #[test]
@@ -2028,14 +2378,14 @@ mod tests {
 
         let zh = render_cockpit_v2(&snap, Locale::ZhCn, None);
         let zh_s = zh.to_string();
-        assert!(zh_s.contains("运行中 **4**"));
+        assert!(zh_s.contains("运行 **4**"));
         assert!(zh_s.contains("**Chief** <#100> · 🟢 待命（名下 2 个分身运行中）"));
         assert!(zh_s.contains("├ 🧬 <#501> · Run audit (codex) · <t:1700000010:R>"));
         assert!(zh_s.contains("└ 🧬 <#502> · 桌面代理 · <t:1700000020:R>"));
         assert!(zh_s.contains("**Ops** <#200> · 🔄 运行中（Check alerts · <t:1700000005:R>）"));
         assert!(zh_s.contains("└ 🧬 <#601> · Draft patch (agy)"));
         // Small idle clone count fits compactly inline.
-        assert!(zh_s.contains("空闲（名下 2 个空闲分身：<#701>、<#702>）"));
+        assert!(zh_s.contains("空闲 · 2 分身：<#701>、<#702>"));
         assert!(components_v2::count_v2_components(&zh) <= components_v2::MAX_V2_COMPONENTS);
         assert!(test_total_v2_text_chars(&zh) < 4000);
     }
@@ -2076,7 +2426,10 @@ mod tests {
         };
         let zh = render_cockpit_v2(&snap, Locale::ZhCn, None);
         let s = zh.to_string();
-        assert!(s.contains("**Chief** › 🧬 [<#501>](https://discord.com/channels/3/501/888)"));
+        assert!(!s.contains("[<#"));
+        assert!(s.contains(
+            "**Chief** › 🧬 <#501> · [Confirm migration](https://discord.com/channels/3/501/888)"
+        ));
         assert!(s.contains("**Chief** › 🧬 <#502>（API重试中）"));
         assert!(s.contains("**Ops** <#200>"));
         assert_eq!(zh[0]["accent_color"], COLOR_RED);
@@ -2151,7 +2504,7 @@ mod tests {
                 error: (ni == 3).then(|| "timeout".to_owned()),
             })
             .collect();
-        let recent_completions: Vec<CockpitRecentItem> = (0..8usize)
+        let recent_completions: Vec<CockpitRecentItem> = (0..12usize)
             .map(|ri| CockpitRecentItem {
                 owner_bot: format!("owner-{ri}"),
                 owner_display: format!("Owner{ri}"),
@@ -2189,7 +2542,11 @@ mod tests {
                 "chars exceeded ({}) for {locale:?}",
                 test_total_v2_text_chars(&v)
             );
-            assert!(s.contains("└ …"), "missing tree truncation for {locale:?}");
+            assert!(
+                s.contains("└ …") || s.contains("more folded") || s.contains("项已折叠"),
+                "missing tree truncation or line fold for {locale:?}"
+            );
+            assert!(!s.contains("[<#"), "broken nested link for {locale:?}");
             // Idle clones are aggregated, never flat-listed.
             assert!(!s.contains("<#5000>"), "idle clone leaked for {locale:?}");
         }
@@ -2247,7 +2604,9 @@ mod tests {
     }
 
     #[test]
-    fn recent_completions_ring_buffer_dedupes_caps_at_8_expires_at_30m_and_preserves_zero_patch() {
+    fn recent_completions_inbox_persists_auto_reads_caps_at_12_and_preserves_zero_patch() {
+        use std::os::unix::fs::PermissionsExt;
+
         let mut ring = VecDeque::new();
         let t0 = 1_700_000_000i64;
         // Same channel pushed twice -> deduped to latest only.
@@ -2259,15 +2618,16 @@ mod tests {
             Some(2),
             false,
             false,
-            Some("new"),
+            Some("new [v1](x)"),
             t0 + 10,
         );
         assert_eq!(ring.len(), 1);
         assert_eq!(ring[0].message_id, Some(2));
         assert!(!ring[0].ok);
+        assert_eq!(ring[0].summary.as_deref(), Some("new v1 x"));
 
-        // Push 9 more distinct channels -> capped at 8, newest first.
-        for i in 1..=9u64 {
+        // Push 13 more distinct channels -> capped at 12, newest first.
+        for i in 1..=13u64 {
             push_recent_completion_at(
                 &mut ring,
                 "chief",
@@ -2280,23 +2640,68 @@ mod tests {
             );
         }
         assert_eq!(ring.len(), MAX_RECENT_COMPLETIONS);
-        assert_eq!(ring.front().unwrap().channel_id, 209);
+        assert_eq!(ring.front().unwrap().channel_id, 213);
         assert!(ring.iter().all(|r| r.channel_id != 100));
 
-        // 0 items hides the drawer completely.
+        // Smart Auto-Read removes only the matching channel.
+        assert!(mark_channel_seen_in(&mut ring, 213, t0 + 40));
+        assert!(!mark_channel_seen_in(&mut ring, 213, t0 + 41));
+        assert_eq!(ring.len(), MAX_RECENT_COMPLETIONS - 1);
+
+        // Survives > 30m (e.g. 12h later) and expires after 24h.
+        assert!(!mark_channel_seen_in(&mut ring, 999999, t0 + 12 * 3600));
+        assert_eq!(ring.len(), MAX_RECENT_COMPLETIONS - 1);
+        ring.retain(|r| r.ended_epoch > (t0 + 24 * 3600 + 60) - RECENT_COMPLETION_TTL_SECS);
+        assert!(ring.is_empty());
+
+        // Clear helper works idempotently.
+        push_recent_completion_at(
+            &mut ring,
+            "ops",
+            301,
+            Some(1),
+            false,
+            true,
+            Some("Shipped"),
+            t0,
+        );
+        assert!(clear_recent_in(&mut ring));
+        assert!(!clear_recent_in(&mut ring));
+
+        // Extract deterministic summary strips URLs, fences, noise, and markdown.
+        assert_eq!(
+            extract_cockpit_summary(
+                "### Done\n**Fixed** [link](https://example.com/a/b) in `/Users/alice/app` !",
+                36
+            )
+            .as_deref(),
+            Some("Done；Fixed link in ~/… !")
+        );
+        assert_eq!(extract_cockpit_summary("NO_REPLY", 36), None);
+        assert_eq!(extract_cockpit_summary("ok", 36), None);
+
+        // Line-budget helper never slices mid-URL.
+        let url_line_1 = "a [one](https://discord.com/channels/1/2/333333333333333333)".to_owned();
+        let url_line_2 = "b [two](https://discord.com/channels/1/2/444444444444444444)".to_owned();
+        let clipped =
+            join_lines_within_char_budget(&[url_line_1.clone(), url_line_2], 80, Locale::ZhCn);
+        assert!(clipped.contains(&url_line_1));
+        assert!(clipped.contains("其余 1 项已折叠"));
+        assert!(!clipped.contains("44444"));
+
+        // 0 items hides drawer and Clear button completely.
         let empty = CockpitSnapshot {
             guild_id: 3,
             bots_online: 1,
             bots_total: 1,
             ..CockpitSnapshot::default()
         };
-        assert!(
-            !render_cockpit_v2(&empty, Locale::ZhCn, None)
-                .to_string()
-                .contains("近期完成")
-        );
+        let empty_s = render_cockpit_v2(&empty, Locale::ZhCn, None).to_string();
+        assert!(!empty_s.contains("待查看完成"));
+        assert!(!empty_s.contains("bb:cockpit_clear_recent"));
+        assert!(!empty_s.contains("bb:cockpit_refresh"));
 
-        // Non-empty drawer renders ABOVE Idle & Clones with parent › clone breadcrumb & jump link.
+        // Non-empty drawer renders ABOVE Idle with `<#ch> · [summary](url)` and conditional Clear button.
         let with_recent = CockpitSnapshot {
             guild_id: 3,
             bots_online: 1,
@@ -2315,17 +2720,60 @@ mod tests {
         };
         let rendered = render_cockpit_v2(&with_recent, Locale::ZhCn, None);
         let rs = rendered.to_string();
-        let recent_pos = rs.find("近期完成").unwrap();
-        let idle_pos = rs.find("空闲与分身总览").unwrap();
+        let recent_pos = rs.find("待查看完成").unwrap();
+        let idle_pos = rs.find("空闲总览").unwrap();
         assert!(recent_pos < idle_pos);
-        assert!(rs.contains("**Chief** › 🧬 [<#209>](https://discord.com/channels/3/209/909)"));
-        assert!(rs.contains("Patched"));
+        assert!(!rs.contains("[<#"));
+        assert!(
+            rs.contains(
+                "**Chief** › 🧬 <#209> · [Patched](https://discord.com/channels/3/209/909)"
+            )
+        );
+        assert!(rs.contains("bb:cockpit_clear_recent"));
+        assert!(!rs.contains("bb:cockpit_refresh"));
 
-        // Expire everything at t0 + 30m + 30s.
-        ring.retain(|r| r.ended_epoch > (t0 + 1830) - RECENT_COMPLETION_TTL_SECS);
-        assert!(ring.is_empty());
+        // Persist recent_completions + last_change_epoch in `0600` cockpit.json & backward-compat load.
+        let dir = temp_dir("persist-inbox");
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        // Old v0.10.0 schema without new fields loads cleanly.
+        fs::write(
+            state_dir.join(COCKPIT_STATE_FILE),
+            r#"{"version":1,"channel_id":900,"message_id":1001,"updated_epoch":100}"#,
+        )
+        .unwrap();
+        let store = CockpitStateStore::open(&state_dir, 900).unwrap();
+        assert_eq!(store.message_id().map(Id::get), Some(1001));
+        assert_eq!(store.last_change_epoch(), 0);
+        assert!(store.recent_completions().is_empty());
 
-        // Steady-state unchanged snapshot emits 0 PATCH; aging out triggers 1 PATCH, then 0 PATCH again.
+        store
+            .set_recent_completions(&[RecentCompletionRecord {
+                owner_bot: "chief".to_owned(),
+                channel_id: 209,
+                message_id: Some(909),
+                is_clone: true,
+                ok: true,
+                ended_epoch: t0 + 29,
+                summary: Some("Patched".to_owned()),
+            }])
+            .unwrap();
+        store.set_message_and_change_epoch(None, t0 + 50).unwrap();
+        let mode = fs::metadata(state_dir.join(COCKPIT_STATE_FILE))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let reopened = CockpitStateStore::open(&state_dir, 900).unwrap();
+        assert_eq!(reopened.last_change_epoch(), t0 + 50);
+        assert_eq!(reopened.recent_completions().len(), 1);
+        assert_eq!(
+            reopened.recent_completions()[0].summary.as_deref(),
+            Some("Patched")
+        );
+
+        // Steady-state unchanged content emits 0 PATCH even with footer timestamp.
         struct CountMw {
             patches: Arc<std::sync::atomic::AtomicUsize>,
         }
@@ -2388,7 +2836,7 @@ mod tests {
                 }
                 if method == "POST" && path == "/api/v10/channels/900/messages" {
                     return Ok(Response::builder().status(201).body(
-                        Body::builder().data(br#"{"id":"1001","channel_id":"900"}"#.to_vec()),
+                        Body::builder().data(br#"{"id":"1002","channel_id":"900"}"#.to_vec()),
                     )?);
                 }
                 Ok(Response::builder()
@@ -2396,7 +2844,6 @@ mod tests {
                     .body(Body::builder().data(b"{}".to_vec()))?)
             }
         }
-        let dir = temp_dir("recent-patch");
         let doc = base_config(&dir, json!({"bot": "ops", "channel": 900}));
         let daemon = ValidatedDaemon::compile(
             DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
@@ -2412,28 +2859,47 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        let store = CockpitStateStore::open(&dir.join("state"), 900).unwrap();
         let mut sync = CockpitSyncState::default();
         assert_eq!(
-            sync_cockpit_once(&daemon, &cfg, &api, &store, &mut sync, &with_recent, false),
-            "posted"
-        );
-        assert_eq!(
-            sync_cockpit_once(&daemon, &cfg, &api, &store, &mut sync, &with_recent, false),
-            "unchanged"
-        );
-        assert_eq!(patches.load(Ordering::Acquire), 0);
-        // Expiry drops drawer -> exactly 1 PATCH, then 0 PATCH again.
-        assert_eq!(
-            sync_cockpit_once(&daemon, &cfg, &api, &store, &mut sync, &empty, false),
+            sync_cockpit_once(
+                &daemon,
+                &cfg,
+                &api,
+                &reopened,
+                &mut sync,
+                &with_recent,
+                false
+            ),
             "patched"
         );
         assert_eq!(patches.load(Ordering::Acquire), 1);
+        let saved_ep = sync.last_change_epoch;
+        assert!(saved_ep.is_some());
         assert_eq!(
-            sync_cockpit_once(&daemon, &cfg, &api, &store, &mut sync, &empty, false),
+            sync_cockpit_once(
+                &daemon,
+                &cfg,
+                &api,
+                &reopened,
+                &mut sync,
+                &with_recent,
+                false
+            ),
             "unchanged"
         );
+        assert_eq!(sync.last_change_epoch, saved_ep);
         assert_eq!(patches.load(Ordering::Acquire), 1);
+        // Content change (unread cleared) -> exactly 1 PATCH, then 0 PATCH again.
+        assert_eq!(
+            sync_cockpit_once(&daemon, &cfg, &api, &reopened, &mut sync, &empty, false),
+            "patched"
+        );
+        assert_eq!(patches.load(Ordering::Acquire), 2);
+        assert_eq!(
+            sync_cockpit_once(&daemon, &cfg, &api, &reopened, &mut sync, &empty, false),
+            "unchanged"
+        );
+        assert_eq!(patches.load(Ordering::Acquire), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2610,6 +3076,7 @@ mod tests {
         // `ops`: main busy + headless clone busy.
         let ops_g = &snap.running_groups[0];
         assert_eq!(ops_g.owner_bot, "ops");
+        assert!(ops_g.owner_online);
         assert!(ops_g.main_running);
         assert_eq!(ops_g.active_clones.len(), 1);
         assert_eq!(ops_g.active_clones[0].clone_id, "ops-hl");
@@ -2617,6 +3084,7 @@ mod tests {
         // `chief`: main idle + desktop-proxy clone busy attributed cleanly under `chief`.
         let chief_g = &snap.running_groups[1];
         assert_eq!(chief_g.owner_bot, "chief");
+        assert!(chief_g.owner_online);
         assert!(!chief_g.main_running);
         assert_eq!(chief_g.active_clones.len(), 1);
         assert_eq!(chief_g.active_clones[0].clone_id, "chief-dpx");

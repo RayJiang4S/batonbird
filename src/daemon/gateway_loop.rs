@@ -707,6 +707,11 @@ fn dispatch_inbound_message(
             if !dedupe.try_claim(event.id.get()) {
                 return false;
             }
+            if matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                && matches!(event.origin, crate::lane_runtime::InboundOrigin::SoloOwner)
+            {
+                super::cockpit::mark_channel_seen(event.channel.get());
+            }
             if r.spec.mode == LaneMode::Shadow {
                 let _ = super::emit(json!({
                     "shadow_observed": event.id,
@@ -862,6 +867,7 @@ fn dispatch_inbound_message(
         if !dedupe.try_claim(event.id.get()) {
             return false;
         }
+        super::cockpit::mark_channel_seen(event.channel.get());
         if let Some(m) = collab_ledger
             && let Ok(mut ledger) = m.lock()
         {
@@ -1371,6 +1377,17 @@ fn run_bot_gateway(
                         );
                         if let Some(ref ck) = spec.cockpit {
                             ck.request_force_refresh();
+                        }
+                    }
+                    ButtonAction::CockpitClearRecent => {
+                        let _ = spec.api.respond_interaction_deferred_update(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                        );
+                        if super::cockpit::clear_recent_completions()
+                            && let Some(ref ck) = spec.cockpit
+                        {
+                            ck.request_immediate_sync();
                         }
                     }
                     ButtonAction::QuotaView { .. }

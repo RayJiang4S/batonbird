@@ -1018,7 +1018,10 @@ impl PassiveObserverState {
                     Some(card_id.get()),
                     false,
                     true,
-                    self.trace.as_ref().and_then(|t| t.header_note()),
+                    self.trace
+                        .as_ref()
+                        .and_then(|t| t.header_note())
+                        .or(Some(&receipt)),
                 );
             } else {
                 let fallback = self

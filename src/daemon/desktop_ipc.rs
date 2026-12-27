@@ -260,9 +260,12 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             effort,
             fork,
             desktop_actor,
+            desktop_conversation,
+            desktop_transcript_path,
             auto_archive_mins,
             transport,
             mirror_desktop_turns,
+            mirror_scope,
         } => super::clone::handle_clone_adopt(
             ctx,
             &owner,
@@ -277,13 +280,18 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             effort.as_deref(),
             fork,
             desktop_actor.as_deref(),
+            desktop_conversation.as_deref(),
+            desktop_transcript_path.as_deref(),
             auto_archive_mins,
             transport.as_deref(),
             mirror_desktop_turns,
+            mirror_scope.as_deref(),
         ),
-        DesktopIpcRequest::CloneMirror { clone_id, enabled } => {
-            super::clone::handle_clone_mirror(ctx, &clone_id, enabled)
-        }
+        DesktopIpcRequest::CloneMirror {
+            clone_id,
+            enabled,
+            scope,
+        } => super::clone::handle_clone_mirror(ctx, &clone_id, enabled, scope.as_deref()),
         DesktopIpcRequest::CloneTransport {
             clone_id,
             transport,
@@ -1587,10 +1595,13 @@ mod tests {
                 archived_epoch: None,
                 watermark: 0,
                 desktop_actor: None,
+                desktop_conversation: None,
+                desktop_transcript_path: None,
                 pending_fork: true,
                 parent_channel: 100,
                 transport: None,
                 mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::default(),
             })
             .unwrap();
         let ok_clone = handle_session_rotate(&ctx, "c-1", None);

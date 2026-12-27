@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.8.7`
+
+- Add configurable `mirror_scope` (`"user_only"` default, or `"all"`) on `desktop_pull` routes and desktop Clone Threads so opt-in mirroring can stay human-turn-focused or provide full L3-silent visibility across collaboration, subagent, background-task, and scheduled wakeups with compressed 1-line subtext headers.
+- Fix `desktop_mirror` dropping async background-task, subagent, and Plan-Execute completion replies after a native desktop `USER_INPUT`, while isolating unrelated `batonbird wait` / peer-bus / cron wakeups in `user_only` mode (with 30m TTL, per-turn cap, still-running heartbeat silence, and listener-ack noise filtering).
+- Enable zero-restart dynamic `batonbird clone adopt --desktop-actor <actor> --conversation <uuid> [--transcript <path>] [--mirror-desktop] [--mirror-scope <user_only|all>]` (and `clone mirror <id> on|off [--scope <user_only|all>]`), dynamically registering durable queues in `DesktopHub` and restoring them on daemon startup without editing `daemon.json`.
+- Fix the Watchdog `mtime` blindspot by inspecting the bounded tail of `transcript.jsonl` and treating `>= 3` consecutive trailing `ERROR_MESSAGE` records (with no newer `PLANNER_RESPONSE`, `USER_INPUT`, or `GENERIC`) as inactive retry loops.
+
 ## `v0.8.6`
 
 - Add a lightweight `↪️` reaction acknowledgment on steered user messages in both solo lanes and Clone Threads so mid-turn follow-ups stay distinguishable even when Discord groups consecutive messages.

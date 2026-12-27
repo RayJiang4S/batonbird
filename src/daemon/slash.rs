@@ -2461,9 +2461,12 @@ pub(crate) mod tests {
                 archived_epoch: None,
                 watermark: 9999,
                 desktop_actor: None,
+                desktop_conversation: None,
+                desktop_transcript_path: None,
                 pending_fork: false,
                 transport: None,
                 mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::default(),
             })
             .unwrap();
         let overrides = Arc::new(RuntimeOverridesStore::open(&dir.join("state")));

@@ -762,7 +762,7 @@ pub(crate) fn dispatch_peer_send_inner(
         if let Some(ref desktop_actor) = target_clone.desktop_actor {
             let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
             let (_, transcript_path, ws_opt) =
-                super::clone::resolve_desktop_actor_meta(&ctx.daemon, desktop_actor).unwrap_or((
+                super::clone::resolve_clone_desktop_meta(&ctx.daemon, &target_clone).unwrap_or((
                     std::path::PathBuf::new(),
                     None,
                     Some(target_clone.cwd.clone()),
@@ -1684,9 +1684,12 @@ mod tests {
             archived_epoch: None,
             watermark: tid,
             desktop_actor: None,
+            desktop_conversation: None,
+            desktop_transcript_path: None,
             pending_fork: false,
             transport: None,
             mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::default(),
         };
         clones
             .insert(mk("c-a1", "lead-main", 1001, "personal"))

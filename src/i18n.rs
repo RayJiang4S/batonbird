@@ -560,6 +560,51 @@ pub fn mirror_desktop_reply_header(locale: Locale) -> &'static str {
     locale.pick("-# 💻 Desktop reply", "-# 💻 桌面端回复")
 }
 
+fn sanitize_header_sender(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if clean.is_empty() {
+        return None;
+    }
+    let truncated: String = clean.chars().take(40).collect();
+    Some(truncated)
+}
+
+pub fn mirror_collab_wakeup_header(
+    locale: Locale,
+    sender: Option<&str>,
+    is_handback: bool,
+) -> String {
+    let clean = sender.and_then(sanitize_header_sender);
+    match (locale, is_handback, clean) {
+        (Locale::En, true, Some(s)) => format!("-# 🔄 Collab handback · from {s}"),
+        (Locale::En, false, Some(s)) => format!("-# 🔄 Collab wakeup · from {s}"),
+        (Locale::En, true, None) => "-# 🔄 Collab handback".to_owned(),
+        (Locale::En, false, None) => "-# 🔄 Collab wakeup".to_owned(),
+        (Locale::ZhCn, true, Some(s)) => format!("-# 🔄 协作回传 · 来自 {s}"),
+        (Locale::ZhCn, false, Some(s)) => format!("-# 🔄 协作唤醒 · 来自 {s}"),
+        (Locale::ZhCn, true, None) => "-# 🔄 协作回传".to_owned(),
+        (Locale::ZhCn, false, None) => "-# 🔄 协作唤醒".to_owned(),
+    }
+}
+
+pub fn mirror_bg_task_header(locale: Locale) -> &'static str {
+    locale.pick("-# ⚙️ Background task finished", "-# ⚙️ 后台任务完成")
+}
+
+pub fn mirror_scheduled_wakeup_header(locale: Locale) -> &'static str {
+    locale.pick("-# ⏱️ Scheduled wakeup", "-# ⏱️ 定时唤醒")
+}
+
+pub fn mirror_system_wakeup_header(locale: Locale) -> &'static str {
+    locale.pick("-# 🔄 System wakeup", "-# 🔄 系统唤醒")
+}
+
 pub fn waiting_subagent_single(locale: Locale, label: Option<&str>) -> String {
     let clean = label.map(str::trim).filter(|s| !s.is_empty());
     match (locale, clean) {
@@ -747,6 +792,38 @@ mod tests {
                 .chars()
                 .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
         );
+        assert_eq!(
+            mirror_collab_wakeup_header(Locale::En, Some("Peer Bot"), false),
+            "-# 🔄 Collab wakeup · from Peer Bot"
+        );
+        assert_eq!(
+            mirror_collab_wakeup_header(Locale::En, Some("Peer Bot"), true),
+            "-# 🔄 Collab handback · from Peer Bot"
+        );
+        assert_eq!(
+            mirror_collab_wakeup_header(Locale::ZhCn, Some("助手B"), false),
+            "-# 🔄 协作唤醒 · 来自 助手B"
+        );
+        assert_eq!(
+            mirror_collab_wakeup_header(Locale::ZhCn, Some("助手B"), true),
+            "-# 🔄 协作回传 · 来自 助手B"
+        );
+        assert_eq!(
+            mirror_collab_wakeup_header(Locale::En, None, false),
+            "-# 🔄 Collab wakeup"
+        );
+        for en in [
+            mirror_collab_wakeup_header(Locale::En, Some("Peer Bot"), false),
+            mirror_collab_wakeup_header(Locale::En, Some("Peer Bot"), true),
+            mirror_bg_task_header(Locale::En).to_owned(),
+            mirror_scheduled_wakeup_header(Locale::En).to_owned(),
+            mirror_system_wakeup_header(Locale::En).to_owned(),
+        ] {
+            assert!(
+                !en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "unexpected CJK in English header: {en}"
+            );
+        }
         assert_eq!(
             overflow_attached_notice(Locale::En, 5120),
             "-# 📎 Full output attached (5120 chars)"

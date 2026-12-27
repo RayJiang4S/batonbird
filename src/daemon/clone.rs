@@ -188,11 +188,17 @@ pub struct CloneRecord {
     #[serde(default)]
     pub desktop_actor: Option<String>,
     #[serde(default)]
+    pub desktop_conversation: Option<String>,
+    #[serde(default)]
+    pub desktop_transcript_path: Option<PathBuf>,
+    #[serde(default)]
     pub pending_fork: bool,
     #[serde(default)]
     pub transport: Option<crate::daemon_config::TransportMode>,
     #[serde(default)]
     pub mirror_desktop_turns: bool,
+    #[serde(default)]
+    pub mirror_scope: crate::daemon_config::MirrorScope,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1015,6 +1021,39 @@ pub fn inherit_owner_context(
     }
 }
 
+fn is_valid_dynamic_desktop_actor(actor: &str) -> bool {
+    let b = actor.as_bytes();
+    !b.is_empty()
+        && b.len() <= MAX_CLONE_ID_LEN
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
+}
+
+pub(crate) fn resolve_clone_desktop_meta(
+    daemon: &ValidatedDaemon,
+    rec: &CloneRecord,
+) -> Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> {
+    let actor = rec.desktop_actor.as_deref()?;
+    if let Some((q, tp, ws)) = resolve_desktop_actor_meta(daemon, actor) {
+        return Some((
+            q,
+            rec.desktop_transcript_path.clone().or(tp),
+            ws.or_else(|| Some(rec.cwd.clone())),
+        ));
+    }
+    let fallback_tp = rec.desktop_transcript_path.clone().or_else(|| {
+        let conv = rec.desktop_conversation.as_deref()?;
+        let home = std::env::var_os("HOME")?;
+        super::context_tokens::agy_desktop_transcript_path(Path::new(&home), conv)
+    });
+    Some((
+        daemon.config.state_dir.join("queues").join(actor),
+        fallback_tp,
+        Some(rec.cwd.clone()),
+    ))
+}
+
 pub(crate) fn resolve_desktop_actor_meta(
     daemon: &ValidatedDaemon,
     actor: &str,
@@ -1058,7 +1097,7 @@ pub fn synthesize_compiled_route(
     bot.display_name = Some(format!("🧬 {}", rec.name));
     let thread_id = Id::new(rec.thread_id)?;
     let runtime = if let Some(ref actor) = rec.desktop_actor {
-        let (queue_dir, transcript_path, ws_opt) = resolve_desktop_actor_meta(daemon, actor)
+        let (queue_dir, transcript_path, ws_opt) = resolve_clone_desktop_meta(daemon, rec)
             .unwrap_or_else(|| {
                 (
                     daemon.config.state_dir.join("queues").join(actor),
@@ -1068,11 +1107,15 @@ pub fn synthesize_compiled_route(
             });
         DaemonRuntimeSpec::DesktopPull {
             queue_dir,
-            conversation: actor.clone(),
+            conversation: rec
+                .desktop_conversation
+                .clone()
+                .unwrap_or_else(|| actor.clone()),
             transcript_path,
             workspace_root: ws_opt.or_else(|| Some(rec.cwd.clone())),
             offline_notice_delay_secs: None,
             mirror_desktop_turns: rec.mirror_desktop_turns,
+            mirror_scope: rec.mirror_scope,
         }
     } else {
         let (profile, worker, models) = fallback_agy_ids(daemon, bot.bot);
@@ -1803,7 +1846,7 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 daemon.default_locale,
             );
             clones.update_watermark(&cid, msg.id.get());
-            let (_, transcript_path, ws_opt) = resolve_desktop_actor_meta(&daemon, &desktop_actor)
+            let (_, transcript_path, ws_opt) = resolve_clone_desktop_meta(&daemon, &rec)
                 .unwrap_or((PathBuf::new(), None, Some(rec.cwd.clone())));
             let item = crate::desktop_pull::DesktopQueueItem {
                 seq: 0,
@@ -1958,9 +2001,12 @@ pub(crate) fn handle_clone_spawn(
             archived_epoch: None,
             watermark: thread_id.get(),
             desktop_actor: None,
+            desktop_conversation: None,
+            desktop_transcript_path: None,
             pending_fork: false,
             transport,
             mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::default(),
         };
         ctx.clones.insert(rec.clone())?;
         let _ = ctx.overrides.set_for_lanes(
@@ -2336,6 +2382,12 @@ pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Va
     let res: Result<Value> = (|| {
         let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.revive(clone_id.trim())?;
+        if let Some(ref actor) = rec.desktop_actor
+            && let Some(hub) = ctx.hub.as_ref()
+            && let Some((q_dir, _, _)) = resolve_clone_desktop_meta(&ctx.daemon, &rec)
+        {
+            hub.ensure_queue(actor, &q_dir)?;
+        }
         let mut thread_revived = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
             && let Some(tid) = Id::new(rec.thread_id)
@@ -2414,9 +2466,12 @@ pub(crate) fn handle_clone_adopt(
     effort_opt: Option<&str>,
     fork: bool,
     desktop_actor_opt: Option<&str>,
+    desktop_conversation_opt: Option<&str>,
+    desktop_transcript_opt: Option<&Path>,
     auto_archive_mins_opt: Option<u32>,
     transport_opt: Option<&str>,
     mirror_desktop_turns: bool,
+    mirror_scope_opt: Option<&str>,
 ) -> Value {
     let res: Result<Value> = (|| {
         let owner = owner.trim();
@@ -2471,6 +2526,45 @@ pub(crate) fn handle_clone_adopt(
         if mirror_desktop_turns && desktop_actor.is_none() {
             return Err("clone_mirror_requires_desktop_actor");
         }
+        let mirror_scope = match mirror_scope_opt {
+            Some(raw) => {
+                if desktop_actor.is_none() {
+                    return Err("clone_mirror_requires_desktop_actor");
+                }
+                crate::daemon_config::MirrorScope::parse(raw).ok_or("bad_mirror_scope")?
+            }
+            None => crate::daemon_config::MirrorScope::default(),
+        };
+        let desktop_conversation = match desktop_conversation_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(conv) => {
+                if desktop_actor.is_none() {
+                    return Err("clone_mirror_requires_desktop_actor");
+                }
+                if !crate::neon::NeonRoot::valid_id(conv) {
+                    return Err("clone_conversation_invalid");
+                }
+                Some(conv.to_owned())
+            }
+            None => None,
+        };
+        let desktop_transcript_path = match desktop_transcript_opt {
+            Some(p) => {
+                if desktop_actor.is_none() {
+                    return Err("clone_mirror_requires_desktop_actor");
+                }
+                if !p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err("clone_transcript_invalid");
+                }
+                Some(p.to_path_buf())
+            }
+            None => None,
+        };
 
         let (
             mode_label,
@@ -2482,8 +2576,26 @@ pub(crate) fn handle_clone_adopt(
             pending_fork,
             effective_transport,
         ) = if let Some(ref actor) = desktop_actor {
-            if resolve_desktop_actor_meta(&ctx.daemon, actor).is_none() {
-                return Err("clone_desktop_actor_unknown");
+            if let Some((q_dir, _, _)) = resolve_desktop_actor_meta(&ctx.daemon, actor) {
+                if let Some(hub) = ctx.hub.as_ref() {
+                    hub.ensure_queue(actor, &q_dir)?;
+                }
+            } else {
+                if desktop_conversation.is_none() && desktop_transcript_path.is_none() {
+                    return Err("clone_desktop_actor_unknown");
+                }
+                if !is_valid_dynamic_desktop_actor(actor) {
+                    return Err("clone_desktop_actor_invalid");
+                }
+                if ctx.daemon.bots.contains_key(actor)
+                    || ctx.daemon.routes.iter().any(|r| r.spec.lane_key == *actor)
+                    || !ctx.clones.find_active_by_desktop_actor(actor).is_empty()
+                {
+                    return Err("clone_desktop_actor_conflict");
+                }
+                let q_dir = ctx.daemon.config.state_dir.join("queues").join(actor);
+                let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
+                hub.ensure_queue(actor, &q_dir)?;
             }
             (
                 "desktop_proxy",
@@ -2624,9 +2736,12 @@ pub(crate) fn handle_clone_adopt(
             archived_epoch: None,
             watermark: thread_id.get(),
             desktop_actor: desktop_actor.clone(),
+            desktop_conversation,
+            desktop_transcript_path,
             pending_fork,
             transport: effective_transport,
             mirror_desktop_turns,
+            mirror_scope,
         };
         ctx.clones.insert(rec.clone())?;
         if desktop_actor.is_none() {
@@ -2658,24 +2773,39 @@ pub(crate) fn handle_clone_adopt(
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
 }
 
-/// Toggle `mirror_desktop_turns` for an existing `desktop_actor` Clone Thread.
-pub(crate) fn handle_clone_mirror(ctx: &DesktopIpcContext, clone_id: &str, enabled: bool) -> Value {
+/// Toggle `mirror_desktop_turns` (and optional `mirror_scope`) for an existing `desktop_actor` Clone Thread.
+pub(crate) fn handle_clone_mirror(
+    ctx: &DesktopIpcContext,
+    clone_id: &str,
+    enabled: bool,
+    scope_opt: Option<&str>,
+) -> Value {
     let res: Result<Value> = (|| {
+        let parsed_scope = match scope_opt {
+            Some(raw) => {
+                Some(crate::daemon_config::MirrorScope::parse(raw).ok_or("bad_mirror_scope")?)
+            }
+            None => None,
+        };
         let mut state = ctx.clones.state.lock().map_err(|_| "clone_lock")?;
         let rec = state.clones.get_mut(clone_id).ok_or("clone_not_found")?;
-        if enabled && rec.desktop_actor.is_none() {
+        if (enabled || parsed_scope.is_some()) && rec.desktop_actor.is_none() {
             return Err("clone_mirror_requires_desktop_actor");
         }
         if enabled && is_restricted_shared_domain(&rec.trust_domain) {
             return Err("clone_domain_restricted");
         }
         rec.mirror_desktop_turns = enabled;
+        if let Some(sc) = parsed_scope {
+            rec.mirror_scope = sc;
+        }
         let updated = rec.clone();
         ctx.clones.persist_locked(&state)?;
         Ok(json!({
             "ok": true,
             "clone_id": updated.clone_id,
             "mirror_desktop_turns": updated.mirror_desktop_turns,
+            "mirror_scope": updated.mirror_scope.as_str(),
         }))
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
@@ -2952,9 +3082,12 @@ mod tests {
             archived_epoch: None,
             watermark: tid,
             desktop_actor: None,
+            desktop_conversation: None,
+            desktop_transcript_path: None,
             pending_fork: false,
             transport: None,
             mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::default(),
         };
         reg.insert(make_rec(&id_a, "lead-main", 1001, "personal"))
             .unwrap();
@@ -3039,9 +3172,12 @@ mod tests {
             archived_epoch: None,
             watermark: 9005,
             desktop_actor: None,
+            desktop_conversation: None,
+            desktop_transcript_path: None,
             pending_fork: false,
             transport: None,
             mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::default(),
         })
         .unwrap();
 
@@ -3308,7 +3444,10 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             false,
+            None,
         );
         assert_eq!(mode_a["ok"], true);
         assert_eq!(mode_a["mode"], "headless");
@@ -3344,7 +3483,10 @@ mod tests {
             Some("billing-sync"),
             None,
             None,
+            None,
+            None,
             true,
+            None,
         );
         assert_eq!(mode_b["ok"], true);
         assert_eq!(mode_b["mode"], "desktop_proxy");
@@ -3352,16 +3494,89 @@ mod tests {
         assert_eq!(mode_b["clone"]["thread_id"], 8888);
         assert_eq!(mode_b["clone"]["desktop_actor"], "billing-sync");
         assert_eq!(mode_b["clone"]["mirror_desktop_turns"], true);
-        let toggled_off = handle_clone_mirror(&ctx, "billing-sync", false);
+        assert_eq!(mode_b["clone"]["mirror_scope"], "user_only");
+        let toggled_off = handle_clone_mirror(&ctx, "billing-sync", false, None);
         assert_eq!(toggled_off["ok"], true);
         assert_eq!(toggled_off["mirror_desktop_turns"], false);
-        let toggled_headless = handle_clone_mirror(&ctx, "demo-project", true);
+        assert_eq!(toggled_off["mirror_scope"], "user_only");
+        let toggled_headless = handle_clone_mirror(&ctx, "demo-project", true, None);
         assert_eq!(toggled_headless["ok"], false);
         assert_eq!(
             toggled_headless["error"],
             "clone_mirror_requires_desktop_actor"
         );
-        assert_eq!(handle_clone_mirror(&ctx, "billing-sync", true)["ok"], true);
+        let toggled_all = handle_clone_mirror(&ctx, "billing-sync", true, Some("all"));
+        assert_eq!(toggled_all["ok"], true);
+        assert_eq!(toggled_all["mirror_scope"], "all");
+
+        // Unknown desktop_actor without conversation/transcript still fails closed.
+        let missing_dyn = handle_clone_adopt(
+            &ctx,
+            "lead-work",
+            "Missing",
+            None,
+            None,
+            None,
+            Some("missing-dyn"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("nonexistent-actor"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(missing_dyn["ok"], false);
+        assert_eq!(missing_dyn["error"], "clone_desktop_actor_unknown");
+
+        // Dynamic zero-restart desktop_actor with conversation + mirror_scope=all succeeds and registers queue.
+        let dyn_tp = dir.join("dyn-transcript.jsonl");
+        let dyn_ok = handle_clone_adopt(
+            &ctx,
+            "lead-work",
+            "动态桌面分身",
+            Some(8899),
+            None,
+            None,
+            Some("dyn-worker"),
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("dyn-worker"),
+            Some("11111111-2222-3333-4444-555555555555"),
+            Some(&dyn_tp),
+            None,
+            None,
+            true,
+            Some("all"),
+        );
+        assert_eq!(dyn_ok["ok"], true, "{dyn_ok}");
+        assert_eq!(dyn_ok["clone"]["mirror_scope"], "all");
+        let dyn_rec = clones.get("dyn-worker").unwrap();
+        let (dyn_qdir, resolved_tp, _) = resolve_clone_desktop_meta(&daemon, &dyn_rec).unwrap();
+        assert_eq!(dyn_qdir, daemon.config.state_dir.join("queues/dyn-worker"));
+        assert_eq!(resolved_tp.as_deref(), Some(dyn_tp.as_path()));
+        assert!(
+            hub.bot_statuses()
+                .iter()
+                .any(|s| s["bot"].as_str() == Some("dyn-worker"))
+        );
+        let dyn_synth = synthesize_compiled_route(&daemon, &dyn_rec).unwrap();
+        assert!(matches!(
+            dyn_synth.spec.runtime,
+            DaemonRuntimeSpec::DesktopPull {
+                mirror_desktop_turns: true,
+                mirror_scope: crate::daemon_config::MirrorScope::All,
+                ..
+            }
+        ));
         assert!(
             calls
                 .lock()
@@ -3482,8 +3697,11 @@ mod tests {
             true,
             None,
             None,
+            None,
+            None,
             Some("one_shot"),
             false,
+            None,
         );
         assert_eq!(agy_fork["ok"], false);
         assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
@@ -3506,7 +3724,10 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             false,
+            None,
         );
         assert_eq!(agy_fork_acp["ok"], true);
         let rec_acp = clones.get("agy-fork-acp").unwrap();
@@ -4010,6 +4231,8 @@ mod tests {
             fast: None,
             transport: None,
             desktop_actor: None,
+            desktop_conversation: None,
+            desktop_transcript_path: None,
             trust_domain: "personal".to_owned(),
             cwd: PathBuf::from("/tmp"),
             add_dirs: Vec::new(),
@@ -4025,6 +4248,7 @@ mod tests {
             created_epoch: 1,
             archived_epoch: None,
             mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::default(),
         };
         let en = build_clone_identity_prompt(&rec, "Owner", crate::i18n::Locale::En);
         assert!(en.contains("independent Clone Thread"));

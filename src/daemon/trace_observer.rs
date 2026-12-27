@@ -1312,11 +1312,13 @@ pub(crate) fn spawn_passive_observers(
             transcript_path,
             workspace_root,
             mirror_desktop_turns,
+            mirror_scope,
             ..
         } = &route.spec.runtime
         else {
             continue;
         };
+        let mirror_scope = *mirror_scope;
         let resolved_tp = transcript_path.clone().or_else(|| {
             if *mirror_desktop_turns {
                 std::env::var_os("HOME").and_then(|h| {
@@ -1384,6 +1386,7 @@ pub(crate) fn spawn_passive_observers(
                         &cursors_bg,
                         init_reply_gen,
                     )
+                    .with_scope(mirror_scope)
                 });
                 while !stop.load(Ordering::Acquire) {
                     thread::sleep(OBSERVER_STAT_INTERVAL);
@@ -1452,9 +1455,9 @@ pub(crate) fn spawn_passive_observers(
                     {
                         continue;
                     }
-                    let Some(ref desktop_actor) = rec.desktop_actor else {
+                    if rec.desktop_actor.is_none() {
                         continue;
-                    };
+                    }
                     let Some(thread_id) = Id::new(rec.thread_id) else {
                         continue;
                     };
@@ -1462,7 +1465,7 @@ pub(crate) fn spawn_passive_observers(
                         continue;
                     };
                     let Some((_, tp_opt, ws_opt)) =
-                        super::clone::resolve_desktop_actor_meta(&daemon_sup, desktop_actor)
+                        super::clone::resolve_clone_desktop_meta(&daemon_sup, &rec)
                     else {
                         continue;
                     };
@@ -1488,6 +1491,7 @@ pub(crate) fn spawn_passive_observers(
                                 &cursors_sup,
                                 reply_gen,
                             )
+                            .with_scope(rec.mirror_scope)
                         });
                     if entry.channel() != thread_id || entry.transcript_path() != tp.as_path() {
                         *entry = super::desktop_mirror::DesktopMirrorState::new(
@@ -1497,7 +1501,10 @@ pub(crate) fn spawn_passive_observers(
                             ws_opt.or_else(|| Some(rec.cwd.clone())),
                             &cursors_sup,
                             reply_gen,
-                        );
+                        )
+                        .with_scope(rec.mirror_scope);
+                    } else if entry.scope() != rec.mirror_scope {
+                        entry.set_scope(rec.mirror_scope);
                     }
                     entry.tick(api, &cursors_sup, reply_gen, locale);
                 }

@@ -5,17 +5,28 @@
 //! Safety & anti-loop invariants:
 //! - Opt-in (`mirror_desktop_turns: false` by default); permanently forbidden
 //!   on `shared_locked`, `family_restricted`, and `shared_room` surfaces.
-//! - Layer 1 isolation: only mirrors `USER_INPUT (USER_EXPLICIT, DONE)` turns;
-//!   `SYSTEM_MESSAGE` turns (Discord/peer_bus/local_notify/schedule) stay dark.
+//! - Layer 1 isolation (`mirror_scope: "user_only"` default): mirrors native
+//!   desktop `USER_INPUT (USER_EXPLICIT, DONE)` turns plus async completions
+//!   strictly attributed to the originating human turn (within TTL and per-turn
+//!   cap), excluding unrelated `batonbird wait` / peer-bus / cron wakeups.
+//!   When `mirror_scope: "all"` is enabled, substantive collaboration,
+//!   subagent, background-task, and scheduled wakeups are also mirrored L3
+//!   silent with a compressed 1-line gray subtext header (zero raw envelopes).
 //! - Layer 2 suppression: skips mirroring the assistant reply whenever the turn
 //!   invoked `batonbird send`/`reply` or bumped `channel_reply_gen`.
 //! - Layer 3 idempotency: `0600` persisted `last_mirrored_step_index`, starts
 //!   at EOF (`backfill = 0`) on boot/enable, and posts strictly L3 silent
 //!   (`flags: 4096`, `replied_user: false`, `allowed_mentions.parse: []`).
 use crate::{
-    desktop_pull::{is_self_reply_or_send_command_str, unquote_json_string},
+    daemon_config::MirrorScope,
+    desktop_pull::{
+        classify_generic_background_task, is_self_reply_or_send_command_str, unquote_json_string,
+    },
     discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
-    i18n::{Locale, mirror_desktop_prompt_header, mirror_desktop_reply_header},
+    i18n::{
+        Locale, mirror_bg_task_header, mirror_collab_wakeup_header, mirror_desktop_prompt_header,
+        mirror_desktop_reply_header, mirror_scheduled_wakeup_header, mirror_system_wakeup_header,
+    },
     lane_runtime::{Result, ensure_private_dir},
     presentation::{RenderContext, RenderEngine, render_for_discord_delivery},
     preview::DiscordPreview,
@@ -23,7 +34,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     num::NonZeroU64 as Id,
@@ -31,7 +42,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MIRROR_CURSORS_FILE: &str = "mirror-cursors.json";
@@ -39,6 +50,11 @@ const FULL_TRANSCRIPT_NAME: &str = "transcript_full.jsonl";
 const FULL_LOOKUP_TAIL_BYTES: u64 = 512 * 1024;
 const FULL_LOOKUP_MAX_SCAN_LINES: usize = 20_000;
 const SAME_TICK_PACE_MS: u64 = 150;
+const ASYNC_ANCHOR_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_ASYNC_REPLIES_PER_TURN: u32 = 3;
+const MAX_PENDING_IDS: usize = 64;
+const BG_TASK_SPAWN_MARKER: &str = "Tool is running as a background task with task id:";
+const CREATED_SUBAGENT_MARKER: &str = "Created the following subagent:";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct MirrorCursorFile {
@@ -427,6 +443,227 @@ fn is_silent_reply_marker(text: &str) -> bool {
     t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
 }
 
+fn is_listener_heartbeat_reply(raw: &str) -> bool {
+    if is_silent_reply_marker(raw) {
+        return true;
+    }
+    let trimmed = raw.trim().trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '.' | '。' | '!' | '！' | ',' | '，' | '✅' | '⏳' | '·')
+    });
+    if trimmed.is_empty() || trimmed.chars().count() > 48 {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    matches!(
+        trimmed,
+        "已恢复监听" | "恢复监听" | "监听已恢复" | "已重新挂载监听" | "已挂起监听" | "已重挂监听"
+    ) || matches!(
+        low.as_str(),
+        "listener resumed" | "listener active" | "resumed listening" | "waiting for next message"
+    )
+}
+
+fn extract_background_task_id(content: &str) -> Option<String> {
+    let rest = content.split_once(BG_TASK_SPAWN_MARKER)?.1;
+    let tok = rest
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')'))
+        .next()?
+        .trim();
+    (!tok.is_empty()).then(|| tok.to_owned())
+}
+
+fn extract_created_subagent_id(content: &str) -> Option<String> {
+    let rest = content.split_once(CREATED_SUBAGENT_MARKER)?.1;
+    let start = rest.find('{')?;
+    let val: Value = serde_json::Deserializer::from_str(&rest[start..])
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    let cid = val["conversationId"].as_str()?.trim();
+    is_uuid_like(cid).then(|| cid.to_owned())
+}
+
+fn extract_finished_task_id(content: &str) -> Option<String> {
+    let after = content.split_once("Task id \"")?.1;
+    let (tid, tail) = after.split_once('"')?;
+    let clean = tid.trim();
+    (tail.trim_start().starts_with("finished") && !clean.is_empty()).then(|| clean.to_owned())
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &ch) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if ch != b'-' {
+                return false;
+            }
+        } else if !ch.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_sender_label(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!clean.is_empty()).then(|| clean.chars().take(40).collect())
+}
+
+fn parse_envelope_sender_and_handback(text: &str) -> Option<(Option<String>, bool)> {
+    let trimmed = text.trim_start();
+    let is_bus = trimmed.starts_with("[PEER_BUS")
+        || trimmed.starts_with("[LOCAL_NOTIFY")
+        || trimmed.starts_with("[FEDERATION")
+        || text.contains("[PEER_BUS |")
+        || text.contains("[LOCAL_NOTIFY |")
+        || text.contains("[FEDERATION |");
+    if !is_bus {
+        return None;
+    }
+    let header_line = text
+        .lines()
+        .find(|l| {
+            let t = l.trim_start();
+            t.starts_with("[PEER_BUS")
+                || t.starts_with("[LOCAL_NOTIFY")
+                || t.starts_with("[FEDERATION")
+        })
+        .unwrap_or(trimmed);
+    let inner = header_line
+        .trim_start()
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or("");
+    let mut sender = None;
+    let mut is_handback = false;
+    for part in inner.split('|').map(str::trim) {
+        if let Some(raw_from) = part.strip_prefix("from=") {
+            let from_clean = raw_from.trim();
+            if let Some((_, rest)) = from_clean.split_once('(') {
+                let lbl = rest.strip_suffix(')').unwrap_or(rest);
+                sender = sanitize_sender_label(lbl);
+            }
+            if sender.is_none() {
+                sender = sanitize_sender_label(from_clean);
+            }
+        } else if let Some(intent) = part.strip_prefix("intent=")
+            && intent.trim().eq_ignore_ascii_case("handback")
+        {
+            is_handback = true;
+        }
+    }
+    Some((sender, is_handback))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WaitSystemKind {
+    ListenerChurn,
+    DiscordHumanInbound,
+    BusWakeup {
+        sender: Option<String>,
+        is_handback: bool,
+    },
+}
+
+fn classify_wait_system_message(content: &str) -> Option<WaitSystemKind> {
+    let looks_like_wait_output = content.contains("Command output:")
+        || content.trim_start().starts_with('{')
+        || content.contains("batonbird wait")
+        || content.contains("agent-relay wait");
+    if !looks_like_wait_output {
+        return None;
+    }
+    let search_slice = content
+        .split_once("Command output:")
+        .map_or(content, |(_, tail)| tail);
+    let json_start = search_slice.find('{')?;
+    let val: Value = serde_json::Deserializer::from_str(&search_slice[json_start..])
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    if val["ok"].as_bool() == Some(false) {
+        let err = val["error"].as_str().unwrap_or("");
+        if matches!(err, "replaced" | "timeout" | "stopping") {
+            return Some(WaitSystemKind::ListenerChurn);
+        }
+        return None;
+    }
+    if val["ok"].as_bool() == Some(true)
+        && let Some(item) = val.get("item").filter(|v| v.is_object())
+    {
+        let prompt = item["prompt"].as_str().unwrap_or("");
+        let one_way = item["one_way_wakeup"].as_bool().unwrap_or(false);
+        if let Some((env_sender, is_handback)) = parse_envelope_sender_and_handback(prompt) {
+            let sender = item["sender_label"]
+                .as_str()
+                .and_then(sanitize_sender_label)
+                .or(env_sender)
+                .or_else(|| {
+                    item["sender_actor"]
+                        .as_str()
+                        .and_then(sanitize_sender_label)
+                });
+            return Some(WaitSystemKind::BusWakeup {
+                sender,
+                is_handback,
+            });
+        }
+        if one_way {
+            let sender = item["sender_label"]
+                .as_str()
+                .and_then(sanitize_sender_label)
+                .or_else(|| {
+                    item["sender_actor"]
+                        .as_str()
+                        .and_then(sanitize_sender_label)
+                });
+            return Some(WaitSystemKind::BusWakeup {
+                sender,
+                is_handback: false,
+            });
+        }
+        if item.get("msg_id").is_some() && item.get("channel").is_some() {
+            return Some(WaitSystemKind::DiscordHumanInbound);
+        }
+    }
+    None
+}
+
+fn is_scheduled_system_message(sender: &str, content: &str) -> bool {
+    let low_sender = sender.to_ascii_lowercase();
+    let trimmed = content.trim_start();
+    trimmed.starts_with("Cron:")
+        || trimmed.starts_with("[SCHEDULE")
+        || content.contains("\nCron:")
+        || content.contains("[SCHEDULE |")
+        || content.contains("scheduled task")
+        || low_sender.contains("cron")
+        || low_sender.contains("schedule")
+}
+
+fn bounded_insert(set: &mut BTreeSet<String>, value: String) {
+    if set.contains(&value) {
+        return;
+    }
+    while set.len() >= MAX_PENDING_IDS {
+        if set.pop_first().is_none() {
+            break;
+        }
+    }
+    set.insert(value);
+}
+
 fn has_truncated_content(val: &Value) -> bool {
     val["truncated_fields"]
         .as_array()
@@ -561,6 +798,13 @@ fn send_l3_silent(
     .is_ok()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MirrorTurnKind {
+    UserExplicit,
+    AsyncContinuation,
+    SystemWakeup,
+}
+
 /// Per-target 0-token mirror tailer. Starts strictly at EOF (`backfill = 0`).
 pub struct DesktopMirrorState {
     target_key: String,
@@ -568,12 +812,21 @@ pub struct DesktopMirrorState {
     transcript_path: PathBuf,
     workspace_root: Option<PathBuf>,
     home_dir: Option<PathBuf>,
+    scope: MirrorScope,
     tail_offset: u64,
     partial: String,
     in_user_turn: bool,
+    turn_kind: Option<MirrorTurnKind>,
+    active_wakeup_header: Option<String>,
     self_sent_in_turn: bool,
     turn_start_reply_gen: u64,
     last_mirrored_step: u64,
+    pending_task_ids: BTreeSet<String>,
+    pending_subagent_ids: BTreeSet<String>,
+    has_async_delegation: bool,
+    awaiting_async_finish: bool,
+    async_anchor_at: Option<Instant>,
+    async_replies_mirrored: u32,
 }
 
 impl DesktopMirrorState {
@@ -594,13 +847,35 @@ impl DesktopMirrorState {
             transcript_path,
             workspace_root,
             home_dir,
+            scope: MirrorScope::UserOnly,
             tail_offset,
             partial: String::new(),
             in_user_turn: false,
+            turn_kind: None,
+            active_wakeup_header: None,
             self_sent_in_turn: false,
             turn_start_reply_gen: initial_reply_gen,
             last_mirrored_step,
+            pending_task_ids: BTreeSet::new(),
+            pending_subagent_ids: BTreeSet::new(),
+            has_async_delegation: false,
+            awaiting_async_finish: false,
+            async_anchor_at: None,
+            async_replies_mirrored: 0,
         }
+    }
+
+    pub fn with_scope(mut self, scope: MirrorScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub fn scope(&self) -> MirrorScope {
+        self.scope
+    }
+
+    pub fn set_scope(&mut self, scope: MirrorScope) {
+        self.scope = scope;
     }
 
     pub fn channel(&self) -> Id {
@@ -611,12 +886,45 @@ impl DesktopMirrorState {
         &self.transcript_path
     }
 
+    fn clear_async_anchor(&mut self) {
+        self.pending_task_ids.clear();
+        self.pending_subagent_ids.clear();
+        self.has_async_delegation = false;
+        self.awaiting_async_finish = false;
+        self.async_anchor_at = None;
+        self.async_replies_mirrored = 0;
+    }
+
+    fn has_pending_async_work(&self) -> bool {
+        self.has_async_delegation
+            || !self.pending_task_ids.is_empty()
+            || !self.pending_subagent_ids.is_empty()
+    }
+
+    fn reset_active_turn(&mut self) {
+        self.in_user_turn = false;
+        self.turn_kind = None;
+        self.active_wakeup_header = None;
+        self.self_sent_in_turn = false;
+    }
+
     pub fn tick(
         &mut self,
         api: &DiscordPreview,
         cursors: &MirrorCursorStore,
         current_reply_gen: u64,
         locale: Locale,
+    ) {
+        self.tick_at(api, cursors, current_reply_gen, locale, Instant::now());
+    }
+
+    pub fn tick_at(
+        &mut self,
+        api: &DiscordPreview,
+        cursors: &MirrorCursorStore,
+        current_reply_gen: u64,
+        locale: Locale,
+        now: Instant,
     ) {
         let Ok(meta) = fs::metadata(&self.transcript_path) else {
             return;
@@ -660,8 +968,8 @@ impl DesktopMirrorState {
                     if val["source"].as_str() != Some("USER_EXPLICIT")
                         || val["status"].as_str() != Some("DONE")
                     {
-                        self.in_user_turn = false;
-                        self.self_sent_in_turn = false;
+                        self.reset_active_turn();
+                        self.clear_async_anchor();
                         continue;
                     }
                     let Some(step_index) = val["step_index"].as_u64() else {
@@ -683,13 +991,17 @@ impl DesktopMirrorState {
                         || is_pasted_bus_envelope(&raw)
                     {
                         super::telemetry::record_mirror_skipped();
-                        self.in_user_turn = false;
-                        self.self_sent_in_turn = false;
+                        self.reset_active_turn();
+                        self.clear_async_anchor();
                         continue;
                     }
+                    self.clear_async_anchor();
                     self.in_user_turn = true;
+                    self.turn_kind = Some(MirrorTurnKind::UserExplicit);
+                    self.active_wakeup_header = None;
                     self.self_sent_in_turn = false;
                     self.turn_start_reply_gen = current_reply_gen;
+                    self.async_anchor_at = Some(now);
                     if step_index > self.last_mirrored_step {
                         let formatted = format_mirrored_user_prompt(
                             &raw,
@@ -724,9 +1036,178 @@ impl DesktopMirrorState {
                         }
                     }
                 }
+                Some("GENERIC") => {
+                    if self.in_user_turn || self.awaiting_async_finish {
+                        let content = val["content"].as_str().unwrap_or("");
+                        if classify_generic_background_task(&val).0 {
+                            if let Some(tid) = extract_background_task_id(content) {
+                                bounded_insert(&mut self.pending_task_ids, tid);
+                            }
+                            self.has_async_delegation = true;
+                        }
+                        if let Some(cid) = extract_created_subagent_id(content) {
+                            bounded_insert(&mut self.pending_subagent_ids, cid);
+                            self.has_async_delegation = true;
+                        }
+                    }
+                }
                 Some("SYSTEM_MESSAGE") => {
-                    self.in_user_turn = false;
-                    self.self_sent_in_turn = false;
+                    let sender = val["sender"].as_str().unwrap_or("");
+                    let content = val["content"].as_str().unwrap_or("");
+                    // Rule 1: hard cancel / server restart always drops pending state.
+                    if content.contains("stopped due to server restart")
+                        || content.contains("stopped due to user force cancellation")
+                    {
+                        self.reset_active_turn();
+                        self.clear_async_anchor();
+                        continue;
+                    }
+                    // Rule 2: plan-execute handoffs keep the current turn intact.
+                    let trimmed_content = content.trim_start();
+                    if trimmed_content.starts_with("Plan mode is off:")
+                        || trimmed_content.starts_with("[plan review]")
+                    {
+                        continue;
+                    }
+                    // Rule 3: silent run heartbeat preserves async anchor without opening a reply turn.
+                    if content.contains("Background command is still running after") {
+                        self.in_user_turn = false;
+                        self.turn_kind = None;
+                        self.active_wakeup_header = None;
+                        continue;
+                    }
+                    // Rule 4: waiter churn / Discord inbound / bus wakeups from `wait`.
+                    if let Some(wait_kind) = classify_wait_system_message(content) {
+                        match wait_kind {
+                            WaitSystemKind::ListenerChurn => {
+                                self.reset_active_turn();
+                            }
+                            WaitSystemKind::DiscordHumanInbound => {
+                                self.reset_active_turn();
+                                self.clear_async_anchor();
+                            }
+                            WaitSystemKind::BusWakeup {
+                                sender: lbl,
+                                is_handback,
+                            } => {
+                                self.clear_async_anchor();
+                                if self.scope == MirrorScope::All {
+                                    self.in_user_turn = true;
+                                    self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
+                                    self.self_sent_in_turn = false;
+                                    self.turn_start_reply_gen = current_reply_gen;
+                                    self.active_wakeup_header = Some(mirror_collab_wakeup_header(
+                                        locale,
+                                        lbl.as_deref(),
+                                        is_handback,
+                                    ));
+                                } else {
+                                    self.reset_active_turn();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Rule 5: direct bus/collab wakeup envelope.
+                    if let Some((lbl, is_handback)) = parse_envelope_sender_and_handback(content) {
+                        self.clear_async_anchor();
+                        if self.scope == MirrorScope::All {
+                            self.in_user_turn = true;
+                            self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
+                            self.self_sent_in_turn = false;
+                            self.turn_start_reply_gen = current_reply_gen;
+                            self.active_wakeup_header = Some(mirror_collab_wakeup_header(
+                                locale,
+                                lbl.as_deref(),
+                                is_handback,
+                            ));
+                        } else {
+                            self.reset_active_turn();
+                        }
+                        continue;
+                    }
+                    let finished_tid = extract_finished_task_id(content)
+                        .or_else(|| sender.contains("/task-").then(|| sender.to_owned()));
+                    let owned_by_pending_task = finished_tid
+                        .as_ref()
+                        .is_some_and(|tid| self.pending_task_ids.contains(tid));
+                    // Rule 6: cron / schedule wakeups (unless matching an owned one-shot task ID).
+                    if !owned_by_pending_task && is_scheduled_system_message(sender, content) {
+                        if self.scope == MirrorScope::All {
+                            self.clear_async_anchor();
+                            self.in_user_turn = true;
+                            self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
+                            self.self_sent_in_turn = false;
+                            self.turn_start_reply_gen = current_reply_gen;
+                            self.active_wakeup_header =
+                                Some(mirror_scheduled_wakeup_header(locale).to_owned());
+                        } else {
+                            self.reset_active_turn();
+                            self.clear_async_anchor();
+                        }
+                        continue;
+                    }
+                    // Rule 7: background task completion or subagent / peer message.
+                    let anchor_fresh = self.awaiting_async_finish
+                        && self
+                            .async_anchor_at
+                            .is_some_and(|t| now.saturating_duration_since(t) <= ASYNC_ANCHOR_TTL)
+                        && self.async_replies_mirrored < MAX_ASYNC_REPLIES_PER_TURN;
+                    let is_wait_text =
+                        content.contains("batonbird wait") || content.contains("agent-relay wait");
+                    let owned_async = if anchor_fresh {
+                        if let Some(ref tid) = finished_tid {
+                            if is_wait_text {
+                                false
+                            } else if self.pending_task_ids.remove(tid) {
+                                true
+                            } else {
+                                self.pending_task_ids.is_empty() && self.has_async_delegation
+                            }
+                        } else if is_uuid_like(sender) {
+                            if self.pending_subagent_ids.remove(sender) {
+                                true
+                            } else {
+                                self.pending_subagent_ids.is_empty() && self.has_async_delegation
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if owned_async {
+                        self.in_user_turn = true;
+                        self.turn_kind = Some(MirrorTurnKind::AsyncContinuation);
+                        self.active_wakeup_header = None;
+                        self.self_sent_in_turn = false;
+                        self.turn_start_reply_gen = current_reply_gen;
+                    } else if self.scope == MirrorScope::All && !content.trim().is_empty() {
+                        if is_wait_text {
+                            self.reset_active_turn();
+                            continue;
+                        }
+                        self.in_user_turn = true;
+                        self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
+                        self.self_sent_in_turn = false;
+                        self.turn_start_reply_gen = current_reply_gen;
+                        self.active_wakeup_header = Some(if finished_tid.is_some() {
+                            mirror_bg_task_header(locale).to_owned()
+                        } else if is_uuid_like(sender) {
+                            mirror_collab_wakeup_header(locale, None, false)
+                        } else {
+                            mirror_system_wakeup_header(locale).to_owned()
+                        });
+                    } else {
+                        self.reset_active_turn();
+                        if self.awaiting_async_finish
+                            && self
+                                .async_anchor_at
+                                .is_none_or(|t| now.saturating_duration_since(t) > ASYNC_ANCHOR_TTL)
+                        {
+                            self.clear_async_anchor();
+                        }
+                    }
                 }
                 Some("PLANNER_RESPONSE") => {
                     if !self.in_user_turn {
@@ -735,7 +1216,15 @@ impl DesktopMirrorState {
                     if let Some(calls) = val["tool_calls"].as_array()
                         && !calls.is_empty()
                     {
+                        let tracks_async = matches!(
+                            self.turn_kind,
+                            Some(MirrorTurnKind::UserExplicit | MirrorTurnKind::AsyncContinuation)
+                        );
                         for call in calls {
+                            let name = call["name"].as_str().unwrap_or("");
+                            if tracks_async && matches!(name, "invoke_subagent" | "run_workflow") {
+                                self.has_async_delegation = true;
+                            }
                             let args = &call["args"];
                             let cmdline = args["CommandLine"]
                                 .as_str()
@@ -756,9 +1245,20 @@ impl DesktopMirrorState {
                     if val["status"].as_str() != Some("DONE") {
                         continue;
                     }
+                    let kind = self.turn_kind.unwrap_or(MirrorTurnKind::UserExplicit);
+                    let wakeup_header = self.active_wakeup_header.take();
+                    let tracks_async = matches!(
+                        kind,
+                        MirrorTurnKind::UserExplicit | MirrorTurnKind::AsyncContinuation
+                    );
                     if self.self_sent_in_turn || current_reply_gen > self.turn_start_reply_gen {
                         super::telemetry::record_mirror_skipped();
-                        self.in_user_turn = false;
+                        self.reset_active_turn();
+                        if tracks_async && self.has_pending_async_work() {
+                            self.awaiting_async_finish = true;
+                        } else if tracks_async {
+                            self.clear_async_anchor();
+                        }
                         continue;
                     }
                     let Some(step_index) = val["step_index"].as_u64() else {
@@ -776,20 +1276,42 @@ impl DesktopMirrorState {
                     }
                     .unwrap_or_default();
                     self.in_user_turn = false;
-                    if is_silent_reply_marker(&raw) {
+                    self.turn_kind = None;
+                    if raw.trim().is_empty() && tracks_async && self.has_pending_async_work() {
+                        self.awaiting_async_finish = true;
+                        continue;
+                    }
+                    if is_silent_reply_marker(&raw)
+                        || (kind == MirrorTurnKind::SystemWakeup
+                            && is_listener_heartbeat_reply(&raw))
+                    {
                         super::telemetry::record_mirror_skipped();
+                        if tracks_async && self.has_pending_async_work() {
+                            self.awaiting_async_finish = true;
+                        } else if tracks_async {
+                            self.clear_async_anchor();
+                        }
                         continue;
                     }
                     if step_index > self.last_mirrored_step {
                         if sent_in_tick && !cfg!(test) {
                             thread::sleep(Duration::from_millis(SAME_TICK_PACE_MS));
                         }
-                        let formatted = format_mirrored_assistant_reply(
-                            &raw,
-                            self.workspace_root.as_deref(),
-                            self.home_dir.as_deref(),
-                            locale,
-                        );
+                        let formatted = if let Some(hdr) = wakeup_header.as_deref() {
+                            let cleaned = redact_mirror_text(
+                                raw.trim(),
+                                self.workspace_root.as_deref(),
+                                self.home_dir.as_deref(),
+                            );
+                            format!("{hdr}\n{cleaned}")
+                        } else {
+                            format_mirrored_assistant_reply(
+                                &raw,
+                                self.workspace_root.as_deref(),
+                                self.home_dir.as_deref(),
+                                locale,
+                            )
+                        };
                         if send_l3_silent(
                             api,
                             self.channel,
@@ -801,12 +1323,20 @@ impl DesktopMirrorState {
                             super::telemetry::record_mirror_sent();
                             let _ = super::emit(serde_json::json!({
                                 "mirror_delivered": self.target_key,
-                                "kind": "reply",
+                                "kind": if kind == MirrorTurnKind::SystemWakeup {
+                                    "wakeup_reply"
+                                } else {
+                                    "reply"
+                                },
                                 "step": step_index,
                             }));
                             self.last_mirrored_step = step_index;
                             cursors.advance(&self.target_key, step_index);
                             sent_in_tick = true;
+                            if kind == MirrorTurnKind::AsyncContinuation {
+                                self.async_replies_mirrored =
+                                    self.async_replies_mirrored.saturating_add(1);
+                            }
                         } else {
                             super::telemetry::record_mirror_fail();
                             let _ = super::emit(serde_json::json!({
@@ -815,6 +1345,14 @@ impl DesktopMirrorState {
                                 "step": step_index,
                             }));
                         }
+                    }
+                    if tracks_async
+                        && self.has_pending_async_work()
+                        && self.async_replies_mirrored < MAX_ASYNC_REPLIES_PER_TURN
+                    {
+                        self.awaiting_async_finish = true;
+                    } else if tracks_async {
+                        self.clear_async_anchor();
                     }
                 }
                 _ => {}
@@ -1179,5 +1717,383 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         assert!(!out.contains("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0"));
         assert!(!out.contains("/Users/alice/"));
         assert!(out.contains("./src/lib.rs"));
+    }
+
+    #[test]
+    fn user_only_mirrors_background_task_subagent_and_plan_mode_finish() {
+        let dir = temp_dir("async-user-only");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut st = DesktopMirrorState::new(
+            "route:test".to_owned(),
+            Id::new(100).unwrap(),
+            tp.clone(),
+            Some(dir.clone()),
+            &cursors,
+            0,
+        );
+        let t0 = Instant::now();
+
+        // 1. Human prompt -> background GENERIC task -> empty parent reply -> still-running heartbeat -> task finish -> reply.
+        append_line(
+            &tp,
+            &json!({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Run full build"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Tool is running as a background task with task id: conv-1/task-9\nTask Description: cargo build --release"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": ""}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 4, "type": "SYSTEM_MESSAGE", "sender": "conv-1/task-9", "content": "Background command is still running after 60s:"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Ignore heartbeat chatter"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 6, "type": "SYSTEM_MESSAGE", "sender": "conv-1/task-9", "content": "Task id \"conv-1/task-9\" finished with result: Command exited with code 0."}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 7, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Build succeeded cleanly."}).to_string(),
+        );
+        st.tick_at(&api, &cursors, 0, Locale::En, t0);
+
+        // 2. Human prompt -> invoke_subagent + Created subagent -> Plan mode handoff -> subagent UUID callback -> reply.
+        let sub_id = "11111111-2222-3333-4444-555555555555";
+        append_line(
+            &tp,
+            &json!({"step_index": 8, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Delegate review"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 9, "type": "SYSTEM_MESSAGE", "sender": "system", "content": "Plan mode is off: this turn runs on the execution model."}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "invoke_subagent", "args": {"Role": "Reviewer"}}]}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 11, "type": "GENERIC", "status": "DONE", "content": format!("Created the following subagent:\n{{\"conversationId\":\"{sub_id}\"}}")}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 12, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Started reviewer."}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 13, "type": "SYSTEM_MESSAGE", "sender": sub_id, "content": "Review complete: LGTM"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 14, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Reviewer signed off."}).to_string(),
+        );
+        st.tick_at(&api, &cursors, 0, Locale::En, t0 + Duration::from_secs(60));
+
+        let sent = calls.lock().unwrap();
+        let contents: Vec<&str> = sent
+            .iter()
+            .filter_map(|(_, _, p)| p["content"].as_str())
+            .collect();
+        assert!(contents.iter().any(|c| c.contains("Run full build")));
+        assert!(
+            contents
+                .iter()
+                .any(|c| c.contains("Build succeeded cleanly."))
+        );
+        assert!(
+            !contents
+                .iter()
+                .any(|c| c.contains("Ignore heartbeat chatter"))
+        );
+        assert!(contents.iter().any(|c| c.contains("Delegate review")));
+        assert!(contents.iter().any(|c| c.contains("Started reviewer.")));
+        assert!(contents.iter().any(|c| c.contains("Reviewer signed off.")));
+        for (_, _, p) in sent.iter() {
+            assert_eq!(p["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_only_blocks_wait_bus_cron_ttl_cancel_and_dedups_self_sent() {
+        let dir = temp_dir("async-isolation");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut st = DesktopMirrorState::new(
+            "route:test".to_owned(),
+            Id::new(100).unwrap(),
+            tp.clone(),
+            Some(dir.clone()),
+            &cursors,
+            0,
+        );
+        let t0 = Instant::now();
+
+        // Human prompt + background task, then wait/peer_bus/cron must NOT leak.
+        append_line(
+            &tp,
+            &json!({"step_index": 1, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Start job"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "Tool is running as a background task with task id: conv-1/task-1\nTask Description: sleep 10"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": ""}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 4, "type": "SYSTEM_MESSAGE", "sender": "conv-1/task-2", "content": "Task id \"conv-1/task-2\" finished with result: Command output:\n[PEER_BUS | from=peer(Peer Bot) | intent=dispatch]\nhello"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Must stay hidden bus"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 6, "type": "SYSTEM_MESSAGE", "sender": "cron", "content": "Cron: daily digest"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 7, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Must stay hidden cron"}).to_string(),
+        );
+        st.tick_at(&api, &cursors, 0, Locale::En, t0);
+
+        // TTL expired (>30m).
+        append_line(
+            &tp,
+            &json!({"step_index": 8, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Slow job"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 9, "type": "GENERIC", "status": "DONE", "content": "Tool is running as a background task with task id: conv-1/task-3\nTask Description: long-job"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": ""}).to_string(),
+        );
+        st.tick_at(&api, &cursors, 0, Locale::En, t0);
+        append_line(
+            &tp,
+            &json!({"step_index": 11, "type": "SYSTEM_MESSAGE", "sender": "conv-1/task-3", "content": "Task id \"conv-1/task-3\" finished with result: ok"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 12, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Expired reply hidden"}).to_string(),
+        );
+        st.tick_at(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t0 + Duration::from_secs(31 * 60),
+        );
+
+        // Server restart / force cancel clears anchor.
+        append_line(
+            &tp,
+            &json!({"step_index": 13, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Cancelled job"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 14, "type": "GENERIC", "status": "DONE", "content": "Tool is running as a background task with task id: conv-1/task-4\nTask Description: work"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 15, "type": "SYSTEM_MESSAGE", "sender": "sys", "content": "stopped due to user force cancellation"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 16, "type": "SYSTEM_MESSAGE", "sender": "conv-1/task-4", "content": "Task id \"conv-1/task-4\" finished with result: ok"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 17, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Cancelled reply hidden"}).to_string(),
+        );
+        st.tick_at(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t0 + Duration::from_secs(32 * 60),
+        );
+
+        // Self-sent async finish is deduplicated cleanly.
+        append_line(
+            &tp,
+            &json!({"step_index": 18, "type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "Self sent job"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 19, "type": "GENERIC", "status": "DONE", "content": "Tool is running as a background task with task id: conv-1/task-5\nTask Description: job"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 20, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": ""}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 21, "type": "SYSTEM_MESSAGE", "sender": "conv-1/task-5", "content": "Task id \"conv-1/task-5\" finished with result: ok"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 22, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "batonbird send test --text ok"}}]}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 23, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Duplicate reply hidden"}).to_string(),
+        );
+        st.tick_at(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t0 + Duration::from_secs(33 * 60),
+        );
+
+        let sent = calls.lock().unwrap();
+        let contents: Vec<&str> = sent
+            .iter()
+            .filter_map(|(_, _, p)| p["content"].as_str())
+            .collect();
+        for forbidden in [
+            "Must stay hidden bus",
+            "Must stay hidden cron",
+            "Expired reply hidden",
+            "Cancelled reply hidden",
+            "Duplicate reply hidden",
+        ] {
+            assert!(
+                !contents.iter().any(|c| c.contains(forbidden)),
+                "unexpectedly mirrored: {forbidden}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scope_all_mirrors_collab_and_cron_with_headers_and_filters_noise() {
+        let dir = temp_dir("scope-all");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut st = DesktopMirrorState::new(
+            "route:test".to_owned(),
+            Id::new(100).unwrap(),
+            tp.clone(),
+            Some(dir.clone()),
+            &cursors,
+            0,
+        )
+        .with_scope(MirrorScope::All);
+        let t0 = Instant::now();
+
+        // 1. Direct PEER_BUS wakeup -> compressed header, no raw envelope.
+        append_line(
+            &tp,
+            &json!({"step_index": 1, "type": "SYSTEM_MESSAGE", "sender": "bus", "content": "[PEER_BUS | from=peer(Peer Bot) | intent=dispatch | thread=t-1]\nPlease check logs."}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 2, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Logs look healthy."}).to_string(),
+        );
+
+        // 2. Wait JSON one_way_wakeup handback -> compressed handback header.
+        let wait_bus = json!({"ok": true, "item": {"msg_id": 10, "channel": 100, "one_way_wakeup": true, "sender_actor": "peer", "sender_label": "Peer Bot", "prompt": "[PEER_BUS | from=peer(Peer Bot) | intent=handback]\nDone"}}).to_string();
+        append_line(
+            &tp,
+            &json!({"step_index": 3, "type": "SYSTEM_MESSAGE", "sender": "conv/task-1", "content": format!("Command output:\n{wait_bus}")}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Integrated handback."}).to_string(),
+        );
+
+        // 3. Listener heartbeat reply is suppressed.
+        append_line(
+            &tp,
+            &json!({"step_index": 5, "type": "SYSTEM_MESSAGE", "sender": "bus", "content": "[PEER_BUS | from=peer(Peer Bot) | intent=notify]\nping"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "已恢复监听"}).to_string(),
+        );
+
+        // 4. Normal Discord human wait inbound & replaced churn stay suppressed.
+        let wait_human = json!({"ok": true, "item": {"msg_id": 20, "channel": 100, "one_way_wakeup": false, "prompt": "hi from discord"}}).to_string();
+        append_line(
+            &tp,
+            &json!({"step_index": 7, "type": "SYSTEM_MESSAGE", "sender": "conv/task-2", "content": format!("Command output:\n{wait_human}")}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 8, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Discord inbound must not mirror"}).to_string(),
+        );
+        let wait_churn = json!({"ok": false, "error": "replaced"}).to_string();
+        append_line(
+            &tp,
+            &json!({"step_index": 9, "type": "SYSTEM_MESSAGE", "sender": "conv/task-3", "content": format!("Command output:\n{wait_churn}")}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 10, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Replaced churn must not mirror"}).to_string(),
+        );
+
+        // 5. Cron wakeup mirrors with scheduled header.
+        append_line(
+            &tp,
+            &json!({"step_index": 11, "type": "SYSTEM_MESSAGE", "sender": "cron", "content": "Cron: hourly check"}).to_string(),
+        );
+        append_line(
+            &tp,
+            &json!({"step_index": 12, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "All green."}).to_string(),
+        );
+
+        // 6. Self-sent wakeup reply is suppressed via reply_gen bump during turn.
+        st.tick_at(&api, &cursors, 0, Locale::En, t0);
+        append_line(
+            &tp,
+            &json!({"step_index": 13, "type": "SYSTEM_MESSAGE", "sender": "bus", "content": "[PEER_BUS | from=peer(Peer Bot) | intent=dispatch]\nreply"}).to_string(),
+        );
+        st.tick_at(&api, &cursors, 0, Locale::En, t0 + Duration::from_secs(2));
+        append_line(
+            &tp,
+            &json!({"step_index": 14, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [], "content": "Already replied via IPC"}).to_string(),
+        );
+        st.tick_at(&api, &cursors, 1, Locale::En, t0 + Duration::from_secs(5));
+
+        let sent = calls.lock().unwrap();
+        let contents: Vec<&str> = sent
+            .iter()
+            .filter_map(|(_, _, p)| p["content"].as_str())
+            .collect();
+        assert_eq!(contents.len(), 3, "got: {contents:?}");
+        assert!(contents[0].starts_with("-# 🔄 Collab wakeup · from Peer Bot\nLogs look healthy."));
+        assert!(!contents[0].contains("[PEER_BUS"));
+        assert!(
+            contents[1].starts_with("-# 🔄 Collab handback · from Peer Bot\nIntegrated handback.")
+        );
+        assert!(contents[2].starts_with("-# ⏱️ Scheduled wakeup\nAll green."));
+        for (_, _, p) in sent.iter() {
+            assert_eq!(p["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

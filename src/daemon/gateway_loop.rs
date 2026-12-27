@@ -240,6 +240,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         );
     }
 
+    let clones = Arc::new(super::clone::CloneRegistry::open(&daemon.config.state_dir)?);
     let mut desktop_queues: BTreeMap<String, DesktopQueue> = BTreeMap::new();
     for route in &daemon.routes {
         if route.spec.mode != LaneMode::Active {
@@ -256,13 +257,19 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             desktop_queues.insert(lp.actor_key.clone(), DesktopQueue::open(&lp.queue_dir)?);
         }
     }
-    let desktop_hub =
-        (!desktop_queues.is_empty()).then(|| Arc::new(DesktopHub::new(desktop_queues)));
+    for rec in clones.list(None, false) {
+        if let Some(ref actor) = rec.desktop_actor
+            && !desktop_queues.contains_key(actor)
+            && let Some((q_dir, _, _)) = super::clone::resolve_clone_desktop_meta(&daemon, &rec)
+        {
+            desktop_queues.insert(actor.clone(), DesktopQueue::open(&q_dir)?);
+        }
+    }
+    let desktop_hub = Some(Arc::new(DesktopHub::new(desktop_queues)));
 
     let conv_locks = Arc::new(super::turn::ConversationLocks::default());
     let session_pool = Arc::new(super::codex_app_server::EngineSessionPool::new());
     crate::i18n::set_process_locale(daemon.default_locale);
-    let clones = Arc::new(super::clone::CloneRegistry::open(&daemon.config.state_dir)?);
     let overrides = Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir));
     let quota_store = Arc::new(QuotaStore::from_daemon(&daemon));
     let model_catalog = Arc::new(ModelCatalogStore::from_daemon(&daemon));

@@ -511,9 +511,8 @@ fn wake_actor_with_ask_decision(
             if let Some(hub) = ctx.hub.as_ref()
                 && let Some(api) = ctx.clients.get(&clone.owner_bot).cloned()
             {
-                let (_, tp, ws) =
-                    super::clone::resolve_desktop_actor_meta(&ctx.daemon, desktop_actor)
-                        .unwrap_or((std::path::PathBuf::new(), None, Some(clone.cwd.clone())));
+                let (_, tp, ws) = super::clone::resolve_clone_desktop_meta(&ctx.daemon, &clone)
+                    .unwrap_or((std::path::PathBuf::new(), None, Some(clone.cwd.clone())));
                 let item = DesktopQueueItem {
                     seq: 0,
                     bot: desktop_actor.clone(),

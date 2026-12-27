@@ -723,9 +723,12 @@ pub(crate) fn parse_cli_clone_command(
             let mut effort = None;
             let mut fork = false;
             let mut desktop_actor = None;
+            let mut desktop_conversation = None;
+            let mut desktop_transcript_path = None;
             let mut auto_archive_mins = None;
             let mut transport = None;
             let mut mirror_desktop_turns = false;
+            let mut mirror_scope = None;
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -779,9 +782,25 @@ pub(crate) fn parse_cli_clone_command(
                     }
                     "--fork" => fork = true,
                     "--mirror-desktop" => mirror_desktop_turns = true,
+                    "--mirror-scope" => {
+                        i += 1;
+                        let raw = args.get(i).ok_or("bad_arg")?;
+                        let sc = crate::daemon_config::MirrorScope::parse(raw)
+                            .ok_or("bad_mirror_scope")?;
+                        mirror_scope = Some(sc.as_str().to_owned());
+                    }
                     "--desktop-actor" => {
                         i += 1;
                         desktop_actor = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--conversation" | "--desktop-conversation" => {
+                        i += 1;
+                        desktop_conversation = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--transcript" => {
+                        i += 1;
+                        desktop_transcript_path =
+                            Some(PathBuf::from(args.get(i).ok_or("bad_arg")?));
                     }
                     "--auto-archive" => {
                         i += 1;
@@ -868,9 +887,12 @@ pub(crate) fn parse_cli_clone_command(
                     effort,
                     fork,
                     desktop_actor,
+                    desktop_conversation,
+                    desktop_transcript_path,
                     auto_archive_mins,
                     transport,
                     mirror_desktop_turns,
+                    mirror_scope,
                 },
                 true,
             ))
@@ -883,9 +905,17 @@ pub(crate) fn parse_cli_clone_command(
                 "off" | "false" | "0" => false,
                 _ => return Err("bad_arg"),
             };
+            let mut scope = None;
             let mut i = 4usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--scope" => {
+                        i += 1;
+                        let raw = args.get(i).ok_or("bad_arg")?;
+                        let sc = crate::daemon_config::MirrorScope::parse(raw)
+                            .ok_or("bad_mirror_scope")?;
+                        scope = Some(sc.as_str().to_owned());
+                    }
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -896,7 +926,11 @@ pub(crate) fn parse_cli_clone_command(
             }
             Ok((
                 socket,
-                DesktopIpcRequest::CloneMirror { clone_id, enabled },
+                DesktopIpcRequest::CloneMirror {
+                    clone_id,
+                    enabled,
+                    scope,
+                },
                 true,
             ))
         }
@@ -2204,8 +2238,70 @@ mod tests {
             DesktopIpcRequest::CloneMirror {
                 ref clone_id,
                 enabled: true,
+                scope: None,
             } if clone_id == "reader-arch"
         ));
+        let (_, req_mirror_all, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "mirror",
+            "reader-arch",
+            "on",
+            "--scope",
+            "all",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_mirror_all,
+            DesktopIpcRequest::CloneMirror {
+                ref clone_id,
+                enabled: true,
+                scope: Some(ref sc),
+            } if clone_id == "reader-arch" && sc == "all"
+        ));
+        let (_, req_dyn_adopt, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "adopt",
+            "--owner",
+            "lead-main",
+            "--name",
+            "Dynamic",
+            "--desktop-actor",
+            "dyn-worker",
+            "--conversation",
+            "11111111-2222-3333-4444-555555555555",
+            "--transcript",
+            "/tmp/transcript.jsonl",
+            "--mirror-desktop",
+            "--mirror-scope",
+            "all",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_dyn_adopt,
+            DesktopIpcRequest::CloneAdopt {
+                ref desktop_actor,
+                ref desktop_conversation,
+                ref desktop_transcript_path,
+                mirror_desktop_turns: true,
+                ref mirror_scope,
+                ..
+            } if desktop_actor.as_deref() == Some("dyn-worker")
+                && desktop_conversation.as_deref() == Some("11111111-2222-3333-4444-555555555555")
+                && desktop_transcript_path.as_deref() == Some(std::path::Path::new("/tmp/transcript.jsonl"))
+                && mirror_scope.as_deref() == Some("all")
+        ));
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone",
+                "mirror",
+                "reader-arch",
+                "on",
+                "--scope",
+                "invalid",
+            ]))
+            .unwrap_err(),
+            "bad_mirror_scope"
+        );
         let (_, req_mirror_off, _) =
             parse_cli_clone_command(&args(&["clone", "mirror", "reader-arch", "off"])).unwrap();
         assert!(matches!(

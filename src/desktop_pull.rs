@@ -38,12 +38,78 @@ const IPC_FIRST_LINE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const MAX_CONCURRENT_IPC_CONNS: usize = 32;
 const TRANSCRIPT_ACTIVE_WINDOW: Duration = Duration::from_secs(60);
+const TRANSCRIPT_ERROR_TAIL_BYTES: u64 = 16 * 1024;
+const CONSECUTIVE_ERROR_THRESHOLD: usize = 3;
+
+/// Return `true` when the trailing complete JSONL records in `path` end with
+/// at least `threshold` consecutive `ERROR_MESSAGE` entries and no subsequent
+/// `PLANNER_RESPONSE`, `USER_INPUT`, or `GENERIC` record. Bounded tail read.
+pub(crate) fn transcript_tail_has_error_loop(path: &Path, threshold: usize) -> bool {
+    if threshold == 0 {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    if len == 0 {
+        return false;
+    }
+    let start = len.saturating_sub(TRANSCRIPT_ERROR_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if file
+        .take(TRANSCRIPT_ERROR_TAIL_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut consecutive_errors = 0usize;
+    for (idx, line) in lines.iter().enumerate().rev() {
+        if start > 0 && idx == 0 {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        match val["type"].as_str() {
+            Some("ERROR_MESSAGE") => {
+                consecutive_errors += 1;
+                if consecutive_errors >= threshold {
+                    return true;
+                }
+            }
+            Some("PLANNER_RESPONSE" | "USER_INPUT" | "GENERIC") => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
 
 pub(crate) fn is_transcript_recently_active(path: Option<&Path>, max_age: Duration) -> bool {
-    path.and_then(|p| fs::metadata(p).ok())
+    let Some(p) = path else {
+        return false;
+    };
+    let recent = fs::metadata(p)
+        .ok()
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age <= max_age)
+        .is_some_and(|age| age <= max_age);
+    recent && !transcript_tail_has_error_loop(p, CONSECUTIVE_ERROR_THRESHOLD)
 }
 
 /// Durable queue entry delivered to a `desktop_pull` bot's `wait` consumer.
@@ -1177,15 +1243,23 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         desktop_actor: Option<String>,
         #[serde(default)]
+        desktop_conversation: Option<String>,
+        #[serde(default)]
+        desktop_transcript_path: Option<PathBuf>,
+        #[serde(default)]
         auto_archive_mins: Option<u32>,
         #[serde(default)]
         transport: Option<String>,
         #[serde(default)]
         mirror_desktop_turns: bool,
+        #[serde(default)]
+        mirror_scope: Option<String>,
     },
     CloneMirror {
         clone_id: String,
         enabled: bool,
+        #[serde(default)]
+        scope: Option<String>,
     },
     CloneSwitch {
         clone_id: String,
@@ -1455,6 +1529,18 @@ impl DesktopHub {
 
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Acquire)
+    }
+
+    /// Dynamically register a durable `DesktopQueue` for `bot` if absent,
+    /// enabling zero-restart `clone adopt --desktop-actor`.
+    pub fn ensure_queue(&self, bot: &str, queue_dir: &Path) -> Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
+        if inner.queues.contains_key(bot) {
+            return Ok(());
+        }
+        let queue = DesktopQueue::open(queue_dir)?;
+        inner.queues.insert(bot.to_owned(), queue);
+        Ok(())
     }
 
     /// Wake idle waiting desktop consumers for any items queued durably while draining.
@@ -2896,6 +2982,55 @@ mod tests {
             Some(&path),
             Duration::from_secs(60)
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transcript_recently_active_rejects_trailing_error_loop_only() {
+        let dir = temp_dir("transcript-err-loop");
+        let path = dir.join("transcript.jsonl");
+        let err_line =
+            json!({"type": "ERROR_MESSAGE", "status": "DONE", "error": "timeout"}).to_string();
+        let planner_line = json!({"type": "PLANNER_RESPONSE", "status": "DONE"}).to_string();
+
+        // 2 trailing ERROR_MESSAGE entries remain active.
+        fs::write(&path, format!("{err_line}\n{err_line}\n")).unwrap();
+        assert!(is_transcript_recently_active(
+            Some(&path),
+            Duration::from_secs(60)
+        ));
+
+        // 3 trailing ERROR_MESSAGE entries are flagged inactive (retry loop).
+        fs::write(&path, format!("{err_line}\n{err_line}\n{err_line}\n")).unwrap();
+        assert!(!is_transcript_recently_active(
+            Some(&path),
+            Duration::from_secs(60)
+        ));
+
+        // 4 ERROR_MESSAGE entries followed by 1 PLANNER_RESPONSE recover to active.
+        fs::write(
+            &path,
+            format!("{err_line}\n{err_line}\n{err_line}\n{err_line}\n{planner_line}\n"),
+        )
+        .unwrap();
+        assert!(is_transcript_recently_active(
+            Some(&path),
+            Duration::from_secs(60)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_hub_ensure_queue_registers_dynamically_and_is_idempotent() {
+        let dir = temp_dir("hub-ensure-queue");
+        let hub = DesktopHub::new(BTreeMap::new());
+        assert!(hub.bot_statuses().is_empty());
+        let qdir = dir.join("queues/dyn-worker");
+        hub.ensure_queue("dyn-worker", &qdir).unwrap();
+        hub.ensure_queue("dyn-worker", &qdir).unwrap();
+        let statuses = hub.bot_statuses();
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0]["bot"], "dyn-worker");
         let _ = fs::remove_dir_all(&dir);
     }
 

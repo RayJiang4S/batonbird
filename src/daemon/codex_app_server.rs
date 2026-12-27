@@ -2001,8 +2001,8 @@ def run_turn(tid, turn_id, prompt):
     send({{"method":"item/started","params":{{"threadId":tid,"turnId":turn_id,"startedAtMs":3,"item":{{"id":"msg1","type":"agentMessage"}}}}}})
     send({{"method":"item/agentMessage/delta","params":{{"threadId":tid,"turnId":turn_id,"itemId":"msg1","delta":text}}}})
     send({{"method":"item/completed","params":{{"threadId":tid,"turnId":turn_id,"completedAtMs":4,"item":{{"id":"msg1","type":"agentMessage","text":text}}}}}})
-    send({{"method":"turn/completed","params":{{"threadId":tid,"turn":{{"id":turn_id,"status":"completed"}}}}}})
     active_turn = None
+    send({{"method":"turn/completed","params":{{"threadId":tid,"turn":{{"id":turn_id,"status":"completed"}}}}}})
 
 if sys.argv[1:3] != ["app-server", "--stdio"]:
     sys.exit(2)
@@ -2040,8 +2040,8 @@ for raw in sys.stdin:
                 send({{"method":"item/plan/delta","params":{{"threadId":t,"turnId":tr,"itemId":"p1","delta":"Plan:\n1. "}}}})
                 send({{"method":"item/plan/delta","params":{{"threadId":t,"turnId":tr,"itemId":"p1","delta":pr}}}})
                 send({{"method":"item/completed","params":{{"threadId":t,"turnId":tr,"item":{{"id":"p1","type":"plan","text":f"Plan:\n1. {{pr}}"}}}}}})
-                send({{"method":"turn/completed","params":{{"threadId":t,"turn":{{"id":tr,"status":"completed"}}}}}})
                 globals().__setitem__("active_turn", None)
+                send({{"method":"turn/completed","params":{{"threadId":t,"turn":{{"id":tr,"status":"completed"}}}}}})
             threading.Thread(target=run_plan, daemon=True).start()
         else:
             threading.Thread(target=run_turn, args=(tid, turn_id, prompt), daemon=True).start()

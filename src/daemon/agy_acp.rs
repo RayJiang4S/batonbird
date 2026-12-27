@@ -1192,11 +1192,17 @@ def send(obj):
         sys.stdout.write(json.dumps(obj) + "\n")
         sys.stdout.flush()
 
+def finish_send(obj):
+    global in_prompt
+    with state_lock:
+        in_prompt = False
+    send(obj)
+
 def emit_update(sid, upd):
     send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": upd}}}})
 
 def finish_prompt_chain(sid, req_id, base_text):
-    global cancelled
+    global cancelled, in_prompt
     if MODE == "eof":
         time.sleep(0.08)
         os._exit(1)
@@ -1208,11 +1214,15 @@ def finish_prompt_chain(sid, req_id, base_text):
         emit_update(sid, {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "kind": "execute", "title": "wait cancel"}})
         deadline = time.time() + 4.0
         while time.time() < deadline:
+            do_cancel = False
             with state_lock:
                 if cancelled:
-                    send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "cancelled"}}}})
                     cancelled = False
-                    return
+                    in_prompt = False
+                    do_cancel = True
+            if do_cancel:
+                send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "cancelled"}}}})
+                return
             time.sleep(0.02)
     if MODE == "spawn_grandchild":
         p = subprocess.Popen(["sleep", "60"])
@@ -1236,7 +1246,7 @@ def finish_prompt_chain(sid, req_id, base_text):
                     break
             time.sleep(0.02)
         else:
-            send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+            finish_send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
             return
         send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
         emit_update(sid, {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"s1:{{s1_text}}"}}}})
@@ -1249,17 +1259,17 @@ def finish_prompt_chain(sid, req_id, base_text):
                     break
             time.sleep(0.02)
         else:
-            send({{"jsonrpc": "2.0", "id": s1_id, "result": {{"stopReason": "end_turn"}}}})
+            finish_send({{"jsonrpc": "2.0", "id": s1_id, "result": {{"stopReason": "end_turn"}}}})
             return
         send({{"jsonrpc": "2.0", "id": s1_id, "result": {{"stopReason": "end_turn"}}}})
         emit_update(sid, {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"s2:{{s2_text}}"}}}})
-        send({{"jsonrpc": "2.0", "id": s2_id, "result": {{"stopReason": "end_turn"}}}})
+        finish_send({{"jsonrpc": "2.0", "id": s2_id, "result": {{"stopReason": "end_turn"}}}})
         return
 
     if MODE == "reject_steer":
         time.sleep(0.6)
 
-    send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+    finish_send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
 
 if sys.argv[1:3] != ["acp", "--stdio"]:
     sys.exit(2)

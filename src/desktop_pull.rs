@@ -2352,6 +2352,7 @@ where
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                     let _ = stream.write_all(b"{\"ok\":false,\"error\":\"ipc_busy\"}\n");
                     let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
                     continue;
                 }
                 let h = Arc::clone(&handler);
@@ -2426,8 +2427,10 @@ fn ipc_exchange(mut stream: UnixStream, req: &DesktopIpcRequest) -> Result<Value
         Err(e)
             if matches!(
                 e.kind(),
-                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-            ) =>
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::NotConnected
+            ) || e.raw_os_error() == Some(libc::EPROTOTYPE) =>
         {
             true
         }
@@ -2857,6 +2860,16 @@ mod tests {
         let entered_srv = Arc::clone(&entered);
         let release = Arc::new((Mutex::new(false), Condvar::new()));
         let release_srv = Arc::clone(&release);
+        struct ReleaseGuard<'a>(&'a (Mutex<bool>, Condvar));
+        impl Drop for ReleaseGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, cvar) = self.0;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                    cvar.notify_all();
+                }
+            }
+        }
         let srv = spawn_ipc_server_with_limits(
             sock.clone(),
             Arc::clone(&stopping),
@@ -2874,19 +2887,23 @@ mod tests {
 
         let s1 = sock.clone();
         let first = thread::spawn(move || ipc_call(&s1, &DesktopIpcRequest::Status).unwrap());
-        while !entered.load(Ordering::Acquire) {
+        let _release_guard = ReleaseGuard(&release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::Acquire) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(5));
         }
+        assert!(
+            entered.load(Ordering::Acquire),
+            "first IPC worker did not enter handler"
+        );
 
-        let busy = ipc_call(&sock, &DesktopIpcRequest::Status).unwrap();
-        assert_eq!(busy["ok"], false);
-        assert_eq!(busy["error"], "ipc_busy");
-
-        {
-            let (lock, cvar) = &*release;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
+        for _ in 0..10 {
+            let busy = ipc_call(&sock, &DesktopIpcRequest::Status).unwrap();
+            assert_eq!(busy["ok"], false);
+            assert_eq!(busy["error"], "ipc_busy");
         }
+
+        drop(_release_guard);
         assert_eq!(first.join().unwrap()["ok"], true);
 
         stopping.store(true, Ordering::Release);

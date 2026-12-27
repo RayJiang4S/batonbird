@@ -16,12 +16,20 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::{Component, Path, PathBuf},
+    fs::{self, File},
+    io::Read,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
+#[cfg(target_os = "macos")]
+use std::{
+    fs::OpenOptions,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::Component,
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
@@ -375,6 +383,7 @@ fn sha256_file_hex(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
+#[cfg(target_os = "macos")]
 fn validate_shim_executable(path: &Path) -> Result<()> {
     let s = path.to_str().ok_or("shim_invalid")?;
     if s.is_empty() || s.chars().any(char::is_control) {
@@ -733,12 +742,14 @@ fn run_check(opts: &CheckOptions) -> (Value, String, bool) {
     (resp, lines.join("\n"), ok)
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) struct WarmupLaunchdGuard<F: FnOnce(&str, &Path)> {
     label: String,
     temp_dir: PathBuf,
     cleanup: Option<F>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl<F: FnOnce(&str, &Path)> WarmupLaunchdGuard<F> {
     pub(crate) fn new(label: String, temp_dir: PathBuf, cleanup: F) -> Self {
         Self {
@@ -749,6 +760,7 @@ impl<F: FnOnce(&str, &Path)> WarmupLaunchdGuard<F> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl<F: FnOnce(&str, &Path)> Drop for WarmupLaunchdGuard<F> {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {

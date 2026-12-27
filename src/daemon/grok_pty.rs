@@ -640,6 +640,7 @@ pub fn run_grok_pty_quota(
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
+            #[allow(clippy::useless_conversion)]
             libc::ioctl(0, libc::TIOCSCTTY.into(), 0);
             Ok(())
         });

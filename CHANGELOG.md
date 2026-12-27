@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.8.6`
+
+- Add a lightweight `↪️` reaction acknowledgment on steered user messages in both solo lanes and Clone Threads so mid-turn follow-ups stay distinguishable even when Discord groups consecutive messages.
+- Simplify the steer trace banner wording to drop owner labels (`Steered with follow-up` and localized equivalents).
+- Show concrete failure/timeout reasons, silent duration (for `idle_timeout`), and the last observed step on collapsed error trace cards across headless, clone, and slash turns.
+- Fix Linux CI portability (`SO_PEERCRED`, portable `libc::tm`, gated macOS-only permission helpers, timezone-independent quota tests), replace deprecated `AtomicUsize::fetch_update` with `compare_exchange_weak`, and split fast `ubuntu-latest` `ci.yml` from `macos.yml`.
+
 ## `v0.8.5`
 
 - Stamp millisecond `ts` timestamps onto `super::emit` structured events when running in `--serve` mode (CLI JSON output unchanged).

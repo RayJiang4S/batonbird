@@ -2950,6 +2950,19 @@ mod tests {
                 .ends_with("/channels/22/messages/42/reactions/%E2%9C%85/@me")
         );
         assert!(calls[2].2.starts_with("multipart/form-data; boundary="));
+        assert!(api.add_reaction(
+            ch,
+            orig,
+            crate::daemon::persistent_watchdog::STEER_ACK_EMOJI
+        ));
+        let updated = log.lock().unwrap().clone();
+        let steer_call = updated.last().unwrap();
+        assert_eq!(steer_call.0, "PUT");
+        assert!(
+            steer_call
+                .1
+                .ends_with("/channels/22/messages/42/reactions/%E2%86%AA%EF%B8%8F/@me")
+        );
     }
 
     #[test]

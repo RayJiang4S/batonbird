@@ -783,6 +783,11 @@ fn dispatch_inbound_message(
                                 if let Some(dir) = lane_dir_bg {
                                     super::turn::bump_watermark(&wm_bg, &dir, event.id);
                                 }
+                                let _ = api_bg.add_reaction(
+                                    event.channel,
+                                    event.id,
+                                    super::persistent_watchdog::STEER_ACK_EMOJI,
+                                );
                                 let _ = super::emit(json!({
                                     "steered": event.id,
                                     "lane": lane_key_bg,

@@ -1713,6 +1713,10 @@ pub(crate) fn spawn_owner_clone_turn(
                     == super::persistent_watchdog::SteerOutcome::Steered
             {
                 clones.update_watermark(&cid, msg.id.get());
+                if let Some(tid) = Id::new(rec.thread_id) {
+                    let _ =
+                        api.add_reaction(tid, msg.id, super::persistent_watchdog::STEER_ACK_EMOJI);
+                }
                 let _ = super::emit(json!({"clone_steered": cid, "msg_id": msg.id}));
                 return;
             }

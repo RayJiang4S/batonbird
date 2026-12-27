@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const STEER_ACK_EMOJI: &str = "↪️";
 pub(crate) const DEFAULT_IDLE_REAP_TTL: Duration = Duration::from_secs(480);
 pub(crate) const INTERRUPT_GRACE_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const SIGTERM_GRACE_TIMEOUT: Duration = Duration::from_secs(2);

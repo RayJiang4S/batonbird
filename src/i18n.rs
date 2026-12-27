@@ -755,10 +755,29 @@ pub fn stale_timeout_collapsed_notice(locale: Locale) -> &'static str {
     stale_wait_quiet_notice(locale)
 }
 
+pub fn transient_scope_error_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "⚠️ Temporary Discord network hiccup while verifying this channel — your last message wasn't executed; please resend.",
+        "⚠️ 与 Discord 瞬时通信波动，本条消息未执行，请重发。",
+    )
+}
+
 pub fn overflow_attached_notice(locale: Locale, char_count: usize) -> String {
     match locale {
-        Locale::En => format!("-# 📎 Full output attached ({char_count} chars)"),
-        Locale::ZhCn => format!("-# 📎 完整内容已打包为附件（共 {char_count} 字）"),
+        Locale::En => format!(
+            "📎 **Full output attached ({char_count} chars — open the attachment above for the complete text).**"
+        ),
+        Locale::ZhCn => format!(
+            "📎 **完整内容过长（共 {char_count} 字），已打包在上方附件中，点击展开阅读全文。**"
+        ),
+    }
+}
+
+pub fn overflow_toc_line(locale: Locale, headings: &[String]) -> String {
+    let joined = headings.join(" · ");
+    match locale {
+        Locale::En => format!("📑 **{} sections in full doc**: {joined}", headings.len()),
+        Locale::ZhCn => format!("📑 **全文共 {} 节**：{joined}", headings.len()),
     }
 }
 
@@ -948,12 +967,26 @@ mod tests {
         }
         assert_eq!(
             overflow_attached_notice(Locale::En, 5120),
-            "-# 📎 Full output attached (5120 chars)"
+            "📎 **Full output attached (5120 chars — open the attachment above for the complete text).**"
         );
         assert_eq!(
             overflow_attached_notice(Locale::ZhCn, 5120),
-            "-# 📎 完整内容已打包为附件（共 5120 字）"
+            "📎 **完整内容过长（共 5120 字），已打包在上方附件中，点击展开阅读全文。**"
         );
+        assert!(
+            overflow_toc_line(Locale::En, &["Overview".to_owned(), "Details".to_owned()])
+                .contains("2 sections in full doc")
+        );
+        assert!(
+            overflow_toc_line(Locale::ZhCn, &["概览".to_owned(), "细节".to_owned()])
+                .contains("全文共 2 节")
+        );
+        assert!(
+            !transient_scope_error_notice(Locale::En)
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+        );
+        assert!(transient_scope_error_notice(Locale::ZhCn).contains("请重发"));
         assert_eq!(sources_bar_prefix(Locale::En, 4), "-# 🔗 Sources (4): ");
         assert_eq!(sources_bar_prefix(Locale::ZhCn, 4), "-# 🔗 参考来源 (4): ");
         assert_eq!(

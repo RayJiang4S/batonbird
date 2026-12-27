@@ -29,7 +29,7 @@ use crate::{
     },
     live_trace::now_epoch_secs,
     neon::{MODEL, PLANNER, default_planner_for_agy_model, is_valid_effort},
-    presentation::{RenderContext, render_for_discord_delivery},
+    presentation::{RenderContext, render_for_discord_delivery_with_limit},
     preview::DiscordPreview,
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -1161,16 +1161,63 @@ pub fn synthesize_compiled_route(
     })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn build_clone_identity_prompt(
     rec: &CloneRecord,
     owner_label: &str,
     locale: crate::i18n::Locale,
 ) -> String {
+    build_clone_identity_prompt_with_policy(
+        rec,
+        owner_label,
+        crate::daemon_config::CloneToRootPolicy::OwnerOnly,
+        &[],
+        locale,
+    )
+}
+
+pub fn build_clone_identity_prompt_with_policy(
+    rec: &CloneRecord,
+    owner_label: &str,
+    policy: crate::daemon_config::CloneToRootPolicy,
+    allow_roots: &[String],
+    locale: crate::i18n::Locale,
+) -> String {
+    use crate::daemon_config::CloneToRootPolicy;
+    let peer_line = match (locale, policy) {
+        (crate::i18n::Locale::En, CloneToRootPolicy::OwnerOnly) => format!(
+            "Peer routing: you can directly contact your owner (`{}`) and sibling clones; contacting other root bots or foreign clones requires your owner or an explicit `clone link`.",
+            rec.owner_bot
+        ),
+        (crate::i18n::Locale::ZhCn, CloneToRootPolicy::OwnerOnly) => format!(
+            "协作路由：你可以直连本尊（`{}`）和同本尊兄弟分身；联系其他本尊或异本尊分身需经本尊转交或先建 `clone link`。",
+            rec.owner_bot
+        ),
+        (crate::i18n::Locale::En, CloneToRootPolicy::Allowlist) => format!(
+            "Peer routing: you can directly contact your owner (`{}`), sibling clones, and allowlisted same-domain root bots ({}); contacting foreign clones requires an explicit `clone link`.",
+            rec.owner_bot,
+            allow_roots.join(", ")
+        ),
+        (crate::i18n::Locale::ZhCn, CloneToRootPolicy::Allowlist) => format!(
+            "协作路由：你可以直连本尊（`{}`）、同本尊兄弟分身及同域白名单本尊（{}）；联系异本尊分身仍需显式 `clone link`。",
+            rec.owner_bot,
+            allow_roots.join("、")
+        ),
+        (crate::i18n::Locale::En, CloneToRootPolicy::SameDomain) => {
+            "Peer routing: you can directly contact any same-domain non-restricted root bot in 1 hop; contacting foreign clones still requires an explicit `clone link`."
+                .to_owned()
+        }
+        (crate::i18n::Locale::ZhCn, CloneToRootPolicy::SameDomain) => {
+            "协作路由：你可以 1 跳直连同域内任意非受限本尊（如反馈或跨助理咨询）；联系其他本尊名下的分身仍需显式 `clone link`。"
+                .to_owned()
+        }
+    };
     match locale {
         crate::i18n::Locale::En => format!(
             "[CLONE_CONTEXT | clone_id={} | owner={}({}) | name={}]\n\
              You are an independent Clone Thread spawned by {} (`{}`) for \"{}\".\n\
              You inherit the same workspace (`{}`), extra directories, and system rules, with an isolated context.\n\
+             {peer_line}\n\
              Before archiving, summarize clearly: (1) core results and evidence; (2) pitfalls encountered; (3) reusable skill or workflow improvements for your owner.",
             rec.clone_id,
             rec.owner_bot,
@@ -1185,6 +1232,7 @@ pub fn build_clone_identity_prompt(
             "[CLONE_CONTEXT | clone_id={} | owner={}({}) | name={}]\n\
              你是 {}（`{}`）针对「{}」孵化的独立分身（Clone Thread）。\n\
              你继承了本尊同等级的工作目录（`{}`）、附加目录与系统守则权限，上下文与本尊完全独立。\n\
+             {peer_line}\n\
              在结案回收前，请务必清晰总结：① 核心成果与证据；② 遇到的踩坑；③ 可沉淀的 Skill / 流程优化建议，供本尊吸收复盘。",
             rec.clone_id,
             rec.owner_bot,
@@ -1315,7 +1363,13 @@ pub(crate) fn execute_clone_turn(
     let base_prompt = if is_fresh {
         format!(
             "{}\n\n{prompt}",
-            build_clone_identity_prompt(&rec, &owner_label, daemon.default_locale)
+            build_clone_identity_prompt_with_policy(
+                &rec,
+                &owner_label,
+                daemon.config.peer_bus.clone_to_root_policy,
+                &daemon.config.peer_bus.allow_clone_to_roots,
+                daemon.default_locale,
+            )
         )
     } else {
         prompt.to_owned()
@@ -1660,7 +1714,7 @@ pub(crate) fn execute_clone_turn(
         Some(ref hdr) if !hdr.trim().is_empty() => format!("{hdr}\n\n{trimmed}"),
         _ => trimmed.to_owned(),
     };
-    let plan = render_for_discord_delivery(
+    let plan = render_for_discord_delivery_with_limit(
         &full_text,
         &RenderContext {
             engine: active_engine.render_engine(),
@@ -1668,6 +1722,7 @@ pub(crate) fn execute_clone_turn(
             home_dir: home_dir.as_deref(),
         },
         daemon.default_locale,
+        daemon.config.delivery.max_inline_chars,
     );
     let base_flags = if silent {
         FLAG_SUPPRESS_NOTIFICATIONS
@@ -4329,6 +4384,45 @@ mod tests {
         assert!(!en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
         let zh = build_clone_identity_prompt(&rec, "主人", crate::i18n::Locale::ZhCn);
         assert!(zh.contains("独立分身"));
+
+        for (policy, allow, needle_en, needle_zh) in [
+            (
+                crate::daemon_config::CloneToRootPolicy::OwnerOnly,
+                vec![],
+                "requires your owner or an explicit `clone link`",
+                "需经本尊转交或先建 `clone link`",
+            ),
+            (
+                crate::daemon_config::CloneToRootPolicy::Allowlist,
+                vec!["batonbird".to_owned()],
+                "allowlisted same-domain root bots (batonbird)",
+                "同域白名单本尊（batonbird）",
+            ),
+            (
+                crate::daemon_config::CloneToRootPolicy::SameDomain,
+                vec![],
+                "any same-domain non-restricted root bot in 1 hop",
+                "1 跳直连同域内任意非受限本尊",
+            ),
+        ] {
+            let p_en = build_clone_identity_prompt_with_policy(
+                &rec,
+                "Owner",
+                policy,
+                &allow,
+                crate::i18n::Locale::En,
+            );
+            assert!(p_en.contains(needle_en));
+            assert!(!p_en.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+            let p_zh = build_clone_identity_prompt_with_policy(
+                &rec,
+                "主人",
+                policy,
+                &allow,
+                crate::i18n::Locale::ZhCn,
+            );
+            assert!(p_zh.contains(needle_zh));
+        }
     }
 
     #[test]

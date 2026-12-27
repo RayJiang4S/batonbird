@@ -1449,6 +1449,7 @@ pub(crate) fn spawn_passive_observers(
         }
         let cursors_bg = Arc::clone(&mirror_cursors);
         let locale = daemon.default_locale;
+        let max_inline_chars = daemon.config.delivery.max_inline_chars;
         let has_explicit_tp = transcript_path.is_some();
         let parser: Arc<dyn TranscriptParser> = Arc::new(AgyTranscriptParser);
 
@@ -1488,6 +1489,7 @@ pub(crate) fn spawn_passive_observers(
                         init_reply_gen,
                     )
                     .with_scope(mirror_scope)
+                    .with_max_inline_chars(max_inline_chars)
                 });
                 while !stop.load(Ordering::Acquire) {
                     thread::sleep(OBSERVER_STAT_INTERVAL);
@@ -1543,6 +1545,7 @@ pub(crate) fn spawn_passive_observers(
             let mut active_mirrors: BTreeMap<String, super::desktop_mirror::DesktopMirrorState> =
                 BTreeMap::new();
             let locale = daemon_sup.default_locale;
+            let max_inline_chars = daemon_sup.config.delivery.max_inline_chars;
             while !stop_sup.load(Ordering::Acquire) {
                 thread::sleep(OBSERVER_STAT_INTERVAL);
                 if stop_sup.load(Ordering::Acquire) {
@@ -1593,6 +1596,7 @@ pub(crate) fn spawn_passive_observers(
                                 reply_gen,
                             )
                             .with_scope(rec.mirror_scope)
+                            .with_max_inline_chars(max_inline_chars)
                         });
                     if entry.channel() != thread_id || entry.transcript_path() != tp.as_path() {
                         *entry = super::desktop_mirror::DesktopMirrorState::new(
@@ -1603,7 +1607,8 @@ pub(crate) fn spawn_passive_observers(
                             &cursors_sup,
                             reply_gen,
                         )
-                        .with_scope(rec.mirror_scope);
+                        .with_scope(rec.mirror_scope)
+                        .with_max_inline_chars(max_inline_chars);
                     } else if entry.scope() != rec.mirror_scope {
                         entry.set_scope(rec.mirror_scope);
                     }

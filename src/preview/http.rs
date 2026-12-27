@@ -141,12 +141,13 @@ impl PreviewHttp {
     }
 
     /// Read-only GET helper dedicated to Discord scope checks.
-    /// Retries ONCE on transport/timeout/5xx/malformed-200 after `retry_backoff`.
+    /// Retries up to 3 times with backoff (`1x`, `3x`, `8x`) on transport/timeout/5xx/malformed-200.
     /// Never retries `4xx` or `429`, and is never used for write operations.
     #[cfg(unix)]
     fn send_scope_get(&self, path: &str, retry_backoff: Duration) -> ScopeGetOutcome {
+        const BACKOFF_MULTIPLIERS: [u32; 3] = [1, 3, 8];
         let agent = self.scope_agent.as_ref().unwrap_or(&self.agent);
-        for attempt in 0..=1 {
+        for attempt in 0..=BACKOFF_MULTIPLIERS.len() {
             let Ok(request) = Request::builder()
                 .method("GET")
                 .uri(format!("https://discord.com/api/v10{path}"))
@@ -197,8 +198,10 @@ impl PreviewHttp {
             if matches!(outcome, ScopeGetOutcome::Ok(_)) {
                 return outcome;
             }
-            if attempt == 0 && !retry_backoff.is_zero() {
-                std::thread::sleep(retry_backoff);
+            if let Some(&mult) = BACKOFF_MULTIPLIERS.get(attempt)
+                && !retry_backoff.is_zero()
+            {
+                std::thread::sleep(retry_backoff.saturating_mul(mult));
             }
         }
         ScopeGetOutcome::Transient
@@ -3369,7 +3372,7 @@ mod scope_tests {
                             .status(403)
                             .body(Body::builder().data(b"{}".to_vec()))?);
                     }
-                    3 if hit == 0 => {
+                    3 if hit < 2 => {
                         return Ok(Response::builder()
                             .status(503)
                             .body(Body::builder().data(b"transient".to_vec()))?);
@@ -3468,7 +3471,7 @@ mod scope_tests {
     }
 
     #[test]
-    fn scope_check_retries_once_on_transient_failure_and_recovers() {
+    fn scope_check_retries_three_times_on_transient_failure_and_recovers() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mode = Arc::new(AtomicUsize::new(3));
         let hits = Arc::new(AtomicUsize::new(0));
@@ -3483,12 +3486,13 @@ mod scope_tests {
             |_| false,
         )
         .unwrap()
-        .with_scope_tuning(Duration::from_secs(60), Duration::from_millis(10));
+        .with_scope_tuning(Duration::from_secs(60), Duration::from_millis(5));
 
+        // First 2 attempts return 503, 3rd attempt recovers with 200.
         assert!(api.check_gateway_scope(3, 50, 1, 2));
-        assert_eq!(hits.load(Ordering::Acquire), 2);
+        assert_eq!(hits.load(Ordering::Acquire), 3);
         assert!(api.check_gateway_scope(3, 50, 1, 2));
-        assert_eq!(hits.load(Ordering::Acquire), 2);
+        assert_eq!(hits.load(Ordering::Acquire), 3);
 
         let calls2 = Arc::new(Mutex::new(Vec::new()));
         let mode2 = Arc::new(AtomicUsize::new(4));
@@ -3504,10 +3508,11 @@ mod scope_tests {
             |_| false,
         )
         .unwrap()
-        .with_scope_tuning(Duration::from_secs(60), Duration::from_millis(10));
+        .with_scope_tuning(Duration::from_secs(60), Duration::from_millis(5));
 
+        // Sustained 503 exhausts all 4 attempts (initial + 3 retries).
         assert!(!api2.check_gateway_scope(3, 50, 1, 2));
-        assert_eq!(hits2.load(Ordering::Acquire), 2);
+        assert_eq!(hits2.load(Ordering::Acquire), 4);
     }
 
     #[test]

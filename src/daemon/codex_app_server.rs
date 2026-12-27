@@ -4,9 +4,9 @@
 use super::{
     engines::{CodexTurnSpec, EngineTurnOutput},
     persistent_watchdog::{
-        COMPACT_MAX_WALL, INTERRUPT_GRACE_TIMEOUT, MAX_OUTPUT_CHARS, PersistentTurnWatchdog,
-        RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT, SteerOutcome, kill_process_group,
-        read_bounded_line, send_raw_json,
+        BoundedLineRead, COMPACT_MAX_WALL, INTERRUPT_GRACE_TIMEOUT, MAX_LINE_BYTES,
+        MAX_OUTPUT_CHARS, PersistentTurnWatchdog, RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT,
+        SteerOutcome, kill_process_group, read_bounded_line_checked, send_raw_json,
     },
 };
 use crate::{
@@ -289,9 +289,39 @@ impl CodexAppServerHandle {
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
                 loop {
-                    match read_bounded_line(&mut reader, &mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
+                    match read_bounded_line_checked(&mut reader, &mut line) {
+                        Ok(BoundedLineRead::Eof) | Err(_) => break,
+                        Ok(BoundedLineRead::Overflow(bytes)) => {
+                            let _ = super::emit(json!({
+                                "rpc_line_overflow": true,
+                                "engine": "codex",
+                                "bytes": bytes,
+                                "limit": MAX_LINE_BYTES,
+                            }));
+                            let has_active_turn = reader_handle
+                                .active_turn
+                                .lock()
+                                .ok()
+                                .is_some_and(|a| a.is_some());
+                            if !has_active_turn
+                                && let Ok(mut pending) = reader_handle.pending_rpc.lock()
+                            {
+                                for (_, slot) in pending.drain() {
+                                    let (lk, cv) = &*slot;
+                                    if let Ok(mut w) = lk.lock() {
+                                        w.response = Some(json!({
+                                            "error": {
+                                                "code": -32001,
+                                                "message": "rpc_line_overflow"
+                                            }
+                                        }));
+                                        cv.notify_all();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(BoundedLineRead::Line(_)) => {
                             let trimmed = line.trim();
                             if !trimmed.starts_with('{') {
                                 continue;
@@ -887,6 +917,7 @@ impl EngineSessionPool {
             } else {
                 let params = json!({
                     "threadId": sid,
+                    "excludeTurns": true,
                     "cwd": spec.cwd.to_string_lossy(),
                     "sandbox": sandbox_mode,
                     "approvalPolicy": "never",
@@ -2771,6 +2802,101 @@ for raw in sys.stdin:
             (super::super::persistent_watchdog::DEFAULT_MAX_CONSECUTIVE_API_RETRIES + 1) as usize
         );
         pool.shutdown_all();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_resume_requests_exclude_turns_handles_large_line_and_fails_fast_on_overflow() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-codex-resume-big-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("rpc.log");
+        let large_exe = dir.join("mock_codex_large");
+        let large_script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    req = json.loads(raw)
+    with open({log_path:?}, "a", encoding="utf-8") as f:
+        f.write(json.dumps({{"method": req.get("method"), "params": req.get("params")}}) + "\n")
+    m = req.get("method")
+    rid = req.get("id")
+    p = req.get("params") or {{}}
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"serverInfo": {{"name": "mock"}}}}}}) + "\n")
+    elif m == "thread/resume":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"thread": {{"id": p["threadId"], "pad": "x" * (400 * 1024)}}}}}}) + "\n")
+    elif m == "turn/start":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"turn": {{"id": "t-1"}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"method": "item/completed", "params": {{"item": {{"type": "agentMessage", "text": "resumed ok"}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"method": "turn/completed", "params": {{"turn": {{"id": "t-1", "status": "completed"}}}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            log_path = log_file.to_string_lossy()
+        );
+        fs::write(&large_exe, large_script).unwrap();
+        fs::set_permissions(&large_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pool = EngineSessionPool::new();
+        let spec = CodexTurnSpec {
+            executable: &large_exe,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            codex_home: None,
+            model: "gpt-6.3-astra",
+            effort: "medium",
+            fast: false,
+            sandbox: false,
+            restricted: false,
+            session_id: Some("sid-large-1"),
+            fork_session: false,
+        };
+        let out = pool
+            .run_codex_turn("codex-large", &spec, "go", None, None, &|| true, || {})
+            .unwrap();
+        assert_eq!(out.text, "resumed ok");
+        let logged = fs::read_to_string(&log_file).unwrap();
+        let resume_req: Value = logged
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|v| v["method"] == "thread/resume")
+            .unwrap();
+        assert_eq!(resume_req["params"]["excludeTurns"], true);
+        pool.shutdown_all();
+
+        let over_exe = dir.join("mock_codex_over");
+        let over_script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    req = json.loads(raw)
+    m = req.get("method")
+    rid = req.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"serverInfo": {{"name": "mock"}}}}}}) + "\n")
+    elif m == "thread/resume":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"thread": {{"id": "sid", "pad": "x" * ({limit} + 64)}}}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            limit = MAX_LINE_BYTES
+        );
+        fs::write(&over_exe, over_script).unwrap();
+        fs::set_permissions(&over_exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pool2 = EngineSessionPool::new();
+        let spec_over = CodexTurnSpec {
+            executable: &over_exe,
+            ..spec
+        };
+        let start = Instant::now();
+        let err = pool2
+            .run_codex_turn("codex-over", &spec_over, "go", None, None, &|| true, || {})
+            .unwrap_err();
+        assert_eq!(err, "rpc_error");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        pool2.shutdown_all();
         let _ = fs::remove_dir_all(&dir);
     }
 }

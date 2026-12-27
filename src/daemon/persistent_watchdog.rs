@@ -26,10 +26,17 @@ pub(crate) const IDLE_TURN_TIMEOUT: Duration = Duration::from_secs(600);
 pub(crate) const COMPACT_MAX_WALL: Duration = Duration::from_secs(13 * 60 + 30);
 pub(crate) const DEFAULT_MAX_CONSECUTIVE_API_RETRIES: u32 = 6;
 pub(crate) const MAX_OUTPUT_CHARS: usize = 128 * 1024;
-const MAX_LINE_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_POLL_BYTES: u64 = 512 * 1024;
 const MAX_TRANSCRIPT_TAIL_FALLBACK_BYTES: u64 = 64 * 1024;
 const MAX_TRANSCRIPT_PARTIAL_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoundedLineRead {
+    Eof,
+    Line(usize),
+    Overflow(usize),
+}
 
 pub(crate) type RetryLogParser = fn(&str) -> Option<(Option<u32>, String)>;
 
@@ -39,7 +46,10 @@ pub enum SteerOutcome {
     NotSteerable,
 }
 
-pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
+pub(crate) fn read_bounded_line_checked<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+) -> io::Result<BoundedLineRead> {
     out.clear();
     let mut buf = Vec::new();
     let mut total = 0usize;
@@ -70,10 +80,21 @@ pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) ->
         reader.consume(n);
         total += n;
     }
-    if !overflow && !buf.is_empty() {
-        out.push_str(&String::from_utf8_lossy(&buf));
+    if total == 0 {
+        return Ok(BoundedLineRead::Eof);
     }
-    Ok(total)
+    if overflow {
+        return Ok(BoundedLineRead::Overflow(total));
+    }
+    out.push_str(&String::from_utf8_lossy(&buf));
+    Ok(BoundedLineRead::Line(total))
+}
+
+pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, out: &mut String) -> io::Result<usize> {
+    match read_bounded_line_checked(reader, out)? {
+        BoundedLineRead::Eof => Ok(0),
+        BoundedLineRead::Line(n) | BoundedLineRead::Overflow(n) => Ok(n),
+    }
 }
 
 pub(crate) fn send_raw_json(stdin: &Mutex<Option<ChildStdin>>, payload: &Value) -> bool {
@@ -811,5 +832,30 @@ mod tests {
             Err("active_wall_limit")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_bounded_line_checked_handles_large_valid_line_and_reports_overflow() {
+        use std::io::Cursor;
+        let big_ok = format!("{{\"ok\":\"{}\"}}\n", "a".repeat(400 * 1024));
+        let mut cursor = Cursor::new(big_ok.as_bytes());
+        let mut line = String::new();
+        assert_eq!(
+            read_bounded_line_checked(&mut cursor, &mut line).unwrap(),
+            BoundedLineRead::Line(big_ok.len())
+        );
+        assert!(line.contains("\"ok\""));
+        assert_eq!(
+            read_bounded_line_checked(&mut cursor, &mut line).unwrap(),
+            BoundedLineRead::Eof
+        );
+
+        let too_big = format!("{}\n", "x".repeat(MAX_LINE_BYTES + 16));
+        let mut cursor_over = Cursor::new(too_big.as_bytes());
+        assert_eq!(
+            read_bounded_line_checked(&mut cursor_over, &mut line).unwrap(),
+            BoundedLineRead::Overflow(too_big.len())
+        );
+        assert!(line.is_empty());
     }
 }

@@ -332,9 +332,12 @@ pub fn suppress_embeds_for_text(text: &str) -> bool {
     count_web_links_outside_code(text) >= 2
 }
 
-pub const OVERFLOW_TOTAL_CHARS: usize = 4500;
+pub const OVERFLOW_TOTAL_CHARS: usize = 12_000;
 pub const OVERFLOW_SINGLE_FENCE_CHARS: usize = 1500;
-pub const OVERFLOW_SUMMARY_CHARS: usize = 800;
+pub const OVERFLOW_SUMMARY_CHARS: usize = 1_500;
+pub const OVERFLOW_MAX_SUMMARY_TOTAL_CHARS: usize = 1_950;
+pub const OVERFLOW_TOC_MAX_ITEMS: usize = 8;
+pub const OVERFLOW_TOC_ITEM_MAX_CHARS: usize = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OverflowPackage {
@@ -641,16 +644,73 @@ fn build_safe_summary_excerpt(text: &str, max_chars: usize) -> String {
     excerpt
 }
 
-/// Pack oversized replies (`> 4500` chars or a single fenced block `> 1500`
-/// chars) into a native `.md` / `.diff` / `.txt` attachment plus a compact
-/// summary excerpt and bilingual subtext hint.
+fn extract_markdown_toc(text: &str, max_items: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut open_fence: Option<(char, usize)> = None;
+    for raw in text.lines() {
+        if let Some((ch, min_len)) = open_fence {
+            if is_closing_fence(raw, ch, min_len) {
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = fence_marker(raw) {
+            open_fence = Some(open);
+            continue;
+        }
+        let trimmed = raw.trim_start();
+        let rest = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "));
+        let Some(heading_raw) = rest else {
+            continue;
+        };
+        let cleaned: String = heading_raw
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .trim_end_matches('#')
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let clipped: String = cleaned.chars().take(OVERFLOW_TOC_ITEM_MAX_CHARS).collect();
+        if seen.insert(clipped.clone()) {
+            out.push(clipped);
+            if out.len() >= max_items {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Pack replies exceeding `OVERFLOW_TOTAL_CHARS` (`12,000` chars) into a native
+/// `.md` / `.diff` / `.txt` attachment plus a paragraph-safe excerpt, optional
+/// 0-token section TOC, and visible attachment notice.
+/// Long single code fences inside an otherwise normal-sized reply are left to
+/// `extract_long_code_blocks` so surrounding prose remains inline.
 pub fn build_overflow_package(
     full_text: &str,
     locale: crate::i18n::Locale,
 ) -> Option<OverflowPackage> {
+    build_overflow_package_with_limit(full_text, locale, OVERFLOW_TOTAL_CHARS)
+}
+
+/// Configurable variant of `build_overflow_package`.
+pub fn build_overflow_package_with_limit(
+    full_text: &str,
+    locale: crate::i18n::Locale,
+    max_inline_chars: usize,
+) -> Option<OverflowPackage> {
     let total_chars = full_text.chars().count();
     let (max_fence_chars, dominant_lang) = longest_fence_info(full_text);
-    if total_chars <= OVERFLOW_TOTAL_CHARS && max_fence_chars <= OVERFLOW_SINGLE_FENCE_CHARS {
+    if total_chars <= max_inline_chars {
         return None;
     }
     let (ext, content_type) = if max_fence_chars > OVERFLOW_SINGLE_FENCE_CHARS
@@ -669,9 +729,19 @@ pub fn build_overflow_package(
     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         bytes.push(b'\n');
     }
-    let excerpt = build_safe_summary_excerpt(full_text, OVERFLOW_SUMMARY_CHARS);
     let notice = crate::i18n::overflow_attached_notice(locale, total_chars);
-    let summary_text = format!("{excerpt}\n\n{notice}");
+    let toc = extract_markdown_toc(full_text, OVERFLOW_TOC_MAX_ITEMS);
+    let toc_line = (toc.len() >= 2).then(|| crate::i18n::overflow_toc_line(locale, &toc));
+    let trailer = match toc_line {
+        Some(ref t) => format!("{t}\n{notice}"),
+        None => notice,
+    };
+    let trailer_chars = trailer.chars().count() + 2; // "\n\n"
+    let excerpt_budget = OVERFLOW_SUMMARY_CHARS
+        .min(OVERFLOW_MAX_SUMMARY_TOTAL_CHARS.saturating_sub(trailer_chars))
+        .max(200);
+    let excerpt = build_safe_summary_excerpt(full_text, excerpt_budget);
+    let summary_text = format!("{excerpt}\n\n{trailer}");
     Some(OverflowPackage {
         summary_text,
         attachment: CodeAttachment {
@@ -692,9 +762,19 @@ pub fn render_for_discord_delivery(
     ctx: &RenderContext<'_>,
     locale: crate::i18n::Locale,
 ) -> DeliveryPlan {
+    render_for_discord_delivery_with_limit(text, ctx, locale, OVERFLOW_TOTAL_CHARS)
+}
+
+/// Configurable variant of `render_for_discord_delivery`.
+pub fn render_for_discord_delivery_with_limit(
+    text: &str,
+    ctx: &RenderContext<'_>,
+    locale: crate::i18n::Locale,
+    max_inline_chars: usize,
+) -> DeliveryPlan {
     let base = render_for_discord(text, ctx);
     let with_sources = append_compact_sources_bar(&base, locale);
-    let overflow = build_overflow_package(&with_sources, locale);
+    let overflow = build_overflow_package_with_limit(&with_sources, locale, max_inline_chars);
     let inline = extract_long_code_blocks(&with_sources, locale);
     DeliveryPlan { overflow, inline }
 }
@@ -1267,30 +1347,51 @@ and https://zeta.example/q.";
     }
 
     #[test]
-    fn overflow_attachment_respects_thresholds_and_chooses_extension() {
+    fn overflow_attachment_respects_thresholds_toc_and_single_fence_rule() {
         use crate::i18n::Locale;
+        // 7,240-char multi-section prose stays inline (below 12,000 default).
+        let medium = "a".repeat(7_240);
+        assert!(build_overflow_package(&medium, Locale::ZhCn).is_none());
         let below = "a".repeat(OVERFLOW_TOTAL_CHARS);
         assert!(build_overflow_package(&below, Locale::En).is_none());
 
-        let above = format!("# V2 Release Summary\n\n{}", "detail line\n".repeat(420));
+        // Single 2,000-char diff fence inside a 2,400-char reply must NOT force whole-reply overflow;
+        // prose remains inline while extract_long_code_blocks extracts snippet-1.diff.
+        let mixed = format!(
+            "Intro prose.\n\n```diff\n{}\n```\n\nClosing notes.",
+            "+line\n".repeat(350)
+        );
+        assert!(build_overflow_package(&mixed, Locale::En).is_none());
+        let inline = extract_long_code_blocks(&mixed, Locale::En);
+        assert_eq!(inline.attachments.len(), 1);
+        assert_eq!(inline.attachments[0].filename, "snippet-1.diff");
+        assert!(inline.text.contains("Intro prose."));
+        assert!(inline.text.contains("Closing notes."));
+
+        // > 12,000-char multi-section doc overflows with TOC, visible notice, and <= 1950-char summary.
+        let above = format!(
+            "# V2 Release Summary\n\n## Architecture\n{}\n\n## Rollout\n{}\n\n## Risks\n{}",
+            "detail line\n".repeat(400),
+            "step line\n".repeat(400),
+            "risk line\n".repeat(400)
+        );
         let pkg = build_overflow_package(&above, Locale::En).unwrap();
         assert_eq!(pkg.attachment.filename, "v2-release-summary.md");
-        assert!(pkg.summary_text.contains("-# 📎 Full output attached ("));
-        assert!(pkg.summary_text.chars().count() <= OVERFLOW_SUMMARY_CHARS + 120);
+        assert!(pkg.summary_text.contains("📑 **4 sections in full doc**:"));
+        assert!(pkg.summary_text.contains("📎 **Full output attached ("));
+        assert!(pkg.summary_text.chars().count() <= OVERFLOW_MAX_SUMMARY_TOTAL_CHARS);
 
         let pkg_zh = build_overflow_package(&above, Locale::ZhCn).unwrap();
-        assert!(
-            pkg_zh
-                .summary_text
-                .contains("-# 📎 完整内容已打包为附件（共 ")
-        );
+        assert!(pkg_zh.summary_text.contains("📑 **全文共 4 节**："));
+        assert!(pkg_zh.summary_text.contains("📎 **完整内容过长（共 "));
+        assert!(pkg_zh.summary_text.chars().count() <= OVERFLOW_MAX_SUMMARY_TOTAL_CHARS);
 
-        let big_diff = format!("```diff\n{}\n```", "+line\n".repeat(280));
+        // Dominant > 12,000-char diff still chooses .diff and closes unclosed excerpt fence.
+        let big_diff = format!("```diff\n{}\n```", "+line\n".repeat(2_200));
         let diff_pkg = build_overflow_package(&big_diff, Locale::En).unwrap();
         assert!(diff_pkg.attachment.filename.ends_with(".diff"));
-        // Unclosed fence in excerpt must be cleanly closed.
         assert!(diff_pkg.summary_text.contains("```diff\n"));
-        assert!(diff_pkg.summary_text.contains("\n```\n\n-# 📎"));
+        assert!(diff_pkg.summary_text.contains("\n```\n\n📎"));
     }
 
     #[test]

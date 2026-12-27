@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.5`
+
+- Fix Codex `app-server` `thread/resume` timing out with `rpc_timeout` on resumed sessions larger than `256 KiB`: pass native `"excludeTurns": true` on `thread/resume`, raise `MAX_LINE_BYTES` from `256 KiB` to `4 MiB`, and switch both Codex `app-server` and AGY `acp` readers to `read_bounded_line_checked` so oversized lines emit structured `rpc_line_overflow` logs and fail idle handshake calls fast instead of silently hanging.
+- Prevent silent dropped messages on brief Discord network hiccups: upgrade read-only `send_scope_get` to 3 exponential retries (`1x` / `3x` / `8x` backoff, 4 attempts total on transient failures only; `4xx` / `429` untouched), and send a clear bilingual notice on `SoloOwner` lanes if a transient scope fetch still fails.
+- Overhaul long-reply UX: raise default inline delivery threshold (`delivery.max_inline_chars`, configurable `2,000..=50,000`) from `4,500` to `12,000` chars, stop single long code fences from forcing whole-reply attachment truncation (individual large code blocks still extract to `snippet-N.ext`), and upgrade overflow summaries to a `1,500`-char paragraph-safe excerpt with a 0-token Markdown section TOC and prominent attachment notice capped within `1,950` chars.
+- Add configurable `peer_bus.clone_to_root_policy` (`owner_only` default / `allowlist` with `allow_clone_to_roots` / `same_domain`) for 1-hop same-domain Clone Thread ↔ Root Bot communication (cross-owner clone-to-clone remains explicit `clone link`, and `family_restricted` / `shared_room` stay permanently locked), surface it in `--offline-check`, and include matching peer-routing guidance in the initial Clone Thread identity prompt.
+
 ## `v0.10.4`
 
 - Add opt-in `trusted_admin_bots` (`Vec<Id>`, default `[]`, hard cap `2`, zero relaxation by default) so explicitly pinned coordinator bots holding Discord `Administrator` (`managed: true` + `tags.bot_id` only) can manage guild channels without breaking `PrivateSolo`, `PrivateCollab`, `PrivateCollabThread`, or `Live Cockpit` scope checks.

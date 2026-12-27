@@ -468,6 +468,32 @@ pub(crate) fn handle_peer_send(
         .unwrap_or_else(|e| json!({"ok": false, "error": e}))
 }
 
+fn clone_root_policy_allows(
+    daemon: &crate::daemon_config::ValidatedDaemon,
+    clone_dom: &str,
+    root_actor: &str,
+    root_dom: &str,
+) -> bool {
+    use crate::daemon_config::CloneToRootPolicy;
+    if clone_dom != root_dom
+        || is_restricted_shared_domain(clone_dom)
+        || is_restricted_shared_domain(root_dom)
+        || daemon.actor_solo_channel(root_actor).is_none()
+    {
+        return false;
+    }
+    match daemon.config.peer_bus.clone_to_root_policy {
+        CloneToRootPolicy::OwnerOnly => false,
+        CloneToRootPolicy::Allowlist => daemon
+            .config
+            .peer_bus
+            .allow_clone_to_roots
+            .iter()
+            .any(|r| r == root_actor),
+        CloneToRootPolicy::SameDomain => true,
+    }
+}
+
 fn authorize_peer_bus_edge(
     ctx: &DesktopIpcContext,
     src: &str,
@@ -514,7 +540,13 @@ fn authorize_peer_bus_edge(
                 && !is_restricted_shared_domain(dst_dom)
                 && ctx.daemon.actor_solo_channel(dst).is_some()
                 && c.linked_roots.contains(dst);
-            if c.owner_bot != dst && !promoted_ok && !linked_root_ok && !is_auto_handback {
+            let policy_ok = clone_root_policy_allows(&ctx.daemon, &c.trust_domain, dst, dst_dom);
+            if c.owner_bot != dst
+                && !promoted_ok
+                && !linked_root_ok
+                && !policy_ok
+                && !is_auto_handback
+            {
                 return Err("peer_bus_cross_owner_clone_denied");
             }
         }
@@ -525,7 +557,13 @@ fn authorize_peer_bus_edge(
                 && !is_restricted_shared_domain(src_dom)
                 && ctx.daemon.actor_solo_channel(src).is_some()
                 && c.linked_roots.contains(src);
-            if c.owner_bot != src && !promoted_ok && !linked_root_ok && !is_auto_handback {
+            let policy_ok = clone_root_policy_allows(&ctx.daemon, &c.trust_domain, src, src_dom);
+            if c.owner_bot != src
+                && !promoted_ok
+                && !linked_root_ok
+                && !policy_ok
+                && !is_auto_handback
+            {
                 return Err("peer_bus_cross_owner_clone_denied");
             }
         }
@@ -1838,6 +1876,160 @@ mod tests {
             "peer_bus_domain_restricted"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clone_to_root_policy_allowlist_and_same_domain_enforce_boundaries() {
+        use crate::daemon_config::CloneToRootPolicy;
+
+        let make_ctx = |policy: CloneToRootPolicy, allow: Vec<String>| {
+            let dir = std::env::temp_dir().join(format!(
+                "batonbird-p2r-bus-{}-{}",
+                policy.as_str(),
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let doc = json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "state_dir": dir.join("state"),
+                "peer_bus": {
+                    "clone_to_root_policy": policy.as_str(),
+                    "allow_clone_to_roots": allow,
+                },
+                "bots": [
+                    {"actor_key": "lead-main", "bot": 10, "keychain_service": "s", "keychain_account": "a"},
+                    {"actor_key": "batonbird", "bot": 11, "keychain_service": "s", "keychain_account": "b"},
+                    {"actor_key": "other-root", "bot": 12, "keychain_service": "s", "keychain_account": "c"},
+                    {"actor_key": "work-root", "bot": 13, "keychain_service": "s", "keychain_account": "d"},
+                    {"actor_key": "fam", "bot": 14, "keychain_service": "s", "keychain_account": "e"}
+                ],
+                "routes": [
+                    {"lane_key": "l1", "channel": 100, "bot_actor": "lead-main", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q1"), "conversation": "11111111-1111-1111-1111-111111111111"}},
+                    {"lane_key": "l2", "channel": 101, "bot_actor": "batonbird", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q2"), "conversation": "22222222-2222-2222-2222-222222222222"}},
+                    {"lane_key": "l3", "channel": 102, "bot_actor": "other-root", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q3"), "conversation": "33333333-3333-3333-3333-333333333333"}},
+                    {"lane_key": "l4", "channel": 103, "bot_actor": "work-root", "trust_domain": "company", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q4"), "conversation": "44444444-4444-4444-4444-444444444444"}},
+                    {"lane_key": "l5", "channel": 104, "bot_actor": "fam", "trust_domain": "family_restricted", "surface": {"kind": "shared_locked", "allowed_senders": [1], "require_mention": true}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q5"), "conversation": "55555555-5555-5555-5555-555555555555"}}
+                ]
+            });
+            let daemon = Arc::new(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+                )
+                .unwrap(),
+            );
+            let clones =
+                Arc::new(super::super::clone::CloneRegistry::open(&dir.join("state")).unwrap());
+            let mk =
+                |cid: &str, owner: &str, tid: u64, dom: &str| super::super::clone::CloneRecord {
+                    clone_id: cid.to_owned(),
+                    owner_bot: owner.to_owned(),
+                    thread_id: tid,
+                    parent_channel: 100,
+                    name: cid.to_owned(),
+                    engine: super::super::engines::ActiveEngine::Codex,
+                    model: None,
+                    planner: None,
+                    effort: None,
+                    fast: None,
+                    transport: None,
+                    status: super::super::clone::CloneStatus::Active,
+                    trust_domain: dom.to_owned(),
+                    pending_fork: false,
+                    engine_sessions: BTreeMap::new(),
+                    last_active_engine: None,
+                    cwd: dir.clone(),
+                    add_dirs: Vec::new(),
+                    system_prompt_file: None,
+                    sandbox: false,
+                    linked_clones: BTreeSet::new(),
+                    linked_roots: BTreeSet::new(),
+                    created_epoch: 100,
+                    archived_epoch: None,
+                    watermark: tid,
+                    desktop_actor: None,
+                    desktop_conversation: None,
+                    desktop_transcript_path: None,
+                    mirror_desktop_turns: false,
+                    mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+                };
+            clones
+                .insert(mk("c-a1", "lead-main", 2001, "personal"))
+                .unwrap();
+            clones
+                .insert(mk("c-b1", "other-root", 2002, "personal"))
+                .unwrap();
+            let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+            let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &dir.join("state"),
+            ));
+            let model_catalog = Arc::new(
+                super::super::model_catalog::ModelCatalogStore::from_daemon(&daemon),
+            );
+            let ctx = Arc::new(DesktopIpcContext {
+                daemon,
+                hub: None,
+                telemetry,
+                socket_path: dir.join("d.sock"),
+                clients: BTreeMap::new(),
+                homes: BTreeMap::new(),
+                lane_contexts: BTreeMap::new(),
+                collab_ledger: None,
+                clones,
+                conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+                overrides,
+                model_catalog,
+                explicit_handbacks: Arc::new(ExplicitHandbackTracker::default()),
+                ask_store: Arc::new(super::super::ask::AskStore::new()),
+                session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+                federation: None,
+                live: Arc::new(AtomicBool::new(true)),
+                stopping: Arc::new(AtomicBool::new(false)),
+            });
+            (dir, ctx)
+        };
+
+        let (d_al, ctx_al) = make_ctx(CloneToRootPolicy::Allowlist, vec!["batonbird".to_owned()]);
+        assert!(authorize_peer_bus_edge(&ctx_al, "c-a1", "batonbird", false).is_ok());
+        assert!(authorize_peer_bus_edge(&ctx_al, "batonbird", "c-a1", false).is_ok());
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx_al, "c-a1", "other-root", false).unwrap_err(),
+            "peer_bus_cross_owner_clone_denied"
+        );
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx_al, "c-a1", "work-root", false).unwrap_err(),
+            "peer_bus_cross_owner_clone_denied"
+        );
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx_al, "c-a1", "fam", false).unwrap_err(),
+            "peer_bus_domain_restricted"
+        );
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx_al, "c-a1", "c-b1", false).unwrap_err(),
+            "peer_bus_cross_owner_clone_denied"
+        );
+        let _ = fs::remove_dir_all(&d_al);
+
+        let (d_sd, ctx_sd) = make_ctx(CloneToRootPolicy::SameDomain, Vec::new());
+        assert!(authorize_peer_bus_edge(&ctx_sd, "c-a1", "batonbird", false).is_ok());
+        assert!(authorize_peer_bus_edge(&ctx_sd, "batonbird", "c-a1", false).is_ok());
+        assert!(authorize_peer_bus_edge(&ctx_sd, "c-a1", "other-root", false).is_ok());
+        assert!(authorize_peer_bus_edge(&ctx_sd, "other-root", "c-a1", false).is_ok());
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx_sd, "c-a1", "work-root", false).unwrap_err(),
+            "peer_bus_cross_owner_clone_denied"
+        );
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx_sd, "c-a1", "fam", false).unwrap_err(),
+            "peer_bus_domain_restricted"
+        );
+        assert_eq!(
+            authorize_peer_bus_edge(&ctx_sd, "c-a1", "c-b1", false).unwrap_err(),
+            "peer_bus_cross_owner_clone_denied"
+        );
+        let _ = fs::remove_dir_all(&d_sd);
     }
 
     #[test]

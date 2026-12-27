@@ -105,6 +105,7 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "federation_enabled": federation_enabled,
         "federation_nodes": federation_nodes,
         "cockpit_enabled": cockpit_enabled,
+        "clone_to_root_policy": daemon.config.peer_bus.clone_to_root_policy.as_str(),
         "trusted_admin_bot_count": trusted_admin_bots.len(),
         "trusted_admin_bots": trusted_admin_bots,
         "legacy_guard": true,
@@ -215,6 +216,15 @@ pub(crate) fn check_route_scope_diagnosed(
     }
 }
 
+pub(crate) fn report_route_scope_denied(route: &CompiledRoute, err: &ScopeCheckFailure) {
+    let surface = match route.spec.surface {
+        RouteSurfaceSpec::PrivateSolo => "private_solo",
+        RouteSurfaceSpec::PrivateCollab { .. } => "private_collab",
+        RouteSurfaceSpec::SharedLocked { .. } => "shared_locked",
+    };
+    report_scope_denied(surface, route.spec.channel.get(), route.bot.bot.get(), err);
+}
+
 pub(crate) fn check_route_scope(
     daemon: &ValidatedDaemon,
     api: &DiscordPreview,
@@ -223,12 +233,7 @@ pub(crate) fn check_route_scope(
     match check_route_scope_diagnosed(daemon, api, route) {
         Ok(()) => true,
         Err(err) => {
-            let surface = match route.spec.surface {
-                RouteSurfaceSpec::PrivateSolo => "private_solo",
-                RouteSurfaceSpec::PrivateCollab { .. } => "private_collab",
-                RouteSurfaceSpec::SharedLocked { .. } => "shared_locked",
-            };
-            report_scope_denied(surface, route.spec.channel.get(), route.bot.bot.get(), &err);
+            report_route_scope_denied(route, &err);
             false
         }
     }

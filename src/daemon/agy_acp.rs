@@ -6,8 +6,9 @@ use super::{
     codex_app_server::EngineSessionPool,
     engines::EngineTurnOutput,
     persistent_watchdog::{
-        INTERRUPT_GRACE_TIMEOUT, MAX_OUTPUT_CHARS, PersistentTurnWatchdog, RPC_HANDSHAKE_TIMEOUT,
-        SIGTERM_GRACE_TIMEOUT, SteerOutcome, kill_process_group, read_bounded_line, send_raw_json,
+        BoundedLineRead, INTERRUPT_GRACE_TIMEOUT, MAX_LINE_BYTES, MAX_OUTPUT_CHARS,
+        PersistentTurnWatchdog, RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT, SteerOutcome,
+        kill_process_group, read_bounded_line_checked, send_raw_json,
     },
 };
 
@@ -387,9 +388,39 @@ impl AgyAcpHandle {
                 let mut reader = BufReader::new(stdout);
                 let mut line = String::new();
                 loop {
-                    match read_bounded_line(&mut reader, &mut line) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
+                    match read_bounded_line_checked(&mut reader, &mut line) {
+                        Ok(BoundedLineRead::Eof) | Err(_) => break,
+                        Ok(BoundedLineRead::Overflow(bytes)) => {
+                            let _ = super::emit(json!({
+                                "rpc_line_overflow": true,
+                                "engine": "agy",
+                                "bytes": bytes,
+                                "limit": MAX_LINE_BYTES,
+                            }));
+                            let has_active_turn = reader_handle
+                                .active_turn
+                                .lock()
+                                .ok()
+                                .is_some_and(|a| a.is_some());
+                            if !has_active_turn
+                                && let Ok(mut pending) = reader_handle.pending_rpc.lock()
+                            {
+                                for (_, slot) in pending.drain() {
+                                    let (lk, cv) = &*slot;
+                                    if let Ok(mut w) = lk.lock() {
+                                        w.response = Some(json!({
+                                            "error": {
+                                                "code": -32001,
+                                                "message": "rpc_line_overflow"
+                                            }
+                                        }));
+                                        cv.notify_all();
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(BoundedLineRead::Line(_)) => {
                             let trimmed = line.trim();
                             if !trimmed.starts_with('{') {
                                 continue;

@@ -35,10 +35,10 @@ use crate::{
     },
     live_trace::now_epoch_secs,
     presentation::{
-        CodeAttachment, DeliveryPlan, RenderContext, RenderEngine, render_for_discord_delivery,
-        suppress_embeds_for_text,
+        CodeAttachment, DeliveryPlan, RenderContext, RenderEngine,
+        render_for_discord_delivery_with_limit, suppress_embeds_for_text,
     },
-    preview::DiscordPreview,
+    preview::{DiscordPreview, ScopeCheckFailure, ScopeFetchError},
 };
 use serde_json::{Value, json};
 use std::{
@@ -829,7 +829,7 @@ pub(crate) fn execute_local_notify_agy(
         return Ok(());
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    let plan = render_for_discord_delivery(
+    let plan = render_for_discord_delivery_with_limit(
         trimmed,
         &RenderContext {
             engine: render_engine,
@@ -837,6 +837,7 @@ pub(crate) fn execute_local_notify_agy(
             home_dir: home_dir.as_deref(),
         },
         ctx.daemon.default_locale,
+        ctx.daemon.config.delivery.max_inline_chars,
     );
     let base_flags = if silent {
         FLAG_SUPPRESS_NOTIFICATIONS
@@ -976,7 +977,7 @@ pub(crate) fn execute_peer_bus_headless(
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     let full_text = format!("{header_note}\n\n{trimmed}");
-    let plan = render_for_discord_delivery(
+    let plan = render_for_discord_delivery_with_limit(
         &full_text,
         &RenderContext {
             engine: render_engine,
@@ -984,6 +985,7 @@ pub(crate) fn execute_peer_bus_headless(
             home_dir: home_dir.as_deref(),
         },
         ctx.daemon.default_locale,
+        ctx.daemon.config.delivery.max_inline_chars,
     );
     let base_flags = if silent {
         FLAG_SUPPRESS_NOTIFICATIONS
@@ -1028,7 +1030,22 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     let collab_route = ctx.route.collab.as_ref();
     let is_collab = collab_route.is_some();
     let route_to_home = collab_route.is_some_and(|r| r.deliver_to_home) && ctx.home.is_some();
-    if !active() || !super::check::check_route_scope(&ctx.daemon, &ctx.api, &ctx.route) {
+    if !active() {
+        return Err("validation");
+    }
+    if let Err(err) = super::check::check_route_scope_diagnosed(&ctx.daemon, &ctx.api, &ctx.route) {
+        super::check::report_route_scope_denied(&ctx.route, &err);
+        if matches!(&msg.origin, InboundOrigin::SoloOwner)
+            && matches!(
+                err,
+                ScopeCheckFailure::Fetch(ScopeFetchError::Transient | ScopeFetchError::RateLimited)
+            )
+        {
+            let notice = crate::i18n::transient_scope_error_notice(ctx.daemon.default_locale);
+            let _ = ctx
+                .api
+                .send_standalone_segment(msg.channel, notice, 0, None, &[]);
+        }
         return Err("validation");
     }
     if route_to_home
@@ -1892,7 +1909,7 @@ fn deliver_collab_to_home(
         escalation,
     ) = match run_result {
         Ok(body) => {
-            let plan = render_for_discord_delivery(
+            let plan = render_for_discord_delivery_with_limit(
                 &body,
                 &RenderContext {
                     engine: render_engine,
@@ -1900,6 +1917,7 @@ fn deliver_collab_to_home(
                     home_dir,
                 },
                 ctx.daemon.default_locale,
+                ctx.daemon.config.delivery.max_inline_chars,
             );
             let formatted = plan.inline.text.clone();
             let (target_peer, is_terminal_label) = parse_collab_handoff(&formatted, route);
@@ -2419,7 +2437,7 @@ fn deliver_inline_turn(
     let mut overflow_fallback_text: Option<String> = None;
     let (deliver_parts, deliver_attachments) = match run_result {
         Ok(body) => {
-            let plan = render_for_discord_delivery(
+            let plan = render_for_discord_delivery_with_limit(
                 &body,
                 &RenderContext {
                     engine: render_engine,
@@ -2427,6 +2445,7 @@ fn deliver_inline_turn(
                     home_dir,
                 },
                 ctx.daemon.default_locale,
+                ctx.daemon.config.delivery.max_inline_chars,
             );
             let formatted = plan.inline.text.clone();
             let final_text = if let Some(route) = collab_route {
@@ -3215,8 +3234,8 @@ mod tests {
             |_| false,
         )
         .unwrap();
-        let big = format!("# Big Output\n\n{}", "line of content here\n".repeat(250));
-        let plan = render_for_discord_delivery(
+        let big = format!("# Big Output\n\n{}", "line of content here\n".repeat(650));
+        let plan = crate::presentation::render_for_discord_delivery(
             &big,
             &RenderContext {
                 engine: RenderEngine::Agy,

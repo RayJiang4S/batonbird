@@ -33,7 +33,9 @@ use crate::{
         mirror_system_wakeup_header,
     },
     lane_runtime::{Result, ensure_private_dir},
-    presentation::{RenderContext, RenderEngine, render_for_discord_delivery},
+    presentation::{
+        OVERFLOW_TOTAL_CHARS, RenderContext, RenderEngine, render_for_discord_delivery_with_limit,
+    },
     preview::DiscordPreview,
 };
 use serde::{Deserialize, Serialize};
@@ -891,8 +893,9 @@ fn send_l3_silent(
     workspace_root: Option<&Path>,
     home_dir: Option<&Path>,
     locale: Locale,
+    max_inline_chars: usize,
 ) -> bool {
-    let plan = render_for_discord_delivery(
+    let plan = render_for_discord_delivery_with_limit(
         formatted,
         &RenderContext {
             engine: RenderEngine::Agy,
@@ -900,6 +903,7 @@ fn send_l3_silent(
             home_dir,
         },
         locale,
+        max_inline_chars,
     );
     super::turn::send_standalone_with_options(
         api,
@@ -928,6 +932,7 @@ pub struct DesktopMirrorState {
     workspace_root: Option<PathBuf>,
     home_dir: Option<PathBuf>,
     scope: MirrorScope,
+    max_inline_chars: usize,
     tail_offset: u64,
     partial: String,
     in_user_turn: bool,
@@ -968,6 +973,7 @@ impl DesktopMirrorState {
             workspace_root,
             home_dir,
             scope: MirrorScope::default(),
+            max_inline_chars: OVERFLOW_TOTAL_CHARS,
             tail_offset,
             partial: String::new(),
             in_user_turn: false,
@@ -992,6 +998,11 @@ impl DesktopMirrorState {
 
     pub fn with_scope(mut self, scope: MirrorScope) -> Self {
         self.scope = scope;
+        self
+    }
+
+    pub fn with_max_inline_chars(mut self, max_inline_chars: usize) -> Self {
+        self.max_inline_chars = max_inline_chars;
         self
     }
 
@@ -1142,6 +1153,7 @@ impl DesktopMirrorState {
                             self.workspace_root.as_deref(),
                             self.home_dir.as_deref(),
                             locale,
+                            self.max_inline_chars,
                         ) {
                             super::telemetry::record_mirror_sent();
                             let _ = super::emit(serde_json::json!({
@@ -1573,6 +1585,7 @@ impl DesktopMirrorState {
                             self.workspace_root.as_deref(),
                             self.home_dir.as_deref(),
                             locale,
+                            self.max_inline_chars,
                         ) {
                             super::telemetry::record_mirror_sent();
                             let _ = super::emit(serde_json::json!({

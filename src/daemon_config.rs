@@ -277,11 +277,34 @@ pub struct LocalPeerSpec {
     pub enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloneToRootPolicy {
+    #[default]
+    OwnerOnly,
+    Allowlist,
+    SameDomain,
+}
+
+impl CloneToRootPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OwnerOnly => "owner_only",
+            Self::Allowlist => "allowlist",
+            Self::SameDomain => "same_domain",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerBusConfig {
     #[serde(default)]
     pub allow_cross_domain: Vec<[String; 2]>,
+    #[serde(default)]
+    pub clone_to_root_policy: CloneToRootPolicy,
+    #[serde(default)]
+    pub allow_clone_to_roots: Vec<String>,
     #[serde(default = "default_max_hops")]
     pub max_hops: u32,
     #[serde(default = "default_max_auto_turns")]
@@ -292,8 +315,29 @@ impl Default for PeerBusConfig {
     fn default() -> Self {
         Self {
             allow_cross_domain: Vec::new(),
+            clone_to_root_policy: CloneToRootPolicy::OwnerOnly,
+            allow_clone_to_roots: Vec::new(),
             max_hops: default_max_hops(),
             max_auto_turns: default_max_auto_turns(),
+        }
+    }
+}
+
+fn default_max_inline_chars() -> usize {
+    crate::presentation::OVERFLOW_TOTAL_CHARS
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryConfig {
+    #[serde(default = "default_max_inline_chars")]
+    pub max_inline_chars: usize,
+}
+
+impl Default for DeliveryConfig {
+    fn default() -> Self {
+        Self {
+            max_inline_chars: default_max_inline_chars(),
         }
     }
 }
@@ -539,6 +583,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub peer_bus: PeerBusConfig,
     #[serde(default)]
+    pub delivery: DeliveryConfig,
+    #[serde(default)]
     pub local_peers: Vec<LocalPeerSpec>,
     #[serde(default)]
     pub reaction_hooks: Vec<ReactionHookSpec>,
@@ -664,6 +710,9 @@ impl ValidatedDaemon {
 
         if cfg.quota.cache_ttl_secs == 0 {
             return Err("daemon_quota_config");
+        }
+        if !(2_000..=50_000).contains(&cfg.delivery.max_inline_chars) {
+            return Err("daemon_delivery_config");
         }
         if !(1..=20).contains(&cfg.peer_bus.max_hops)
             || !(1..=24).contains(&cfg.peer_bus.max_auto_turns)
@@ -1085,14 +1134,43 @@ impl ValidatedDaemon {
             }
         }
 
-        Ok(Self {
+        let compiled = Self {
             config: cfg,
             locale_setting,
             default_locale,
             bots,
             local_peers,
             routes,
-        })
+        };
+        let pb = &compiled.config.peer_bus;
+        let mut seen_allow_roots = BTreeSet::new();
+        for actor in &pb.allow_clone_to_roots {
+            if actor.is_empty()
+                || actor.chars().any(|c| c.is_control() || c.is_whitespace())
+                || !seen_allow_roots.insert(actor.as_str())
+                || !compiled.bots.contains_key(actor)
+            {
+                return Err("daemon_peer_bus_config");
+            }
+            let Some(dom) = compiled.actor_trust_domain(actor) else {
+                return Err("daemon_peer_bus_config");
+            };
+            if is_restricted_shared_domain(dom) || compiled.actor_solo_channel(actor).is_none() {
+                return Err("daemon_peer_bus_config");
+            }
+        }
+        match pb.clone_to_root_policy {
+            CloneToRootPolicy::Allowlist if pb.allow_clone_to_roots.is_empty() => {
+                return Err("daemon_peer_bus_config");
+            }
+            CloneToRootPolicy::OwnerOnly | CloneToRootPolicy::SameDomain
+                if !pb.allow_clone_to_roots.is_empty() =>
+            {
+                return Err("daemon_peer_bus_config");
+            }
+            _ => {}
+        }
+        Ok(compiled)
     }
 
     pub fn enabled_local_peers(&self) -> Vec<&LocalPeerSpec> {
@@ -2650,5 +2728,112 @@ mod tests {
             compile(base(Some(json!([0])), None)).unwrap_err(),
             "config_schema"
         );
+    }
+
+    #[test]
+    fn delivery_and_clone_to_root_policy_validate_strictly() {
+        let base = |extra: Value| {
+            let mut doc = json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "state_dir": "/tmp/batonbird-p2r-cfg",
+                "bots": [
+                    {"actor_key": "lead", "bot": 2, "keychain_service": "s", "keychain_account": "a"},
+                    {"actor_key": "helper", "bot": 4, "keychain_service": "s", "keychain_account": "b"},
+                    {"actor_key": "family", "bot": 5, "keychain_service": "s", "keychain_account": "c"}
+                ],
+                "routes": [
+                    {
+                        "lane_key": "lead-solo",
+                        "channel": 100,
+                        "bot_actor": "lead",
+                        "surface": {"kind": "private_solo"},
+                        "runtime": {
+                            "kind": "desktop_pull",
+                            "queue_dir": "/tmp/batonbird-p2r-q1",
+                            "conversation": "11111111-2222-3333-4444-555555555555"
+                        }
+                    },
+                    {
+                        "lane_key": "helper-solo",
+                        "channel": 101,
+                        "bot_actor": "helper",
+                        "surface": {"kind": "private_solo"},
+                        "runtime": {
+                            "kind": "desktop_pull",
+                            "queue_dir": "/tmp/batonbird-p2r-q2",
+                            "conversation": "22222222-2222-3333-4444-555555555555"
+                        }
+                    },
+                    {
+                        "lane_key": "family-shared",
+                        "channel": 102,
+                        "bot_actor": "family",
+                        "trust_domain": "family_restricted",
+                        "surface": {"kind": "shared_locked", "allowed_senders": [1], "require_mention": true},
+                        "runtime": {
+                            "kind": "desktop_pull",
+                            "queue_dir": "/tmp/batonbird-p2r-q3",
+                            "conversation": "33333333-2222-3333-4444-555555555555"
+                        }
+                    }
+                ]
+            });
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    doc[k] = v.clone();
+                }
+            }
+            doc
+        };
+        let compile = |doc: Value| {
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap())
+                .and_then(ValidatedDaemon::compile)
+        };
+
+        let def = compile(base(json!({}))).unwrap();
+        assert_eq!(def.config.delivery.max_inline_chars, 12_000);
+        assert_eq!(
+            def.config.peer_bus.clone_to_root_policy,
+            CloneToRootPolicy::OwnerOnly
+        );
+
+        assert!(compile(base(json!({"delivery": {"max_inline_chars": 2_000}}))).is_ok());
+        assert!(compile(base(json!({"delivery": {"max_inline_chars": 50_000}}))).is_ok());
+        assert_eq!(
+            compile(base(json!({"delivery": {"max_inline_chars": 1_999}}))).unwrap_err(),
+            "daemon_delivery_config"
+        );
+        assert_eq!(
+            compile(base(json!({"delivery": {"max_inline_chars": 50_001}}))).unwrap_err(),
+            "daemon_delivery_config"
+        );
+
+        let al = compile(base(json!({
+            "peer_bus": {"clone_to_root_policy": "allowlist", "allow_clone_to_roots": ["helper"]}
+        })))
+        .unwrap();
+        assert_eq!(
+            al.config.peer_bus.clone_to_root_policy,
+            CloneToRootPolicy::Allowlist
+        );
+        assert!(
+            compile(base(
+                json!({"peer_bus": {"clone_to_root_policy": "same_domain"}})
+            ))
+            .is_ok()
+        );
+
+        for bad in [
+            json!({"peer_bus": {"clone_to_root_policy": "allowlist"}}),
+            json!({"peer_bus": {"clone_to_root_policy": "allowlist", "allow_clone_to_roots": ["missing"]}}),
+            json!({"peer_bus": {"clone_to_root_policy": "allowlist", "allow_clone_to_roots": ["family"]}}),
+            json!({"peer_bus": {"clone_to_root_policy": "allowlist", "allow_clone_to_roots": ["helper", "helper"]}}),
+            json!({"peer_bus": {"clone_to_root_policy": "same_domain", "allow_clone_to_roots": ["helper"]}}),
+            json!({"peer_bus": {"clone_to_root_policy": "owner_only", "allow_clone_to_roots": ["helper"]}}),
+        ] {
+            assert_eq!(compile(base(bad)).unwrap_err(), "daemon_peer_bus_config");
+        }
     }
 }

@@ -350,7 +350,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         adopted_desktop,
         Arc::clone(&ipc_stopping),
     );
-    let ask_store = Arc::new(super::ask::AskStore::new());
+    let ask_store = Arc::new(super::ask::AskStore::open(&daemon.config.state_dir)?);
     let reaction_runner = Arc::new(super::reaction_hooks::ReactionHookRunner::new());
     let federation = super::federation::FederationManager::open(&daemon)?;
     let ipc_ctx = Arc::new(super::desktop_ipc::DesktopIpcContext {
@@ -429,6 +429,16 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             let res = super::turn::execute_lane_turn(&ctx, msg);
             tel.record_turn_result(lane_key, res.is_ok());
             if let Err(reason) = res {
+                if matches!(ctx.route.spec.surface, RouteSurfaceSpec::PrivateSolo) {
+                    super::cockpit::record_recent_completion(
+                        &ctx.route.bot.actor_key,
+                        ctx.route.spec.channel.get(),
+                        None,
+                        false,
+                        false,
+                        Some(reason),
+                    );
+                }
                 let _ = super::emit(json!({
                     "held": id,
                     "lane": ctx.route.spec.lane_key,

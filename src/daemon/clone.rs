@@ -1588,6 +1588,16 @@ pub(crate) fn execute_clone_turn(
             if interrupted_by_restart {
                 return Err("restarting");
             }
+            if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+                super::cockpit::record_recent_completion(
+                    &rec.owner_bot,
+                    rec.thread_id,
+                    None,
+                    true,
+                    false,
+                    Some(reason),
+                );
+            }
             let owner_uid = (!silent).then_some(daemon.config.owner.get());
             let notice = crate::lane_runtime::append_owner_subtext_mention(
                 crate::lane_runtime::failure_notice_in(reason, daemon.default_locale),
@@ -1630,6 +1640,16 @@ pub(crate) fn execute_clone_turn(
         || trimmed.eq_ignore_ascii_case("NO_REPLY")
         || trimmed.eq_ignore_ascii_case("SILENT")
     {
+        if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+            super::cockpit::record_recent_completion(
+                &rec.owner_bot,
+                rec.thread_id,
+                None,
+                true,
+                true,
+                header_note.as_deref(),
+            );
+        }
         return Ok((trimmed.to_owned(), None));
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
@@ -1664,6 +1684,16 @@ pub(crate) fn execute_clone_turn(
         reply_anchor,
     )?;
     let first_sent_id = sent_ids.first().copied();
+    if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+        super::cockpit::record_recent_completion(
+            &rec.owner_bot,
+            rec.thread_id,
+            first_sent_id.map(Id::get),
+            true,
+            true,
+            header_note.as_deref(),
+        );
+    }
     if let Some(last) = sent_ids.last() {
         clones.update_watermark(clone_id, last.get());
     }

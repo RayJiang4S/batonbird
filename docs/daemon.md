@@ -448,6 +448,8 @@ routes) to `daemon.json`:
   (never duplicates on transient errors), edits in place with `0` unread dots,
   and emits `0` `PATCH`es when idle and unchanged.
 - **Hierarchical main → clone tree**: groups running work by `owner_bot` with `├`/`└` child indentation for both headless and desktop-proxy Clone Threads (`<t:{epoch}:R>` native timers and `<#channel_id>` / `<#thread_id>` jump links). Standby main channels show how many subordinate clones are busy, pending owner approvals and faults carry `owner › clone` breadcrumbs, and idle clones aggregate per owner inside the collapsed drawer to stay well below Discord's `40`-component / `4000`-char ceiling.
+- **4-state accent & Recently Completed (`v0.10.1`)**: uses Red (`0xE74C3C`) for high-risk `danger` approvals or faults, Amber (`0xF39C12`) for normal pending prompts, Blue (`0x3498DB`) when running, and Green (`0x2ECC71`) when idle & healthy. Adds a bounded `30m` / max `8` (1 per channel/thread) default-collapsed **Recently Completed** drawer hidden when empty, and keeps a single `🔄 Refresh` button (no shared view-filter toggles or context-free approvals).
+- **Persistent `batonbird ask` store (`v0.10.1`)**: stores unexpired prompts and anti-replay resolutions atomically in `<state_dir>/asks.json` (`0600`) using `expires_epoch`, pruning expired items and failing closed on corrupt JSON across restarts.
 - **Sanitized federation metrics**: `/v1/federation/health` carries only
   `active_routes`, `active_clones`, `active_count`, `pending_ask_count`, and
   capped `active_actors` IDs (no remote message content, titles, or

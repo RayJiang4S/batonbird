@@ -941,6 +941,14 @@ impl PassiveObserverState {
                 let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
             }
             super::telemetry::record_trace_stale_collapsed();
+            super::cockpit::record_recent_completion(
+                &self.bot_key,
+                self.channel.get(),
+                Some(card_id.get()),
+                false,
+                false,
+                self.trace.as_ref().and_then(|t| t.header_note()),
+            );
             let _ = super::emit(serde_json::json!({
                 "trace_stale_collapsed": self.bot_key,
                 "mode": if is_waiting { "waiting_quiet" } else { "active_stalled" },
@@ -1004,6 +1012,14 @@ impl PassiveObserverState {
                 } else {
                     let _ = api.trace_collapse_by_id(self.channel, card_id, &receipt);
                 }
+                super::cockpit::record_recent_completion(
+                    &self.bot_key,
+                    self.channel.get(),
+                    Some(card_id.get()),
+                    false,
+                    true,
+                    self.trace.as_ref().and_then(|t| t.header_note()),
+                );
             } else {
                 let fallback = self
                     .trace

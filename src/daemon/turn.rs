@@ -2346,6 +2346,14 @@ fn deliver_collab_to_home(
         );
     }
     if let Some(reason) = failure {
+        super::cockpit::record_recent_completion(
+            &ctx.route.bot.actor_key,
+            home.channel.get(),
+            first_home_id.map(Id::get),
+            false,
+            false,
+            Some(reason),
+        );
         mark("notice-sent")?;
         return super::emit(json!({
             "notice_sent": msg.id,
@@ -2357,6 +2365,14 @@ fn deliver_collab_to_home(
             "stage": reason,
         }));
     }
+    super::cockpit::record_recent_completion(
+        &ctx.route.bot.actor_key,
+        home.channel.get(),
+        first_home_id.map(Id::get),
+        false,
+        true,
+        None,
+    );
     mark("sent")?;
     bump_watermark(&ctx.watermark, &ctx.state_dir, rid);
     let _ = prune_turn_phase_markers(
@@ -2813,6 +2829,16 @@ fn deliver_inline_turn(
         }
     }
     if let Some(reason) = failure {
+        if matches!(ctx.route.spec.surface, RouteSurfaceSpec::PrivateSolo) {
+            super::cockpit::record_recent_completion(
+                &ctx.route.bot.actor_key,
+                msg.channel.get(),
+                first_reply_id.map(Id::get),
+                false,
+                false,
+                Some(reason),
+            );
+        }
         mark("notice-sent")?;
         return super::emit(json!({
             "notice_sent": msg.id,
@@ -2820,6 +2846,16 @@ fn deliver_inline_turn(
             "reply": first_reply_id,
             "stage": reason,
         }));
+    }
+    if matches!(ctx.route.spec.surface, RouteSurfaceSpec::PrivateSolo) {
+        super::cockpit::record_recent_completion(
+            &ctx.route.bot.actor_key,
+            msg.channel.get(),
+            first_reply_id.map(Id::get),
+            false,
+            true,
+            None,
+        );
     }
     mark("sent")?;
     if let Some(last) = prev_reply_id {

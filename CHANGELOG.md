@@ -2,6 +2,12 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.1`
+
+- Add a short-lived **Recently Completed** collapsible drawer inside Live Cockpit (`30m` TTL, max `8` entries, deduped to latest `1` per channel/thread, hidden when empty, placed above Idle & Clones with parent › clone breadcrumbs and jump links, capped at `MAX_RECENT_CHARS = 600`), wired to headless main lanes, headless clones, explicit desktop replies, and surfaced passive background completions/stale collapses while excluding private unmirrored desktop chats and empty wait callbacks.
+- Upgrade Live Cockpit `accent_color` to 4 semantic states: Red (`0xE74C3C`) for high-risk `danger` prompts or local/remote faults, Amber (`0xF39C12`) for normal pending prompts (`Pending Input`), Blue (`0x3498DB`) for active work, and Green (`0x2ECC71`) for idle & healthy. Keeps the single `🔄 Refresh` button (no shared filter toggles or context-free approve buttons).
+- Persist `AskStore` atomically to `<state_dir>/asks.json` (`0600`) using `expires_epoch`, recovering unexpired pending prompts and resolved anti-replay records across daemon restarts, pruning expired entries automatically, and failing closed on corrupt files.
+
 ## `v0.10.0`
 
 - Add opt-in single-message **Live Cockpit** (`cockpit: { enabled, bot, channel, include_federation, debounce_secs, refresh_interval_secs }`): edits one silent Components V2 card in place inside a dedicated `PrivateSolo` channel (0 unread dots, 0 push noise), automatically persists `message_id` in `<state_dir>/cockpit.json` (`0600`), recreates cleanly on `404` without duplicating on transient failures, and enforces fail-closed privacy validation (`cockpit_channel_forbidden` / `cockpit_channel_conflict` / `cockpit_scope`).

@@ -17,10 +17,15 @@ use crate::{
     preview::DiscordPreview,
 };
 use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    fs::{self, OpenOptions},
+    io::Write,
     num::NonZeroU64 as Id,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -30,19 +35,20 @@ pub const DEFAULT_ASK_TIMEOUT_SECS: u64 = 15 * 60;
 pub const MIN_ASK_TIMEOUT_SECS: u64 = 10;
 pub const MAX_ASK_TIMEOUT_SECS: u64 = 24 * 3600;
 const MAX_ASK_SESSIONS: usize = 512;
+const ASKS_STATE_FILE: &str = "asks.json";
 
 const COLOR_BLUE: u32 = 0x3498DB;
 const COLOR_AMBER: u32 = 0xF39C12;
 const COLOR_GREEN: u32 = 0x2ECC71;
 const COLOR_RED: u32 = 0xE74C3C;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AskKind {
     Confirm { danger: bool },
     Choice { options: Vec<String>, danger: bool },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskResolution {
     pub approved: Option<bool>,
     pub option_index: Option<usize>,
@@ -79,6 +85,7 @@ pub struct AskPrompt {
     pub locale: Locale,
     pub timeout_secs: u64,
     pub mention_owner: Option<u64>,
+    pub expires_epoch: i64,
     expires_at: Instant,
     resolved: Option<AskResolution>,
 }
@@ -107,6 +114,7 @@ impl AskPrompt {
             locale,
             timeout_secs,
             mention_owner: None,
+            expires_epoch: now_epoch_secs().saturating_add(timeout_secs as i64),
             expires_at: now + Duration::from_secs(timeout_secs),
             resolved: None,
         }
@@ -118,7 +126,34 @@ impl AskPrompt {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedAskPrompt {
+    token: String,
+    actor: String,
+    channel_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_id: Option<u64>,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body: Option<String>,
+    kind: AskKind,
+    locale: String,
+    timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mention_owner: Option<u64>,
+    expires_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved: Option<AskResolution>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedAskState {
+    version: u32,
+    prompts: BTreeMap<String, PersistedAskPrompt>,
+}
+
 pub struct AskStore {
+    path: Option<PathBuf>,
     prompts: Mutex<BTreeMap<String, AskPrompt>>,
 }
 
@@ -131,7 +166,141 @@ impl Default for AskStore {
 impl AskStore {
     pub fn new() -> Self {
         Self {
+            path: None,
             prompts: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn open(state_dir: &Path) -> Result<Self> {
+        Self::open_at(state_dir, Instant::now(), now_epoch_secs())
+    }
+
+    fn open_at(state_dir: &Path, now_inst: Instant, now_ep: i64) -> Result<Self> {
+        crate::lane_runtime::ensure_private_dir(state_dir)?;
+        let path = state_dir.join(ASKS_STATE_FILE);
+        let mut prompts = BTreeMap::new();
+        let mut pruned = false;
+        let mut restored_pending = false;
+        if path.exists() {
+            match fs::read(&path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<PersistedAskState>(&raw).ok())
+            {
+                Some(state) => {
+                    for (key, p) in state.prompts {
+                        if p.token.is_empty()
+                            || p.token != key
+                            || p.channel_id == 0
+                            || p.expires_epoch <= now_ep
+                        {
+                            pruned = true;
+                            continue;
+                        }
+                        let rem = (p.expires_epoch - now_ep).min((MAX_ASK_TIMEOUT_SECS + 60) as i64)
+                            as u64;
+                        if p.resolved.is_none() {
+                            restored_pending = true;
+                        }
+                        prompts.insert(
+                            key,
+                            AskPrompt {
+                                token: p.token,
+                                actor: p.actor,
+                                channel_id: p.channel_id,
+                                message_id: p.message_id,
+                                title: p.title,
+                                body: p.body,
+                                kind: p.kind,
+                                locale: Locale::parse_tag(&p.locale),
+                                timeout_secs: p.timeout_secs,
+                                mention_owner: p.mention_owner,
+                                expires_epoch: p.expires_epoch,
+                                expires_at: now_inst + Duration::from_secs(rem),
+                                resolved: p.resolved,
+                            },
+                        );
+                    }
+                }
+                None => {
+                    let _ = super::emit(json!({"asks_state_corrupt": true}));
+                }
+            }
+        }
+        let store = Self {
+            path: Some(path),
+            prompts: Mutex::new(prompts),
+        };
+        if pruned && let Ok(map) = store.prompts.lock() {
+            store.persist_snapshot(&map, now_inst);
+        }
+        if restored_pending {
+            super::cockpit::notify_cockpit_dirty();
+        }
+        Ok(store)
+    }
+
+    fn persist_snapshot(&self, prompts: &BTreeMap<String, AskPrompt>, now: Instant) {
+        let Some(ref path) = self.path else {
+            return;
+        };
+        let Some(parent) = path.parent() else {
+            return;
+        };
+        if crate::lane_runtime::ensure_private_dir(parent).is_err() {
+            return;
+        }
+        let now_ep = now_epoch_secs();
+        let mut persisted = BTreeMap::new();
+        for (k, p) in prompts {
+            if p.expires_at <= now {
+                continue;
+            }
+            let rem = p.expires_at.saturating_duration_since(now).as_secs() as i64;
+            let expires_epoch = now_ep.saturating_add(rem);
+            let locale = match p.locale {
+                Locale::En => "en",
+                Locale::ZhCn => "zh-CN",
+            };
+            persisted.insert(
+                k.clone(),
+                PersistedAskPrompt {
+                    token: p.token.clone(),
+                    actor: p.actor.clone(),
+                    channel_id: p.channel_id,
+                    message_id: p.message_id,
+                    title: p.title.clone(),
+                    body: p.body.clone(),
+                    kind: p.kind.clone(),
+                    locale: locale.to_owned(),
+                    timeout_secs: p.timeout_secs,
+                    mention_owner: p.mention_owner,
+                    expires_epoch,
+                    resolved: p.resolved.clone(),
+                },
+            );
+        }
+        let state = PersistedAskState {
+            version: 1,
+            prompts: persisted,
+        };
+        let Ok(bytes) = serde_json::to_vec_pretty(&state) else {
+            return;
+        };
+        let tmp = parent.join(format!(".asks-{}.tmp", std::process::id()));
+        let write_ok = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(&bytes)?;
+                f.write_all(b"\n")?;
+                f.sync_all()
+            })
+            .is_ok();
+        if !write_ok || fs::rename(&tmp, path).is_err() {
+            let _ = fs::remove_file(&tmp);
         }
     }
 
@@ -165,6 +334,7 @@ impl AskStore {
                 }
             }
             map.insert(token.clone(), prompt);
+            self.persist_snapshot(&map, now);
         }
         super::cockpit::notify_cockpit_dirty();
         token
@@ -175,6 +345,7 @@ impl AskStore {
             && let Some(p) = map.get_mut(token)
         {
             p.message_id = Some(msg_id);
+            self.persist_snapshot(&map, Instant::now());
         }
         super::cockpit::notify_cockpit_dirty();
     }
@@ -183,7 +354,11 @@ impl AskStore {
         let Ok(mut map) = self.prompts.lock() else {
             return Vec::new();
         };
+        let before = map.len();
         map.retain(|_, p| p.expires_at > now);
+        if map.len() != before {
+            self.persist_snapshot(&map, now);
+        }
         let now_ep = now_epoch_secs();
         let mut out: Vec<PendingAskSummary> = map
             .values()
@@ -219,6 +394,7 @@ impl AskStore {
         };
         if now >= prompt.expires_at {
             map.remove(token);
+            self.persist_snapshot(&map, now);
             return Err(AskResolveError::Expired);
         }
         if let Some(ref prev) = prompt.resolved {
@@ -255,6 +431,7 @@ impl AskStore {
         };
         prompt.resolved = Some(resolution.clone());
         let cloned = prompt.clone();
+        self.persist_snapshot(&map, now);
         drop(map);
         super::cockpit::notify_cockpit_dirty();
         Ok((cloned, resolution))
@@ -1038,5 +1215,120 @@ mod tests {
             "approve/reject ActionRow must stay outside collapsible"
         );
         assert!(components_v2::count_v2_components(&card_l) <= components_v2::MAX_V2_COMPONENTS);
+    }
+
+    #[test]
+    fn ask_store_persists_0600_recovers_unexpired_prunes_expired_and_preserves_antireplay() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-asks-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let t0 = Instant::now();
+        let store = AskStore::open(&dir).unwrap();
+        let tok_pending = store.register(
+            AskPrompt::new(
+                String::new(),
+                "ops".to_owned(),
+                100,
+                "Deploy?".to_owned(),
+                Some("Roll out patch".to_owned()),
+                AskKind::Confirm { danger: true },
+                Locale::ZhCn,
+                300,
+                t0,
+            ),
+            t0,
+        );
+        store.set_message_id(&tok_pending, 777);
+
+        let tok_resolved = store.register(
+            AskPrompt::new(
+                String::new(),
+                "ops".to_owned(),
+                100,
+                "Pick option".to_owned(),
+                None,
+                AskKind::Choice {
+                    options: vec!["A".to_owned(), "B".to_owned()],
+                    danger: false,
+                },
+                Locale::En,
+                300,
+                t0,
+            ),
+            t0,
+        );
+        store.resolve(&tok_resolved, "1", t0).unwrap();
+
+        let tok_short = store.register(
+            AskPrompt::new(
+                String::new(),
+                "ops".to_owned(),
+                100,
+                "Short?".to_owned(),
+                None,
+                AskKind::Confirm { danger: false },
+                Locale::En,
+                15,
+                t0,
+            ),
+            t0,
+        );
+
+        let asks_path = dir.join(ASKS_STATE_FILE);
+        assert!(asks_path.exists());
+        let mode = fs::metadata(&asks_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Simulate restart 60s later: short prompt expired & pruned; pending + resolved survive.
+        let now_ep = now_epoch_secs();
+        let reopened = AskStore::open_at(&dir, t0 + Duration::from_secs(60), now_ep + 60).unwrap();
+        let pending = reopened.list_pending(t0 + Duration::from_secs(60));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].title, "Deploy?");
+        assert_eq!(pending[0].message_id, Some(777));
+        assert!(pending[0].danger);
+
+        // Expired prompt is gone.
+        assert_eq!(
+            reopened
+                .resolve(&tok_short, "approve", t0 + Duration::from_secs(60))
+                .unwrap_err(),
+            AskResolveError::NotFound
+        );
+        // Previously resolved prompt keeps anti-replay across restart.
+        assert_eq!(
+            reopened
+                .resolve(&tok_resolved, "0", t0 + Duration::from_secs(60))
+                .unwrap_err(),
+            AskResolveError::AlreadyResolved("B".to_owned())
+        );
+        // Pending prompt can still be approved once after restart.
+        let (p, res) = reopened
+            .resolve(&tok_pending, "approve", t0 + Duration::from_secs(61))
+            .unwrap();
+        assert_eq!(p.locale, Locale::ZhCn);
+        assert_eq!(res.approved, Some(true));
+        assert_eq!(reopened.len(), 2);
+
+        // Pruned file no longer contains expired short token.
+        let raw = fs::read_to_string(&asks_path).unwrap();
+        assert!(!raw.contains(&tok_short));
+
+        // Corrupt asks.json fails closed without panicking startup.
+        fs::write(&asks_path, b"{broken json").unwrap();
+        let corrupt = AskStore::open(&dir).unwrap();
+        assert!(corrupt.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

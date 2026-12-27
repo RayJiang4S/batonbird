@@ -223,13 +223,15 @@ fn fallback_display_name(id: &str) -> String {
     match id {
         MODEL => return "Orchestrator (Neon)".to_owned(),
         CARBON_ORCHESTRATOR => return "Orchestrator (Carbon)".to_owned(),
+        "gemini-flash-worker-agy" => return "Orchestrator (Worker)".to_owned(),
+        _ if id.starts_with("gemini-flash-worker-") => return "Orchestrator (Worker)".to_owned(),
         _ => {}
     }
     let (base, eff) = split_model_effort_suffix(id);
     let label = match base {
         "gemini-4-neon" => "Gemini Neon",
         "gemini-4-carbon" => "Gemini Carbon",
-        "gemini-helium" => "Gemini Helium",
+        "gemini-helium" | "gemini-4-helium" => "Gemini Helium",
         "gemini-4-hydrogen" => "Gemini Hydrogen",
         "claude-opus-5-5" => "Claude Opus 5.5",
         "claude-sonnet-5-5" => "Claude Sonnet 5.5",
@@ -283,13 +285,15 @@ impl AgyModelCatalog {
         if is_agy_orchestrator(cli_model) {
             let eff = planner
                 .and_then(|p| split_model_effort_suffix(p).1)
-                .or(fallback_effort)
-                .unwrap_or("high");
+                .or(fallback_effort);
             let name = self
                 .find_group(cli_model)
                 .map(|g| g.display_name.as_str())
                 .unwrap_or(cli_model);
-            return format!("{name} · {eff}");
+            return match eff {
+                Some(e) => format!("{name} · {e}"),
+                None => name.to_owned(),
+            };
         }
         let (base, suffixed_eff) = split_model_effort_suffix(cli_model);
         let eff = suffixed_eff.or(fallback_effort);
@@ -304,8 +308,8 @@ impl AgyModelCatalog {
                 None => group.display_name.clone(),
             };
         }
-        if clean_base != base {
-            let pretty = fallback_display_name(clean_base);
+        let pretty = fallback_display_name(clean_base);
+        if pretty != clean_base || clean_base != base {
             return match eff {
                 Some(e) => format!("{pretty} · {e}"),
                 None => pretty,
@@ -1025,6 +1029,34 @@ claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
         assert_eq!(
             cat.format_effective_label("gemini-4-hydrogen-tiered-xhigh", None, None),
             "Gemini Hydrogen · xhigh"
+        );
+        assert_eq!(
+            cat.format_effective_label(MODEL, None, None),
+            "Orchestrator (Neon)"
+        );
+        assert_eq!(
+            cat.format_effective_label(CARBON_ORCHESTRATOR, None, None),
+            "Orchestrator (Carbon)"
+        );
+        assert_eq!(
+            cat.format_effective_label(MODEL, Some("gemini-4-neon-high"), None),
+            "Orchestrator (Neon) · high"
+        );
+        assert_eq!(
+            cat.format_effective_label("gemini-4-helium", None, None),
+            "Gemini Helium"
+        );
+        assert_eq!(
+            cat.format_effective_label("gemini-4-helium-high", None, None),
+            "Gemini Helium · high"
+        );
+        assert_eq!(
+            cat.format_effective_label("gemini-flash-worker-agy", None, None),
+            "Orchestrator (Worker)"
+        );
+        assert_eq!(
+            cat.format_effective_label("gemini-helium-tiered-xhigh", None, None),
+            "Gemini Helium · xhigh"
         );
     }
 

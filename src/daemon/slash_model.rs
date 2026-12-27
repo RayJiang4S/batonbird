@@ -180,8 +180,29 @@ pub fn build_model_autocomplete_choices_in(
     choices
 }
 
+fn looks_like_uuid(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 pub(crate) fn short_id(id: &str) -> &str {
-    if id.len() > 8 { &id[..8] } else { id }
+    const MAX_FULL_CHARS: usize = 20;
+    const PREFIX_CHARS: usize = 8;
+    if looks_like_uuid(id) || id.chars().count() > MAX_FULL_CHARS {
+        match id.char_indices().nth(PREFIX_CHARS) {
+            Some((byte_idx, _)) => &id[..byte_idx],
+            None => id,
+        }
+    } else {
+        id
+    }
 }
 
 pub(crate) fn effective_lane_model_and_pool(
@@ -1652,5 +1673,16 @@ mod tests {
             truncate_choice_name_with_limit("Short（当前）", 40),
             "Short（当前）"
         );
+    }
+
+    #[test]
+    fn short_id_preserves_slugs_and_truncates_uuids_and_multibyte_safely() {
+        assert_eq!(short_id("d04dd54c-3dc9-40ef-8572-7b1ea21b1d84"), "d04dd54c");
+        assert_eq!(short_id("pod-b4-03"), "pod-b4-03");
+        assert_eq!(short_id("workbench-capacity"), "workbench-capacity");
+        assert_eq!(short_id("a-very-long-opaque-actor-id-12345"), "a-very-l");
+        assert_eq!(short_id("组织权限视图"), "组织权限视图");
+        let long_cjk = "一二三四五六七八九十一二三四五六七八九十甲乙";
+        assert_eq!(short_id(long_cjk), "一二三四五六七八");
     }
 }

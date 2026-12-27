@@ -567,8 +567,11 @@ pub fn scan_initial_transcript_tail(
             snap.recent_tool_calls.clear();
             snap.current_turn_step_count = 0;
         }
-        if ev.model.is_some() {
-            snap.last_model = ev.model;
+        if let Some(m) = ev.model {
+            snap.last_model = Some(crate::desktop_pull::merge_trace_model(
+                snap.last_model.as_deref(),
+                &m,
+            ));
         }
         if let Some(f) = ev.focus {
             snap.current_focus = Some(f);
@@ -1166,7 +1169,10 @@ impl PassiveObserverState {
                         let line: String = self.partial.drain(..=nl).collect();
                         let ev = self.parser.parse_line(&line);
                         if let Some(m) = ev.model.clone() {
-                            self.last_model = Some(m);
+                            self.last_model = Some(crate::desktop_pull::merge_trace_model(
+                                self.last_model.as_deref(),
+                                &m,
+                            ));
                         }
                         if let Some(new_origin) = ev.origin_change {
                             if new_origin == TurnOrigin::SystemMessage
@@ -3422,6 +3428,34 @@ mod tests {
         );
         assert!(obs.active_card.is_none());
         assert_eq!(calls.lock().unwrap().last().unwrap().0, "DELETE");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_observer_preserves_orchestrator_model_across_worker_turns() {
+        let dir = temp_dir("trace-orch-worker");
+        let transcript = dir.join("transcript.jsonl");
+        let content = concat!(
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-pro-orchestrator","tool_calls":[]}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-flash-worker-agy","tool_calls":[]}"#,
+            "\n",
+        );
+        fs::write(&transcript, content).unwrap();
+        let snap = scan_initial_transcript_tail(&transcript, &AgyTranscriptParser);
+        assert_eq!(
+            snap.last_model.as_deref(),
+            Some(crate::neon::CARBON_ORCHESTRATOR)
+        );
+
+        let worker_only = dir.join("worker_only.jsonl");
+        fs::write(
+            &worker_only,
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-flash-worker-agy\",\"tool_calls\":[]}\n",
+        )
+        .unwrap();
+        let snap_worker = scan_initial_transcript_tail(&worker_only, &AgyTranscriptParser);
+        assert_eq!(snap_worker.last_model.as_deref(), Some(crate::neon::MODEL));
         let _ = fs::remove_dir_all(&dir);
     }
 }

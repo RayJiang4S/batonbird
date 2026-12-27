@@ -2,6 +2,12 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.10`
+
+- Fix desktop Antigravity `Orchestrator (Neon / Carbon)` model detection in `read_latest_transcript_model_info`: recognize `gemini-flash-worker-agy` execution turns, parse `<USER_SETTINGS_CHANGE>` `Model Selection` strictly outside `<USER_REQUEST>` (injection-safe), stop misclassifying fixed `Gemini Neon`/`Helium` Plan-Execute turns as Orchestrator, and prevent `gemini-flash-worker-*` from overwriting active Orchestrator labels on live trace cards.
+- Preserve readable short session/actor slugs (such as `pod-b4-03`, `<= 20` chars) in `/status` footers while truncating UUIDs and long opaque IDs on safe UTF-8 character boundaries.
+- Add `gemini-4-helium` and `gemini-flash-worker-agy` display fallbacks in `model_catalog` and omit fabricated `· high` effort suffixes on desktop-native `Orchestrator (Neon / Carbon)` labels (preserving headless `agy` planner effort labels).
+
 ## `v0.10.9`
 
 - Fix persistent Codex (`app-server`) and AGY (`acp`) turns and reviews being killed after 13m30s (`active_wall_limit`) or 60m while actively making progress: decouple `TurnWallPolicy::ProgressDriven` (used by normal turns and `/cmd review`, keeping silence timeouts, retry-loop detection, cancellation, and a 3,600s no-substantive-progress spin guard `stalled_spin_limit`) from `TurnWallPolicy::FixedWall(810s)` (retained exclusively for `/compact`), with virtual-clock regression tests covering 90-minute active runs and silence/spin guards.

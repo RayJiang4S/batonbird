@@ -1406,9 +1406,15 @@ impl LiveTraceCard {
             }
             LiveEvent::ModelInfo { model } => {
                 let cleaned = redact_and_clip(&model, None, 40);
-                if !cleaned.is_empty() && self.model_name.as_deref() != Some(&cleaned) {
-                    self.model_name = Some(cleaned);
-                    self.dirty = true;
+                if !cleaned.is_empty() {
+                    let merged = crate::desktop_pull::merge_trace_model(
+                        self.model_name.as_deref(),
+                        &cleaned,
+                    );
+                    if self.model_name.as_deref() != Some(merged.as_str()) {
+                        self.model_name = Some(merged);
+                        self.dirty = true;
+                    }
                 }
             }
             LiveEvent::FocusUpdate { focus } => {
@@ -3330,5 +3336,36 @@ second line";
             notice.contains("mirror_scope rollout check"),
             "got: {notice}"
         );
+    }
+
+    #[test]
+    fn orchestrator_worker_model_does_not_overwrite_active_orchestrator() {
+        let t0 = Instant::now();
+        let mut card = LiveTraceCard::with_start(None, 100, t0).with_locale(Locale::En);
+        card.apply(
+            LiveEvent::ModelInfo {
+                model: crate::neon::CARBON_ORCHESTRATOR.to_owned(),
+            },
+            t0,
+        );
+        card.apply(
+            LiveEvent::ModelInfo {
+                model: "gemini-flash-worker-agy".to_owned(),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(
+            card.model_name.as_deref(),
+            Some(crate::neon::CARBON_ORCHESTRATOR)
+        );
+
+        let mut worker_first = LiveTraceCard::with_start(None, 100, t0).with_locale(Locale::En);
+        worker_first.apply(
+            LiveEvent::ModelInfo {
+                model: "gemini-flash-worker-agy".to_owned(),
+            },
+            t0,
+        );
+        assert_eq!(worker_first.model_name.as_deref(), Some(crate::neon::MODEL));
     }
 }

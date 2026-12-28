@@ -605,6 +605,17 @@ impl CockpitStateStore {
         st.recent_completions = items.to_vec();
         self.save_locked(&mut st)
     }
+
+    fn set_recent_and_change_epoch(
+        &self,
+        items: &[RecentCompletionRecord],
+        last_change_epoch: i64,
+    ) -> Result<()> {
+        let mut st = self.state.lock().map_err(|_| "cockpit_state_lock")?;
+        st.recent_completions = items.to_vec();
+        st.last_change_epoch = last_change_epoch;
+        self.save_locked(&mut st)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2032,10 +2043,11 @@ pub(crate) fn render_cockpit_v2(
     ))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CockpitSyncState {
     pub(crate) last_content: Option<Value>,
     pub(crate) last_change_epoch: Option<i64>,
+    pub(crate) inline_gen: u64,
 }
 
 /// Perform one fail-closed sync cycle (scope check -> content-hash dedupe
@@ -2092,7 +2104,18 @@ pub(crate) fn sync_cockpit_once(
     }
 }
 
-pub(crate) struct CockpitController;
+pub(crate) struct CockpitController {
+    daemon: Arc<ValidatedDaemon>,
+    cfg: CockpitConfig,
+    hub: Option<Arc<DesktopHub>>,
+    telemetry: Arc<DaemonTelemetry>,
+    clones: Arc<CloneRegistry>,
+    ask_store: Arc<AskStore>,
+    trace_registry: Arc<ActiveTraceRegistry>,
+    federation: Option<Arc<FederationManager>>,
+    store: Arc<CockpitStateStore>,
+    sync: Arc<Mutex<CockpitSyncState>>,
+}
 
 impl CockpitController {
     /// Request an immediate manual refresh (including remote federation health probe).
@@ -2105,13 +2128,54 @@ impl CockpitController {
         }
     }
 
-    /// Request an immediate sync without probing remote federation (e.g. `✓ Mark all read`).
+    /// Request an immediate sync without probing remote federation.
     pub(crate) fn request_immediate_sync(&self) {
         let (lock, cvar) = signal_pair();
         if let Ok(mut st) = lock.lock() {
             st.dirty_gen = st.dirty_gen.saturating_add(1);
             cvar.notify_all();
         }
+    }
+
+    /// Clear unread completions in memory and render a fresh Components V2
+    /// cockpit payload with zero network probes so `bb:cockpit_clear_recent`
+    /// can reply instantaneously via Discord `type: 7` (`UPDATE_MESSAGE`).
+    /// Idempotent even when already empty (dismisses stale buttons).
+    pub(crate) fn clear_recent_and_render_v2(&self) -> Option<Value> {
+        if let Ok(mut ring) = recent_completions_ring().lock() {
+            let _ = clear_recent_in(&mut ring);
+        }
+        let snap = collect_cockpit_snapshot(
+            &self.daemon,
+            self.hub.as_deref(),
+            &self.telemetry,
+            &self.clones,
+            &self.ask_store,
+            &self.trace_registry,
+            self.federation.as_deref(),
+            self.cfg.include_federation,
+            Instant::now(),
+        );
+        let content_fingerprint = render_cockpit_v2(&snap, self.daemon.default_locale, None);
+        let change_ep = now_epoch_secs();
+        let rendered = render_cockpit_v2(&snap, self.daemon.default_locale, Some(change_ep));
+        if let Ok(mut g) = self.sync.lock() {
+            g.last_content = Some(content_fingerprint);
+            g.last_change_epoch = Some(change_ep);
+            g.inline_gen = g.inline_gen.saturating_add(1);
+        }
+        let _ = self.store.set_recent_and_change_epoch(&[], change_ep);
+        Some(rendered)
+    }
+
+    /// Drop the cached sync fingerprint and wake the background loop after an
+    /// inline `UPDATE_MESSAGE` response fails so the next sync re-patches.
+    pub(crate) fn invalidate_sync_cache_and_request_sync(&self) {
+        if let Ok(mut g) = self.sync.lock() {
+            g.last_content = None;
+            g.inline_gen = g.inline_gen.saturating_add(1);
+        }
+        self.request_immediate_sync();
     }
 }
 
@@ -2161,18 +2225,30 @@ pub(crate) fn spawn_cockpit(
     bind_global_store(Arc::clone(&store));
 
     let _ = signal_pair();
-    let controller = Arc::new(CockpitController);
+    let saved_change = store.last_change_epoch();
+    let sync_shared = Arc::new(Mutex::new(CockpitSyncState {
+        last_content: None,
+        last_change_epoch: (saved_change > 0).then_some(saved_change),
+        inline_gen: 0,
+    }));
+    let controller = Arc::new(CockpitController {
+        daemon: Arc::clone(&daemon),
+        cfg: cfg.clone(),
+        hub: hub.clone(),
+        telemetry: Arc::clone(&telemetry),
+        clones: Arc::clone(&clones),
+        ask_store: Arc::clone(&ask_store),
+        trace_registry: Arc::clone(&trace_registry),
+        federation: federation.clone(),
+        store: Arc::clone(&store),
+        sync: Arc::clone(&sync_shared),
+    });
     let debounce = Duration::from_secs(cfg.debounce_secs);
     let interval = Duration::from_secs(cfg.refresh_interval_secs);
 
     let handle = thread::Builder::new()
         .name("live-cockpit".to_owned())
         .spawn(move || {
-            let saved_change = store.last_change_epoch();
-            let mut sync = CockpitSyncState {
-                last_content: None,
-                last_change_epoch: (saved_change > 0).then_some(saved_change),
-            };
             let mut seen_dirty = 0u64;
             let mut seen_force = 0u64;
             // Initial render/sync on boot.
@@ -2187,7 +2263,24 @@ pub(crate) fn spawn_cockpit(
                 cfg.include_federation,
                 Instant::now(),
             );
-            let _ = sync_cockpit_once(&daemon, &cfg, &api, &store, &mut sync, &initial_snap, false);
+            let (mut local_sync, start_gen) = sync_shared
+                .lock()
+                .map(|g| (g.clone(), g.inline_gen))
+                .unwrap_or_else(|_| (CockpitSyncState::default(), 0));
+            let _ = sync_cockpit_once(
+                &daemon,
+                &cfg,
+                &api,
+                &store,
+                &mut local_sync,
+                &initial_snap,
+                false,
+            );
+            if let Ok(mut g) = sync_shared.lock()
+                && g.inline_gen == start_gen
+            {
+                *g = local_sync;
+            }
 
             while !stopping.load(Ordering::Acquire) {
                 let (lock, cvar) = signal_pair();
@@ -2237,7 +2330,24 @@ pub(crate) fn spawn_cockpit(
                     cfg.include_federation,
                     Instant::now(),
                 );
-                let _ = sync_cockpit_once(&daemon, &cfg, &api, &store, &mut sync, &snap, is_force);
+                let (mut local_sync, start_gen) = sync_shared
+                    .lock()
+                    .map(|g| (g.clone(), g.inline_gen))
+                    .unwrap_or_else(|_| (CockpitSyncState::default(), 0));
+                let _ = sync_cockpit_once(
+                    &daemon,
+                    &cfg,
+                    &api,
+                    &store,
+                    &mut local_sync,
+                    &snap,
+                    is_force,
+                );
+                if let Ok(mut g) = sync_shared.lock()
+                    && g.inline_gen == start_gen
+                {
+                    *g = local_sync;
+                }
             }
         })
         .ok()?;
@@ -3883,6 +3993,197 @@ mod tests {
             bulk.matches("<#").count(),
             bulk.matches('>').count() - bulk.matches(":R>").count()
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_recent_and_render_v2_updates_inline_zero_buttons_and_dedupes_next_sync() {
+        struct CountMw {
+            patches: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Middleware for CountMw {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let method = req.method().as_str();
+                let path = req.uri().path();
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()))?);
+                }
+                if path == "/api/v10/guilds/3" {
+                    return Ok(Response::builder().status(200).body(
+                        Body::builder().data(
+                            br#"{"id":"3","owner_id":"1","roles":[{"id":"3","permissions":"0"}]}"#
+                                .to_vec(),
+                        ),
+                    )?);
+                }
+                if path == "/api/v10/guilds/3/members/40" {
+                    return Ok(Response::builder().status(200).body(
+                        Body::builder()
+                            .data(br#"{"user":{"id":"40","bot":true},"roles":[]}"#.to_vec()),
+                    )?);
+                }
+                if path == "/api/v10/channels/900" {
+                    let body = json!({
+                        "id": "900",
+                        "guild_id": "3",
+                        "type": 0,
+                        "permission_overwrites": [
+                            {"id": "3", "type": 0, "deny": "1024", "allow": "0"},
+                            {"id": "40", "type": 1, "allow": "68608", "deny": "0"}
+                        ]
+                    })
+                    .to_string();
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(body.into_bytes()))?);
+                }
+                if method == "PATCH" && path.starts_with("/api/v10/channels/900/messages/") {
+                    self.patches.fetch_add(1, Ordering::AcqRel);
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(b"{}".to_vec()))?);
+                }
+                Ok(Response::builder()
+                    .status(404)
+                    .body(Body::builder().data(b"{}".to_vec()))?)
+            }
+        }
+
+        let dir = temp_dir("inline-clear");
+        let doc = base_config(&dir, json!({"bot": "ops", "channel": 900}));
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let cfg = daemon.config.cockpit.clone().unwrap();
+        let store = Arc::new(CockpitStateStore::open(&daemon.config.state_dir, 900).unwrap());
+        store.set_message_and_change_epoch(Some(1001), 0).unwrap();
+        let clones = Arc::new(CloneRegistry::open(&daemon.config.state_dir).unwrap());
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        let ask_store = Arc::new(AskStore::new());
+        let trace_registry = Arc::new(ActiveTraceRegistry::open(&daemon.config.state_dir).unwrap());
+        let sync = Arc::new(Mutex::new(CockpitSyncState::default()));
+
+        let ctrl = CockpitController {
+            daemon: Arc::clone(&daemon),
+            cfg: cfg.clone(),
+            hub: None,
+            telemetry: Arc::clone(&telemetry),
+            clones: Arc::clone(&clones),
+            ask_store: Arc::clone(&ask_store),
+            trace_registry: Arc::clone(&trace_registry),
+            federation: None,
+            store: Arc::clone(&store),
+            sync: Arc::clone(&sync),
+        };
+
+        let patches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(CountMw {
+                patches: Arc::clone(&patches),
+            }),
+            Id::new(40).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+
+        // Seed an unread completion and verify initial render exposes the clear button.
+        let now_ep = now_epoch_secs();
+        if let Ok(mut ring) = recent_completions_ring().lock() {
+            ring.clear();
+            ring.push_back(RecentCompletionRecord {
+                owner_bot: "ops".to_owned(),
+                channel_id: 100,
+                message_id: Some(200),
+                is_clone: false,
+                ok: true,
+                summary: Some("Task finished".to_owned()),
+                ended_epoch: now_ep,
+            });
+        }
+        let before_snap = collect_cockpit_snapshot(
+            &daemon,
+            None,
+            &telemetry,
+            &clones,
+            &ask_store,
+            &trace_registry,
+            None,
+            false,
+            Instant::now(),
+        );
+        let before_v2 = render_cockpit_v2(&before_snap, daemon.default_locale, None).to_string();
+        assert!(before_v2.contains("bb:cockpit_clear_recent"));
+
+        // Inline clear immediately produces a clean 0-button card & persists empty state.
+        let cleared_v2 = ctrl.clear_recent_and_render_v2().unwrap().to_string();
+        assert!(!cleared_v2.contains("bb:cockpit_clear_recent"));
+        assert!(store.recent_completions().is_empty());
+        assert!(store.last_change_epoch() > 0);
+        let reopened = CockpitStateStore::open(&daemon.config.state_dir, 900).unwrap();
+        assert!(reopened.recent_completions().is_empty());
+        assert_eq!(reopened.last_change_epoch(), store.last_change_epoch());
+
+        // Subsequent background sync sees identical fingerprint -> "unchanged" and 0 PATCHes.
+        let after_snap = collect_cockpit_snapshot(
+            &daemon,
+            None,
+            &telemetry,
+            &clones,
+            &ask_store,
+            &trace_registry,
+            None,
+            false,
+            Instant::now(),
+        );
+        let mut local_sync = sync.lock().unwrap().clone();
+        assert_eq!(
+            sync_cockpit_once(
+                &daemon,
+                &cfg,
+                &api,
+                &store,
+                &mut local_sync,
+                &after_snap,
+                false
+            ),
+            "unchanged"
+        );
+        assert_eq!(patches.load(Ordering::Acquire), 0);
+
+        // Idempotent second click on already-empty ring still returns a clean 0-button card.
+        let idempotent_v2 = ctrl.clear_recent_and_render_v2().unwrap().to_string();
+        assert!(!idempotent_v2.contains("bb:cockpit_clear_recent"));
+
+        // Failed inline response invalidates sync cache so the next sync re-patches.
+        ctrl.invalidate_sync_cache_and_request_sync();
+        let mut after_inv = sync.lock().unwrap().clone();
+        assert!(after_inv.last_content.is_none());
+        assert_eq!(
+            sync_cockpit_once(
+                &daemon,
+                &cfg,
+                &api,
+                &store,
+                &mut after_inv,
+                &after_snap,
+                false
+            ),
+            "patched"
+        );
+        assert_eq!(patches.load(Ordering::Acquire), 1);
+
+        if let Ok(mut ring) = recent_completions_ring().lock() {
+            ring.clear();
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

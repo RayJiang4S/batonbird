@@ -1408,14 +1408,33 @@ fn run_bot_gateway(
                         }
                     }
                     ButtonAction::CockpitClearRecent => {
-                        let _ = spec.api.respond_interaction_deferred_update(
-                            &parsed.interaction_id,
-                            &parsed.token,
-                        );
-                        if super::cockpit::clear_recent_completions()
-                            && let Some(ref ck) = spec.cockpit
+                        let updated_inline = if let Some(ref ck) = spec.cockpit
+                            && let Some(components) = ck.clear_recent_and_render_v2()
                         {
-                            ck.request_immediate_sync();
+                            if spec.api.respond_interaction_update_v2(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                                &components,
+                            ) {
+                                true
+                            } else {
+                                ck.invalidate_sync_cache_and_request_sync();
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !updated_inline {
+                            let _ = spec.api.respond_interaction_deferred_update(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                            );
+                            if super::cockpit::clear_recent_completions()
+                                && let Some(ref ck) = spec.cockpit
+                            {
+                                ck.request_immediate_sync();
+                            }
                         }
                     }
                     ButtonAction::CockpitBrowseClones { owner_bot } => {

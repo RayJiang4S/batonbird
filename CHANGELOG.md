@@ -2,6 +2,10 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.12`
+
+- Make Live Cockpit's `✓ Mark all read` (`bb:cockpit_clear_recent`) button update the card instantly via Discord native `type: 7` (`UPDATE_MESSAGE`) using a pure in-memory `CockpitController::clear_recent_and_render_v2` fast path (zero network probes). Atomically clears `recent_completions`, updates `last_change_epoch` in `cockpit.json`, advances the sync fingerprint (`inline_gen`) to prevent duplicate background `PATCH`es, dismisses stale buttons idempotently even when already empty, and falls back to `DEFERRED_UPDATE_MESSAGE` + `invalidate_sync_cache_and_request_sync` if the inline callback fails.
+
 ## `v0.10.11`
 
 - Add generic 0-token Clone Thread `lifecycle_hooks` (`clone_archive` and `clone_revive`) reusing the `env_clear()` sandboxed runner from `reaction_hooks`: fail-closed config validation (`command` absolute without `..`, no control chars, `timeout_sec` in `1..=60` default `15`, unique `(event, command)`), exact stdin JSON payload (`event`, `trigger`: `cli` | `button` | `thread_lock` | `thread_unlock`, `clone_id`, `clone_name`, `owner_bot`, `thread_id`, `parent_channel`, `trust_domain`, `summary`), async non-blocking execution that never blocks Gateway heartbeats or IPC, and optional in-place single-line receipt patching from stdout `{"note": "..."}` or first plain-text line (`<= 80` UTF-8 chars; zero Discord calls when empty). `Close Thread` cold sleep never fires `clone_archive`.

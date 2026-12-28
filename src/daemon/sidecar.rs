@@ -13,8 +13,8 @@
 //!   the sidecar on the upgraded binary automatically.
 use crate::{
     desktop_pull::{
-        DesktopIpcRequest, DesktopQueueItem, SidecarConvState, SidecarWatchTarget,
-        default_desktop_socket_path, ipc_call_with_timeout,
+        DesktopIpcRequest, DesktopQueueItem, SidecarCommandJob, SidecarCommandKind,
+        SidecarConvState, SidecarWatchTarget, default_desktop_socket_path, ipc_call_with_timeout,
     },
     i18n::Locale,
     lane_runtime::{Result, ensure_private_dir},
@@ -38,11 +38,15 @@ const DEFAULT_SIDECAR_NAME: &str = "batonbird-bridge";
 const DEFAULT_POLL_SECS: u64 = 20;
 const DEFAULT_STATE_INTERVAL_SECS: u64 = 5;
 const STATE_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const CREATE_CONV_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const STATE_IPC_TIMEOUT: Duration = Duration::from_secs(3);
+const COMMAND_RESULT_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AGENTAPI_TIMEOUT: Duration = Duration::from_secs(20);
+const AGENTAPI_MAX_STDOUT_BYTES: usize = 64 * 1024;
 const DISCONNECT_BACKOFF_STEPS_MS: [u64; 4] = [500, 1000, 2000, 5000];
 
 pub(crate) const DISCORD_INBOUND_MARKER: &str = "[BATONBIRD_DISCORD_INBOUND";
+pub(crate) const BOOTSTRAP_PROMPT_MARKER: &str = "[BATONBIRD_DESKTOP_BOOTSTRAP";
 pub(crate) const PUSH_NOTE_PREFIX_ZH: &str = "（推送说明：";
 pub(crate) const PUSH_NOTE_PREFIX_EN: &str = "(Push note:";
 
@@ -60,6 +64,11 @@ pub(crate) enum SidecarCommand {
         as_json: bool,
     },
     Status {
+        socket: PathBuf,
+        as_json: bool,
+    },
+    Metadata {
+        target: String,
         socket: PathBuf,
         as_json: bool,
     },
@@ -168,6 +177,32 @@ pub(crate) fn parse_cli_sidecar_args(args: &[String]) -> Result<SidecarCommand> 
                 i += 1;
             }
             Ok(SidecarCommand::Status { socket, as_json })
+        }
+        "metadata" => {
+            let target = args
+                .get(2)
+                .filter(|s| !s.starts_with('-'))
+                .cloned()
+                .ok_or("missing_target")?;
+            let mut socket = default_desktop_socket_path();
+            let mut as_json = false;
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    "--json" => as_json = true,
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok(SidecarCommand::Metadata {
+                target,
+                socket,
+                as_json,
+            })
         }
         _ => Err("unknown_subcommand"),
     }
@@ -318,6 +353,272 @@ pub(crate) fn fetch_conversation_state(
         run_state,
         reachable: true,
         update_time,
+    }
+}
+
+fn ls_post_json(
+    ls_addr: &str,
+    csrf_token: &str,
+    method: &str,
+    body: &Value,
+    timeout: Duration,
+) -> std::result::Result<Value, String> {
+    let addr =
+        validate_loopback_ls_address(ls_addr).ok_or_else(|| "ls_address_invalid".to_owned())?;
+    let url = format!("http://{addr}/product.v1.ConversationService/{method}");
+    let encoded = body.to_string();
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let mut res = agent
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("Connect-Protocol-Version", "1")
+        .header("x-antigravity-csrf-token", csrf_token)
+        .send(encoded.as_bytes())
+        .map_err(|_| "ls_request_failed".to_owned())?;
+    let code = res.status().as_u16();
+    let raw = res
+        .body_mut()
+        .read_to_vec()
+        .map_err(|_| "ls_read_failed".to_owned())?;
+    if code != 200 {
+        return Err(format!("ls_http_{code}"));
+    }
+    serde_json::from_slice::<Value>(&raw).map_err(|_| "ls_decode_failed".to_owned())
+}
+
+fn summarize_conversation_value(val: &Value) -> Value {
+    let conv = val.get("conversation").unwrap_or(val);
+    let id = conv.get("id").and_then(Value::as_str).unwrap_or("");
+    let meta = conv.get("metadata").unwrap_or(&Value::Null);
+    let ann = conv.get("annotations").unwrap_or(&Value::Null);
+    let st = conv.get("state").unwrap_or(&Value::Null);
+    json!({
+        "conversation_id": id,
+        "project_id": meta.get("projectId").and_then(Value::as_str),
+        "environment_id": meta.get("environmentId").and_then(Value::as_str),
+        "title": ann.get("title").and_then(Value::as_str),
+        "archived": ann.get("archived").and_then(Value::as_bool).unwrap_or(false),
+        "tags": ann.get("tags").cloned().unwrap_or_else(|| json!([])),
+        "run_state": st.get("runState").and_then(Value::as_str),
+        "update_time": st.get("updateTime").and_then(Value::as_str),
+    })
+}
+
+pub(crate) fn get_conversation_via_ls(
+    ls_addr: &str,
+    csrf_token: &str,
+    conv_id: &str,
+) -> std::result::Result<Value, String> {
+    let cid = conv_id.trim();
+    if cid.is_empty() || cid.starts_with('-') || cid.chars().any(char::is_control) {
+        return Err("invalid_conversation_id".to_owned());
+    }
+    let val = ls_post_json(
+        ls_addr,
+        csrf_token,
+        "GetConversation",
+        &json!({"conversationId": cid}),
+        STATE_HTTP_TIMEOUT,
+    )?;
+    Ok(summarize_conversation_value(&val))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_conversation_via_ls(
+    ls_addr: &str,
+    csrf_token: &str,
+    project_id: Option<&str>,
+    environment_id: Option<&str>,
+    title: Option<&str>,
+    tags: &[String],
+    model: Option<&str>,
+    prompt: &str,
+) -> std::result::Result<Value, String> {
+    if prompt.trim().is_empty() {
+        return Err("empty_prompt".to_owned());
+    }
+    let mut payload = serde_json::Map::new();
+    payload.insert("prompt".to_owned(), json!([{"text": prompt}]));
+    let clean_proj = project_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pid) = clean_proj {
+        payload.insert("projectId".to_owned(), json!(pid));
+        if let Some(eid) = environment_id.map(str::trim).filter(|s| !s.is_empty()) {
+            payload.insert("environmentId".to_owned(), json!(eid));
+        }
+    }
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("title".to_owned(), json!(t));
+    }
+    if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+        payload.insert("model".to_owned(), json!(m));
+    }
+    if !tags.is_empty() {
+        payload.insert("tags".to_owned(), json!(tags));
+    }
+    let val = ls_post_json(
+        ls_addr,
+        csrf_token,
+        "CreateConversation",
+        &Value::Object(payload),
+        CREATE_CONV_HTTP_TIMEOUT,
+    )?;
+    let conv = val.get("conversation").unwrap_or(&val);
+    let cid = conv
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if !crate::neon::NeonRoot::valid_id(cid) {
+        return Err("invalid_created_conversation_id".to_owned());
+    }
+    Ok(summarize_conversation_value(&val))
+}
+
+pub(crate) fn update_conversation_via_ls(
+    ls_addr: &str,
+    csrf_token: &str,
+    conv_id: &str,
+    title: Option<&str>,
+    archived: Option<bool>,
+) -> std::result::Result<Value, String> {
+    let cid = conv_id.trim();
+    if cid.is_empty() || cid.starts_with('-') || cid.chars().any(char::is_control) {
+        return Err("invalid_conversation_id".to_owned());
+    }
+    let mut ann = serde_json::Map::new();
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        ann.insert("title".to_owned(), json!(t));
+    }
+    if let Some(arch) = archived {
+        ann.insert("archived".to_owned(), json!(arch));
+    }
+    if ann.is_empty() {
+        return Err("empty_annotations".to_owned());
+    }
+    let val = ls_post_json(
+        ls_addr,
+        csrf_token,
+        "UpdateConversation",
+        &json!({
+            "conversationId": cid,
+            "annotations": Value::Object(ann),
+        }),
+        STATE_HTTP_TIMEOUT,
+    )?;
+    Ok(summarize_conversation_value(&val))
+}
+
+pub(crate) fn get_conversation_metadata_via_agentapi(
+    agentapi_bin: &Path,
+    conv_id: &str,
+) -> std::result::Result<Value, String> {
+    use std::io::Read;
+    let cid = conv_id.trim();
+    if cid.is_empty() || cid.starts_with('-') || cid.chars().any(char::is_control) {
+        return Err("invalid_conversation_id".to_owned());
+    }
+    let mut child = Command::new(agentapi_bin)
+        .arg("get-conversation-metadata")
+        .arg(cid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "spawn_failed".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "stdout_missing".to_owned())?;
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout
+            .take(AGENTAPI_MAX_STDOUT_BYTES as u64)
+            .read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + AGENTAPI_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err("timeout".to_owned());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("wait_failed".to_owned());
+            }
+        }
+    };
+    let raw = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("exit_{}", status.code().unwrap_or(-1)));
+    }
+    let parsed: Value = serde_json::from_slice(&raw).map_err(|_| "metadata_decode".to_owned())?;
+    let meta = parsed
+        .pointer("/response/conversationMetadata/metadata")
+        .unwrap_or(&parsed);
+    Ok(json!({
+        "conversation_id": cid,
+        "workspace_uris": meta.get("workspaceUris").cloned().unwrap_or_else(|| json!([])),
+        "created_at": meta.get("createdAt").and_then(Value::as_str),
+        "parent_conversation_id": meta.get("parentConversationId").and_then(Value::as_str),
+        "root_conversation_id": meta.get("rootConversationId").and_then(Value::as_str),
+    }))
+}
+
+pub(crate) fn execute_sidecar_command_job(
+    ls_addr: &str,
+    csrf_token: &str,
+    agentapi_bin: &Path,
+    job: &SidecarCommandJob,
+) -> std::result::Result<Value, String> {
+    match &job.command {
+        SidecarCommandKind::GetConversation { conversation_id } => {
+            get_conversation_via_ls(ls_addr, csrf_token, conversation_id)
+        }
+        SidecarCommandKind::CreateConversation {
+            project_id,
+            environment_id,
+            title,
+            tags,
+            model,
+            prompt,
+        } => create_conversation_via_ls(
+            ls_addr,
+            csrf_token,
+            project_id.as_deref(),
+            environment_id.as_deref(),
+            title.as_deref(),
+            tags,
+            model.as_deref(),
+            prompt,
+        ),
+        SidecarCommandKind::UpdateConversation {
+            conversation_id,
+            title,
+            archived,
+        } => update_conversation_via_ls(
+            ls_addr,
+            csrf_token,
+            conversation_id,
+            title.as_deref(),
+            *archived,
+        ),
+        SidecarCommandKind::GetConversationMetadata { conversation_id } => {
+            get_conversation_metadata_via_agentapi(agentapi_bin, conversation_id)
+        }
     }
 }
 
@@ -493,7 +794,7 @@ pub(crate) fn run_sidecar_loop(
     let state_stop_bg = Arc::clone(&state_stop);
     let state_sock = socket.to_path_buf();
     let state_addr = ls_addr.clone();
-    let state_token = csrf_token;
+    let state_token = csrf_token.clone();
 
     let reporter = thread::spawn(move || {
         while !state_stop_bg.load(Ordering::Acquire) {
@@ -567,6 +868,37 @@ pub(crate) fn run_sidecar_loop(
         {
             *guard = parsed;
         }
+        if let Some(raw_cmds) = resp.get("commands").and_then(Value::as_array) {
+            for raw_cmd in raw_cmds {
+                let Ok(job) = serde_json::from_value::<SidecarCommandJob>(raw_cmd.clone()) else {
+                    continue;
+                };
+                let cmd_id = job.cmd_id;
+                let sock_bg = socket.to_path_buf();
+                let addr_bg = ls_addr.clone();
+                let tok_bg = csrf_token.clone();
+                let bin_bg = agentapi_bin.clone();
+                let _ = thread::Builder::new()
+                    .name(format!("sidecar-cmd-{cmd_id}"))
+                    .spawn(move || {
+                        let (ok, error, payload) =
+                            match execute_sidecar_command_job(&addr_bg, &tok_bg, &bin_bg, &job) {
+                                Ok(v) => (true, None, Some(v)),
+                                Err(e) => (false, Some(e), None),
+                            };
+                        let _ = ipc_call_with_timeout(
+                            &sock_bg,
+                            &DesktopIpcRequest::SidecarCommandResult {
+                                cmd_id,
+                                ok,
+                                error,
+                                payload,
+                            },
+                            COMMAND_RESULT_IPC_TIMEOUT,
+                        );
+                    });
+            }
+        }
         if let Some(items) = resp["items"].as_array() {
             for item in items {
                 let (Some(actor), Some(conv_id), Some(msg_id), Some(title), Some(content)) = (
@@ -632,6 +964,32 @@ pub(crate) fn format_sidecar_status_human(resp: &Value) -> String {
     )
 }
 
+pub(crate) fn format_sidecar_metadata_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "sidecar metadata: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let cid = resp["conversation_id"].as_str().unwrap_or("-");
+    let title = resp["conversation"]["title"].as_str().unwrap_or("-");
+    let proj = resp["conversation"]["project_id"].as_str().unwrap_or("-");
+    let run_state = resp["conversation"]["run_state"].as_str().unwrap_or("-");
+    let ws = resp["metadata"]["workspace_uris"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "-".to_owned());
+    format!(
+        "conversation={cid} title={title} project={proj} run_state={run_state} workspaces=[{ws}]"
+    )
+}
+
 pub(crate) fn run_sidecar_command(cmd: SidecarCommand, stopping: &AtomicBool) -> Result<()> {
     match cmd {
         SidecarCommand::Run {
@@ -676,6 +1034,30 @@ pub(crate) fn run_sidecar_command(cmd: SidecarCommand, stopping: &AtomicBool) ->
             } else {
                 let mut out = io::stdout().lock();
                 writeln!(out, "{}", format_sidecar_status_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ipc_failed")
+            }
+        }
+        SidecarCommand::Metadata {
+            target,
+            socket,
+            as_json,
+        } => {
+            let resp = ipc_call_with_timeout(
+                &socket,
+                &DesktopIpcRequest::SidecarMetadata { target },
+                Duration::from_secs(25),
+            )?;
+            if as_json {
+                super::emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", format_sidecar_metadata_human(&resp))
                     .and_then(|_| out.flush())
                     .map_err(|_| "operator")?;
             }
@@ -944,5 +1326,133 @@ mod tests {
         let bad = fetch_conversation_state("127.0.0.1:1", "secret-token", &target);
         assert!(!bad.reachable);
         assert_eq!(bad.run_state, "UNREACHABLE");
+    }
+
+    #[test]
+    fn parse_cli_sidecar_metadata_and_ls_command_helpers() {
+        assert_eq!(
+            parse_cli_sidecar_args(&[
+                "sidecar".to_owned(),
+                "metadata".to_owned(),
+                "ops".to_owned(),
+                "--json".to_owned(),
+            ])
+            .unwrap(),
+            SidecarCommand::Metadata {
+                target: "ops".to_owned(),
+                socket: default_desktop_socket_path(),
+                as_json: true,
+            }
+        );
+        assert_eq!(
+            parse_cli_sidecar_args(&["sidecar".to_owned(), "metadata".to_owned()]).unwrap_err(),
+            "missing_target"
+        );
+
+        // Empty prompt and empty annotations fail closed before touching HTTP.
+        assert_eq!(
+            create_conversation_via_ls("127.0.0.1:1", "tok", None, None, None, &[], None, "   ")
+                .unwrap_err(),
+            "empty_prompt"
+        );
+        assert_eq!(
+            update_conversation_via_ls("127.0.0.1:1", "tok", "conv-1", None, None).unwrap_err(),
+            "empty_annotations"
+        );
+
+        // Mock loopback LS HTTP handling Get / Create / Update.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let srv = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (head, body_in) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let path = head.lines().next().unwrap_or("").to_owned();
+                seen.push((path.clone(), body_in.to_owned()));
+                let resp_body = if path.contains("CreateConversation") {
+                    r#"{"conversation":{"id":"11111111-2222-3333-4444-555555555555","metadata":{"projectId":"proj-1","environmentId":"env-1"},"annotations":{"title":"New"},"state":{"runState":"RUN_STATE_RUNNING"}}}"#
+                } else {
+                    r#"{"conversation":{"id":"11111111-2222-3333-4444-555555555555","metadata":{"projectId":"proj-1"},"annotations":{"title":"Renamed","archived":true},"state":{"runState":"RUN_STATE_IDLE"}}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            seen
+        });
+
+        let created = create_conversation_via_ls(
+            &addr,
+            "csrf-secret",
+            Some("proj-1"),
+            Some("env-1"),
+            Some("New"),
+            &["batonbird".to_owned()],
+            Some("flash"),
+            "bootstrap prompt",
+        )
+        .unwrap();
+        assert_eq!(
+            created["conversation_id"],
+            "11111111-2222-3333-4444-555555555555"
+        );
+        assert_eq!(created["project_id"], "proj-1");
+
+        let got = get_conversation_via_ls(&addr, "csrf-secret", "conv-1").unwrap();
+        assert_eq!(got["run_state"], "RUN_STATE_IDLE");
+
+        let upd = update_conversation_via_ls(
+            &addr,
+            "csrf-secret",
+            "11111111-2222-3333-4444-555555555555",
+            Some("Renamed"),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(upd["archived"], true);
+        assert_eq!(upd["title"], "Renamed");
+
+        let seen = srv.join().unwrap();
+        assert!(
+            seen[0]
+                .1
+                .contains("\"prompt\":[{\"text\":\"bootstrap prompt\"}]")
+        );
+        assert!(seen[0].1.contains("\"environmentId\":\"env-1\""));
+        assert!(
+            seen[2]
+                .1
+                .contains("\"annotations\":{\"archived\":true,\"title\":\"Renamed\"}")
+        );
+
+        // Mock agentapi get-conversation-metadata.
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-sidecar-meta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-agentapi");
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' '{\"response\":{\"conversationMetadata\":{\"metadata\":{\"workspaceUris\":[\"file:///w\"],\"createdAt\":\"2026-12-28T00:00:00Z\",\"parentConversationId\":\"\",\"rootConversationId\":\"r1\"}}}}'\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        let meta = get_conversation_metadata_via_agentapi(&script, "conv-1").unwrap();
+        assert_eq!(meta["root_conversation_id"], "r1");
+        assert_eq!(meta["workspace_uris"], json!(["file:///w"]));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

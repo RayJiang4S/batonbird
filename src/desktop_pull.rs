@@ -1853,6 +1853,14 @@ pub enum DesktopIpcRequest {
         auto_archive_mins: Option<u32>,
         #[serde(default)]
         transport: Option<String>,
+        #[serde(default)]
+        desktop: bool,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        mirror_desktop_turns: bool,
+        #[serde(default)]
+        mirror_scope: Option<String>,
         brief: String,
     },
     CloneList {
@@ -1941,6 +1949,17 @@ pub enum DesktopIpcRequest {
     SidecarStateReport {
         states: Vec<SidecarConvState>,
     },
+    SidecarCommandResult {
+        cmd_id: u64,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        payload: Option<Value>,
+    },
+    SidecarMetadata {
+        target: String,
+    },
     CloneSwitch {
         clone_id: String,
         engine: String,
@@ -1992,6 +2011,14 @@ pub enum DesktopIpcRequest {
         target: String,
         #[serde(default)]
         engine: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        handoff: Option<String>,
+        #[serde(default)]
+        archive_old: bool,
     },
 }
 
@@ -2207,7 +2234,47 @@ const SIDECAR_HEARTBEAT_TTL: Duration = Duration::from_secs(45);
 const SIDECAR_CONV_STATE_TTL: Duration = Duration::from_secs(30);
 const SIDECAR_PUSH_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const SIDECAR_POLL_MAX_BATCH: usize = 8;
+const SIDECAR_COMMAND_QUEUE_CAP: usize = 16;
 const PUSH_BACKOFF_STEPS_SECS: [u64; 4] = [2, 5, 15, 30];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SidecarCommandKind {
+    GetConversation {
+        conversation_id: String,
+    },
+    CreateConversation {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        environment_id: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        model: Option<String>,
+        prompt: String,
+    },
+    UpdateConversation {
+        conversation_id: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        archived: Option<bool>,
+    },
+    GetConversationMetadata {
+        conversation_id: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarCommandJob {
+    pub cmd_id: u64,
+    pub command: SidecarCommandKind,
+}
+
+type SidecarCommandWaiter = Arc<(Mutex<Option<std::result::Result<Value, String>>>, Condvar)>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarWatchTarget {
@@ -2278,6 +2345,9 @@ struct HubInner {
     sidecar_version: Option<String>,
     sidecar_conv_states: BTreeMap<String, (SidecarConvState, Instant)>,
     sidecar_inflight_pushes: BTreeMap<(String, u64), PendingSidecarPush>,
+    next_sidecar_cmd_id: u64,
+    pending_sidecar_commands: VecDeque<SidecarCommandJob>,
+    inflight_sidecar_commands: BTreeMap<u64, SidecarCommandWaiter>,
     push_backoff: BTreeMap<String, (u32, Instant)>,
     next_gen: u64,
 }
@@ -2333,6 +2403,9 @@ impl DesktopHub {
                 sidecar_version: None,
                 sidecar_conv_states: BTreeMap::new(),
                 sidecar_inflight_pushes: BTreeMap::new(),
+                next_sidecar_cmd_id: 1,
+                pending_sidecar_commands: VecDeque::new(),
+                inflight_sidecar_commands: BTreeMap::new(),
                 push_backoff: BTreeMap::new(),
                 next_gen: 1,
             }),
@@ -2511,19 +2584,30 @@ impl DesktopHub {
     ) -> Value {
         let now = Instant::now();
         let start_gen = self.sidecar_signal.0.lock().map(|g| *g).unwrap_or(0);
-        let initial = if let Ok(mut inner) = self.inner.lock() {
+        let (initial_items, initial_commands) = if let Ok(mut inner) = self.inner.lock() {
             inner.sidecar_last_seen = Some(now);
             if let Some(ver) = sidecar_version.map(str::trim).filter(|s| !s.is_empty()) {
                 inner.sidecar_version = Some(ver.to_owned());
             }
             Self::sweep_stale_sidecar_pushes_locked(&mut inner, now);
-            self.drain_sidecar_batch_locked(&mut inner, targets, locale, now)
+            let items = self.drain_sidecar_batch_locked(&mut inner, targets, locale, now);
+            let mut cmds = Vec::new();
+            while cmds.len() < SIDECAR_POLL_MAX_BATCH {
+                let Some(job) = inner.pending_sidecar_commands.pop_front() else {
+                    break;
+                };
+                cmds.push(job);
+            }
+            (items, cmds)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        let items = if !initial.is_empty() || timeout.is_zero() || stopping.load(Ordering::Acquire)
+        let (items, commands) = if !initial_items.is_empty()
+            || !initial_commands.is_empty()
+            || timeout.is_zero()
+            || stopping.load(Ordering::Acquire)
         {
-            initial
+            (initial_items, initial_commands)
         } else {
             let (lock, cvar) = &*self.sidecar_signal;
             if let Ok(guard) = lock.lock() {
@@ -2535,17 +2619,141 @@ impl DesktopHub {
             if let Ok(mut inner) = self.inner.lock() {
                 inner.sidecar_last_seen = Some(wake_now);
                 Self::sweep_stale_sidecar_pushes_locked(&mut inner, wake_now);
-                self.drain_sidecar_batch_locked(&mut inner, targets, locale, wake_now)
+                let items = self.drain_sidecar_batch_locked(&mut inner, targets, locale, wake_now);
+                let mut cmds = Vec::new();
+                while cmds.len() < SIDECAR_POLL_MAX_BATCH {
+                    let Some(job) = inner.pending_sidecar_commands.pop_front() else {
+                        break;
+                    };
+                    cmds.push(job);
+                }
+                (items, cmds)
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         };
         json!({
             "ok": true,
             "daemon_version": crate::daemon::VERSION,
             "items": items,
+            "commands": commands,
             "watch_targets": targets,
         })
+    }
+
+    pub fn is_actor_running_authoritative(&self, actor: &str) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        let Some((st, ts)) = inner.sidecar_conv_states.get(actor) else {
+            return false;
+        };
+        st.reachable
+            && ts.elapsed() <= SIDECAR_CONV_STATE_TTL
+            && matches!(
+                st.run_state.as_str(),
+                "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+            )
+    }
+
+    /// Dispatch a validated command through the connected Antigravity Sidecar
+    /// and block up to `timeout` for its correlated result.
+    pub fn execute_sidecar_command(
+        &self,
+        command: SidecarCommandKind,
+        timeout: Duration,
+    ) -> std::result::Result<Value, String> {
+        if !self.is_sidecar_healthy() {
+            return Err("sidecar_offline".to_owned());
+        }
+        match &command {
+            SidecarCommandKind::CreateConversation { prompt, .. } if prompt.trim().is_empty() => {
+                return Err("empty_prompt".to_owned());
+            }
+            SidecarCommandKind::UpdateConversation {
+                title, archived, ..
+            } if title.is_none() && archived.is_none() => {
+                return Err("empty_annotations".to_owned());
+            }
+            _ => {}
+        }
+        let waiter: SidecarCommandWaiter = Arc::new((Mutex::new(None), Condvar::new()));
+        let cmd_id = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return Err("desktop_hub_lock".to_owned());
+            };
+            if inner.pending_sidecar_commands.len() >= SIDECAR_COMMAND_QUEUE_CAP {
+                return Err("sidecar_command_queue_full".to_owned());
+            }
+            let id = inner.next_sidecar_cmd_id;
+            inner.next_sidecar_cmd_id = inner.next_sidecar_cmd_id.saturating_add(1);
+            inner.pending_sidecar_commands.push_back(SidecarCommandJob {
+                cmd_id: id,
+                command,
+            });
+            inner
+                .inflight_sidecar_commands
+                .insert(id, Arc::clone(&waiter));
+            id
+        };
+        self.notify_sidecar();
+
+        let (lock, cvar) = &*waiter;
+        let deadline = Instant::now() + timeout;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(_) => return Err("sidecar_wait_lock".to_owned()),
+        };
+        while guard.is_none() {
+            let now = Instant::now();
+            if now >= deadline {
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.inflight_sidecar_commands.remove(&cmd_id);
+                    inner
+                        .pending_sidecar_commands
+                        .retain(|job| job.cmd_id != cmd_id);
+                }
+                return Err("sidecar_command_timeout".to_owned());
+            }
+            let rem = deadline.saturating_duration_since(now);
+            guard = match cvar.wait_timeout(guard, rem) {
+                Ok((g, _)) => g,
+                Err(_) => return Err("sidecar_wait_lock".to_owned()),
+            };
+        }
+        guard
+            .take()
+            .unwrap_or_else(|| Err("sidecar_command_failed".to_owned()))
+    }
+
+    pub fn complete_sidecar_command(
+        &self,
+        cmd_id: u64,
+        ok: bool,
+        error: Option<String>,
+        payload: Option<Value>,
+    ) -> Value {
+        let waiter = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return json!({"ok": false, "error": "desktop_hub_lock"});
+            };
+            inner.sidecar_last_seen = Some(Instant::now());
+            inner.inflight_sidecar_commands.remove(&cmd_id)
+        };
+        if let Some(w) = waiter {
+            let (lock, cvar) = &*w;
+            if let Ok(mut slot) = lock.lock() {
+                *slot = Some(if ok {
+                    Ok(payload.unwrap_or_else(|| json!({})))
+                } else {
+                    Err(error.unwrap_or_else(|| "sidecar_command_failed".to_owned()))
+                });
+                cvar.notify_all();
+            }
+            json!({"ok": true})
+        } else {
+            json!({"ok": true, "stale": true})
+        }
     }
 
     pub fn sidecar_ack(&self, actor: &str, msg_id: u64, ok: bool, error: Option<&str>) -> Value {
@@ -3932,6 +4140,8 @@ mod tests {
                 }
                 DesktopIpcRequest::SidecarAck { .. } => json!({"ok": true}),
                 DesktopIpcRequest::SidecarStateReport { .. } => json!({"ok": true}),
+                DesktopIpcRequest::SidecarCommandResult { .. } => json!({"ok": true}),
+                DesktopIpcRequest::SidecarMetadata { .. } => json!({"ok": true}),
             }),
         )
         .unwrap();
@@ -5877,6 +6087,114 @@ mod tests {
         ]);
         assert_eq!(resp["ok"], true);
         assert_eq!(settled1, vec!["a".to_owned()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_bidirectional_command_roundtrip_and_offline_fail_closed() {
+        let dir = temp_dir("sidecar-cmd");
+        let hub = Arc::new(DesktopHub::new(BTreeMap::new()));
+        let stop = AtomicBool::new(false);
+
+        // Offline sidecar fails closed immediately.
+        assert_eq!(
+            hub.execute_sidecar_command(
+                SidecarCommandKind::GetConversation {
+                    conversation_id: "c1".to_owned(),
+                },
+                Duration::from_millis(50),
+            )
+            .unwrap_err(),
+            "sidecar_offline"
+        );
+
+        // Heartbeat makes sidecar healthy.
+        let p0 = hub.sidecar_poll(
+            &[],
+            crate::i18n::Locale::En,
+            Duration::ZERO,
+            Some("0.12.0"),
+            &stop,
+        );
+        assert_eq!(p0["commands"].as_array().unwrap().len(), 0);
+
+        // Empty prompt for CreateConversation rejected fail-closed.
+        assert_eq!(
+            hub.execute_sidecar_command(
+                SidecarCommandKind::CreateConversation {
+                    project_id: None,
+                    environment_id: None,
+                    title: Some("t".to_owned()),
+                    tags: vec![],
+                    model: None,
+                    prompt: "   ".to_owned(),
+                },
+                Duration::from_millis(50),
+            )
+            .unwrap_err(),
+            "empty_prompt"
+        );
+
+        // Roundtrip succeeds via immediate wakeup + complete_sidecar_command.
+        let hub_bg = Arc::clone(&hub);
+        let worker = thread::spawn(move || {
+            let stop_bg = AtomicBool::new(false);
+            let p = hub_bg.sidecar_poll(
+                &[],
+                crate::i18n::Locale::En,
+                Duration::from_secs(2),
+                Some("0.12.0"),
+                &stop_bg,
+            );
+            let cmd = &p["commands"][0];
+            let cmd_id = cmd["cmd_id"].as_u64().unwrap();
+            assert_eq!(cmd["command"]["op"], "create_conversation");
+            assert_eq!(cmd["command"]["prompt"], "hello");
+            hub_bg.complete_sidecar_command(
+                cmd_id,
+                true,
+                None,
+                Some(json!({"conversation_id": "11111111-2222-3333-4444-555555555555"})),
+            );
+        });
+        let res = hub
+            .execute_sidecar_command(
+                SidecarCommandKind::CreateConversation {
+                    project_id: Some("p1".to_owned()),
+                    environment_id: None,
+                    title: Some("Demo".to_owned()),
+                    tags: vec!["batonbird".to_owned()],
+                    model: Some("flash".to_owned()),
+                    prompt: "hello".to_owned(),
+                },
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            res["conversation_id"],
+            "11111111-2222-3333-4444-555555555555"
+        );
+
+        // Authoritative running check.
+        assert!(!hub.is_actor_running_authoritative("ops"));
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "ops".to_owned(),
+            conversation_id: "c1".to_owned(),
+            run_state: "RUN_STATE_RUNNING".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        assert!(hub.is_actor_running_authoritative("ops"));
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "ops".to_owned(),
+            conversation_id: "c1".to_owned(),
+            run_state: "RUN_STATE_IDLE".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        assert!(!hub.is_actor_running_authoritative("ops"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1884,7 +1884,9 @@ pub(crate) fn handle_component_interaction(
                 );
                 return;
             };
-            let res = super::desktop_ipc::handle_session_rotate(ipc_ctx, &lane_key, None);
+            let res = super::desktop_ipc::handle_session_rotate(
+                ipc_ctx, &lane_key, None, None, None, None, false,
+            );
             let card = if res["ok"] == true {
                 let msg = match locale {
                     Locale::En => format!(

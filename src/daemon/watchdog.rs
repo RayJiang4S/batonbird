@@ -21,6 +21,7 @@ use std::{
     io::{self, Seek, SeekFrom},
     num::NonZeroU64 as Id,
     path::Path,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -47,6 +48,7 @@ pub(crate) struct WatchdogContext {
     pub(crate) hub: Option<Arc<DesktopHub>>,
     pub(crate) telemetry: Arc<DaemonTelemetry>,
     pub(crate) quota_store: Arc<QuotaStore>,
+    pub(crate) overrides: Option<Arc<super::overrides::RuntimeOverridesStore>>,
     pub(crate) federation: Option<Arc<super::federation::FederationManager>>,
     pub(crate) clients: BTreeMap<String, Arc<DiscordPreview>>,
     pub(crate) stopping: Arc<AtomicBool>,
@@ -100,17 +102,17 @@ pub(crate) fn collect_operational_health_with_work(
             if has_in_flight || active_trace || run_running {
                 active_route_set.insert(bot.to_owned());
             }
-            let transcript = resolve_bot_transcript_path(daemon, bot);
+            let transcript = resolve_bot_transcript_path(daemon, None, bot);
             if is_desktop_bot_effectively_active(
                 online,
                 has_in_flight || run_running,
                 active_trace,
-                transcript,
+                transcript.as_deref(),
                 DESKTOP_TRANSCRIPT_ACTIVE_WINDOW,
             ) {
                 out.desktop_waiters_online = out.desktop_waiters_online.saturating_add(1);
             } else {
-                if transcript.is_some_and(|p| {
+                if transcript.as_deref().is_some_and(|p| {
                     crate::desktop_pull::transcript_tail_has_error_loop(
                         p,
                         crate::desktop_pull::CONSECUTIVE_ERROR_THRESHOLD,
@@ -410,15 +412,18 @@ fn pool_name(pool: QuotaPool) -> &'static str {
     }
 }
 
-fn resolve_bot_transcript_path<'a>(daemon: &'a ValidatedDaemon, bot: &str) -> Option<&'a Path> {
+fn resolve_bot_transcript_path(
+    daemon: &ValidatedDaemon,
+    overrides: Option<&super::overrides::RuntimeOverridesStore>,
+    bot: &str,
+) -> Option<PathBuf> {
     daemon.routes.iter().find_map(|r| {
         if r.spec.mode.is_live()
             && r.bot.actor_key == bot
-            && let DaemonRuntimeSpec::DesktopPull {
-                transcript_path, ..
-            } = &r.spec.runtime
+            && matches!(r.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
         {
-            transcript_path.as_deref()
+            let ov = overrides.and_then(|s| s.get(&r.spec.lane_key));
+            super::overrides::effective_route_desktop_transcript_path(r, ov.as_ref())
         } else {
             None
         }
@@ -632,12 +637,13 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
                 let online = st["waiter_online"].as_bool().unwrap_or(false);
                 let has_in_flight = !st["in_flight"].is_null();
                 let active_trace = st["active_trace"].as_bool().unwrap_or(false);
-                let transcript = resolve_bot_transcript_path(&ctx.daemon, bot);
+                let transcript =
+                    resolve_bot_transcript_path(&ctx.daemon, ctx.overrides.as_deref(), bot);
                 let effectively_active = is_desktop_bot_effectively_active(
                     online,
                     has_in_flight,
                     active_trace,
-                    transcript,
+                    transcript.as_deref(),
                     DESKTOP_TRANSCRIPT_ACTIVE_WINDOW,
                 );
                 if effectively_active {

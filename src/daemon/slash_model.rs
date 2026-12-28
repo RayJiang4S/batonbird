@@ -212,12 +212,11 @@ pub(crate) fn effective_lane_model_and_pool(
     locale: Locale,
 ) -> (String, String, Option<String>, QuotaPool, Option<bool>) {
     match &route.spec.runtime {
-        DaemonRuntimeSpec::DesktopPull {
-            conversation,
-            transcript_path,
-            ..
-        } => {
-            let raw_model = transcript_path
+        DaemonRuntimeSpec::DesktopPull { .. } => {
+            let eff_tp = super::overrides::effective_route_desktop_transcript_path(route, ov);
+            let eff_conv = super::overrides::effective_route_desktop_conversation(route, ov)
+                .unwrap_or_default();
+            let raw_model = eff_tp
                 .as_deref()
                 .and_then(read_latest_transcript_model_info);
             let (label, pool) = match raw_model {
@@ -236,7 +235,7 @@ pub(crate) fn effective_lane_model_and_pool(
             (
                 locale.pick("Desktop sync", "桌面协同").to_owned(),
                 label,
-                Some(short_id(conversation).to_owned()),
+                (!eff_conv.is_empty()).then(|| short_id(&eff_conv).to_owned()),
                 pool,
                 None,
             )
@@ -914,6 +913,7 @@ pub fn apply_engine_switch(
             .unwrap_or_default(),
         last_active_engine: current.and_then(|c| c.last_active_engine),
         updated_epoch: now_epoch_secs(),
+        ..LaneRuntimeOverride::default()
     };
     if overrides.set_for_lanes(&siblings, next).is_err() {
         return "写入 `runtime-overrides.json` 失败。".to_owned();
@@ -1102,6 +1102,7 @@ pub fn apply_model_command(
                     .unwrap_or_default(),
                 last_active_engine: preserved_last,
                 updated_epoch: now_epoch_secs(),
+                ..LaneRuntimeOverride::default()
             };
             if overrides.set_for_lanes(&siblings, next).is_err() {
                 return "写入 `runtime-overrides.json` 失败。".to_owned();

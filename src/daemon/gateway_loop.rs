@@ -370,6 +370,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     let observer_handles = super::trace_observer::spawn_passive_observers(
         &daemon,
         &clones,
+        Arc::clone(&overrides),
         &ipc_clients,
         desktop_hub.clone(),
         Arc::clone(&trace_registry),
@@ -420,6 +421,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         hub: desktop_hub.clone(),
         telemetry: Arc::clone(&telemetry),
         quota_store: Arc::clone(&quota_store),
+        overrides: Some(Arc::clone(&ipc_ctx.overrides)),
         federation: ipc_ctx.federation.clone(),
         clients: watchdog_clients.clone(),
         stopping: Arc::clone(&ipc_stopping),
@@ -1143,6 +1145,10 @@ fn run_bot_gateway(
                                 None,
                                 None,
                                 None,
+                                None,
+                                false,
+                                None,
+                                false,
                                 None,
                                 &brief,
                             );

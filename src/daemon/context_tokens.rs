@@ -277,19 +277,13 @@ pub fn resolve_target_context_tokens(
     clone_rec: Option<&CloneRecord>,
 ) -> Option<ContextTokenUsage> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let DaemonRuntimeSpec::DesktopPull {
-        conversation,
-        transcript_path,
-        ..
-    } = &route.spec.runtime
-    {
-        if let Some(p) = transcript_path.as_deref()
-            && let Some(usage) = read_agy_transcript_tokens(p)
-        {
-            return Some(usage);
+    if let DaemonRuntimeSpec::DesktopPull { .. } = &route.spec.runtime {
+        if let Some(p) = super::overrides::effective_route_desktop_transcript_path(route, ov) {
+            return read_agy_transcript_tokens(&p);
         }
         let h = home.as_deref()?;
-        let fallback = agy_desktop_transcript_path(h, conversation)?;
+        let conv = super::overrides::effective_route_desktop_conversation(route, ov)?;
+        let fallback = agy_desktop_transcript_path(h, &conv)?;
         return read_agy_transcript_tokens(&fallback);
     }
 

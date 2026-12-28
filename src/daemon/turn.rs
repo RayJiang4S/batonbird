@@ -1882,10 +1882,15 @@ fn enqueue_desktop_pull_turn(
         let delay = offline_notice_delay_secs
             .map(Duration::from_secs)
             .unwrap_or(DEFAULT_OFFLINE_NOTICE_DELAY);
+        let eff_transcript = super::overrides::effective_route_desktop_transcript_path(
+            &ctx.route,
+            ctx.overrides.get(&ctx.route.spec.lane_key).as_ref(),
+        )
+        .or_else(|| transcript_path.clone());
         hub.enqueue_inbound(
             item,
             Arc::clone(&ctx.api),
-            transcript_path.clone(),
+            eff_transcript,
             workspace_root.clone(),
             header_note,
             delay,

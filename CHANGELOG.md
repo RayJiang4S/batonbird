@@ -2,6 +2,18 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.12.0`
+
+- Add bidirectional Sidecar command channel (`SidecarCommandKind`: `GetConversation`, `CreateConversation`, `UpdateConversation`, `GetConversationMetadata`) piggybacked on `SidecarPoll` (`commands`) with correlated `SidecarCommandResult` callbacks, non-blocking worker execution, loopback-only LS enforcement, zero CSRF token logging, and strict `empty_prompt` / `empty_annotations` fail-closed guards.
+- Add `batonbird sidecar metadata <target> [--socket <path>] [--json]` combining live `GetConversation` state with capped `64 KiB` `agentapi get-conversation-metadata` output.
+- Support desktop Clone Thread full lifecycle (`batonbird clone spawn --owner <bot> --name "<title>" --desktop [--project-id <id>] [--model <m>] [--mirror-desktop] [--mirror-scope <all|user_only>] --brief -`):
+  - Requires a healthy Sidecar up front before creating the Discord thread, inherits `projectId`/`environmentId` from the owner's desktop conversation when omitted, always sends a non-empty bootstrap `prompt` (so subsequent `agentapi send-message` without `--as-user` wakes the session reliably), sets `desktop_delivery: "push"`, and suppresses bootstrap echo in `desktop_mirror`.
+  - Asynchronously syncs `UpdateConversation` annotations across desktop clone `rename` (`title`), `archive` / native Thread Lock (`archived: true`), and `revive` / native Thread Unlock (`archived: false`).
+- Support lossless desktop session rotation (`batonbird session rotate <route|clone|local_peer> [--model <m>] [--title <t>] [--handoff <text|->] [--archive-old] [--json]`):
+  - Rejects busy desktop sessions using `conv_locks`, `in_flight`, `active_trace`, and authoritative Sidecar `RUN_STATE_RUNNING`/`RUN_STATE_CANCELLING` checks.
+  - Creates a new conversation with mandatory non-empty bootstrap + handoff prompt, persists the new `desktop_conversation` and `desktop_transcript_path` inside `runtime-overrides.json` (`0600`) or `clones.json` (never modifying `daemon.json`, surviving `/model reset`), optionally archives the old conversation, and hot-rebinds `passive-obs`, `clone-desktop-mirror` (resetting mirror cursors), `context_tokens`, `/model`, `watch_targets`, and `DesktopGuard` without restarting.
+- Refine `restart_orphan_notice` wording to a calm resume-ready paused notice and document the fast-upgrade + idempotent resume SOP across `docs/daemon.md` and `skills/batonbird/SKILL.md`.
+
 ## `v0.11.6`
 
 - Isolate transient passive-observation timeouts from real engine/delivery failures with a backwards-compatible `soft_stale` flag on `RecentCompletionRecord` (defaulting to `false` when omitted in existing `cockpit.json` state):

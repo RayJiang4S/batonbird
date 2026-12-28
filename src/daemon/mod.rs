@@ -210,7 +210,7 @@ fn start() -> Result<()> {
         "clone" => {
             let (socket, req, as_json) = cli::parse_cli_clone_command(&args)?;
             let is_list = matches!(req, DesktopIpcRequest::CloneList { .. });
-            let resp = ipc_call(&socket, &req)?;
+            let resp = ipc_call_with_timeout(&socket, &req, Duration::from_secs(45))?;
             if is_list && !as_json {
                 let mut out = io::stdout().lock();
                 writeln!(out, "{}", cli::format_clone_list_human(&resp))
@@ -247,7 +247,7 @@ fn start() -> Result<()> {
         }
         "session" => {
             let (socket, req, as_json) = cli::parse_cli_session_command(&args)?;
-            let resp = ipc_call(&socket, &req)?;
+            let resp = ipc_call_with_timeout(&socket, &req, Duration::from_secs(45))?;
             if as_json {
                 emit(resp.clone())?;
             } else {

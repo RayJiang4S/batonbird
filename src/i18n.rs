@@ -214,8 +214,8 @@ pub fn busy_queued_notice(locale: Locale) -> &'static str {
 
 pub fn restart_orphan_notice(locale: Locale) -> &'static str {
     locale.pick(
-        "-# ⚠️ Daemon restarted; this turn was interrupted.",
-        "-# ⚠️ 后台服务热重启，本轮任务已中断",
+        "-# 🔄 Daemon restarted; turn paused (ready to resume).",
+        "-# 🔄 后台服务已重启，本轮执行暂停（可随时继续）",
     )
 }
 

@@ -686,6 +686,10 @@ pub(crate) fn parse_cli_clone_command(
             let mut brief = None;
             let mut auto_archive_mins = None;
             let mut transport = None;
+            let mut desktop = false;
+            let mut project_id = None;
+            let mut mirror_desktop_turns = false;
+            let mut mirror_scope = None;
             let mut read_stdin = false;
             let mut i = 2usize;
             while i < args.len() {
@@ -709,6 +713,19 @@ pub(crate) fn parse_cli_clone_command(
                     "--effort" => {
                         i += 1;
                         effort = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--desktop" => desktop = true,
+                    "--project-id" => {
+                        i += 1;
+                        project_id = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--mirror-desktop" => mirror_desktop_turns = true,
+                    "--mirror-scope" => {
+                        i += 1;
+                        let raw = args.get(i).ok_or("bad_arg")?;
+                        let parsed = crate::daemon_config::MirrorScope::parse(raw)
+                            .ok_or("bad_mirror_scope")?;
+                        mirror_scope = Some(parsed.as_str().to_owned());
                     }
                     "--auto-archive" => {
                         i += 1;
@@ -760,9 +777,19 @@ pub(crate) fn parse_cli_clone_command(
             let name = name
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("missing_name")?;
-            let engine = engine
-                .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "agy" | "codex" | "grok"))
-                .ok_or("bad_engine")?;
+            let engine = if desktop {
+                if engine.is_some() || effort.is_some() || transport.is_some() {
+                    return Err("desktop_spawn_flag_conflict");
+                }
+                "agy".to_owned()
+            } else {
+                if project_id.is_some() || mirror_desktop_turns || mirror_scope.is_some() {
+                    return Err("desktop_flag_requires_desktop");
+                }
+                engine
+                    .filter(|s| matches!(s.to_ascii_lowercase().as_str(), "agy" | "codex" | "grok"))
+                    .ok_or("bad_engine")?
+            };
             let brief = brief
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("missing_brief")?;
@@ -776,6 +803,10 @@ pub(crate) fn parse_cli_clone_command(
                     effort,
                     auto_archive_mins,
                     transport,
+                    desktop,
+                    project_id,
+                    mirror_desktop_turns,
+                    mirror_scope,
                     brief,
                 },
                 true,
@@ -1430,6 +1461,11 @@ pub(crate) fn parse_cli_session_command(
         .cloned()
         .ok_or("missing_target")?;
     let mut engine = None;
+    let mut model = None;
+    let mut title = None;
+    let mut handoff = None;
+    let mut read_handoff_stdin = false;
+    let mut archive_old = false;
     let mut socket = default_desktop_socket_path();
     let mut as_json = false;
     let mut i = 3usize;
@@ -1439,6 +1475,24 @@ pub(crate) fn parse_cli_session_command(
                 i += 1;
                 engine = Some(args.get(i).ok_or("bad_arg")?.clone());
             }
+            "--model" => {
+                i += 1;
+                model = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--title" => {
+                i += 1;
+                title = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--handoff" => {
+                i += 1;
+                let val = args.get(i).ok_or("bad_arg")?;
+                if val == "-" {
+                    read_handoff_stdin = true;
+                } else {
+                    handoff = Some(val.clone());
+                }
+            }
+            "--archive-old" => archive_old = true,
             "--socket" => {
                 i += 1;
                 socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -1448,9 +1502,26 @@ pub(crate) fn parse_cli_session_command(
         }
         i += 1;
     }
+    if read_handoff_stdin {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|_| "stdin_read")?;
+        if buf.trim().is_empty() {
+            return Err("empty_handoff");
+        }
+        handoff = Some(buf);
+    }
     Ok((
         socket,
-        DesktopIpcRequest::SessionRotate { target, engine },
+        DesktopIpcRequest::SessionRotate {
+            target,
+            engine,
+            model,
+            title,
+            handoff,
+            archive_old,
+        },
         as_json,
     ))
 }
@@ -1465,12 +1536,19 @@ pub(crate) fn format_session_rotate_human(resp: &Value) -> String {
     let target = resp["lane_key"]
         .as_str()
         .or_else(|| resp["clone_id"].as_str())
+        .or_else(|| resp["actor"].as_str())
         .unwrap_or("-");
     let engine = resp["engine"].as_str().unwrap_or("-");
     let prev = resp["previous_session_id"].as_str().unwrap_or("(none)");
-    format!(
-        "session rotated: {target} [engine={engine}] previous={prev} (preserved read-only; next turn starts fresh)"
-    )
+    if let Some(new_sid) = resp["new_session_id"].as_str() {
+        format!(
+            "session rotated: {target} [engine={engine}] previous={prev} new={new_sid} (old preserved read-only)"
+        )
+    } else {
+        format!(
+            "session rotated: {target} [engine={engine}] previous={prev} (preserved read-only; next turn starts fresh)"
+        )
+    }
 }
 
 pub(crate) fn parse_cli_status_args(args: &[String]) -> Result<(PathBuf, bool, bool)> {
@@ -2803,8 +2881,100 @@ mod tests {
             DesktopIpcRequest::SessionRotate {
                 ref target,
                 engine: Some(ref e),
+                ..
             } if target == "bot-a" && e == "agy"
         ));
+        let (_, desktop_rot, _) = parse_cli_session_command(&args(&[
+            "session",
+            "rotate",
+            "bot-d",
+            "--model",
+            "flash",
+            "--title",
+            "Fresh ops",
+            "--handoff",
+            "Carry over status",
+            "--archive-old",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            desktop_rot,
+            DesktopIpcRequest::SessionRotate {
+                ref target,
+                engine: None,
+                model: Some(ref m),
+                title: Some(ref t),
+                handoff: Some(ref h),
+                archive_old: true,
+            } if target == "bot-d" && m == "flash" && t == "Fresh ops" && h == "Carry over status"
+        ));
+        let (_, sp_desktop, _) = parse_cli_clone_command(&args(&[
+            "clone",
+            "spawn",
+            "--owner",
+            "lead",
+            "--name",
+            "Desktop worker",
+            "--desktop",
+            "--project-id",
+            "proj-1",
+            "--model",
+            "flash_lite",
+            "--mirror-desktop",
+            "--mirror-scope",
+            "all",
+            "--brief",
+            "check inbox",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            sp_desktop,
+            DesktopIpcRequest::CloneSpawn {
+                desktop: true,
+                ref engine,
+                project_id: Some(ref pid),
+                model: Some(ref m),
+                mirror_desktop_turns: true,
+                mirror_scope: Some(ref sc),
+                ..
+            } if engine == "agy" && pid == "proj-1" && m == "flash_lite" && sc == "all"
+        ));
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone",
+                "spawn",
+                "--owner",
+                "lead",
+                "--name",
+                "Bad",
+                "--desktop",
+                "--engine",
+                "codex",
+                "--brief",
+                "x",
+            ]))
+            .unwrap_err(),
+            "desktop_spawn_flag_conflict"
+        );
+        assert_eq!(
+            parse_cli_clone_command(&args(&[
+                "clone",
+                "spawn",
+                "--owner",
+                "lead",
+                "--name",
+                "Bad",
+                "--engine",
+                "agy",
+                "--project-id",
+                "p1",
+                "--brief",
+                "x",
+            ]))
+            .unwrap_err(),
+            "desktop_flag_requires_desktop"
+        );
         assert_eq!(
             parse_cli_session_command(&args(&["session", "nope"])).unwrap_err(),
             "usage"

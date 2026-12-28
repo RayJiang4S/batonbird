@@ -139,6 +139,15 @@ impl MirrorCursorStore {
             }
         }
     }
+
+    pub fn reset(&self, key: &str) {
+        if let Ok(mut state) = self.state.lock()
+            && state.cursors.remove(key).is_some()
+        {
+            state.version = 1;
+            let _ = self.persist_locked(&state);
+        }
+    }
 }
 
 fn is_token_char(c: char) -> bool {
@@ -1135,6 +1144,9 @@ impl DesktopMirrorState {
                     .unwrap_or_default();
                     let cleaned = strip_desktop_user_input_wrappers(&raw);
                     if cleaned.trim().is_empty()
+                        || cleaned
+                            .trim_start()
+                            .starts_with(super::sidecar::BOOTSTRAP_PROMPT_MARKER)
                         || is_slash_control_command(&cleaned)
                         || is_pasted_bus_envelope(&cleaned)
                     {
@@ -2601,5 +2613,39 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             72,
         );
         assert_eq!(subj.as_deref(), Some("Deploy status check"));
+    }
+
+    #[test]
+    fn mirror_cursor_reset_and_bootstrap_prompt_marker_suppression() {
+        let dir = temp_dir("mirror-bootstrap-reset");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir.join("state")).unwrap();
+        cursors.advance("route:bot-d", 42);
+        assert_eq!(cursors.get("route:bot-d"), 42);
+        cursors.reset("route:bot-d");
+        assert_eq!(cursors.get("route:bot-d"), 0);
+
+        let mut mirror = DesktopMirrorState::new(
+            "route:bot-d".to_owned(),
+            Id::new(100).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        );
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        append_line(
+            &tp,
+            r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n[BATONBIRD_DESKTOP_BOOTSTRAP | kind=session_rotate | actor=bot-d | previous=old]\nRotate now.\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Ready."}"#,
+        );
+        mirror.tick(&api, &cursors, 0, Locale::En);
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

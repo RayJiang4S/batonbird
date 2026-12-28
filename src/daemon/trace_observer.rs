@@ -1495,6 +1495,7 @@ impl PassiveObserverState {
 pub(crate) fn spawn_passive_observers(
     daemon: &Arc<ValidatedDaemon>,
     clones: &Arc<CloneRegistry>,
+    overrides: Arc<super::overrides::RuntimeOverridesStore>,
     clients: &BTreeMap<String, Arc<DiscordPreview>>,
     hub: Option<Arc<DesktopHub>>,
     registry: Arc<ActiveTraceRegistry>,
@@ -1523,7 +1524,11 @@ pub(crate) fn spawn_passive_observers(
             continue;
         };
         let mirror_scope = *mirror_scope;
-        let resolved_tp = transcript_path.clone().or_else(|| {
+        let lane_key = route.spec.lane_key.clone();
+        let initial_ov = overrides.get(&lane_key);
+        let eff_tp =
+            super::overrides::effective_route_desktop_transcript_path(route, initial_ov.as_ref());
+        let resolved_tp = eff_tp.or_else(|| {
             if *mirror_desktop_turns {
                 std::env::var_os("HOME").and_then(|h| {
                     super::context_tokens::agy_desktop_transcript_path(Path::new(&h), conversation)
@@ -1532,7 +1537,7 @@ pub(crate) fn spawn_passive_observers(
                 None
             }
         });
-        let Some(path) = resolved_tp else {
+        let Some(initial_path) = resolved_tp else {
             continue;
         };
         let bot_key = route.bot.actor_key.clone();
@@ -1548,18 +1553,24 @@ pub(crate) fn spawn_passive_observers(
         let enable_mirror = *mirror_desktop_turns
             && !crate::collab::is_restricted_shared_domain(&route.spec.trust_domain);
         if enable_mirror {
-            mirrored_solo_keys.insert((ch.get(), path.clone()));
+            mirrored_solo_keys.insert((ch.get(), initial_path.clone()));
         }
         let cursors_bg = Arc::clone(&mirror_cursors);
         let locale = daemon.default_locale;
         let max_inline_chars = daemon.config.delivery.max_inline_chars;
-        let has_explicit_tp = transcript_path.is_some();
+        let has_explicit_tp = transcript_path.is_some()
+            || initial_ov
+                .as_ref()
+                .is_some_and(|o| o.desktop_conversation.is_some());
         let parser: Arc<dyn TranscriptParser> = Arc::new(AgyTranscriptParser);
         let resolver_bg = Arc::clone(&actor_resolver);
+        let route_bg = route.clone();
+        let overrides_bg = Arc::clone(&overrides);
 
         if let Ok(handle) = thread::Builder::new()
             .name(format!("passive-obs-{bot_key}"))
             .spawn(move || {
+                let mut current_path = initial_path;
                 let init_fold = hub_bg
                     .as_deref()
                     .map(|h| h.passive_fold_state(&bot_key).0)
@@ -1573,8 +1584,8 @@ pub(crate) fn spawn_passive_observers(
                         bot_key.clone(),
                         ch,
                         ws.clone(),
-                        path.clone(),
-                        parser,
+                        current_path.clone(),
+                        Arc::clone(&parser),
                         adopted_entry,
                         &api,
                         &reg,
@@ -1582,14 +1593,14 @@ pub(crate) fn spawn_passive_observers(
                         Instant::now(),
                     )
                     .with_initial_reply_gen(init_reply_gen)
-                    .with_actor_resolver(resolver_bg)
+                    .with_actor_resolver(Arc::clone(&resolver_bg))
                 });
                 let mut mirror = enable_mirror.then(|| {
                     super::desktop_mirror::DesktopMirrorState::new(
                         format!("route:{bot_key}"),
                         ch,
-                        path,
-                        ws,
+                        current_path.clone(),
+                        ws.clone(),
                         &cursors_bg,
                         init_reply_gen,
                     )
@@ -1613,6 +1624,50 @@ pub(crate) fn spawn_passive_observers(
                         .map(|h| h.channel_reply_gen(ch.get()))
                         .unwrap_or(0);
                     let passive_prog = hub_bg.as_deref().and_then(|h| h.passive_progress(&bot_key));
+                    let ov_now = overrides_bg.get(&lane_key);
+                    if let Some(desired_path) =
+                        super::overrides::effective_route_desktop_transcript_path(
+                            &route_bg,
+                            ov_now.as_ref(),
+                        )
+                        && desired_path != current_path
+                    {
+                        if let Some(ref mut obs) = state {
+                            obs.delete_active(&api, &reg, Instant::now());
+                        }
+                        current_path = desired_path;
+                        cursors_bg.reset(&format!("route:{bot_key}"));
+                        state = Some(
+                            PassiveObserverState::new(
+                                bot_key.clone(),
+                                ch,
+                                ws.clone(),
+                                current_path.clone(),
+                                Arc::clone(&parser),
+                                None,
+                                &api,
+                                &reg,
+                                fold_state.0,
+                                Instant::now(),
+                            )
+                            .with_initial_reply_gen(reply_gen)
+                            .with_actor_resolver(Arc::clone(&resolver_bg)),
+                        );
+                        if enable_mirror {
+                            mirror = Some(
+                                super::desktop_mirror::DesktopMirrorState::new(
+                                    format!("route:{bot_key}"),
+                                    ch,
+                                    current_path.clone(),
+                                    ws.clone(),
+                                    &cursors_bg,
+                                    reply_gen,
+                                )
+                                .with_scope(mirror_scope)
+                                .with_max_inline_chars(max_inline_chars),
+                            );
+                        }
+                    }
                     if let Some(ref mut obs) = state {
                         obs.tick_with_signals(
                             &api,
@@ -1640,6 +1695,7 @@ pub(crate) fn spawn_passive_observers(
     // Shared 1s supervisor thread for active `desktop_actor` Clone Threads with `mirror_desktop_turns: true`.
     let daemon_sup = Arc::clone(daemon);
     let clones_sup = Arc::clone(clones);
+    let overrides_sup = Arc::clone(&overrides);
     let clients_sup = clients.clone();
     let hub_sup = hub;
     let cursors_sup = mirror_cursors;
@@ -1674,7 +1730,11 @@ pub(crate) fn spawn_passive_observers(
                         continue;
                     };
                     let Some((_, tp_opt, ws_opt)) =
-                        super::clone::resolve_clone_desktop_meta(&daemon_sup, &rec)
+                        super::clone::resolve_clone_desktop_meta_with_overrides(
+                            &daemon_sup,
+                            Some(&overrides_sup),
+                            &rec,
+                        )
                     else {
                         continue;
                     };
@@ -1704,6 +1764,9 @@ pub(crate) fn spawn_passive_observers(
                             .with_max_inline_chars(max_inline_chars)
                         });
                     if entry.channel() != thread_id || entry.transcript_path() != tp.as_path() {
+                        if entry.transcript_path() != tp.as_path() {
+                            cursors_sup.reset(&format!("clone:{}", rec.clone_id));
+                        }
                         *entry = super::desktop_mirror::DesktopMirrorState::new(
                             format!("clone:{}", rec.clone_id),
                             thread_id,
@@ -2579,6 +2642,9 @@ mod tests {
         let handles = spawn_passive_observers(
             &daemon_arc,
             &clones_arc,
+            Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+                &dir.join("state"),
+            )),
             &clients,
             None,
             Arc::clone(&reg),

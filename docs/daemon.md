@@ -473,10 +473,37 @@ window between checking `status --json` (`idle == true`) and running
     in `~/.gemini/config/config.json` preserving mode `0600`).
   - Inspect health: `batonbird sidecar status [--json]` (also included under
     `"sidecar"` in `batonbird status --json`, with `desktop_push_routes` and
-    `desktop_push_local_peers` in `--offline-check` / `--check`). Archiving or
-    locking a dynamic `desktop_push` clone removes its actor from
-    `sidecar.push_actors` immediately (without disturbing any active `push`
-    route or `local_peer`), and reviving/unlocking restores it.
+    `desktop_push_local_peers` in `--offline-check` / `--check`). Inspect live
+    conversation state and metadata with `batonbird sidecar metadata <target>
+    [--json]`. Archiving or locking a dynamic `desktop_push` clone removes its
+    actor from `sidecar.push_actors` immediately (without disturbing any active
+    `push` route or `local_peer`), and reviving/unlocking restores it.
+  - **Bidirectional Sidecar command channel & desktop lifecycle (`v0.12.0`)**:
+    `SidecarPoll` also carries correlated `SidecarCommandJob` requests
+    (`GetConversation`, `CreateConversation`, `UpdateConversation`,
+    `GetConversationMetadata`) executed off the poll loop and returned via
+    `SidecarCommandResult` (loopback-only LS HTTP, zero CSRF logging, non-empty
+    `prompt` enforced fail-closed on every `CreateConversation` so follow-up
+    `agentapi send-message` wakeups without `--as-user` start reliably).
+    - Spawn a desktop clone directly:
+      `batonbird clone spawn --owner <bot> --name "<title>" --desktop [--project-id <id>] [--model <m>] [--mirror-desktop] [--mirror-scope <all|user_only>] --brief -`
+      (inherits `projectId`/`environmentId` from the owner's desktop
+      conversation when omitted, suppresses the bootstrap prompt in
+      `desktop_mirror`, and asynchronously mirrors `rename`, `archive`/lock, and
+      `revive`/unlock to `UpdateConversation` annotations).
+    - Lossless desktop session rotation (no restart, never mutates
+      `daemon.json`):
+      `batonbird session rotate <route|clone|local_peer> [--model <m>] [--title <t>] [--handoff <text|->] [--archive-old] [--json]`
+      (guards against authoritative `RUN_STATE_RUNNING`, preserves the old
+      conversation read-only, persists the new conversation UUID and transcript
+      path in `runtime-overrides.json` / `clones.json`, survives `/model reset`,
+      and hot-rebinds passive observers, mirror cursors, `watch_targets`,
+      `/status`, `/model`, and `DesktopGuard`).
+    - Fast-upgrade SOP: snapshot `in_flight_lanes`/`in_flight_clones` (avoid
+      irreversible live writes), run a short `drain` (`5–10s`) and controlled
+      restart, verify Antigravity desktop conversations remained uninterrupted,
+      and send an idempotent resume prompt to any paused headless clone.
+      Paused turns render calm resume-ready notices (`restart_orphan_notice`).
   - **Restart-free reload & ephemeral delivery kill switch (`v0.11.2`)**: After
     editing declarative `daemon.json`, run `batonbird reload [--json]` to
     validate fail-closed and atomically apply hot-safe fields

@@ -41,7 +41,15 @@ pub struct LaneRuntimeOverride {
     pub fresh_engines: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_active_engine: Option<ActiveEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_conversation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_transcript_path: Option<PathBuf>,
     pub updated_epoch: i64,
+}
+
+pub fn local_peer_override_key(actor: &str) -> String {
+    format!("local_peer:{actor}")
 }
 
 /// Persistent `0600` per-lane runtime override store kept strictly separate
@@ -84,6 +92,12 @@ impl RuntimeOverridesStore {
             }
             if ov.last_active_engine.is_none() {
                 ov.last_active_engine = existing.last_active_engine;
+            }
+            if ov.desktop_conversation.is_none() {
+                ov.desktop_conversation = existing.desktop_conversation.clone();
+            }
+            if ov.desktop_transcript_path.is_none() {
+                ov.desktop_transcript_path = existing.desktop_transcript_path.clone();
             }
         }
         for k in lane_keys {
@@ -149,6 +163,39 @@ impl RuntimeOverridesStore {
         Ok(prev_sid)
     }
 
+    /// Persist a rotated desktop conversation UUID (and optional derived transcript
+    /// path) without modifying declarative `daemon.json`. Returns the previous
+    /// override conversation ID if one existed.
+    pub fn set_desktop_conversation(
+        &self,
+        lane_keys: &[String],
+        conversation_id: &str,
+        transcript_path: Option<PathBuf>,
+    ) -> Result<Option<String>> {
+        let clean = conversation_id.trim();
+        if clean.is_empty() || !crate::neon::NeonRoot::valid_id(clean) {
+            return Err("invalid_conversation_id");
+        }
+        let mut map = self.state.lock().map_err(|_| "override_lock")?;
+        let now = now_epoch_secs();
+        let mut prev = None;
+        for k in lane_keys {
+            let entry = map.entry(k.clone()).or_insert_with(|| LaneRuntimeOverride {
+                updated_epoch: now,
+                ..LaneRuntimeOverride::default()
+            });
+            if let Some(old) = entry.desktop_conversation.replace(clean.to_owned())
+                && prev.is_none()
+            {
+                prev = Some(old);
+            }
+            entry.desktop_transcript_path = transcript_path.clone();
+            entry.updated_epoch = now;
+        }
+        self.persist_locked(&map)?;
+        Ok(prev)
+    }
+
     /// Reset active engine/model/effort/fast overrides to route defaults while
     /// preserving saved `engine_sessions` and `fresh_engines` markers.
     pub fn reset_for_lanes(&self, lane_keys: &[String]) -> Result<bool> {
@@ -168,7 +215,11 @@ impl RuntimeOverridesStore {
                 continue;
             }
             changed = true;
-            if existing.engine_sessions.is_empty() && existing.fresh_engines.is_empty() {
+            if existing.engine_sessions.is_empty()
+                && existing.fresh_engines.is_empty()
+                && existing.desktop_conversation.is_none()
+                && existing.desktop_transcript_path.is_none()
+            {
                 map.remove(k);
             } else {
                 map.insert(
@@ -182,6 +233,8 @@ impl RuntimeOverridesStore {
                         engine_sessions: existing.engine_sessions,
                         fresh_engines: existing.fresh_engines,
                         last_active_engine: existing.last_active_engine,
+                        desktop_conversation: existing.desktop_conversation,
+                        desktop_transcript_path: existing.desktop_transcript_path,
                         updated_epoch: now,
                     },
                 );
@@ -246,6 +299,97 @@ pub fn has_active_override(route: &CompiledRoute, ov: Option<&LaneRuntimeOverrid
         || o.planner.is_some()
         || o.effort.is_some()
         || o.fast.is_some()
+}
+
+pub fn effective_route_desktop_conversation(
+    route: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+) -> Option<String> {
+    if let Some(conv) = ov
+        .and_then(|o| o.desktop_conversation.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(conv.to_owned());
+    }
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::DesktopPull { conversation, .. } if !conversation.trim().is_empty() => {
+            Some(conversation.clone())
+        }
+        _ => None,
+    }
+}
+
+pub fn effective_route_desktop_transcript_path(
+    route: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+) -> Option<PathBuf> {
+    if let Some(ov_conv) = ov
+        .and_then(|o| o.desktop_conversation.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(tp) = ov.and_then(|o| o.desktop_transcript_path.clone()) {
+            return Some(tp);
+        }
+        return std::env::var_os("HOME").and_then(|h| {
+            super::context_tokens::agy_desktop_transcript_path(Path::new(&h), ov_conv)
+        });
+    }
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::DesktopPull {
+            conversation,
+            transcript_path,
+            ..
+        } => transcript_path.clone().or_else(|| {
+            if conversation.trim().is_empty() {
+                None
+            } else {
+                std::env::var_os("HOME").and_then(|h| {
+                    super::context_tokens::agy_desktop_transcript_path(Path::new(&h), conversation)
+                })
+            }
+        }),
+        _ => None,
+    }
+}
+
+pub fn effective_local_peer_desktop_conversation(
+    lp: &crate::daemon_config::LocalPeerSpec,
+    ov: Option<&LaneRuntimeOverride>,
+) -> Option<String> {
+    if let Some(conv) = ov
+        .and_then(|o| o.desktop_conversation.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(conv.to_owned());
+    }
+    lp.effective_conversation()
+}
+
+pub fn effective_local_peer_desktop_transcript_path(
+    lp: &crate::daemon_config::LocalPeerSpec,
+    ov: Option<&LaneRuntimeOverride>,
+) -> Option<PathBuf> {
+    if let Some(ov_conv) = ov
+        .and_then(|o| o.desktop_conversation.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(tp) = ov.and_then(|o| o.desktop_transcript_path.clone()) {
+            return Some(tp);
+        }
+        return std::env::var_os("HOME").and_then(|h| {
+            super::context_tokens::agy_desktop_transcript_path(Path::new(&h), ov_conv)
+        });
+    }
+    lp.transcript_path.clone().or_else(|| {
+        lp.effective_conversation().and_then(|c| {
+            std::env::var_os("HOME")
+                .and_then(|h| super::context_tokens::agy_desktop_transcript_path(Path::new(&h), &c))
+        })
+    })
 }
 
 pub(crate) fn sibling_lane_keys(daemon: &ValidatedDaemon, target: &CompiledRoute) -> Vec<String> {
@@ -331,6 +475,50 @@ mod tests {
             after.engine_sessions.get("agy").map(String::as_str),
             Some("new-agy-uuid")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_conversation_override_persists_and_survives_reset_and_set() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-desktop-ov-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = RuntimeOverridesStore::open(&dir);
+        let keys = vec!["desktop-solo".to_owned()];
+        let new_conv = "22222222-3333-4444-5555-666666666666";
+        let new_tp = dir.join("new-transcript.jsonl");
+        let prev = store
+            .set_desktop_conversation(&keys, new_conv, Some(new_tp.clone()))
+            .unwrap();
+        assert!(prev.is_none());
+
+        // set_for_lanes with fresh struct must preserve desktop_conversation & transcript path.
+        store
+            .set_for_lanes(
+                &keys,
+                LaneRuntimeOverride {
+                    model: Some("demo".to_owned()),
+                    updated_epoch: now_epoch_secs(),
+                    ..LaneRuntimeOverride::default()
+                },
+            )
+            .unwrap();
+        // reset_for_lanes must also preserve desktop_conversation & transcript path.
+        assert!(store.reset_for_lanes(&keys).unwrap());
+
+        let reopened = RuntimeOverridesStore::open(&dir);
+        let ov = reopened.get("desktop-solo").unwrap();
+        assert_eq!(ov.desktop_conversation.as_deref(), Some(new_conv));
+        assert_eq!(
+            ov.desktop_transcript_path.as_deref(),
+            Some(new_tp.as_path())
+        );
+        assert!(ov.model.is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

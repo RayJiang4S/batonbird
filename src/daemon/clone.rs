@@ -432,6 +432,30 @@ impl CloneRegistry {
         Ok(prev)
     }
 
+    pub fn rotate_desktop_conversation(
+        &self,
+        clone_id: &str,
+        new_conv: &str,
+        new_transcript_path: Option<PathBuf>,
+    ) -> Result<(Option<String>, CloneRecord)> {
+        let clean = new_conv.trim();
+        if clean.is_empty() || !crate::neon::NeonRoot::valid_id(clean) {
+            return Err("clone_conversation_invalid");
+        }
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if rec.desktop_actor.is_none() {
+            return Err("clone_not_desktop");
+        }
+        let prev = rec.desktop_conversation.replace(clean.to_owned());
+        rec.desktop_transcript_path = new_transcript_path;
+        let updated = rec.clone();
+        self.persist_locked(&state)?;
+        Ok((prev, updated))
+    }
+
     pub fn sync_override_from_slash(
         &self,
         clone_id: &str,
@@ -1083,11 +1107,38 @@ pub(crate) fn resolve_clone_desktop_meta(
     daemon: &ValidatedDaemon,
     rec: &CloneRecord,
 ) -> Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> {
+    resolve_clone_desktop_meta_with_overrides(daemon, None, rec)
+}
+
+pub(crate) fn resolve_clone_desktop_meta_with_overrides(
+    daemon: &ValidatedDaemon,
+    overrides: Option<&super::overrides::RuntimeOverridesStore>,
+    rec: &CloneRecord,
+) -> Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> {
     let actor = rec.desktop_actor.as_deref()?;
     if let Some((q, tp, ws)) = resolve_desktop_actor_meta(daemon, actor) {
+        let ov_tp = overrides.and_then(|store| {
+            if let Some(lp) = daemon.hot_local_peer(actor).filter(|p| p.enabled) {
+                let ov = store.get(&super::overrides::local_peer_override_key(actor));
+                return ov
+                    .as_ref()
+                    .filter(|o| o.desktop_conversation.is_some())
+                    .and_then(|o| {
+                        super::overrides::effective_local_peer_desktop_transcript_path(&lp, Some(o))
+                    });
+            }
+            daemon.routes.iter().find_map(|r| {
+                if !r.spec.mode.is_live() || r.bot.actor_key != actor {
+                    return None;
+                }
+                let ov = store.get(&r.spec.lane_key)?;
+                ov.desktop_conversation.as_ref()?;
+                super::overrides::effective_route_desktop_transcript_path(r, Some(&ov))
+            })
+        });
         return Some((
             q,
-            rec.desktop_transcript_path.clone().or(tp),
+            rec.desktop_transcript_path.clone().or(ov_tp).or(tp),
             ws.or_else(|| Some(rec.cwd.clone())),
         ));
     }
@@ -1109,6 +1160,22 @@ pub(crate) fn resolve_actor_conversation(
     explicit_conv: Option<&str>,
     explicit_transcript: Option<&Path>,
 ) -> Option<String> {
+    resolve_actor_conversation_with_overrides(
+        daemon,
+        None,
+        actor,
+        explicit_conv,
+        explicit_transcript,
+    )
+}
+
+pub(crate) fn resolve_actor_conversation_with_overrides(
+    daemon: &ValidatedDaemon,
+    overrides: Option<&super::overrides::RuntimeOverridesStore>,
+    actor: &str,
+    explicit_conv: Option<&str>,
+    explicit_transcript: Option<&Path>,
+) -> Option<String> {
     if let Some(conv) = explicit_conv.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(conv.to_owned());
     }
@@ -1119,22 +1186,20 @@ pub(crate) fn resolve_actor_conversation(
     }
     if let Some(lp) = daemon.hot_local_peer(actor)
         && lp.enabled
-        && let Some(conv) = lp.effective_conversation()
     {
-        return Some(conv);
+        let ov = overrides.and_then(|s| s.get(&super::overrides::local_peer_override_key(actor)));
+        if let Some(conv) =
+            super::overrides::effective_local_peer_desktop_conversation(&lp, ov.as_ref())
+        {
+            return Some(conv);
+        }
     }
     daemon.routes.iter().find_map(|r| {
         if !r.spec.mode.is_live() || r.bot.actor_key != actor {
             return None;
         }
-        match &r.spec.runtime {
-            DaemonRuntimeSpec::DesktopPull { conversation, .. }
-                if !conversation.trim().is_empty() =>
-            {
-                Some(conversation.clone())
-            }
-            _ => None,
-        }
+        let ov = overrides.and_then(|s| s.get(&r.spec.lane_key));
+        super::overrides::effective_route_desktop_conversation(r, ov.as_ref())
     })
 }
 
@@ -1142,9 +1207,18 @@ pub(crate) fn effective_clone_desktop_conversation(
     daemon: &ValidatedDaemon,
     rec: &CloneRecord,
 ) -> Option<String> {
+    effective_clone_desktop_conversation_with_overrides(daemon, None, rec)
+}
+
+pub(crate) fn effective_clone_desktop_conversation_with_overrides(
+    daemon: &ValidatedDaemon,
+    overrides: Option<&super::overrides::RuntimeOverridesStore>,
+    rec: &CloneRecord,
+) -> Option<String> {
     let actor = rec.desktop_actor.as_deref()?;
-    resolve_actor_conversation(
+    resolve_actor_conversation_with_overrides(
         daemon,
+        overrides,
         actor,
         rec.desktop_conversation.as_deref(),
         rec.desktop_transcript_path.as_deref(),
@@ -2241,6 +2315,53 @@ fn add_owner_to_clone_thread(api: &DiscordPreview, thread_id: Id, owner_id: Id, 
     }
 }
 
+fn sync_desktop_conversation_annotations_async(
+    ctx: &Arc<DesktopIpcContext>,
+    rec: &CloneRecord,
+    title: Option<String>,
+    archived: Option<bool>,
+) {
+    if rec.desktop_actor.is_none() || (title.is_none() && archived.is_none()) {
+        return;
+    }
+    let Some(hub) = ctx.hub.as_ref().cloned() else {
+        return;
+    };
+    if !hub.is_sidecar_healthy() {
+        return;
+    }
+    let Some(conversation_id) =
+        effective_clone_desktop_conversation_with_overrides(&ctx.daemon, Some(&ctx.overrides), rec)
+    else {
+        return;
+    };
+    let clone_id = rec.clone_id.clone();
+    let _ = thread::Builder::new()
+        .name(format!("desktop-sync-{clone_id}"))
+        .spawn(move || {
+            let cmd = crate::desktop_pull::SidecarCommandKind::UpdateConversation {
+                conversation_id: conversation_id.clone(),
+                title,
+                archived,
+            };
+            match hub.execute_sidecar_command(cmd, Duration::from_secs(10)) {
+                Ok(_) => {
+                    let _ = super::emit(json!({
+                        "desktop_conv_sync_ok": clone_id,
+                        "conversation_id": conversation_id,
+                    }));
+                }
+                Err(err) => {
+                    let _ = super::emit(json!({
+                        "desktop_conv_sync_warn": clone_id,
+                        "conversation_id": conversation_id,
+                        "error": err,
+                    }));
+                }
+            }
+        });
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_clone_spawn(
     ctx: &Arc<DesktopIpcContext>,
@@ -2251,6 +2372,10 @@ pub(crate) fn handle_clone_spawn(
     effort_opt: Option<&str>,
     auto_archive_mins_opt: Option<u32>,
     transport_opt: Option<&str>,
+    desktop: bool,
+    project_id_opt: Option<&str>,
+    mirror_desktop_turns: bool,
+    mirror_scope_opt: Option<&str>,
     brief: &str,
 ) -> Value {
     let res: Result<Value> = (|| {
@@ -2268,6 +2393,186 @@ pub(crate) fn handle_clone_spawn(
             Some(v) => v,
             None => DEFAULT_THREAD_AUTO_ARCHIVE_MINS,
         };
+        if desktop {
+            if effort_opt.is_some() || transport_opt.is_some() {
+                return Err("desktop_spawn_flag_conflict");
+            }
+            let mirror_scope = match mirror_scope_opt {
+                Some(raw) => {
+                    crate::daemon_config::MirrorScope::parse(raw).ok_or("bad_mirror_scope")?
+                }
+                None => crate::daemon_config::MirrorScope::default(),
+            };
+            let clean_project_opt = match project_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(pid) => {
+                    if pid.len() > 128 || pid.chars().any(char::is_control) {
+                        return Err("bad_project_id");
+                    }
+                    Some(pid.to_owned())
+                }
+                None => None,
+            };
+            let inherited = inherit_owner_context(&ctx.daemon, owner)?;
+            let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
+            if !hub.is_sidecar_healthy() {
+                return Err("sidecar_offline");
+            }
+            let api = ctx
+                .clients
+                .get(owner)
+                .cloned()
+                .ok_or("clone_owner_offline")?;
+
+            // Inherit projectId / environmentId from owner's desktop conversation when omitted.
+            let (project_id, environment_id) = if let Some(pid) = clean_project_opt {
+                (Some(pid), None)
+            } else if let Some(owner_conv) = resolve_actor_conversation_with_overrides(
+                &ctx.daemon,
+                Some(&ctx.overrides),
+                owner,
+                None,
+                None,
+            ) {
+                match hub.execute_sidecar_command(
+                    crate::desktop_pull::SidecarCommandKind::GetConversation {
+                        conversation_id: owner_conv,
+                    },
+                    Duration::from_secs(6),
+                ) {
+                    Ok(info) => (
+                        info.get("project_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        info.get("environment_id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                    ),
+                    Err(_) => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+
+            let clone_id = ctx.clones.generate_clone_id(&ctx.daemon, owner);
+            let thread_id = api
+                .create_thread(inherited.parent_channel, &name, auto_archive_mins)
+                .ok_or("discord_thread_create_failed")?;
+            add_owner_to_clone_thread(&api, thread_id, ctx.daemon.config.owner, "spawn");
+
+            let owner_label = ctx.daemon.actor_display_name(owner);
+            let intro = match ctx.daemon.default_locale {
+                crate::i18n::Locale::En => format!(
+                    "-# 🧬 Desktop clone spawned · `{clone_id}` · owner {owner_label} · desktop_push\n**Brief**\n{brief}"
+                ),
+                crate::i18n::Locale::ZhCn => format!(
+                    "-# 🧬 桌面分身已孵化 · `{clone_id}` · 归属 {owner_label} · desktop_push\n**派单背景**\n{brief}"
+                ),
+            };
+            let first_msg = api.send_standalone_segment(
+                thread_id,
+                &intro,
+                FLAG_SUPPRESS_NOTIFICATIONS,
+                None,
+                &[],
+            );
+            let trigger_id = first_msg.map(Id::get).unwrap_or(thread_id.get());
+
+            // Finding #2 invariant: CreateConversation MUST carry a non-empty prompt so
+            // subsequent agentapi send-message (without --as-user) wakes the session reliably.
+            let bootstrap_prompt = format!(
+                "{} | kind=clone_spawn | clone={clone_id} | owner={owner} | thread={thread_id}]\n\
+You are BatonBird desktop clone `{clone_id}` (owner `{owner}`, Discord thread `{thread_id}`). \
+Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` or \
+`batonbird reply {clone_id} --reply-to <msg_id> --stdin`, and finish turns directly without running `batonbird wait`.\n\n\
+**Brief**\n{brief}",
+                super::sidecar::BOOTSTRAP_PROMPT_MARKER
+            );
+            let created = match hub.execute_sidecar_command(
+                crate::desktop_pull::SidecarCommandKind::CreateConversation {
+                    project_id: project_id.clone(),
+                    environment_id: environment_id.clone(),
+                    title: Some(name.clone()),
+                    tags: vec![
+                        "batonbird".to_owned(),
+                        format!("owner:{owner}"),
+                        format!("clone:{clone_id}"),
+                    ],
+                    model: model_opt.map(str::to_owned),
+                    prompt: bootstrap_prompt,
+                },
+                Duration::from_secs(25),
+            ) {
+                Ok(v) => v,
+                Err(_) => {
+                    let _ = archive_and_rename_thread(&api, thread_id, &name, None);
+                    return Err("desktop_conversation_create_failed");
+                }
+            };
+            let conv_id = created
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| crate::neon::NeonRoot::valid_id(s))
+                .ok_or("desktop_conversation_create_failed")?
+                .to_owned();
+            let resolved_project_id = created
+                .get("project_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or(project_id);
+            let desktop_transcript_path = std::env::var_os("HOME").and_then(|h| {
+                super::context_tokens::agy_desktop_transcript_path(Path::new(&h), &conv_id)
+            });
+            let q_dir = ctx.daemon.config.state_dir.join("queues").join(&clone_id);
+            hub.ensure_queue(&clone_id, &q_dir)?;
+
+            let rec = CloneRecord {
+                clone_id: clone_id.clone(),
+                owner_bot: owner.to_owned(),
+                parent_channel: inherited.parent_channel.get(),
+                thread_id: thread_id.get(),
+                name: name.to_owned(),
+                engine: ActiveEngine::Agy,
+                model: model_opt.map(str::to_owned),
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: inherited.trust_domain,
+                status: CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: inherited.cwd,
+                add_dirs: inherited.add_dirs,
+                system_prompt_file: inherited.system_prompt_file,
+                sandbox: inherited.sandbox,
+                linked_clones: BTreeSet::new(),
+                linked_roots: BTreeSet::new(),
+                created_epoch: now_epoch_secs(),
+                archived_epoch: None,
+                watermark: trigger_id,
+                desktop_actor: Some(clone_id.clone()),
+                desktop_conversation: Some(conv_id.clone()),
+                desktop_transcript_path,
+                pending_fork: false,
+                transport: None,
+                mirror_desktop_turns,
+                mirror_scope,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Push,
+            };
+            ctx.clones.insert(rec.clone())?;
+            sync_push_actor_state(ctx, &clone_id);
+            hub.notify_sidecar();
+            return Ok(json!({
+                "ok": true,
+                "mode": "desktop_push",
+                "clone": rec,
+                "conversation_id": conv_id,
+                "project_id": resolved_project_id,
+                "thread_url": crate::lane_runtime::discord_jump_url(ctx.daemon.config.guild, thread_id, thread_id),
+            }));
+        }
         let explicit_transport = match transport_opt {
             Some(raw) => {
                 Some(crate::daemon_config::TransportMode::parse(raw).ok_or("bad_transport")?)
@@ -2379,6 +2684,7 @@ pub(crate) fn handle_clone_spawn(
                 fresh_engines: std::collections::BTreeSet::new(),
                 last_active_engine: None,
                 updated_epoch: now_epoch_secs(),
+                ..LaneRuntimeOverride::default()
             },
         );
 
@@ -2701,6 +3007,7 @@ pub(crate) fn handle_thread_update_sync(
                     let _ = hub.ensure_queue(actor, &q_dir);
                 }
                 sync_push_actor_state(ctx, actor);
+                sync_desktop_conversation_annotations_async(ctx, &revived_rec, None, Some(false));
             }
             ctx.clones.begin_thread_sync(ev.thread_id, now);
             #[cfg(test)]
@@ -2776,6 +3083,7 @@ pub(crate) fn handle_clone_archive_core(
             handback_ok = hb.is_ok_and(|v| v["ok"] == true);
         }
         if prev_status == Some(CloneStatus::Active) {
+            sync_desktop_conversation_annotations_async(ctx, &rec, None, Some(true));
             if fire_cli_hook {
                 ctx.lifecycle_runner.spawn_hooks(
                     &ctx.daemon.hot_lifecycle_hooks(),
@@ -2815,7 +3123,7 @@ pub(crate) fn handle_clone_archive(
     handle_clone_archive_core(ctx, clone_id, summary_opt, true).0
 }
 
-pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Value {
+pub(crate) fn handle_clone_revive(ctx: &Arc<DesktopIpcContext>, clone_id: &str) -> Value {
     let res: Result<Value> = (|| {
         let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.revive(clone_id.trim())?;
@@ -2839,6 +3147,7 @@ pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Va
                 .finish_thread_sync(rec.thread_id, false, false, Instant::now());
         }
         if prev_status == Some(CloneStatus::Archived) {
+            sync_desktop_conversation_annotations_async(ctx, &rec, None, Some(false));
             ctx.lifecycle_runner.spawn_hooks(
                 &ctx.daemon.hot_lifecycle_hooks(),
                 LifecycleHookEvent::CloneRevive,
@@ -2864,7 +3173,7 @@ pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Va
 }
 
 pub(crate) fn handle_clone_rename(
-    ctx: &DesktopIpcContext,
+    ctx: &Arc<DesktopIpcContext>,
     clone_id: &str,
     new_name: &str,
 ) -> Value {
@@ -2890,6 +3199,12 @@ pub(crate) fn handle_clone_rename(
             return Err("discord_thread_rename_failed");
         }
         let (old_name, updated) = ctx.clones.rename(cid, &trimmed)?;
+        sync_desktop_conversation_annotations_async(
+            ctx,
+            &updated,
+            Some(updated.name.clone()),
+            None,
+        );
         Ok(json!({
             "ok": true,
             "clone_id": updated.clone_id,
@@ -3236,6 +3551,7 @@ pub(crate) fn handle_clone_adopt(
                     fresh_engines: std::collections::BTreeSet::new(),
                     last_active_engine: Some(engine),
                     updated_epoch: now_epoch_secs(),
+                    ..LaneRuntimeOverride::default()
                 },
             );
         }
@@ -3376,6 +3692,7 @@ pub(crate) fn handle_clone_switch(
                 fresh_engines: std::collections::BTreeSet::new(),
                 last_active_engine: rec.last_active_engine,
                 updated_epoch: now_epoch_secs(),
+                ..LaneRuntimeOverride::default()
             });
         let mut dirty = ctx.overrides.get(cid).is_none();
         if seeded.engine.is_none() {
@@ -4969,6 +5286,10 @@ mod tests {
             None,
             None,
             None,
+            false,
+            None,
+            false,
+            None,
             "Check sidebar",
         );
         assert_eq!(ok_204["ok"], true);
@@ -4983,6 +5304,10 @@ mod tests {
             None,
             None,
             None,
+            None,
+            false,
+            None,
+            false,
             None,
             "Tolerate 403",
         );

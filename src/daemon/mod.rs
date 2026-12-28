@@ -36,6 +36,7 @@ pub mod slash_model;
 pub mod telemetry;
 pub mod trace_observer;
 pub mod turn;
+pub mod wake;
 pub mod watchdog;
 
 use crate::{
@@ -253,6 +254,29 @@ fn start() -> Result<()> {
             } else {
                 let mut out = io::stdout().lock();
                 writeln!(out, "{}", cli::format_session_rotate_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ipc_failed")
+            }
+        }
+        "wake" => {
+            let (socket, req, as_json) = cli::parse_cli_wake_command(&args)?;
+            let resp = ipc_call(&socket, &req)?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let human = match req {
+                    DesktopIpcRequest::WakeAdd { .. } => cli::format_wake_add_human(&resp),
+                    DesktopIpcRequest::WakeList { .. } => cli::format_wake_list_human(&resp),
+                    DesktopIpcRequest::WakeCancel { .. } => cli::format_wake_cancel_human(&resp),
+                    _ => resp.to_string(),
+                };
+                let mut out = io::stdout().lock();
+                writeln!(out, "{human}")
                     .and_then(|_| out.flush())
                     .map_err(|_| "operator")?;
             }

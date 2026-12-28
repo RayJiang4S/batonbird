@@ -379,6 +379,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         Arc::clone(&ipc_stopping),
     );
     let ask_store = Arc::new(super::ask::AskStore::open(&daemon.config.state_dir)?);
+    let wakes = Arc::new(super::wake::WakeStore::open(&daemon.config.state_dir)?);
     let reaction_runner = Arc::new(super::reaction_hooks::ReactionHookRunner::new());
     let federation = super::federation::FederationManager::open(&daemon)?;
     let ipc_ctx = Arc::new(super::desktop_ipc::DesktopIpcContext {
@@ -398,6 +399,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         ask_store,
         session_pool: Arc::clone(&session_pool),
         lifecycle_runner: Arc::new(super::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes,
         federation,
         live: Arc::clone(&live),
         stopping: Arc::clone(&ipc_stopping),
@@ -426,6 +428,8 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         clients: watchdog_clients.clone(),
         stopping: Arc::clone(&ipc_stopping),
     });
+    let wake_handle =
+        super::wake::spawn_wake_scanner(Arc::clone(&ipc_ctx), Arc::clone(&ipc_stopping));
     let cockpit_spawned = super::cockpit::spawn_cockpit(
         Arc::clone(&daemon),
         desktop_hub.clone(),
@@ -575,6 +579,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     if let Some(wh) = watchdog_handle {
         let _ = wh.join();
     }
+    let _ = wake_handle.join();
     if let Some(ch) = cockpit_handle {
         let _ = ch.join();
     }

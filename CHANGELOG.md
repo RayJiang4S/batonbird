@@ -2,6 +2,16 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.12.1`
+
+- Add native persistent one-shot delayed wake primitive (`batonbird wake add|list|cancel`):
+  - Stores records atomically in `<state_dir>/wakes.json` (`0600`) with a pure-Rust strict RFC3339 parser (zero new dependencies), claiming due wakes with `fired_at` persisted before dispatch for at-most-once delivery across restarts.
+  - Supports both authorized self-wake (`--to` omitted or equal to `--from`, bypassing `peer_bus` self-send rejection while enforcing non-restricted domains and never auto-reviving archived clones) and cross-actor silent peer wakes (`flags: 4096`).
+  - Enforces one-shot guardrails: global pending cap `64`, per-actor cap `8`, delay `30s..=30d`, body `<= 4 KiB`, title `<= 80` chars without control characters, local-only targets, offline catch-up within `24h` (`expired_missed` beyond `24h`), and automatic cancellation on `clone archive` / native Thread Lock.
+  - Renders a conditional `Pending One-Shot Wakes` block only inside `/jobs` `Overview` when pending wakes exist (leaving Live Cockpit unchanged).
+- Add `last_tool` telemetry and `idle_timeout_schedule` diagnostics in headless `agy acp`: detects native `schedule` tool calls (`rawInput`, `kind`, `name`, `title`), logs `"last_tool"` on `engine_timeout`, and returns bilingual `idle_timeout_schedule` guidance pointing to `batonbird wake add`.
+- Clean up idle in-memory `DesktopHub` queues when archiving dynamic desktop clones (without removing on-disk queue directories or queues shared with configured routes, enabled `local_peers`, or other active clones).
+
 ## `v0.12.0`
 
 - Add bidirectional Sidecar command channel (`SidecarCommandKind`: `GetConversation`, `CreateConversation`, `UpdateConversation`, `GetConversationMetadata`) piggybacked on `SidecarPoll` (`commands`) with correlated `SidecarCommandResult` callbacks, non-blocking worker execution, loopback-only LS enforcement, zero CSRF token logging, and strict `empty_prompt` / `empty_annotations` fail-closed guards.

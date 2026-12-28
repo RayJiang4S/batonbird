@@ -801,6 +801,66 @@ fn tool_call_summary(update: &Value) -> (String, Option<String>) {
     (kind, detail)
 }
 
+fn detect_schedule_tool_call(update: &Value) -> Option<(Option<u64>, bool)> {
+    if let Some(raw_input) = update.get("rawInput").and_then(Value::as_object) {
+        if let Some(dur_val) = raw_input.get("DurationSeconds") {
+            let secs = dur_val
+                .as_u64()
+                .or_else(|| dur_val.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+            if secs.is_some() {
+                return Some((secs, false));
+            }
+        }
+        if raw_input
+            .get("CronExpression")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Some((None, true));
+        }
+    }
+    for key in ["kind", "name"] {
+        if let Some(raw) = update[key].as_str() {
+            let low = raw.trim().to_ascii_lowercase();
+            if low == "schedule" || low.ends_with(":schedule") {
+                return Some((None, false));
+            }
+        }
+    }
+    if let Some(raw_title) = update["title"].as_str() {
+        let low = raw_title.trim().to_ascii_lowercase();
+        if low == "schedule"
+            || low.starts_with("schedule ")
+            || low.starts_with("schedule:")
+            || low.starts_with("schedule(")
+            || low.starts_with("timer:")
+            || low.starts_with("cron:")
+        {
+            return Some((None, low.starts_with("cron:")));
+        }
+    }
+    None
+}
+
+fn resolve_agy_timeout_stage(
+    raw_stage: &'static str,
+    last_tool: Option<&str>,
+    open_schedule_calls: &HashSet<String>,
+    active_schedule_unbounded: bool,
+    active_schedule_until: Option<Instant>,
+    now: Instant,
+) -> &'static str {
+    let has_active_schedule = last_tool == Some("schedule")
+        || !open_schedule_calls.is_empty()
+        || active_schedule_unbounded
+        || active_schedule_until.is_some_and(|until| now < until);
+    if raw_stage == "idle_timeout" && has_active_schedule {
+        "idle_timeout_schedule"
+    } else {
+        raw_stage
+    }
+}
+
 fn is_agy_substantive_update(update: &Value) -> bool {
     matches!(
         update["sessionUpdate"].as_str().unwrap_or(""),
@@ -1000,6 +1060,10 @@ pub(crate) fn run_agy_turn_on_pool(
     let mut step_map: HashMap<String, u64> = HashMap::new();
     let mut completed_steps: HashSet<String> = HashSet::new();
     let mut next_step: u64 = 1;
+    let mut last_tool: Option<String> = None;
+    let mut open_schedule_calls: HashSet<String> = HashSet::new();
+    let mut active_schedule_until: Option<Instant> = None;
+    let mut active_schedule_unbounded = false;
     let mut output = String::new();
     let mut need_segment_sep = false;
     let mut output_bytes: u64 = 0;
@@ -1036,7 +1100,7 @@ pub(crate) fn run_agy_turn_on_pool(
                 }
                 Some(_) => {}
             }
-        } else if let Err(stage) = watchdog.poll(
+        } else if let Err(raw_stage) = watchdog.poll(
             now,
             handle.pgid,
             output_bytes,
@@ -1044,10 +1108,19 @@ pub(crate) fn run_agy_turn_on_pool(
             scope_id,
             progress_tx.as_ref(),
         ) {
+            let stage = resolve_agy_timeout_stage(
+                raw_stage,
+                last_tool.as_deref(),
+                &open_schedule_calls,
+                active_schedule_unbounded,
+                active_schedule_until,
+                now,
+            );
             let _ = super::emit(json!({
                 "engine_timeout": true,
                 "engine": "agy",
                 "stage": stage,
+                "last_tool": last_tool,
                 "elapsed_secs": watchdog.elapsed_secs(now),
                 "silent_secs": watchdog.silent_secs(now),
                 "no_progress_secs": watchdog.no_progress_secs(now),
@@ -1107,6 +1180,22 @@ pub(crate) fn run_agy_turn_on_pool(
                             id
                         };
                         let (kind, detail) = tool_call_summary(&update);
+                        if let Some((dur_opt, is_cron)) = detect_schedule_tool_call(&update) {
+                            last_tool = Some("schedule".to_owned());
+                            if !call_id.is_empty() {
+                                open_schedule_calls.insert(call_id.to_owned());
+                            }
+                            if is_cron {
+                                active_schedule_unbounded = true;
+                            } else if let Some(dur) = dur_opt {
+                                let until = Instant::now() + Duration::from_secs(dur);
+                                active_schedule_until = Some(
+                                    active_schedule_until.map_or(until, |prev| prev.max(until)),
+                                );
+                            }
+                        } else {
+                            last_tool = Some(kind.clone());
+                        }
                         if let Some(ref tx) = progress_tx {
                             let _ = tx.try_send(LiveEvent::StepStart {
                                 step_index: Some(idx),
@@ -1120,17 +1209,31 @@ pub(crate) fn run_agy_turn_on_pool(
                             .as_str()
                             .or_else(|| update["id"].as_str())
                             .unwrap_or("");
+                        if let Some((dur_opt, is_cron)) = detect_schedule_tool_call(&update) {
+                            last_tool = Some("schedule".to_owned());
+                            if is_cron {
+                                active_schedule_unbounded = true;
+                            } else if let Some(dur) = dur_opt {
+                                let until = Instant::now() + Duration::from_secs(dur);
+                                active_schedule_until = Some(
+                                    active_schedule_until.map_or(until, |prev| prev.max(until)),
+                                );
+                            }
+                        }
                         let status = update["status"].as_str().unwrap_or("");
                         if matches!(status, "completed" | "failed" | "error" | "cancelled")
                             && !call_id.is_empty()
-                            && completed_steps.insert(call_id.to_owned())
-                            && let Some(idx) = step_map.get(call_id).copied()
-                            && let Some(ref tx) = progress_tx
                         {
-                            let _ = tx.try_send(LiveEvent::StepDone {
-                                step_index: Some(idx),
-                                ok: status == "completed",
-                            });
+                            open_schedule_calls.remove(call_id);
+                            if completed_steps.insert(call_id.to_owned())
+                                && let Some(idx) = step_map.get(call_id).copied()
+                                && let Some(ref tx) = progress_tx
+                            {
+                                let _ = tx.try_send(LiveEvent::StepDone {
+                                    step_index: Some(idx),
+                                    ok: status == "completed",
+                                });
+                            }
                         }
                     }
                     "agent_message_chunk" => {
@@ -1952,5 +2055,84 @@ for raw in sys.stdin:
         assert_eq!(discover_agy_acp_log_path(&dir, 99), None);
         assert_eq!(discover_agy_acp_log_path(&dir, 0), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_schedule_tool_calls_and_maps_idle_timeout_stage() {
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"rawInput": {"DurationSeconds": 69800}})),
+            Some((Some(69800), false))
+        );
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"rawInput": {"DurationSeconds": "120"}})),
+            Some((Some(120), false))
+        );
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"rawInput": {"CronExpression": "*/5 * * * *"}})),
+            Some((None, true))
+        );
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"kind": "default_api:schedule"})),
+            Some((None, false))
+        );
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"name": "schedule"})),
+            Some((None, false))
+        );
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"title": "Timer: 15m"})),
+            Some((None, false))
+        );
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"title": "Cron: 0 9 * * *"})),
+            Some((None, true))
+        );
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"title": "Schedule check"})),
+            Some((None, false))
+        );
+        assert_eq!(
+            detect_schedule_tool_call(&json!({"kind": "execute", "title": "echo hi"})),
+            None
+        );
+
+        let now = Instant::now();
+        let empty = HashSet::new();
+        assert_eq!(
+            resolve_agy_timeout_stage("idle_timeout", Some("schedule"), &empty, false, None, now),
+            "idle_timeout_schedule"
+        );
+        let mut open = HashSet::new();
+        open.insert("tc-1".to_owned());
+        assert_eq!(
+            resolve_agy_timeout_stage("idle_timeout", Some("execute"), &open, false, None, now),
+            "idle_timeout_schedule"
+        );
+        assert_eq!(
+            resolve_agy_timeout_stage(
+                "idle_timeout",
+                Some("execute"),
+                &empty,
+                false,
+                Some(now + Duration::from_secs(60)),
+                now,
+            ),
+            "idle_timeout_schedule"
+        );
+        assert_eq!(
+            resolve_agy_timeout_stage(
+                "idle_timeout",
+                Some("execute"),
+                &empty,
+                false,
+                Some(now.checked_sub(Duration::from_secs(1)).unwrap_or(now)),
+                now,
+            ),
+            "idle_timeout"
+        );
+        assert_eq!(
+            resolve_agy_timeout_stage("first_timeout", Some("schedule"), &open, true, None, now),
+            "first_timeout"
+        );
     }
 }

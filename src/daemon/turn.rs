@@ -734,6 +734,29 @@ pub(crate) fn execute_local_notify_agy(
     text: &str,
     silent: bool,
 ) -> Result<()> {
+    execute_local_notify_agy_with_header(
+        ctx,
+        telemetry,
+        queued_guard,
+        notify_id,
+        from,
+        text,
+        silent,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_local_notify_agy_with_header(
+    ctx: &LaneContext,
+    telemetry: &super::telemetry::DaemonTelemetry,
+    queued_guard: Option<super::telemetry::LaneQueuedGuard>,
+    notify_id: u64,
+    from: &str,
+    text: &str,
+    silent: bool,
+    header_override: Option<String>,
+) -> Result<()> {
     let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
     let channel = ctx.route.spec.channel;
     let synth_id = Id::new(notify_id.max(1)).ok_or("notify_id")?;
@@ -742,24 +765,28 @@ pub(crate) fn execute_local_notify_agy(
         acquire_queued_headless_slot(ctx, telemetry, queued_guard)?;
 
     let loc = ctx.daemon.default_locale;
-    let base_note = if from == "jobs-panel" {
-        loc.pick(
-            "-# 🔧 Dispatched from `/jobs` troubleshooting panel",
-            "-# 🔧 来自 `/jobs` 一键排查派发",
-        )
-        .to_owned()
+    let note = if let Some(h) = header_override {
+        h
     } else {
-        match loc {
-            crate::i18n::Locale::En => format!("-# 🔔 Local sentinel wakeup from {from}"),
-            crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 后台哨兵唤醒"),
-        }
+        let base_note = if from == "jobs-panel" {
+            loc.pick(
+                "-# 🔧 Dispatched from `/jobs` troubleshooting panel",
+                "-# 🔧 来自 `/jobs` 一键排查派发",
+            )
+            .to_owned()
+        } else {
+            match loc {
+                crate::i18n::Locale::En => format!("-# 🔔 Local sentinel wakeup from {from}"),
+                crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 后台哨兵唤醒"),
+            }
+        };
+        let subject = crate::live_trace::extract_task_subject(
+            text,
+            Some(cwd),
+            crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
+        );
+        crate::live_trace::compose_header_note(&base_note, subject.as_deref())
     };
-    let subject = crate::live_trace::extract_task_subject(
-        text,
-        Some(cwd),
-        crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
-    );
-    let note = crate::live_trace::compose_header_note(&base_note, subject.as_deref());
     let progress = ProgressHandle::start_standalone_with_stop(
         Arc::clone(&ctx.api),
         channel,

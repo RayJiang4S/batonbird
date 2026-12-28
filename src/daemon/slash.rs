@@ -1750,13 +1750,18 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .clone()
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
-            let v2 = super::jobs::build_jobs_v2_panel_in(
+            let pending_wakes = ctx
+                .ipc_ctx
+                .map(|c| c.wakes.list_pending(None))
+                .unwrap_or_default();
+            let v2 = super::jobs::build_jobs_v2_panel_with_wakes_in(
                 &snap,
                 super::jobs::JobsView::Overview,
                 "all",
                 Some(ctx.daemon),
                 locale,
                 Some(ctx.pagination),
+                &pending_wakes,
             );
             let _ = ctx.api.respond_interaction_ephemeral_v2(
                 &parsed.interaction_id,
@@ -2115,13 +2120,18 @@ pub(crate) fn handle_component_interaction(
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
             let jv = super::jobs::JobsView::parse(&view);
-            let v2 = super::jobs::build_jobs_v2_panel_in(
+            let pending_wakes = ctx
+                .ipc_ctx
+                .map(|c| c.wakes.list_pending(None))
+                .unwrap_or_default();
+            let v2 = super::jobs::build_jobs_v2_panel_with_wakes_in(
                 &snap,
                 jv,
                 &owner,
                 Some(ctx.daemon),
                 locale,
                 Some(ctx.pagination),
+                &pending_wakes,
             );
             let _ = ctx.api.respond_interaction_update_v2(
                 &parsed.interaction_id,

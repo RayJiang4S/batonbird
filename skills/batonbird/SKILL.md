@@ -55,6 +55,15 @@ When the user asks to set up or initialize BatonBird (e.g., "Help me initialize 
 - **Structured local peer bus** (always use single-quoted heredoc `<<'EOF'` + `--stdin` when body contains backticks or `$VAR`):
   - `batonbird peer send --from <src> --to <dst> --intent <dispatch|followup|handback|escalate|notify> [--thread <id>] --stdin`
   - `handback`, `notify`, and `escalate` close the chain and wake the initiator once.
+- **Persistent one-shot delayed wake (`v0.12.1`)** — **headless `agy acp` clones/lanes must NEVER call native `schedule` for `> 60s` or overnight timers** (it blocks `end_turn` and trips `idle_timeout_schedule`); use `batonbird wake add` instead:
+  ```bash
+  batonbird wake add --from <actor> [--to <dst>] --in 3600 --title "Check job" --stdin <<'EOF'
+  Recheck build status and hand back summary.
+  EOF
+  batonbird wake list [--actor <actor>] [--all] [--json]
+  batonbird wake cancel <id> [--json]
+  ```
+  - Supports `--at <RFC3339>` (explicit offset required) or `--in <secs>` (`30s..=30d`), caps `64` global / `8` per actor, auto-cancels on `clone archive` / native Thread Lock, and lists conditionally in `/jobs` `Overview`.
   - Optional `peer_bus.clone_to_root_policy` (`v0.10.5`): `owner_only` (default), `allowlist` (`allow_clone_to_roots`), or `same_domain` enables 1-hop same-domain Clone Thread ↔ Root Bot messaging (cross-owner clone-to-clone still requires explicit `clone link`; `family_restricted` / `shared_room` stay hard-locked). Replies stay segmented inline up to `delivery.max_inline_chars` (default `12000`), with single large code blocks extracted separately and 0-token section TOCs on full overflow.
 - **Zero-trust cross-host federation (`v0.6.0` / `v0.8.4`, optional)**:
   - `batonbird federation status [--json]` (sanitized node reachability/health summary plus `listener_bound`, `last_bind_error`, `bind_attempts`, `rebind_count`)

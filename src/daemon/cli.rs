@@ -264,6 +264,9 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
     if sub == "session" {
         return parse_cli_session_command(args).map(|(sock, req, _)| (sock, req));
     }
+    if sub == "wake" {
+        return parse_cli_wake_command(args).map(|(sock, req, _)| (sock, req));
+    }
     let bot = args.get(1).ok_or("missing_bot")?.clone();
     let mut socket = default_desktop_socket_path();
     let mut i = 2usize;
@@ -1549,6 +1552,233 @@ pub(crate) fn format_session_rotate_human(resp: &Value) -> String {
             "session rotated: {target} [engine={engine}] previous={prev} (preserved read-only; next turn starts fresh)"
         )
     }
+}
+
+pub(crate) fn parse_cli_wake_command(
+    args: &[String],
+) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
+    parse_cli_wake_command_with_stdin(args, || {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|_| "stdin_read")?;
+        Ok(buf)
+    })
+}
+
+pub(crate) fn parse_cli_wake_command_with_stdin<F>(
+    args: &[String],
+    read_stdin: F,
+) -> Result<(PathBuf, DesktopIpcRequest, bool)>
+where
+    F: FnOnce() -> Result<String>,
+{
+    let action = args.get(1).map(String::as_str).ok_or("usage")?;
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    match action {
+        "add" => {
+            let mut from: Option<String> = None;
+            let mut to: Option<String> = None;
+            let mut at: Option<String> = None;
+            let mut in_secs: Option<u64> = None;
+            let mut intent: Option<String> = None;
+            let mut title: Option<String> = None;
+            let mut body: Option<String> = None;
+            let mut use_stdin = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--from" => {
+                        i += 1;
+                        from = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--to" => {
+                        i += 1;
+                        to = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--at" => {
+                        i += 1;
+                        at = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--in" => {
+                        i += 1;
+                        let secs = args
+                            .get(i)
+                            .ok_or("bad_arg")?
+                            .parse::<u64>()
+                            .map_err(|_| "bad_arg")?;
+                        in_secs = Some(secs);
+                    }
+                    "--intent" => {
+                        i += 1;
+                        intent = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--title" => {
+                        i += 1;
+                        title = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--body" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("bad_arg")?;
+                        if val == "-" {
+                            use_stdin = true;
+                        } else {
+                            body = Some(val.clone());
+                        }
+                    }
+                    "--stdin" => use_stdin = true,
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    "--json" => as_json = true,
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            let from = from
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or("missing_from")?;
+            if at.is_some() == in_secs.is_some() {
+                return Err("bad_wake_time");
+            }
+            if use_stdin && body.is_some() {
+                return Err("bad_arg");
+            }
+            let body = if use_stdin {
+                read_stdin()?
+            } else {
+                body.ok_or("missing_text")?
+            };
+            if body.trim().is_empty() {
+                return Err("missing_text");
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::WakeAdd {
+                    from,
+                    to,
+                    at,
+                    in_secs,
+                    intent,
+                    title,
+                    body,
+                },
+                as_json,
+            ))
+        }
+        "list" => {
+            let mut actor: Option<String> = None;
+            let mut all = false;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--actor" => {
+                        i += 1;
+                        actor = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--all" => all = true,
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    "--json" => as_json = true,
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok((socket, DesktopIpcRequest::WakeList { actor, all }, as_json))
+        }
+        "cancel" => {
+            let mut id: Option<String> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--id" => {
+                        i += 1;
+                        id = Some(args.get(i).ok_or("bad_arg")?.clone());
+                    }
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    "--json" => as_json = true,
+                    arg if !arg.starts_with('-') && id.is_none() => {
+                        id = Some(arg.to_owned());
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            let id = id
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .ok_or("missing_wake_id")?;
+            Ok((socket, DesktopIpcRequest::WakeCancel { id }, as_json))
+        }
+        _ => Err("usage"),
+    }
+}
+
+pub(crate) fn format_wake_add_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "wake add: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let id = resp["id"].as_str().unwrap_or("-");
+    let from = resp["from"].as_str().unwrap_or("-");
+    let to = resp["to"].as_str().unwrap_or("-");
+    let fire_at_utc = resp["fire_at_utc"].as_str().unwrap_or("-");
+    let delay = resp["delay_secs"].as_i64().unwrap_or(0);
+    format!("wake scheduled: {id} ({from} -> {to}) at {fire_at_utc} (in {delay}s)")
+}
+
+pub(crate) fn format_wake_list_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "wake list: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let Some(items) = resp["wakes"].as_array() else {
+        return "wakes: (none)".to_owned();
+    };
+    if items.is_empty() {
+        return "wakes: (none)".to_owned();
+    }
+    let mut lines = Vec::with_capacity(items.len());
+    for w in items {
+        let id = w["id"].as_str().unwrap_or("-");
+        let status = w["status"].as_str().unwrap_or("-");
+        let from = w["from"].as_str().unwrap_or("-");
+        let to = w["to"].as_str().unwrap_or("-");
+        let fire_at_utc = w["fire_at_utc"].as_str().unwrap_or("-");
+        let title = w["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|t| format!(" · {t}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{id} [{status}] {from} -> {to} @ {fire_at_utc}{title}"
+        ));
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn format_wake_cancel_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "wake cancel: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let id = resp["id"].as_str().unwrap_or("-");
+    let status = resp["status"].as_str().unwrap_or("cancelled");
+    format!("wake cancelled: {id} [{status}]")
 }
 
 pub(crate) fn parse_cli_status_args(args: &[String]) -> Result<(PathBuf, bool, bool)> {
@@ -3154,5 +3384,140 @@ mod tests {
             false,
         );
         assert!(!compact.contains("stats: trace("));
+    }
+
+    #[test]
+    fn wake_cli_parses_add_list_cancel_and_formats_human_output() {
+        let a = |s: &[&str]| s.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
+        let (_, req, as_json) = parse_cli_wake_command_with_stdin(
+            &a(&[
+                "wake", "add", "--from", "bot-a", "--in", "120", "--title", "Recheck", "--body",
+                "-", "--json",
+            ]),
+            || Ok("ping later".to_owned()),
+        )
+        .unwrap();
+        assert!(as_json);
+        match req {
+            DesktopIpcRequest::WakeAdd {
+                from,
+                to,
+                at,
+                in_secs,
+                intent,
+                title,
+                body,
+            } => {
+                assert_eq!(from, "bot-a");
+                assert_eq!(to, None);
+                assert_eq!(at, None);
+                assert_eq!(in_secs, Some(120));
+                assert_eq!(intent, None);
+                assert_eq!(title.as_deref(), Some("Recheck"));
+                assert_eq!(body, "ping later");
+            }
+            _ => panic!("expected WakeAdd"),
+        }
+
+        let (_, req_at, _) = parse_cli_wake_command_with_stdin(
+            &a(&[
+                "wake",
+                "add",
+                "--from",
+                "bot-a",
+                "--to",
+                "bot-b",
+                "--at",
+                "2026-12-29T09:30:00+08:00",
+                "--intent",
+                "notify",
+                "--stdin",
+            ]),
+            || Ok("morning check".to_owned()),
+        )
+        .unwrap();
+        assert!(matches!(req_at, DesktopIpcRequest::WakeAdd { .. }));
+
+        assert!(
+            parse_cli_wake_command_with_stdin(
+                &a(&[
+                    "wake",
+                    "add",
+                    "--from",
+                    "bot-a",
+                    "--at",
+                    "2026-12-29T09:30:00Z",
+                    "--in",
+                    "60",
+                    "--body",
+                    "x"
+                ]),
+                || Ok(String::new())
+            )
+            .is_err()
+        );
+        assert!(
+            parse_cli_wake_command_with_stdin(
+                &a(&["wake", "add", "--from", "bot-a", "--in", "60", "--stdin"]),
+                || Ok("   ".to_owned())
+            )
+            .is_err()
+        );
+
+        let (_, req_list, _) = parse_cli_wake_command_with_stdin(
+            &a(&["wake", "list", "--actor", "bot-a", "--all"]),
+            || Ok(String::new()),
+        )
+        .unwrap();
+        assert!(matches!(
+            req_list,
+            DesktopIpcRequest::WakeList {
+                actor: Some(_),
+                all: true
+            }
+        ));
+
+        let (_, req_c1, _) =
+            parse_cli_wake_command_with_stdin(&a(&["wake", "cancel", "w-abc-1"]), || {
+                Ok(String::new())
+            })
+            .unwrap();
+        let (_, req_c2, _) =
+            parse_cli_wake_command_with_stdin(&a(&["wake", "cancel", "--id", "w-abc-2"]), || {
+                Ok(String::new())
+            })
+            .unwrap();
+        assert!(matches!(req_c1, DesktopIpcRequest::WakeCancel { ref id } if id == "w-abc-1"));
+        assert!(matches!(req_c2, DesktopIpcRequest::WakeCancel { ref id } if id == "w-abc-2"));
+
+        assert!(
+            format_wake_add_human(&json!({
+                "ok": true,
+                "id": "w-1",
+                "from": "a",
+                "to": "a",
+                "fire_at_utc": "2026-12-29T01:30:00Z",
+                "delay_secs": 300
+            }))
+            .contains("w-1")
+        );
+        assert!(
+            format_wake_list_human(&json!({
+                "ok": true,
+                "wakes": [{
+                    "id": "w-1",
+                    "status": "pending",
+                    "from": "a",
+                    "to": "b",
+                    "fire_at_utc": "2026-12-29T01:30:00Z",
+                    "title": "Check"
+                }]
+            }))
+            .contains("Check")
+        );
+        assert!(
+            format_wake_cancel_human(&json!({"ok": true, "id": "w-1", "status": "cancelled"}))
+                .contains("cancelled")
+        );
     }
 }

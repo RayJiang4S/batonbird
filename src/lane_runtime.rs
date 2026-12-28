@@ -1654,6 +1654,10 @@ pub fn failure_notice_in(reason: &str, locale: crate::i18n::Locale) -> &'static 
             "No new progress or process-tree activity for an extended period; stopped this turn without auto-retry. Please verify any external tasks before retrying.",
             "执行途中长时间没有新进展且进程树无活性，我已停止本轮且未自动重试。外部任务可能仍在运行，请先核对结果。",
         ),
+        "idle_timeout_schedule" => locale.pick(
+            "Stopped after idle timeout: headless `agy acp` invoked native `schedule`, which keeps the turn open until the timer fires and blocks reply delivery. For delayed or overnight follow-ups, use `batonbird wake add` instead of native `schedule`.",
+            "无头会话超时已停止：当前回合调用了原生 `schedule` 定时器，导致 `agy acp` 挂起未结束回合、回复无法发出。跨分钟或隔夜延迟唤醒请改用 `batonbird wake add`（守护进程持久化定时唤醒）。",
+        ),
         "kernel_io_hang" => locale.pick(
             "The worker entered an uninterruptible kernel wait (possibly an external volume or driver hang); stopped this turn without auto-retry. Check mount/permissions first.",
             "子进程陷入内核不可中断等待（疑为外置卷或驱动挂起），我已停止本轮且未自动重试。请先检查权限或挂载状态。",
@@ -3923,5 +3927,15 @@ let ignored = 1;
         let notice_en = attachment_only_failure_notice("", &failed, Locale::En).unwrap();
         assert!(notice_en.contains("20 files"));
         assert!(notice_en.contains("and 1 more"));
+    }
+
+    #[test]
+    fn failure_notice_explains_idle_timeout_schedule() {
+        let en = failure_notice_in("idle_timeout_schedule", crate::i18n::Locale::En);
+        assert!(en.contains("schedule"));
+        assert!(en.contains("batonbird wake add"));
+        let zh = failure_notice_in("idle_timeout_schedule", crate::i18n::Locale::ZhCn);
+        assert!(zh.contains("schedule"));
+        assert!(zh.contains("batonbird wake add"));
     }
 }

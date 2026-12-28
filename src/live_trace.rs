@@ -2302,6 +2302,12 @@ fn failure_status_label(locale: Locale, reason: Option<&str>, silent: Duration) 
                     .to_owned()
             }
         }
+        Some("idle_timeout_schedule") => locale
+            .pick(
+                "Stopped: idle timeout while waiting on native schedule (use batonbird wake)",
+                "已停止：无头会话挂了原生 schedule 定时器导致超时（请改用 batonbird wake）",
+            )
+            .to_owned(),
         Some("first_timeout") => locale
             .pick("⚠️ First-step timeout", "⚠️ 首步超时")
             .to_owned(),
@@ -3699,5 +3705,23 @@ second line";
             t0,
         );
         assert_eq!(worker_first.model_name.as_deref(), Some(crate::neon::MODEL));
+    }
+
+    #[test]
+    fn failure_status_label_handles_idle_timeout_schedule() {
+        let en = failure_status_label(
+            Locale::En,
+            Some("idle_timeout_schedule"),
+            Duration::from_secs(600),
+        );
+        assert!(en.contains("schedule"));
+        assert!(en.contains("batonbird wake"));
+        let zh = failure_status_label(
+            Locale::ZhCn,
+            Some("idle_timeout_schedule"),
+            Duration::from_secs(600),
+        );
+        assert!(zh.contains("schedule"));
+        assert!(zh.contains("batonbird wake"));
     }
 }

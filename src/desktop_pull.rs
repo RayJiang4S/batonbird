@@ -2020,6 +2020,29 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         archive_old: bool,
     },
+    WakeAdd {
+        from: String,
+        #[serde(default)]
+        to: Option<String>,
+        #[serde(default)]
+        at: Option<String>,
+        #[serde(default)]
+        in_secs: Option<u64>,
+        #[serde(default)]
+        intent: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        body: String,
+    },
+    WakeList {
+        #[serde(default)]
+        actor: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
+    WakeCancel {
+        id: String,
+    },
 }
 
 pub const WAIT_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
@@ -2894,6 +2917,36 @@ impl DesktopHub {
         let queue = DesktopQueue::open(queue_dir)?;
         inner.queues.insert(bot.to_owned(), queue);
         Ok(())
+    }
+
+    /// Remove an idle dynamic clone queue from in-memory maps without touching
+    /// on-disk queue data (so `clone revive` restores seamlessly).
+    pub fn remove_queue_if_idle(&self, bot: &str) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let Some(q) = inner.queues.get(bot) else {
+            return false;
+        };
+        let is_busy = q.pending_count(bot) > 0
+            || q.in_flight(bot).is_some()
+            || inner.traces.contains_key(bot)
+            || inner.waiters.contains_key(bot)
+            || inner.sidecar_inflight_pushes.keys().any(|(a, _)| a == bot);
+        if is_busy {
+            return false;
+        }
+        inner.queues.remove(bot);
+        inner.push_actors.remove(bot);
+        inner.sidecar_conv_states.remove(bot);
+        inner.push_backoff.remove(bot);
+        inner.trace_meta.remove(bot);
+        inner.trace_configs.remove(bot);
+        inner.unreplied_human_turns.remove(bot);
+        inner.passive_fold_state.remove(bot);
+        inner.passive_progress.remove(bot);
+        inner.recent_items.remove(bot);
+        true
     }
 
     /// Wake idle waiting desktop consumers for any items queued durably while draining.
@@ -4130,6 +4183,9 @@ mod tests {
                     json!({"ok": true, "desktop": hub_srv.bot_statuses()})
                 }
                 DesktopIpcRequest::SessionRotate { .. } => json!({"ok": true}),
+                DesktopIpcRequest::WakeAdd { .. } => json!({"ok": true}),
+                DesktopIpcRequest::WakeList { .. } => json!({"ok": true, "wakes": []}),
+                DesktopIpcRequest::WakeCancel { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Drain { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Reload => json!({"ok": true}),
                 DesktopIpcRequest::DeliverySet { .. } => json!({"ok": true}),
@@ -6194,6 +6250,60 @@ mod tests {
             update_time: None,
         }]);
         assert!(!hub.is_actor_running_authoritative("ops"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_queue_if_idle_removes_idle_queue_and_protects_busy_or_waiting_queues() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-remove-idle-queue-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let q_idle = dir.join("q-idle");
+        let q_busy = dir.join("q-busy");
+        let mut queues = BTreeMap::new();
+        queues.insert("dyn-idle".to_owned(), DesktopQueue::open(&q_idle).unwrap());
+        queues.insert("dyn-busy".to_owned(), DesktopQueue::open(&q_busy).unwrap());
+        let hub = DesktopHub::new(queues);
+
+        // Busy queue with pending item must NOT be removed
+        let item = DesktopQueueItem {
+            seq: 0,
+            bot: "dyn-busy".to_owned(),
+            lane_key: "dyn-busy".to_owned(),
+            guild: 1,
+            channel: 2,
+            channel_alias: None,
+            msg_id: 99,
+            reference_id: None,
+            sender_id: 3,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "owner".to_owned(),
+            content: "hi".to_owned(),
+            prompt: "hi".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 99,
+            hop: 0,
+            effective_max_hops: 0,
+            one_way_wakeup: true,
+            received_epoch: 1_800_000_000,
+            trace_channel: 0,
+            trace_card_id: None,
+            offline_notified: true,
+        };
+        hub.enqueue_local_notify(item).unwrap();
+        assert!(!hub.remove_queue_if_idle("dyn-busy"));
+        assert!(hub.bot_statuses().iter().any(|s| s["bot"] == "dyn-busy"));
+
+        // Idle queue IS removed from memory while disk dir stays intact
+        assert!(hub.remove_queue_if_idle("dyn-idle"));
+        assert!(!hub.bot_statuses().iter().any(|s| s["bot"] == "dyn-idle"));
+        assert!(q_idle.exists());
+        assert!(!hub.remove_queue_if_idle("dyn-idle"));
 
         let _ = fs::remove_dir_all(&dir);
     }

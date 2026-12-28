@@ -2947,6 +2947,27 @@ fn apply_native_unlock_sync(
     }
 }
 
+fn cleanup_archived_clone_desktop_queue(ctx: &DesktopIpcContext, actor: &str) {
+    let is_route = ctx.daemon.routes.iter().any(|r| r.bot.actor_key == actor);
+    let is_local_peer = ctx
+        .daemon
+        .hot_enabled_local_peers()
+        .iter()
+        .any(|lp| lp.actor_key == actor);
+    let shared_by_active_clone = ctx
+        .clones
+        .list(None, false)
+        .iter()
+        .any(|c| c.status == CloneStatus::Active && c.desktop_actor.as_deref() == Some(actor));
+    if !is_route
+        && !is_local_peer
+        && !shared_by_active_clone
+        && let Some(hub) = ctx.hub.as_ref()
+    {
+        hub.remove_queue_if_idle(actor);
+    }
+}
+
 /// Synchronize native Discord Thread state changes (`Lock` / `Unlock` / `Close`)
 /// with `CloneRegistry`. Cold sleep (`archived: true, locked: false` on an Active
 /// clone) leaves `clones.json` untouched so replying wakes it seamlessly.
@@ -2974,8 +2995,11 @@ pub(crate) fn handle_thread_update_sync(
                 return ThreadSyncDecision::IgnoredAlreadyInState;
             };
             ctx.session_pool.evict_scope(&archived_rec.clone_id);
+            ctx.wakes
+                .cancel_wakes_for_target(&archived_rec.clone_id, "clone_archived");
             if let Some(ref actor) = archived_rec.desktop_actor {
                 sync_push_actor_state(ctx, actor);
+                cleanup_archived_clone_desktop_queue(ctx, actor);
             }
             ctx.clones.begin_thread_sync(ev.thread_id, now);
             #[cfg(test)]
@@ -3042,8 +3066,11 @@ pub(crate) fn handle_clone_archive_core(
         let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.archive(clone_id.trim())?;
         ctx.session_pool.evict_scope(&rec.clone_id);
+        ctx.wakes
+            .cancel_wakes_for_target(&rec.clone_id, "clone_archived");
         if let Some(ref actor) = rec.desktop_actor {
             sync_push_actor_state(ctx, actor);
+            cleanup_archived_clone_desktop_queue(ctx, actor);
         }
         let mut thread_archived = false;
         let mut thread_locked = false;
@@ -4267,6 +4294,7 @@ mod tests {
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -4683,6 +4711,7 @@ mod tests {
             ask_store: Arc::clone(&ctx.ask_store),
             session_pool: Arc::clone(&ctx.session_pool),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::clone(&ctx.live),
             stopping: Arc::clone(&ctx.stopping),
@@ -5272,6 +5301,7 @@ mod tests {
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -5467,6 +5497,7 @@ mod tests {
             ),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -5813,6 +5844,253 @@ mod tests {
             !super::super::cockpit::mark_channel_seen_in_global_for_test(unique_tid),
             "archived clone must not record a recent_completion"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_cancels_wakes_cleans_dynamic_queue_and_wake_auth_enforces_domain() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-clone-wake-cleanup-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("state")).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 1,
+            "owner": 9,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "lead", "bot": 2, "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "fam", "bot": 3, "keychain_service": "s", "keychain_account": "b"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-solo",
+                    "channel": 100,
+                    "bot_actor": "lead",
+                    "trust_domain": "personal",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-lead"),
+                        "conversation": "11111111-2222-3333-4444-555555555555"
+                    }
+                },
+                {
+                    "lane_key": "fam-solo",
+                    "channel": 101,
+                    "bot_actor": "fam",
+                    "trust_domain": "family_restricted",
+                    "surface": {
+                        "kind": "shared_locked",
+                        "allowed_senders": [9],
+                        "require_mention": true
+                    },
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-fam"),
+                        "conversation": "22222222-3333-4444-5555-666666666666"
+                    }
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let clones = Arc::new(CloneRegistry::open(&daemon.config.state_dir).unwrap());
+        let mk_clone = |cid: &str, tid: u64, actor: &str, domain: &str| CloneRecord {
+            clone_id: cid.to_owned(),
+            owner_bot: "lead".to_owned(),
+            parent_channel: 100,
+            thread_id: tid,
+            name: cid.to_owned(),
+            engine: ActiveEngine::Agy,
+            model: None,
+            planner: None,
+            effort: None,
+            fast: None,
+            trust_domain: domain.to_owned(),
+            status: CloneStatus::Active,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            cwd: dir.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
+            created_epoch: 1,
+            archived_epoch: None,
+            watermark: 0,
+            desktop_actor: Some(actor.to_owned()),
+            desktop_conversation: None,
+            desktop_transcript_path: None,
+            pending_fork: false,
+            transport: None,
+            mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+        };
+        clones
+            .insert(mk_clone("c-dyn", 8001, "dyn-actor-1", "personal"))
+            .unwrap();
+        clones
+            .insert(mk_clone("c-shared-route", 8002, "lead", "personal"))
+            .unwrap();
+        clones
+            .insert(mk_clone(
+                "c-restricted",
+                8003,
+                "dyn-actor-2",
+                "family_restricted",
+            ))
+            .unwrap();
+
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "lead".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-lead")).unwrap(),
+        );
+        queues.insert(
+            "dyn-actor-1".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-dyn-1")).unwrap(),
+        );
+        let hub = Arc::new(crate::desktop_pull::DesktopHub::new(queues));
+
+        #[derive(Clone)]
+        struct OkFixtureMw;
+        impl ureq::middleware::Middleware for OkFixtureMw {
+            fn handle(
+                &self,
+                request: ureq::http::Request<ureq::SendBody<'_>>,
+                next: ureq::middleware::MiddlewareNext<'_>,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let _ = next;
+                let path = request.uri().path();
+                let data = if path.contains("/users/@me") {
+                    br#"{"id":"2","bot":true}"#.to_vec()
+                } else {
+                    br#"{"id":"8001","archived":true,"locked":true}"#.to_vec()
+                };
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(data))?)
+            }
+        }
+        let api_lead = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(OkFixtureMw),
+                Id::new(2).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let mut clients = BTreeMap::new();
+        clients.insert("lead".to_owned(), api_lead);
+
+        let wakes =
+            Arc::new(super::super::wake::WakeStore::open(&daemon.config.state_dir).unwrap());
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: Some(Arc::clone(&hub)),
+            telemetry: Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("desktop.sock"),
+            clients,
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&clones),
+            conv_locks: Arc::new(ConversationLocks::default()),
+            overrides: Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir)),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+                &daemon,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(
+                super::super::ask::AskStore::open(&daemon.config.state_dir).unwrap(),
+            ),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::clone(&wakes),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        // Auth checks: self-wake allowed for active personal clone & root bot; denied for restricted
+        assert!(super::super::wake::authorize_wake_pair(&ctx, "lead", "lead").is_ok());
+        assert!(super::super::wake::authorize_wake_pair(&ctx, "c-dyn", "c-dyn").is_ok());
+        assert_eq!(
+            super::super::wake::authorize_wake_pair(&ctx, "fam", "fam").err(),
+            Some("wake_domain_restricted")
+        );
+        assert_eq!(
+            super::super::wake::authorize_wake_pair(&ctx, "c-restricted", "c-restricted").err(),
+            Some("wake_domain_restricted")
+        );
+        assert!(super::super::wake::authorize_wake_pair(&ctx, "c-dyn", "lead").is_ok());
+
+        // Schedule a pending wake targeting c-dyn
+        let now = crate::live_trace::now_epoch_secs();
+        let added = super::super::wake::handle_wake_add(
+            &ctx,
+            "c-dyn",
+            None,
+            None,
+            Some(300),
+            None,
+            Some("Check later"),
+            "self check",
+        );
+        assert_eq!(added["ok"], true);
+        assert_eq!(wakes.list_pending(Some("c-dyn")).len(), 1);
+
+        // Archiving c-dyn cancels pending wake and drops idle dynamic queue from bot_statuses()
+        let arch = handle_clone_archive(&ctx, "c-dyn", None);
+        assert_eq!(arch["ok"], true);
+        assert!(wakes.list_pending(Some("c-dyn")).is_empty());
+        assert!(!hub.bot_statuses().iter().any(|s| s["bot"] == "dyn-actor-1"));
+
+        // Archived clone rejects new self-wake and claimed wake skips without reviving
+        assert_eq!(
+            super::super::wake::authorize_wake_pair(&ctx, "c-dyn", "c-dyn").err(),
+            Some("wake_target_archived")
+        );
+        let ghost = super::super::wake::WakeRecord {
+            id: "w-ghost".to_owned(),
+            from: "c-dyn".to_owned(),
+            to: "c-dyn".to_owned(),
+            intent: "dispatch".to_owned(),
+            title: None,
+            body: "should skip".to_owned(),
+            created_at: now,
+            fire_at: now - 10,
+            status: super::super::wake::WakeStatus::Pending,
+            fired_at: None,
+            cancelled_at: None,
+            note: None,
+        };
+        wakes.add_record(ghost, now).unwrap();
+        let (due, _) = wakes.claim_due_wakes(now);
+        assert_eq!(due.len(), 1);
+        super::super::wake::dispatch_claimed_wake(Arc::clone(&ctx), due[0].0.clone(), 10);
+        assert_eq!(clones.get("c-dyn").unwrap().status, CloneStatus::Archived);
+        let all = wakes.list_records(Some("c-dyn"), true);
+        let ghost_after = all.iter().find(|r| r.id == "w-ghost").unwrap();
+        assert_eq!(
+            ghost_after.status,
+            super::super::wake::WakeStatus::SkippedArchived
+        );
+
+        // Archiving a clone sharing configured route `lead` MUST preserve `lead`'s queue
+        let arch2 = handle_clone_archive(&ctx, "c-shared-route", None);
+        assert_eq!(arch2["ok"], true);
+        assert!(hub.bot_statuses().iter().any(|s| s["bot"] == "lead"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

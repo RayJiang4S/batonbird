@@ -490,7 +490,7 @@ fn clone_root_policy_allows(
     }
 }
 
-fn authorize_peer_bus_edge(
+pub(crate) fn authorize_peer_bus_edge(
     ctx: &DesktopIpcContext,
     src: &str,
     dst: &str,
@@ -1462,6 +1462,7 @@ mod tests {
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -1787,6 +1788,7 @@ mod tests {
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -2002,6 +2004,7 @@ mod tests {
                 lifecycle_runner: Arc::new(
                     super::super::lifecycle_hooks::LifecycleHookRunner::new(),
                 ),
+                wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
                 federation: None,
                 live: Arc::new(AtomicBool::new(true)),
                 stopping: Arc::new(AtomicBool::new(false)),
@@ -2113,6 +2116,7 @@ mod tests {
             ask_store: Arc::clone(&base_ctx.ask_store),
             session_pool: Arc::clone(&base_ctx.session_pool),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::clone(&base_ctx.live),
             stopping: Arc::clone(&base_ctx.stopping),

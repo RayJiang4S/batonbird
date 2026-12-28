@@ -51,6 +51,7 @@ pub(crate) struct DesktopIpcContext {
     pub(crate) ask_store: Arc<super::ask::AskStore>,
     pub(crate) session_pool: Arc<super::codex_app_server::EngineSessionPool>,
     pub(crate) lifecycle_runner: Arc<super::lifecycle_hooks::LifecycleHookRunner>,
+    pub(crate) wakes: Arc<super::wake::WakeStore>,
     pub(crate) federation: Option<Arc<super::federation::FederationManager>>,
     pub(crate) live: Arc<AtomicBool>,
     pub(crate) stopping: Arc<AtomicBool>,
@@ -294,6 +295,28 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             silent,
         } => handle_local_notify(ctx, &bot, from.as_deref(), &text, silent)
             .unwrap_or_else(|e| json!({"ok": false, "error": e})),
+        DesktopIpcRequest::WakeAdd {
+            from,
+            to,
+            at,
+            in_secs,
+            intent,
+            title,
+            body,
+        } => super::wake::handle_wake_add(
+            ctx,
+            &from,
+            to.as_deref(),
+            at.as_deref(),
+            in_secs,
+            intent.as_deref(),
+            title.as_deref(),
+            &body,
+        ),
+        DesktopIpcRequest::WakeList { actor, all } => {
+            super::wake::handle_wake_list(ctx, actor.as_deref(), all)
+        }
+        DesktopIpcRequest::WakeCancel { id } => super::wake::handle_wake_cancel(ctx, &id),
         DesktopIpcRequest::PeerSend {
             from,
             to,
@@ -1432,6 +1455,17 @@ fn handle_local_notify(
     text: &str,
     silent: bool,
 ) -> Result<Value> {
+    handle_local_notify_with_header(ctx, bot, from_opt, text, silent, None)
+}
+
+pub(crate) fn handle_local_notify_with_header(
+    ctx: &DesktopIpcContext,
+    bot: &str,
+    from_opt: Option<&str>,
+    text: &str,
+    silent: bool,
+    header_override: Option<String>,
+) -> Result<Value> {
     if text.trim().is_empty() {
         return Err("missing_text");
     }
@@ -1454,27 +1488,30 @@ fn handle_local_notify(
         } => {
             let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
             let api = ctx.clients.get(bot).cloned().ok_or("desktop_bot_unknown")?;
-            let base_header = if from == "jobs-panel" {
-                ctx.daemon
-                    .default_locale
-                    .pick(
-                        "-# 🔧 Dispatched from `/jobs` troubleshooting panel",
-                        "-# 🔧 来自 `/jobs` 一键排查派发",
-                    )
-                    .to_owned()
+            let header_note = if let Some(h) = header_override {
+                h
             } else {
-                match ctx.daemon.default_locale {
-                    crate::i18n::Locale::En => format!("-# 🔔 Wakeup from {from}"),
-                    crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 唤醒"),
-                }
+                let base_header = if from == "jobs-panel" {
+                    ctx.daemon
+                        .default_locale
+                        .pick(
+                            "-# 🔧 Dispatched from `/jobs` troubleshooting panel",
+                            "-# 🔧 来自 `/jobs` 一键排查派发",
+                        )
+                        .to_owned()
+                } else {
+                    match ctx.daemon.default_locale {
+                        crate::i18n::Locale::En => format!("-# 🔔 Wakeup from {from}"),
+                        crate::i18n::Locale::ZhCn => format!("-# 🔔 来自 {from} 唤醒"),
+                    }
+                };
+                let subject = crate::live_trace::extract_task_subject(
+                    text,
+                    workspace_root.as_deref(),
+                    crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
+                );
+                crate::live_trace::compose_header_note(&base_header, subject.as_deref())
             };
-            let subject = crate::live_trace::extract_task_subject(
-                text,
-                workspace_root.as_deref(),
-                crate::live_trace::DEFAULT_TASK_SUBJECT_COLS,
-            );
-            let header_note =
-                crate::live_trace::compose_header_note(&base_header, subject.as_deref());
             let item = DesktopQueueItem {
                 seq: 0,
                 bot: bot.to_owned(),
@@ -1539,7 +1576,7 @@ fn handle_local_notify(
                 .name(format!("local-notify-{bot}"))
                 .spawn(move || {
                     let lane_key = lane_ctx.route.spec.lane_key.clone();
-                    let res = super::turn::execute_local_notify_agy(
+                    let res = super::turn::execute_local_notify_agy_with_header(
                         &lane_ctx,
                         &tel,
                         Some(queued_guard),
@@ -1547,6 +1584,7 @@ fn handle_local_notify(
                         &from_owned,
                         &text_owned,
                         silent,
+                        header_override,
                     );
                     tel.record_turn_result(&lane_key, res.is_ok());
                     if let Err(reason) = res {
@@ -2685,6 +2723,7 @@ mod tests {
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -2913,6 +2952,7 @@ mod tests {
             ask_store: Arc::clone(&template.ask_store),
             session_pool: Arc::clone(&template.session_pool),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::clone(&template.live),
             stopping: Arc::clone(&template.stopping),
@@ -3196,6 +3236,7 @@ mod tests {
             ask_store: Arc::clone(&template.ask_store),
             session_pool: Arc::clone(&template.session_pool),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::clone(&template.live),
             stopping: Arc::clone(&template.stopping),
@@ -3851,6 +3892,7 @@ mod tests {
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -4381,6 +4423,7 @@ mod tests {
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -4749,6 +4792,7 @@ mod tests {
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -5092,6 +5136,7 @@ mod tests {
             ask_store: Arc::new(super::super::ask::AskStore::open(&state_dir).unwrap()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::default()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),

@@ -628,6 +628,91 @@ pub fn build_jobs_panel_in(
     daemon: Option<&ValidatedDaemon>,
     locale: Locale,
 ) -> (Value, Value) {
+    build_jobs_panel_with_wakes_in(snap, view, owner_filter, daemon, locale, &[])
+}
+
+fn filter_pending_wakes<'a>(
+    pending_wakes: &'a [super::wake::WakeRecord],
+    owner: &str,
+) -> Vec<&'a super::wake::WakeRecord> {
+    pending_wakes
+        .iter()
+        .filter(|w| w.status == super::wake::WakeStatus::Pending)
+        .filter(|w| owner == "all" || w.to == owner || w.from == owner)
+        .collect()
+}
+
+fn clip_wake_label(raw: &str, max_chars: usize) -> String {
+    let single: String = raw
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = single.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.chars().count() <= max_chars {
+        return trimmed;
+    }
+    let mut clipped: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+fn append_pending_wakes_block(
+    desc: &mut String,
+    wakes: &[&super::wake::WakeRecord],
+    daemon: Option<&ValidatedDaemon>,
+    locale: Locale,
+) {
+    if wakes.is_empty() {
+        return;
+    }
+    if !desc.is_empty() {
+        desc.push_str("\n\n");
+    }
+    desc.push_str(&match locale {
+        Locale::En => format!("⏰ **Pending One-Shot Wakes ({})**", wakes.len()),
+        Locale::ZhCn => format!("⏰ **待触发一次性唤醒（{}）**", wakes.len()),
+    });
+    let lines: Vec<String> = wakes
+        .iter()
+        .map(|w| {
+            let label = w
+                .title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&w.body);
+            let snippet = clip_wake_label(label, 48);
+            let to_label = owner_display_label_in(&w.to, daemon, locale);
+            if w.from == w.to {
+                format!(
+                    "• {to_label} · {snippet} · <t:{}:R> (`{}`)",
+                    w.fire_at, w.id
+                )
+            } else {
+                let from_label = owner_display_label_in(&w.from, daemon, locale);
+                format!(
+                    "• {from_label} → {to_label} · {snippet} · <t:{}:R> (`{}`)",
+                    w.fire_at, w.id
+                )
+            }
+        })
+        .collect();
+    append_bounded_lines(desc, &lines, 8, locale);
+}
+
+pub fn build_jobs_panel_with_wakes_in(
+    snap: &JobsSnapshot,
+    view: JobsView,
+    owner_filter: &str,
+    daemon: Option<&ValidatedDaemon>,
+    locale: Locale,
+    pending_wakes: &[super::wake::WakeRecord],
+) -> (Value, Value) {
     let owner = if owner_filter.is_empty() {
         "all"
     } else {
@@ -689,17 +774,24 @@ pub fn build_jobs_panel_in(
         Locale::ZhCn => format!("⏰ 自动化任务看板 · {scope_title}（{view_name}）"),
     };
 
+    let scoped_wakes = filter_pending_wakes(pending_wakes, owner);
     let mut desc = String::new();
     if snap.source_missing {
         desc.push_str(locale.pick(
             "⚪ Jobs directory not found (configure `quota.jobs_dir` in `daemon.json` or set `BATONBIRD_JOBS_DIR`).",
             "⚪ 未找到定时任务目录（请在 daemon.json 配置 quota.jobs_dir 或设置 BATONBIRD_JOBS_DIR）。",
         ));
+        if view == JobsView::Overview {
+            append_pending_wakes_block(&mut desc, &scoped_wakes, daemon, locale);
+        }
     } else if active.is_empty() {
         desc.push_str(&match locale {
             Locale::En => format!("No active jobs in this filter ({disabled_count} disabled)."),
             Locale::ZhCn => format!("当前筛选范围暂无运行中任务（已停用 {disabled_count} 项）。"),
         });
+        if view == JobsView::Overview {
+            append_pending_wakes_block(&mut desc, &scoped_wakes, daemon, locale);
+        }
     } else {
         match view {
             JobsView::Overview => {
@@ -786,6 +878,7 @@ pub fn build_jobs_panel_in(
                         .collect();
                     append_bounded_lines(&mut desc, &lines, 24, locale);
                 }
+                append_pending_wakes_block(&mut desc, &scoped_wakes, daemon, locale);
             }
             JobsView::Cadence => {
                 for cad in [
@@ -1033,7 +1126,20 @@ pub fn build_jobs_v2_panel_in(
     locale: Locale,
     pagination: Option<&super::pagination::PaginationStore>,
 ) -> Value {
-    let (embed, components) = build_jobs_panel_in(snap, view, owner_filter, daemon, locale);
+    build_jobs_v2_panel_with_wakes_in(snap, view, owner_filter, daemon, locale, pagination, &[])
+}
+
+pub fn build_jobs_v2_panel_with_wakes_in(
+    snap: &JobsSnapshot,
+    view: JobsView,
+    owner_filter: &str,
+    daemon: Option<&ValidatedDaemon>,
+    locale: Locale,
+    pagination: Option<&super::pagination::PaginationStore>,
+    pending_wakes: &[super::wake::WakeRecord],
+) -> Value {
+    let (embed, components) =
+        build_jobs_panel_with_wakes_in(snap, view, owner_filter, daemon, locale, pending_wakes);
     let owner = if owner_filter.is_empty() {
         "all"
     } else {
@@ -1067,7 +1173,7 @@ pub fn build_jobs_v2_panel_in(
                     JobTier::Other => {}
                 }
             }
-            let hdr = match locale {
+            let mut hdr = match locale {
                 Locale::En => format!(
                     "**Active `{}`** · Disabled `{disabled_count}`\n**By tier**: 🟢 T0 `{t0}` · 🔵 T1 `{t1}` · 🟣 T2 `{t2}`",
                     active.len()
@@ -1077,6 +1183,8 @@ pub fn build_jobs_v2_panel_in(
                     active.len()
                 ),
             };
+            let scoped_wakes = filter_pending_wakes(pending_wakes, owner);
+            append_pending_wakes_block(&mut hdr, &scoped_wakes, daemon, locale);
             let lines = active
                 .iter()
                 .map(|j| format_job_line(j, false, daemon, locale))
@@ -1320,5 +1428,108 @@ mod tests {
         assert!(body3.contains("Task 21"));
         assert!(body3.contains("Task 25"));
         assert!(!body3.contains("Task 20"));
+    }
+
+    #[test]
+    fn overview_renders_pending_wakes_only_when_non_empty_and_filters_by_owner() {
+        let snap = JobsSnapshot {
+            entries: vec![JobEntry {
+                id: "j1".to_owned(),
+                owner: "lead-main".to_owned(),
+                title: "Morning brief".to_owned(),
+                tier: JobTier::T1,
+                cron: "0 9 * * *".to_owned(),
+                cadence: JobCadence::Daily,
+                nature: JobNature::Brief,
+                enabled: true,
+                last_status: Some("REPORT".to_owned()),
+                last_timestamp: None,
+                last_time_short: None,
+                last_rc: Some(0),
+                last_log: None,
+                health: JobHealth::Ok,
+            }],
+            source_missing: false,
+        };
+        let (empty_embed, _) =
+            build_jobs_panel_with_wakes_in(&snap, JobsView::Overview, "all", None, Locale::En, &[]);
+        let empty_desc = empty_embed["description"].as_str().unwrap();
+        assert!(!empty_desc.contains("Pending One-Shot Wakes"));
+
+        let wakes = vec![
+            super::super::wake::WakeRecord {
+                id: "w-1".to_owned(),
+                from: "lead-main".to_owned(),
+                to: "lead-main".to_owned(),
+                intent: "dispatch".to_owned(),
+                title: Some("Follow up CI".to_owned()),
+                body: "check ci".to_owned(),
+                created_at: 1_800_000_000,
+                fire_at: 1_800_003_600,
+                status: super::super::wake::WakeStatus::Pending,
+                fired_at: None,
+                cancelled_at: None,
+                note: None,
+            },
+            super::super::wake::WakeRecord {
+                id: "w-2".to_owned(),
+                from: "lead-work".to_owned(),
+                to: "bot-b".to_owned(),
+                intent: "notify".to_owned(),
+                title: None,
+                body: "ping other team".to_owned(),
+                created_at: 1_800_000_000,
+                fire_at: 1_800_007_200,
+                status: super::super::wake::WakeStatus::Pending,
+                fired_at: None,
+                cancelled_at: None,
+                note: None,
+            },
+        ];
+
+        let (all_en, _) = build_jobs_panel_with_wakes_in(
+            &snap,
+            JobsView::Overview,
+            "all",
+            None,
+            Locale::En,
+            &wakes,
+        );
+        let desc_en = all_en["description"].as_str().unwrap();
+        assert!(desc_en.contains("Pending One-Shot Wakes (2)"));
+        assert!(desc_en.contains("Follow up CI"));
+        assert!(desc_en.contains("<t:1800003600:R>"));
+        assert!(desc_en.contains("`w-1`"));
+        assert!(desc_en.contains("→"));
+        assert!(desc_en.contains("`w-2`"));
+
+        let (scoped_zh, _) = build_jobs_panel_with_wakes_in(
+            &snap,
+            JobsView::Overview,
+            "lead-main",
+            None,
+            Locale::ZhCn,
+            &wakes,
+        );
+        let desc_zh = scoped_zh["description"].as_str().unwrap();
+        assert!(desc_zh.contains("待触发一次性唤醒（1）"));
+        assert!(desc_zh.contains("`w-1`"));
+        assert!(!desc_zh.contains("`w-2`"));
+
+        // Non-overview views omit the wake block
+        let (cad_en, _) = build_jobs_panel_with_wakes_in(
+            &snap,
+            JobsView::Cadence,
+            "all",
+            None,
+            Locale::En,
+            &wakes,
+        );
+        assert!(
+            !cad_en["description"]
+                .as_str()
+                .unwrap()
+                .contains("Pending One-Shot Wakes")
+        );
     }
 }

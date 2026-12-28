@@ -573,3 +573,35 @@ routes) to `daemon.json`:
   individually (**Mute Channel**, never **Mute Server**) to hide L3 unread dots
   while keeping 100% of L1 (`replied_user: true`) and L2 (`<@owner>`) numbered
   red badges.
+
+## Persistent One-Shot Delayed Wake (`v0.12.1`)
+
+Use `batonbird wake` instead of holding headless `agy acp --stdio` turns open on
+native `schedule` timers (which delay `end_turn` and trip `idle_timeout`, now
+reported as `idle_timeout_schedule` with `"last_tool": "schedule"`):
+
+```bash
+batonbird wake add --from <src> [--to <dst>] (--at <RFC3339> | --in <secs>) \
+  [--intent dispatch|notify] [--title "<label>"] (--stdin | --body "<text|->") \
+  [--socket <path>] [--json]
+batonbird wake list [--actor <actor>] [--all] [--socket <path>] [--json]
+batonbird wake cancel <id> [--socket <path>] [--json]
+```
+
+- **At-most-once persistence**: `<state_dir>/wakes.json` (`0600`, atomic write)
+  is scanned every `5s`. Due wakes persist `fired_at` before worker dispatch so
+  restarts never double-fire.
+- **Dual-path authorization**: omitting `--to` (or setting `--to` equal to
+  `--from`) executes an authorized self-wake on active non-restricted root bots,
+  enabled `local_peers`, or active Clone Threads (`BackgroundSilent {
+  alert_owner_on_failure: true }` for headless clones). Cross-actor wakes
+  revalidate `authorize_peer_bus_edge` at both creation and fire time and send
+  silently (`flags: 4096`).
+- **Guardrails**: strictly one-shot (no cron), global pending cap `64`,
+  per-`from` cap `8`, delay `30s..=30d` (explicit timezone offset required for
+  `--at`), body `<= 4 KiB`, title `<= 80` chars (no control chars), local-only
+  (rejects `node:actor`), offline catch-up within `24h` (`expired_missed` after
+  `24h`), and automatic cancellation on `clone archive` / native Thread Lock
+  (never auto-reviving archived clones).
+- **Visibility**: pending wakes appear conditionally at the bottom of `/jobs`
+  `Overview` only when non-empty (Live Cockpit stays uncluttered).

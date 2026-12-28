@@ -1744,10 +1744,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
         "jobs" => {
             let jobs_dir = ctx
                 .daemon
-                .config
-                .quota
-                .jobs_dir
-                .clone()
+                .effective_jobs_dir()
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
             let pending_wakes = ctx
@@ -2113,10 +2110,7 @@ pub(crate) fn handle_component_interaction(
         | ButtonAction::JobsRefresh { view, owner } => {
             let jobs_dir = ctx
                 .daemon
-                .config
-                .quota
-                .jobs_dir
-                .clone()
+                .effective_jobs_dir()
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
             let jv = super::jobs::JobsView::parse(&view);
@@ -2173,10 +2167,7 @@ pub(crate) fn handle_component_interaction(
         } => {
             let jobs_dir = ctx
                 .daemon
-                .config
-                .quota
-                .jobs_dir
-                .clone()
+                .effective_jobs_dir()
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
             let Some(job) = snap.entries.iter().find(|j| j.id == job_id) else {
@@ -2772,7 +2763,8 @@ pub(crate) mod tests {
         .unwrap();
 
         let mut daemon = sample_daemon(&dir);
-        daemon.config.quota.jobs_dir = Some(jobs_dir);
+        daemon.config.quota.jobs_dir = Some(jobs_dir.clone());
+        daemon.hot.write().unwrap().jobs_dir = Some(jobs_dir);
         let daemon = Arc::new(daemon);
         let live_routes: Vec<CompiledRoute> = daemon.routes.clone();
         let telemetry = Arc::new(DaemonTelemetry::new(&daemon));

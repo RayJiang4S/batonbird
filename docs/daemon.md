@@ -518,7 +518,7 @@ window between checking `status --json` (`idle == true`) and running
     editing declarative `daemon.json`, run `batonbird reload [--json]` to
     validate fail-closed and atomically apply hot-safe fields
     (`routes.delivery`, `local_peers`, `lifecycle_hooks`, `reaction_hooks`,
-    `peer_bus`) with zero turn interruption; structural changes return in
+    `peer_bus`, `quota.jobs_dir`) with zero turn interruption; structural changes return in
     `restart_required` without pretending to apply. The daemon never writes
     back to `daemon.json`. For instant emergency rollback to `pull`, run
     `batonbird delivery set <actor|all> <pull|push> [--json]` (pure in-memory

@@ -557,6 +557,17 @@ pub(crate) fn recent_completions_count_for_channel(channel_id: u64) -> usize {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
+pub(crate) fn recent_completion_for_channel_for_test(
+    channel_id: u64,
+) -> Option<(Option<u64>, bool, bool, Option<String>)> {
+    recent_completions_ring().lock().ok().and_then(|ring| {
+        ring.iter()
+            .find(|r| r.channel_id == channel_id)
+            .map(|r| (r.message_id, r.ok, r.soft_stale, r.summary.clone()))
+    })
+}
+
 fn collect_recent_items_from_ring(
     ring: &mut VecDeque<RecentCompletionRecord>,
     daemon: &ValidatedDaemon,

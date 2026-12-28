@@ -1204,6 +1204,7 @@ pub(crate) fn dispatch_peer_send_inner(
                         Some((hop, effective_max_hops)),
                         &text_owned,
                         super::turn::peer_reply_notify_for_intent(intent, false),
+                        intent.is_terminal(),
                     );
                     ctx_bg.telemetry.record_turn_result(&lane_key, res.is_ok());
 

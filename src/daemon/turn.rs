@@ -878,7 +878,37 @@ pub(crate) fn execute_local_notify_agy_with_header(
     if let Some(last) = sent_ids.last() {
         bump_watermark(&ctx.watermark, &ctx.state_dir, *last);
     }
+    sync_headless_outbound_cockpit(
+        &ctx.route.spec.surface,
+        true,
+        &ctx.route.bot.actor_key,
+        channel.get(),
+        sent_ids.first().copied(),
+        trimmed,
+    );
     Ok(())
+}
+
+fn sync_headless_outbound_cockpit(
+    surface: &RouteSurfaceSpec,
+    record_unread: bool,
+    actor_key: &str,
+    channel_id: u64,
+    first_sent_id: Option<Id>,
+    reply_text: &str,
+) {
+    super::cockpit::clear_stale_failure_for_channel(channel_id);
+    if record_unread && matches!(surface, RouteSurfaceSpec::PrivateSolo) {
+        let summary = super::cockpit::extract_cockpit_summary(reply_text, 36);
+        super::cockpit::record_recent_completion(
+            actor_key,
+            channel_id,
+            first_sent_id.map(Id::get),
+            false,
+            true,
+            summary.as_deref(),
+        );
+    }
 }
 
 pub(crate) fn select_collapse_summary(
@@ -966,6 +996,7 @@ pub(crate) fn execute_peer_bus_headless(
     hop: Option<(u32, u32)>,
     prompt: &str,
     reply_notify: PeerReplyNotify,
+    record_cockpit_completion: bool,
 ) -> Result<(String, Option<Id>)> {
     let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
     let channel = ctx.route.spec.channel;
@@ -1065,6 +1096,14 @@ pub(crate) fn execute_peer_bus_headless(
     if let Some(last) = sent_ids.last() {
         bump_watermark(&ctx.watermark, &ctx.state_dir, *last);
     }
+    sync_headless_outbound_cockpit(
+        &ctx.route.spec.surface,
+        record_cockpit_completion,
+        &ctx.route.bot.actor_key,
+        channel.get(),
+        first_sent_id,
+        trimmed,
+    );
     Ok((trimmed.to_owned(), first_sent_id))
 }
 
@@ -3997,6 +4036,7 @@ for raw in sys.stdin:
                 Some((1, 10)),
                 "hello",
                 PeerReplyNotify::SuppressPush,
+                false,
             )
         });
 
@@ -4026,5 +4066,130 @@ for raw in sys.stdin:
         assert!(active_cancelled.load(Ordering::Acquire));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_headless_outbound_cockpit_refreshes_terminal_and_protects_non_terminal() {
+        let base_ch = 9_900_000_000_000_000u64 + (std::process::id() as u64) * 100;
+        let ch_solo = base_ch + 1;
+        let ch_non_term = base_ch + 2;
+        let ch_shared = base_ch + 3;
+        for ch in [ch_solo, ch_non_term, ch_shared] {
+            let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch);
+        }
+
+        // 1. PrivateSolo with older unread completion gets refreshed in-place on terminal reply.
+        let old_msg = Id::new(1001).unwrap();
+        let new_msg = Id::new(1002).unwrap();
+        super::super::cockpit::record_recent_completion(
+            "bot-a",
+            ch_solo,
+            Some(old_msg.get()),
+            false,
+            true,
+            Some("Dispatched request to peer"),
+        );
+        sync_headless_outbound_cockpit(
+            &RouteSurfaceSpec::PrivateSolo,
+            true,
+            "bot-a",
+            ch_solo,
+            Some(new_msg),
+            "v0.13.2 is live now",
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_solo),
+            1
+        );
+        let (msg_id, ok, soft_stale, summary) =
+            super::super::cockpit::recent_completion_for_channel_for_test(ch_solo).unwrap();
+        assert_eq!(msg_id, Some(new_msg.get()));
+        assert!(ok);
+        assert!(!soft_stale);
+        assert!(summary.as_deref().unwrap_or("").contains("v0.13.2"));
+
+        // Non-terminal hop does NOT overwrite existing ok: true entry.
+        sync_headless_outbound_cockpit(
+            &RouteSurfaceSpec::PrivateSolo,
+            false,
+            "bot-a",
+            ch_solo,
+            Id::new(1003),
+            "intermediate worker hop",
+        );
+        let (msg_id_after, ok_after, _, _) =
+            super::super::cockpit::recent_completion_for_channel_for_test(ch_solo).unwrap();
+        assert_eq!(msg_id_after, Some(new_msg.get()));
+        assert!(ok_after);
+
+        // 2. Non-terminal hop creates no unread entry on empty channel, but clears soft_stale.
+        sync_headless_outbound_cockpit(
+            &RouteSurfaceSpec::PrivateSolo,
+            false,
+            "bot-a",
+            ch_non_term,
+            Id::new(2001),
+            "worker ack",
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_non_term),
+            0
+        );
+        super::super::cockpit::record_soft_stale_completion(
+            "bot-a",
+            ch_non_term,
+            None,
+            false,
+            Some("stale timeout"),
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_non_term),
+            1
+        );
+        sync_headless_outbound_cockpit(
+            &RouteSurfaceSpec::PrivateSolo,
+            false,
+            "bot-a",
+            ch_non_term,
+            Id::new(2002),
+            "recovered worker output",
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_non_term),
+            0
+        );
+
+        // 3. Non-PrivateSolo surfaces never record unread completions.
+        for surface in [
+            RouteSurfaceSpec::SharedLocked {
+                allowed_senders: vec![],
+                require_mention: true,
+            },
+            RouteSurfaceSpec::PrivateCollab {
+                peers: vec![],
+                external_peers: vec![],
+                max_hops: 4,
+                max_auto_turns: 4,
+                deliver_to_home: true,
+                escalation_channel_id: None,
+            },
+        ] {
+            sync_headless_outbound_cockpit(
+                &surface,
+                true,
+                "bot-a",
+                ch_shared,
+                Id::new(3001),
+                "shared reply",
+            );
+        }
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_shared),
+            0
+        );
+
+        for ch in [ch_solo, ch_non_term, ch_shared] {
+            let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch);
+        }
     }
 }

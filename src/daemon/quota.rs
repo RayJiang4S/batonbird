@@ -1672,18 +1672,7 @@ pub fn build_quota_v2_panel_at_in(snap: &QuotaSnapshot, now_epoch: i64, locale: 
     } else {
         COLOR_GREEN
     };
-    let badges: Vec<String> = visible_pools
-        .iter()
-        .filter_map(|&p| {
-            let b = format_pool_badge(snap, p)?;
-            let warn = if is_pool_low(snap, p) { " ⚠️" } else { "" };
-            Some(format!("{b}{warn}"))
-        })
-        .collect();
     let mut header_lines = Vec::new();
-    if !badges.is_empty() {
-        header_lines.push(badges.join("  "));
-    }
     if snap.has_agy() {
         if let Some(hint) = alternate_healthy_pool_hint_in(snap, QuotaPool::Gemini, locale) {
             header_lines.push(match locale {
@@ -1697,47 +1686,14 @@ pub fn build_quota_v2_panel_at_in(snap: &QuotaSnapshot, now_epoch: i64, locale: 
             });
         }
     }
-    let items: Vec<crate::components_v2::CollapsibleItem> = visible_pools
-        .iter()
-        .map(|&p| {
-            let min_pct = pool_min_pct(snap, p);
-            let is_stale = match p {
-                QuotaPool::Codex => snap.codex_stale,
-                QuotaPool::Grok => snap.grok_stale,
-                _ => false,
-            };
-            let is_err =
-                matches!(p, QuotaPool::Gemini | QuotaPool::Claude) && snap.agy_error.is_some();
-            let expanded = is_err || is_stale || min_pct.is_some_and(|m| m < WARN_QUOTA_PCT);
-            let heading = format_pool_badge(snap, p).unwrap_or_else(|| match p {
-                QuotaPool::Gemini => "Gemini".to_owned(),
-                QuotaPool::Claude => "Claude".to_owned(),
-                QuotaPool::Codex => "Codex".to_owned(),
-                QuotaPool::Grok => "Grok".to_owned(),
-            });
-            let status_tag = if is_err {
-                locale.pick("Error", "异常")
-            } else if is_stale {
-                locale.pick("Stale", "待刷新")
-            } else if min_pct.is_some_and(|m| m < LOW_QUOTA_PCT) {
-                locale.pick("Low", "偏低")
-            } else if min_pct.is_some_and(|m| m < WARN_QUOTA_PCT) {
-                locale.pick("Watch", "留意")
-            } else {
-                locale.pick("Healthy", "充足")
-            };
-            let detail = format_pool_detail_value_in(snap, p, now_epoch, locale);
-            crate::components_v2::CollapsibleItem {
-                label: format!("{heading} · {status_tag}"),
-                description: None,
-                expanded,
-                components: vec![crate::components_v2::text_display(detail)],
-            }
-        })
-        .collect();
-    let extra = crate::components_v2::collapsible(items)
-        .into_iter()
-        .collect();
+    let mut extra = Vec::with_capacity(visible_pools.len().saturating_mul(2));
+    for (idx, &p) in visible_pools.iter().enumerate() {
+        if idx > 0 {
+            extra.push(crate::components_v2::separator(true));
+        }
+        let section = format_pool_section_with_heading_in(snap, p, now_epoch, locale);
+        extra.push(crate::components_v2::text_display(section));
+    }
     crate::components_v2::card_container_v2(
         color,
         None,
@@ -2658,7 +2614,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_v2_panel_auto_expands_low_pools_and_collapses_healthy_ones() {
+    fn quota_v2_panel_renders_flat_pool_sections_without_collapsibles() {
         let now = 1_700_000_000;
         let snap = QuotaSnapshot {
             fetched_epoch: now - 10,
@@ -2707,17 +2663,52 @@ mod tests {
             crate::components_v2::count_v2_components(&v2)
                 <= crate::components_v2::MAX_V2_COMPONENTS
         );
-        let coll = v2[0]["components"]
-            .as_array()
-            .unwrap()
+        let children = v2[0]["components"].as_array().unwrap();
+        assert!(
+            children.iter().all(|c| c["type"] != 24),
+            "flat /quota panel must not emit collapsible type:24 drawers"
+        );
+        let all_text = children
             .iter()
-            .find(|c| c["type"] == 24)
-            .expect("expected quota collapsible");
-        let items = coll["items"].as_array().unwrap();
-        assert_eq!(items.len(), 4);
-        assert_eq!(items[0]["expanded"], true, "low gemini pool expands");
-        assert_eq!(items[1]["expanded"], false, "healthy claude collapses");
-        assert_eq!(items[2]["expanded"], false, "healthy codex collapses");
-        assert_eq!(items[3]["expanded"], true, "stale grok pool expands");
+            .filter(|c| c["type"] == 10)
+            .filter_map(|c| c["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "Gemini (AGY)",
+            "Claude & GPT (AGY)",
+            "Codex",
+            "Grok",
+            "12%",
+            "85%",
+            "70%",
+            "Resets ",
+            "Snapshot stale",
+        ] {
+            assert!(
+                all_text.contains(expected),
+                "missing `{expected}` in flat EN panel:\n{all_text}"
+            );
+        }
+        assert!(
+            all_text.contains('🟥') && all_text.contains('🟩'),
+            "expected progress bar squares directly in flat EN panel:\n{all_text}"
+        );
+
+        let v2_zh = build_quota_v2_panel_at_in(&snap, now, Locale::ZhCn);
+        assert!(
+            crate::components_v2::count_v2_components(&v2_zh)
+                <= crate::components_v2::MAX_V2_COMPONENTS
+        );
+        let children_zh = v2_zh[0]["components"].as_array().unwrap();
+        assert!(children_zh.iter().all(|c| c["type"] != 24));
+        let all_text_zh = children_zh
+            .iter()
+            .filter(|c| c["type"] == 10)
+            .filter_map(|c| c["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_text_zh.contains("重置"), "{all_text_zh}");
+        assert!(all_text_zh.contains("快照已过期"), "{all_text_zh}");
     }
 }

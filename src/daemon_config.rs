@@ -771,6 +771,7 @@ pub(crate) struct HotDaemonState {
     pub(crate) lifecycle_hooks: Vec<LifecycleHookSpec>,
     pub(crate) reaction_hooks: Vec<ReactionHookSpec>,
     pub(crate) peer_bus: PeerBusConfig,
+    pub(crate) jobs_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -937,6 +938,7 @@ impl ValidatedDaemon {
             cfg.quota.grok_executable.as_deref(),
             cfg.quota.grok_cache_path.as_deref(),
             cfg.quota.codex_cache_path.as_deref(),
+            cfg.quota.jobs_dir.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -1364,6 +1366,7 @@ impl ValidatedDaemon {
             lifecycle_hooks: cfg.lifecycle_hooks.clone(),
             reaction_hooks: cfg.reaction_hooks.clone(),
             peer_bus: cfg.peer_bus.clone(),
+            jobs_dir: cfg.quota.jobs_dir.clone(),
         }));
         let compiled = Self {
             config: cfg,
@@ -1527,6 +1530,13 @@ impl ValidatedDaemon {
             .unwrap_or_else(|_| self.config.peer_bus.clone())
     }
 
+    pub(crate) fn effective_jobs_dir(&self) -> Option<PathBuf> {
+        self.hot
+            .read()
+            .map(|h| h.jobs_dir.clone())
+            .unwrap_or_else(|_| self.config.quota.jobs_dir.clone())
+    }
+
     pub(crate) fn apply_hot_reload(&self, fresh: &ValidatedDaemon) -> HotReloadReport {
         let mut restart_required = Vec::new();
         if self.config.guild != fresh.config.guild {
@@ -1580,7 +1590,11 @@ impl ValidatedDaemon {
         if self.config.cockpit != fresh.config.cockpit {
             restart_required.push("cockpit".to_owned());
         }
-        if self.config.quota != fresh.config.quota {
+        let mut old_quota = self.config.quota.clone();
+        old_quota.jobs_dir = None;
+        let mut new_quota = fresh.config.quota.clone();
+        new_quota.jobs_dir = None;
+        if old_quota != new_quota {
             restart_required.push("quota".to_owned());
         }
         if self.config.watchdog != fresh.config.watchdog {
@@ -1646,6 +1660,9 @@ impl ValidatedDaemon {
             if hot.peer_bus != fresh.config.peer_bus {
                 reloaded_fields.push("peer_bus".to_owned());
             }
+            if hot.jobs_dir != fresh.config.quota.jobs_dir {
+                reloaded_fields.push("quota.jobs_dir".to_owned());
+            }
             hot.route_deliveries = fresh_route_deliveries;
             hot.route_reply_modes = fresh_route_reply_modes;
             hot.ephemeral_deliveries.clear();
@@ -1653,6 +1670,7 @@ impl ValidatedDaemon {
             hot.lifecycle_hooks = fresh.config.lifecycle_hooks.clone();
             hot.reaction_hooks = fresh.config.reaction_hooks.clone();
             hot.peer_bus = fresh.config.peer_bus.clone();
+            hot.jobs_dir = fresh.config.quota.jobs_dir.clone();
         }
         HotReloadReport {
             reloaded_fields,
@@ -2624,6 +2642,65 @@ mod tests {
             .unwrap_err(),
             "daemon_quota_config"
         );
+
+        // Relative or parent-traversal quota.jobs_dir rejected.
+        for bad_jobs in ["jobs/sub", "/tmp/../etc"] {
+            let mut bad = synthetic_multi_bot_json();
+            bad["quota"] = json!({ "jobs_dir": bad_jobs });
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad).unwrap()).unwrap()
+                )
+                .unwrap_err(),
+                "daemon_quota_config"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_jobs_dir_hot_reloads_while_other_quota_fields_require_restart() {
+        let base_doc = synthetic_multi_bot_json();
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled.effective_jobs_dir(), None);
+
+        // None -> Some
+        let mut with_jobs = base_doc.clone();
+        with_jobs["quota"] = json!({ "jobs_dir": "/tmp/bb-jobs" });
+        let fresh_with = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&with_jobs).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let r1 = compiled.apply_hot_reload(&fresh_with);
+        assert_eq!(r1.reloaded_fields, vec!["quota.jobs_dir"]);
+        assert!(r1.restart_required.is_empty());
+        assert_eq!(
+            compiled.effective_jobs_dir(),
+            Some(PathBuf::from("/tmp/bb-jobs"))
+        );
+
+        // Some -> None
+        let fresh_none = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let r2 = compiled.apply_hot_reload(&fresh_none);
+        assert_eq!(r2.reloaded_fields, vec!["quota.jobs_dir"]);
+        assert!(r2.restart_required.is_empty());
+        assert_eq!(compiled.effective_jobs_dir(), None);
+
+        // Changing cache_ttl_secs still flags restart_required: ["quota"].
+        let mut ttl_doc = base_doc;
+        ttl_doc["quota"] = json!({ "cache_ttl_secs": 120 });
+        let fresh_ttl = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&ttl_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let r3 = compiled.apply_hot_reload(&fresh_ttl);
+        assert!(r3.reloaded_fields.is_empty());
+        assert_eq!(r3.restart_required, vec!["quota"]);
     }
 
     #[test]

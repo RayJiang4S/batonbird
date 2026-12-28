@@ -2,6 +2,12 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.13.3`
+
+- Flatten the `/quota` Components V2 overview card so all visible quota pools (Gemini, Claude & GPT, Codex, Grok) render directly with progress bars, percentages, reset timestamps, countdowns, and 5h sub-windows separated by thin dividers (removing `type: 24` collapsible drawers and the redundant top badge row while keeping low-pool switch hints, status accent color, footer, and refresh button within the 40-component budget).
+- Validate `quota.jobs_dir` as an absolute path without `..` segments (`daemon_quota_config`) and make it hot-reloadable via `batonbird reload` (`reloaded_fields: ["quota.jobs_dir"]`) via `ValidatedDaemon::effective_jobs_dir()`, keeping other `quota` settings restart-scoped.
+- Keep Live Cockpit `Unread Completions` fresh on visible headless `PrivateSolo` replies emitted by `local_notify`, terminal `peer_bus` intents (`handback`/`notify`/`escalate`), and federation replies/terminal intents, replacing stale intermediate entries in-place while leaving non-terminal `dispatch`/`followup` worker hops out of the unread inbox (still clearing `soft_stale` observation timeouts).
+
 ## `v0.13.2`
 
 - Add deferred segment flip and steer-epoch accumulation (`AgyOutputAccumulator`) for persistent headless `agy acp`:

@@ -1392,6 +1392,7 @@ fn deliver_inbound_message(
                         Some((1, 1)),
                         &headless_env,
                         super::turn::peer_reply_notify_for_intent(intent, is_reply),
+                        is_reply || intent.is_terminal(),
                     );
                     ctx_bg.telemetry.record_turn_result(&lane_key, res.is_ok());
                     if !is_reply {

@@ -2,6 +2,14 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.15`
+
+- Add deterministic, fail-open Antigravity `Stop` hook guard (`batonbird hook agy-stop-guard [--socket <path>]`) backed by a lightweight `DesktopGuard` IPC query on `desktop.sock`:
+  - Matches active managed desktop routes and dynamic `desktop_actor` Clone Threads by `conversationId` (case-insensitive); unmanaged conversations, non-`NO_TOOL_CALL` stops, `continuationActive: true` (or `executionNum > 0` when absent), draining daemons, and unreachable sockets all fail open (`{}` with exit code `0`).
+  - Blocks turn completion when a managed desktop listener lacks an active `batonbird wait` consumer (with pending queue count when non-empty) or when an owner Discord message claimed by that actor has not been replied to within 15 minutes (one-shot anti-nag, suppressed without consuming when the trailing 64 KiB of the current turn shows active async delegation).
+  - Clears unreplied-turn tracking cleanly on successful `batonbird send`/`reply` exit paths and `complete_turn_ex`.
+- Document `batonbird hook agy-stop-guard` and `~/.gemini/config/hooks.json` setup across `README.md`, `README.zh-CN.md`, `docs/daemon.md`, and `skills/batonbird/SKILL.md`.
+
 ## `v0.10.14`
 
 - Close all 7 outbound Discord push-banner leaks on small private servers (default `All Messages`), ensuring internal machine-to-machine choreography suppresses notifications (`flags: 4096`) on segment 0 as well as continuations:

@@ -425,6 +425,34 @@ window between checking `status --json` (`idle == true`) and running
   and/or `--transcript <path>` with `clone adopt --desktop-actor <actor>`
   registers the durable queue in `DesktopHub` immediately without editing
   `daemon.json` or restarting the daemon, and persists across restarts.
+- **Deterministic Antigravity `Stop` hook guard (`v0.10.15`)**: Wire
+  `batonbird hook agy-stop-guard` into `~/.gemini/config/hooks.json` so
+  Antigravity blocks accidental turn exits whenever a managed `desktop_pull`
+  conversation lacks an active `batonbird wait` consumer or still owes a reply
+  to a claimed owner Discord message:
+
+  ```json
+  {
+    "batonbird-stop-guard": {
+      "enabled": true,
+      "Stop": [
+        {
+          "type": "command",
+          "command": "batonbird hook agy-stop-guard",
+          "timeout": 2
+        }
+      ]
+    }
+  }
+  ```
+
+  Always exits `0` and fails open (`{}`) on malformed payloads, non-`NO_TOOL_CALL`
+  stops, `continuationActive: true` (or `executionNum > 0` when absent, preventing
+  retry loops), unmanaged conversations, draining daemons, or unreachable
+  sockets (`800ms` IPC timeout). Unreplied-turn checks expire after 15 minutes,
+  notify at most once per turn, and stay suppressed without consuming while the
+  current turn (trailing 64 KiB of `transcriptPath`) shows pending async work
+  (subagent, timer, peer send, or non-`wait` background command).
 - **Persistent runtime overrides (`<state_dir>/runtime-overrides.json`, `0600`)**:
   - Headless switches never mutate `daemon.json`. Shared-conversation sibling lanes (e.g. `solo` + `collab`) update together atomically.
   - AGY allowlist covers Gemini (orchestrators + direct models, `--effort`) and Claude 5.5 (`claude-opus-5-5-*`, `claude-sonnet-5-5-*`), always enforcing `useG1Credits: false` (`fast` is honestly reported as `N/A` and ignored).

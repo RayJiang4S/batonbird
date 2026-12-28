@@ -152,6 +152,10 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
         DesktopIpcRequest::SessionRotate { target, engine } => {
             handle_session_rotate(ctx, &target, engine.as_deref())
         }
+        DesktopIpcRequest::DesktopGuard {
+            conversation_id,
+            has_pending_async,
+        } => handle_desktop_guard(ctx, &conversation_id, has_pending_async),
         DesktopIpcRequest::Wait {
             bot,
             replace,
@@ -703,6 +707,7 @@ pub(crate) fn handle_desktop_send_ex(
                 ledger.record_outbound(ch.get(), rid.get(), item.chain_root, item.hop, is_terminal);
         }
         let _ = hub.complete_turn(bot, Some(orig.get()), true);
+        hub.clear_unreplied_human_turn(bot, Some(ch.get()), Some(orig.get()));
         if let Some(ref rec) = clone_rec
             && let Some(last) = sent_ids.last()
         {
@@ -942,6 +947,7 @@ pub(crate) fn handle_desktop_send_ex(
             }
         }
         let _ = hub.complete_turn(bot, Some(orig.get()), true);
+        hub.clear_unreplied_human_turn(bot, Some(ch.get()), Some(orig.get()));
         if let Some(ref rec) = clone_rec
             && let Some(last) = sent_ids.last()
         {
@@ -1100,6 +1106,7 @@ pub(crate) fn handle_desktop_send_ex(
     }
     hub.bump_passive_fold_with_reply(bot, replied_in_home);
     hub.bump_channel_reply_gen(ch.get());
+    hub.clear_unreplied_human_turn(bot, Some(ch.get()), target_msg_id.map(Id::get));
     if target_msg_id.is_some() {
         Ok(json!({
             "ok": true,
@@ -1119,6 +1126,71 @@ pub(crate) fn handle_desktop_send_ex(
             "reacted": reacted,
         }))
     }
+}
+
+fn handle_desktop_guard(
+    ctx: &DesktopIpcContext,
+    conversation_id: &str,
+    has_pending_async: bool,
+) -> Value {
+    let cid = conversation_id.trim();
+    if cid.is_empty() {
+        return json!({"ok": true, "managed": false});
+    }
+    let Some(hub) = ctx.hub.as_ref() else {
+        return json!({"ok": true, "managed": false});
+    };
+    let target = ctx
+        .daemon
+        .routes
+        .iter()
+        .find_map(|r| {
+            if !r.spec.mode.is_live() {
+                return None;
+            }
+            match &r.spec.runtime {
+                DaemonRuntimeSpec::DesktopPull { conversation, .. }
+                    if conversation.eq_ignore_ascii_case(cid) =>
+                {
+                    Some((r.bot.actor_key.clone(), false))
+                }
+                _ => None,
+            }
+        })
+        .or_else(|| {
+            ctx.clones.list(None, false).into_iter().find_map(|c| {
+                if c.status != super::clone::CloneStatus::Active {
+                    return None;
+                }
+                let actor = c.desktop_actor.as_ref()?;
+                let conv = c.desktop_conversation.as_deref()?;
+                conv.eq_ignore_ascii_case(cid)
+                    .then(|| (actor.clone(), true))
+            })
+        });
+    let Some((actor, is_clone)) = target else {
+        return json!({"ok": true, "managed": false});
+    };
+    let st = hub.inspect_desktop_guard(
+        &actor,
+        has_pending_async,
+        crate::live_trace::now_epoch_secs(),
+    );
+    json!({
+        "ok": true,
+        "managed": true,
+        "draining": st.draining,
+        "actor": actor,
+        "is_clone": is_clone,
+        "locale": ctx.daemon.default_locale.code(),
+        "requires_waiter": true,
+        "has_waiter": st.has_waiter,
+        "pending_count": st.pending_count,
+        "unreplied_human_turn": st.unreplied_human_turn.map(|(msg_id, channel)| json!({
+            "msg_id": msg_id,
+            "channel": channel,
+        })),
+    })
 }
 
 fn handle_local_notify(
@@ -2880,6 +2952,209 @@ mod tests {
                 "explicit --reply-to to cached bot message must suppress push"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_guard_checks_routes_clones_waiters_drain_and_unreplied_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-guard-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "bot-d".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-d")).unwrap(),
+        );
+        queues.insert(
+            "dyn-clone".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-c")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        let mut ctx_val = make_ctx(&dir);
+        {
+            let ctx = Arc::get_mut(&mut ctx_val).unwrap();
+            ctx.hub = Some(Arc::clone(&hub));
+            ctx.clones
+                .insert(super::super::clone::CloneRecord {
+                    clone_id: "clone-dyn".to_owned(),
+                    owner_bot: "bot-d".to_owned(),
+                    parent_channel: 200,
+                    thread_id: 3001,
+                    name: "Dynamic Desktop Clone".to_owned(),
+                    engine: super::super::engines::ActiveEngine::Agy,
+                    model: None,
+                    planner: None,
+                    effort: None,
+                    fast: None,
+                    trust_domain: "personal".to_owned(),
+                    status: super::super::clone::CloneStatus::Active,
+                    engine_sessions: BTreeMap::new(),
+                    last_active_engine: None,
+                    cwd: dir.clone(),
+                    add_dirs: Vec::new(),
+                    system_prompt_file: None,
+                    sandbox: false,
+                    linked_clones: std::collections::BTreeSet::new(),
+                    linked_roots: std::collections::BTreeSet::new(),
+                    created_epoch: 1,
+                    archived_epoch: None,
+                    watermark: 0,
+                    desktop_actor: Some("dyn-clone".to_owned()),
+                    desktop_conversation: Some("cccccccc-dddd-eeee-ffff-000000000001".to_owned()),
+                    desktop_transcript_path: None,
+                    pending_fork: false,
+                    transport: None,
+                    mirror_desktop_turns: false,
+                    mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+                })
+                .unwrap();
+        }
+
+        // 1. Unmanaged UUID -> managed: false.
+        let r_un = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "99999999-9999-9999-9999-999999999999".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(r_un["ok"], true);
+        assert_eq!(r_un["managed"], false);
+
+        // 2. Managed route missing waiter -> has_waiter: false.
+        let r_route = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(r_route["managed"], true);
+        assert_eq!(r_route["actor"], "bot-d");
+        assert_eq!(r_route["is_clone"], false);
+        assert_eq!(r_route["requires_waiter"], true);
+        assert_eq!(r_route["has_waiter"], false);
+
+        // 3. Managed desktop clone missing waiter -> is_clone: true, has_waiter: false.
+        let r_clone = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "CCCCCCCC-DDDD-EEEE-FFFF-000000000001".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(r_clone["managed"], true);
+        assert_eq!(r_clone["actor"], "dyn-clone");
+        assert_eq!(r_clone["is_clone"], true);
+        assert_eq!(r_clone["has_waiter"], false);
+
+        // 4. Active waiter thread -> has_waiter: true.
+        let hub_w = Arc::clone(&hub);
+        let stop_w = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop_w);
+        let th = std::thread::spawn(move || {
+            let _ = hub_w.wait_for_next("bot-d", true, Some(Duration::from_secs(2)), &stop_bg);
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        let r_wait = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(r_wait["has_waiter"], true);
+        stop_w.store(true, std::sync::atomic::Ordering::Release);
+        hub.shutdown_waiters();
+        let _ = th.join();
+
+        // 5. Draining daemon surfaces draining: true.
+        hub.set_draining(true);
+        let r_drain = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(r_drain["draining"], true);
+        hub.set_draining(false);
+
+        // 6. Claimed human turn: pending async suppresses without consuming; first non-async notifies once; second is null.
+        let human_item = DesktopQueueItem {
+            seq: 1,
+            bot: "bot-d".to_owned(),
+            lane_key: "bot-d-solo".to_owned(),
+            guild: 3,
+            channel: 200,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 555,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "hello".to_owned(),
+            prompt: "hello".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 555,
+            hop: 0,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: crate::live_trace::now_epoch_secs(),
+            trace_channel: 200,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_local_notify(human_item).unwrap();
+        let stop_claim = AtomicBool::new(false);
+        let claimed = hub
+            .wait_for_next("bot-d", true, Some(Duration::from_secs(1)), &stop_claim)
+            .unwrap();
+        assert_eq!(claimed["ok"], true);
+
+        let r_async = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                has_pending_async: true,
+            },
+        );
+        assert!(r_async["unreplied_human_turn"].is_null());
+
+        let r_first = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(r_first["unreplied_human_turn"]["msg_id"], 555);
+        assert_eq!(r_first["unreplied_human_turn"]["channel"], 200);
+
+        let r_second = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert!(r_second["unreplied_human_turn"].is_null());
+
+        // Clear removes entry cleanly too.
+        hub.clear_unreplied_human_turn("bot-d", Some(200), Some(555));
+        let st_after =
+            hub.inspect_desktop_guard("bot-d", false, crate::live_trace::now_epoch_secs());
+        assert!(st_after.unreplied_human_turn.is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42,6 +42,7 @@ When the user asks to set up or initialize BatonBird (e.g., "Help me initialize 
 - **macOS permissions**: `batonbird permissions check [--config <path>] [--shim <path>] [--json]`, `batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`
 - **Desktop / local-peer consumer**:
   - `batonbird wait <actor> --replace` (auto-reconnects cleanly across repeated daemon restarts; `60s` window resets after `5s` healthy hold)
+  - `batonbird hook agy-stop-guard [--socket <path>]` (fail-open Antigravity `Stop` hook enforcing active `batonbird wait` and one-shot unreplied-owner-message checks with `continuationActive` anti-loop protection)
   - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] --stdin`
   - `batonbird reply <actor> [--reply-to <id>] [--badge-only] [--silent] --stdin`
   - `batonbird progress <actor> [--for <msg_id>] --text "<step>"` (updates explicit or passive live trace card's ephemeral status line)

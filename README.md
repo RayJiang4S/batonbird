@@ -211,6 +211,7 @@ batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--
 
 # Desktop-pull & local-peer consumers
 batonbird wait <actor> [--replace] [--timeout <secs>]
+batonbird hook agy-stop-guard [--socket <path>]
 batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] [--plain] [--stdin|--text <str>]
 batonbird reply <actor> [--channel <id|alias>] [--reply-to <id>] [--badge-only] [--silent] [--plain] [--stdin|--text <str>]
 batonbird progress <actor> [--for <msg_id>] --text <str>

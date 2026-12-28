@@ -17,6 +17,7 @@ pub mod engines;
 pub mod federation;
 pub mod gateway_loop;
 pub mod grok_pty;
+pub mod hook;
 pub mod init;
 pub mod jobs;
 pub mod lifecycle_hooks;
@@ -300,6 +301,28 @@ fn start() -> Result<()> {
                 Ok(())
             } else {
                 Err("ipc_failed")
+            }
+        }
+        "hook" => {
+            let cmd = match hook::parse_cli_hook_args(&args) {
+                Ok(cmd) => cmd,
+                Err(reason) => {
+                    if args.get(1).map(String::as_str) == Some("agy-stop-guard") {
+                        let mut out = io::stdout().lock();
+                        let _ = writeln!(out, "{{}}").and_then(|_| out.flush());
+                        return Ok(());
+                    }
+                    return Err(reason);
+                }
+            };
+            match cmd {
+                hook::HookCommand::AgyStopGuard { socket } => {
+                    let result = hook::run_agy_stop_guard(&socket);
+                    let mut out = io::stdout().lock();
+                    writeln!(out, "{result}")
+                        .and_then(|_| out.flush())
+                        .map_err(|_| "operator")
+                }
             }
         }
         "send" | "reply" | "progress" | "notify" | "peer" | "ask" => {

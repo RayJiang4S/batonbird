@@ -1752,6 +1752,11 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         timeout_secs: Option<u64>,
     },
+    DesktopGuard {
+        conversation_id: String,
+        #[serde(default)]
+        has_pending_async: bool,
+    },
     Send {
         bot: String,
         #[serde(default)]
@@ -2128,6 +2133,23 @@ struct TraceConfig {
 }
 
 const RECENT_DISPATCHED_CAP: usize = 16;
+const UNREPLIED_GUARD_TTL_SECS: i64 = 15 * 60;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UnrepliedHumanTurn {
+    msg_id: u64,
+    channel: u64,
+    claimed_epoch: i64,
+    notified: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopGuardState {
+    pub has_waiter: bool,
+    pub pending_count: usize,
+    pub draining: bool,
+    pub unreplied_human_turn: Option<(u64, u64)>,
+}
 
 type ActiveTraceMeta = (Id, Id, Arc<DiscordPreview>);
 
@@ -2138,6 +2160,7 @@ struct HubInner {
     trace_meta: BTreeMap<String, ActiveTraceMeta>,
     trace_configs: BTreeMap<String, TraceConfig>,
     recent_items: BTreeMap<String, VecDeque<DesktopQueueItem>>,
+    unreplied_human_turns: BTreeMap<String, UnrepliedHumanTurn>,
     passive_fold_state: BTreeMap<String, (u64, bool)>,
     channel_reply_gen: BTreeMap<u64, u64>,
     passive_progress: BTreeMap<String, (u64, String)>,
@@ -2147,6 +2170,17 @@ struct HubInner {
 fn record_recent_item_locked(inner: &mut HubInner, item: &DesktopQueueItem) {
     if item.one_way_wakeup {
         return;
+    }
+    if !item.sender_is_bot {
+        inner.unreplied_human_turns.insert(
+            item.bot.clone(),
+            UnrepliedHumanTurn {
+                msg_id: item.msg_id,
+                channel: item.channel,
+                claimed_epoch: crate::live_trace::now_epoch_secs(),
+                notified: false,
+            },
+        );
     }
     let buf = inner.recent_items.entry(item.bot.clone()).or_default();
     buf.retain(|existing| existing.msg_id != item.msg_id);
@@ -2174,6 +2208,7 @@ impl DesktopHub {
                 trace_meta: BTreeMap::new(),
                 trace_configs: BTreeMap::new(),
                 recent_items: BTreeMap::new(),
+                unreplied_human_turns: BTreeMap::new(),
                 passive_fold_state: BTreeMap::new(),
                 channel_reply_gen: BTreeMap::new(),
                 passive_progress: BTreeMap::new(),
@@ -2844,6 +2879,14 @@ impl DesktopHub {
             let mut inner = self.inner.lock().ok()?;
             let q = inner.queues.get_mut(bot)?;
             let item = q.complete_in_flight(bot, msg_id).ok().flatten()?;
+            if succeeded
+                && inner
+                    .unreplied_human_turns
+                    .get(bot)
+                    .is_some_and(|u| u.msg_id == item.msg_id)
+            {
+                inner.unreplied_human_turns.remove(bot);
+            }
             let sess = inner.traces.remove(bot);
             inner.trace_meta.remove(bot);
             let cfg = inner
@@ -2856,6 +2899,62 @@ impl DesktopHub {
             return finish_trace_session(&item, sess, api, succeeded, replied_in_channel);
         }
         None
+    }
+
+    pub fn clear_unreplied_human_turn(
+        &self,
+        bot: &str,
+        channel: Option<u64>,
+        reply_to: Option<u64>,
+    ) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let should_remove = inner.unreplied_human_turns.get(bot).is_some_and(|u| {
+                reply_to.is_some_and(|m| m == u.msg_id)
+                    || channel.is_some_and(|c| c == u.channel)
+                    || (reply_to.is_none() && channel.is_none())
+            });
+            if should_remove {
+                inner.unreplied_human_turns.remove(bot);
+            }
+        }
+    }
+
+    pub fn inspect_desktop_guard(
+        &self,
+        bot: &str,
+        has_pending_async: bool,
+        now_epoch: i64,
+    ) -> DesktopGuardState {
+        let draining = self.is_draining();
+        let Ok(mut inner) = self.inner.lock() else {
+            return DesktopGuardState {
+                draining,
+                ..DesktopGuardState::default()
+            };
+        };
+        let has_waiter = inner.waiters.contains_key(bot);
+        let pending_count = inner.queues.get(bot).map_or(0, |q| q.pending_count(bot));
+        let unreplied_human_turn = if has_pending_async {
+            None
+        } else if let Some(u) = inner.unreplied_human_turns.get_mut(bot) {
+            if now_epoch.saturating_sub(u.claimed_epoch) > UNREPLIED_GUARD_TTL_SECS {
+                inner.unreplied_human_turns.remove(bot);
+                None
+            } else if !u.notified {
+                u.notified = true;
+                Some((u.msg_id, u.channel))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        DesktopGuardState {
+            has_waiter,
+            pending_count,
+            draining,
+            unreplied_human_turn,
+        }
     }
 
     pub fn shutdown_waiters(&self) {
@@ -3330,6 +3429,7 @@ mod tests {
                 }
                 DesktopIpcRequest::SessionRotate { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Drain { .. } => json!({"ok": true}),
+                DesktopIpcRequest::DesktopGuard { .. } => json!({"ok": true, "managed": false}),
             }),
         )
         .unwrap();

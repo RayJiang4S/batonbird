@@ -962,6 +962,14 @@ pub(crate) fn dispatch_peer_send_inner(
                         }
                     }
                     Err(reason) => {
+                        if reason == "clone_archived" {
+                            let _ = super::emit(json!({
+                                "peer_bus_clone_archived_mid_turn": msg_id,
+                                "from": from_owned,
+                                "to": to_owned,
+                            }));
+                            return;
+                        }
                         let _ = super::emit(json!({
                             "peer_bus_clone_failed": msg_id,
                             "from": from_owned,

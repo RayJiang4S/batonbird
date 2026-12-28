@@ -387,8 +387,35 @@ pub(crate) fn record_recent_completion(
     notify_cockpit_dirty();
 }
 
+/// Strict 3-checkmark whitelist (`✅`, `☑️`/`☑`, `✔️`/`✔`); excludes `👍`/`👌`.
+pub(crate) fn is_seen_checkmark_emoji(name: &str) -> bool {
+    matches!(
+        name.trim(),
+        "\u{2705}" | "\u{2611}\u{fe0f}" | "\u{2611}" | "\u{2714}\u{fe0f}" | "\u{2714}"
+    )
+}
+
+pub(crate) fn parse_owner_seen_checkmark_reaction(
+    frame: &Value,
+    guild: Id,
+    owner: Id,
+) -> Option<Id> {
+    if frame["t"] != "MESSAGE_REACTION_ADD" {
+        return None;
+    }
+    let d = &frame["d"];
+    if d["guild_id"] != guild.to_string() || d["user_id"] != owner.to_string() {
+        return None;
+    }
+    let emoji = d["emoji"]["name"].as_str()?;
+    if !is_seen_checkmark_emoji(emoji) {
+        return None;
+    }
+    d["channel_id"].as_str()?.parse().ok()
+}
+
 /// Smart Auto-Read: remove any unread completion for `channel_id` once the
-/// Owner posts a new message or resolves an `ask` card in that channel.
+/// Owner posts a new message, resolves an `ask` card, or reacts with a checkmark.
 pub(crate) fn mark_channel_seen(channel_id: u64) {
     if channel_id == 0 {
         return;
@@ -406,6 +433,14 @@ pub(crate) fn mark_channel_seen(channel_id: u64) {
         persist_global_recent(&items);
         notify_cockpit_dirty();
     }
+}
+
+#[cfg(test)]
+pub(crate) fn mark_channel_seen_in_global_for_test(channel_id: u64) -> bool {
+    recent_completions_ring()
+        .lock()
+        .ok()
+        .is_some_and(|mut ring| mark_channel_seen_in(&mut ring, channel_id, now_epoch_secs()))
 }
 
 /// Clear all unread completions (`✓ Clear read` button).
@@ -2993,6 +3028,96 @@ mod tests {
         );
         assert!(clear_recent_in(&mut ring));
         assert!(!clear_recent_in(&mut ring));
+
+        // Checkmark reaction whitelist: all 5 variants match and clear only the reacted channel;
+        // non-owner, wrong guild, and non-checkmark reactions (`👍`, `👌`, etc.) are ignored.
+        let guild = Id::new(1000).unwrap();
+        let owner = Id::new(2000).unwrap();
+        let reaction_frame = |gid: &str, uid: &str, cid: &str, emoji: &str| {
+            json!({
+                "t": "MESSAGE_REACTION_ADD",
+                "d": {
+                    "guild_id": gid,
+                    "user_id": uid,
+                    "channel_id": cid,
+                    "message_id": "9001",
+                    "emoji": {"name": emoji}
+                }
+            })
+        };
+        for emoji in [
+            "\u{2705}",
+            "\u{2611}\u{fe0f}",
+            "\u{2611}",
+            "\u{2714}\u{fe0f}",
+            "\u{2714}",
+        ] {
+            let mut local_ring = VecDeque::new();
+            push_recent_completion_at(
+                &mut local_ring,
+                "ops",
+                501,
+                Some(1),
+                true,
+                true,
+                Some("ok"),
+                t0,
+            );
+            push_recent_completion_at(
+                &mut local_ring,
+                "ops",
+                502,
+                Some(2),
+                true,
+                true,
+                Some("ok"),
+                t0,
+            );
+            let ch = parse_owner_seen_checkmark_reaction(
+                &reaction_frame("1000", "2000", "501", emoji),
+                guild,
+                owner,
+            );
+            assert_eq!(ch, Id::new(501), "expected match for {emoji:?}");
+            assert!(mark_channel_seen_in(
+                &mut local_ring,
+                ch.unwrap().get(),
+                t0 + 1
+            ));
+            assert!(!mark_channel_seen_in(
+                &mut local_ring,
+                ch.unwrap().get(),
+                t0 + 2
+            ));
+            assert_eq!(local_ring.len(), 1);
+            assert_eq!(local_ring[0].channel_id, 502);
+        }
+        for bad_emoji in ["👍", "👌", "📌", "🎉"] {
+            assert_eq!(
+                parse_owner_seen_checkmark_reaction(
+                    &reaction_frame("1000", "2000", "501", bad_emoji),
+                    guild,
+                    owner
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            parse_owner_seen_checkmark_reaction(
+                &reaction_frame("1000", "9999", "501", "✅"),
+                guild,
+                owner
+            ),
+            None
+        );
+        assert_eq!(
+            parse_owner_seen_checkmark_reaction(
+                &reaction_frame("8888", "2000", "501", "✅"),
+                guild,
+                owner
+            ),
+            None
+        );
 
         // Extract deterministic summary strips URLs, fences, noise, and markdown.
         assert_eq!(

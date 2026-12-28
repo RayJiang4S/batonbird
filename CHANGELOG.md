@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.11.3`
+
+- Suppress writes to Clone Threads archived mid-turn (e.g. self-archive evicting an active Codex/AGY turn):
+  - Re-check `CloneStatus::Archived` in `execute_clone_turn` immediately after the engine turn exits (covering both `Err` and `Ok`/`NO_REPLY`) and again before Discord reply delivery.
+  - Use delete-only progress-card cleanup (`api.delete_message` + `unregister_global_trace`, never falling back to `PATCH`/`POST`) and skip error notices, replies, `recent_completions` entries, and `peer_bus` failure handbacks so archived/locked threads are never pushed back into Discord's `Joined` list.
+- Add 0-token checkmark-reaction Smart Auto-Read for Live Cockpit: owner reactions using `✅`, `☑️`/`☑`, or `✔️`/`✔` (`MESSAGE_REACTION_ADD`, strictly scoped to `guild` + `owner`; excludes `👍`/`👌`) immediately clear the corresponding channel/thread from `📬 Unread Completions` via `mark_channel_seen` without waking any model or interfering with configured `reaction_hooks`.
+
 ## `v0.11.2`
 
 - Add restart-free declarative config hot reload and ephemeral delivery kill switch (daemon never writes back to `daemon.json`):

@@ -1543,6 +1543,13 @@ fn run_bot_gateway(
                 }
                 return;
             }
+            if let Some(ch) = super::cockpit::parse_owner_seen_checkmark_reaction(
+                frame,
+                daemon.config.guild,
+                daemon.config.owner,
+            ) {
+                super::cockpit::mark_channel_seen(ch.get());
+            }
             if let Some((ch, msg_id, hook)) = super::reaction_hooks::parse_owner_reaction_hook(
                 frame,
                 daemon.config.guild,

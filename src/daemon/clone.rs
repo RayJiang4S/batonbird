@@ -1527,6 +1527,27 @@ impl CloneTurnNotifyMode {
     }
 }
 
+fn cleanup_archived_clone_turn(
+    api: &DiscordPreview,
+    thread_ch: Id,
+    clone_id: &str,
+    msg_id: u64,
+    progress_card: Option<Id>,
+    run_ok: bool,
+) {
+    if let Some(card) = progress_card {
+        // Pure DELETE only: never fall back to PATCH/POST because Discord unarchives on edit/post.
+        let deleted = api.delete_message(thread_ch, card);
+        super::telemetry::record_trace_delete(deleted);
+        super::trace_observer::unregister_global_trace(card.get());
+    }
+    let _ = super::emit(json!({
+        "clone_turn_archived_mid_turn": clone_id,
+        "msg_id": msg_id,
+        "run_ok": run_ok,
+    }));
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_clone_turn(
     daemon: &Arc<ValidatedDaemon>,
@@ -1829,6 +1850,20 @@ pub(crate) fn execute_clone_turn(
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
     let progress_card = progress.finish_with_v2_outcome(run_result.as_ref().err().copied());
+    if clones
+        .get(clone_id)
+        .is_some_and(|r| r.status == CloneStatus::Archived)
+    {
+        cleanup_archived_clone_turn(
+            api,
+            thread_ch,
+            clone_id,
+            msg_id,
+            progress_card.map(|(card, _, _, _)| card),
+            run_result.is_ok(),
+        );
+        return Err("clone_archived");
+    }
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !cancel_flag.load(Ordering::Acquire);
@@ -1939,6 +1974,13 @@ pub(crate) fn execute_clone_turn(
     );
     let base_flags = notify_mode.reply_base_flags();
     let reply_anchor = notify_mode.reply_anchor(daemon.config.notify_replied_user);
+    if clones
+        .get(clone_id)
+        .is_some_and(|r| r.status == CloneStatus::Archived)
+    {
+        cleanup_archived_clone_turn(api, thread_ch, clone_id, msg_id, None, true);
+        return Err("clone_archived");
+    }
     let sent_ids = super::turn::send_standalone_with_options(
         api,
         thread_ch,
@@ -5217,5 +5259,235 @@ mod tests {
         assert_eq!(bg_spawn.reply_anchor(true), None);
         assert!(bg_spawn.failure_alert_owner());
         assert_eq!(bg_spawn.failure_flags(), 0);
+    }
+
+    #[test]
+    fn mid_turn_archived_clone_suppresses_posts_patches_and_recent_completion() {
+        use std::os::unix::fs::PermissionsExt;
+        use ureq::http::{Response, Uri};
+        use ureq::middleware::MiddlewareNext;
+        use ureq::{Body, SendBody};
+
+        #[derive(Clone)]
+        struct RecordingMw {
+            calls: Arc<Mutex<Vec<(String, String)>>>,
+            delete_status: u16,
+            delete_body: &'static [u8],
+        }
+
+        impl ureq::middleware::Middleware for RecordingMw {
+            fn handle(
+                &self,
+                request: ureq::http::Request<SendBody<'_>>,
+                next: MiddlewareNext<'_>,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let _ = next;
+                let method = request.method().as_str().to_owned();
+                let path = request
+                    .uri()
+                    .path_and_query()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| request.uri().to_string());
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone()));
+                if method == "DELETE" {
+                    return Ok(Response::builder()
+                        .status(self.delete_status)
+                        .body(Body::builder().data(self.delete_body.to_vec()))?);
+                }
+                if method == "GET" && path.contains("/users/@me") {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"11","bot":true}"#.to_vec()))?);
+                }
+                let _: Uri = request.uri().clone();
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(br#"{"id":"99999"}"#.to_vec()))?)
+            }
+        }
+
+        // 1. cleanup_archived_clone_turn sends ONLY DELETE even when Discord returns 400 / 50083.
+        let calls_del = Arc::new(Mutex::new(Vec::new()));
+        let api_del = DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(RecordingMw {
+                calls: Arc::clone(&calls_del),
+                delete_status: 400,
+                delete_body: br#"{"code":50083,"message":"Thread is archived"}"#,
+            }),
+            Id::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let tid = Id::new(8899001122).unwrap();
+        calls_del.lock().unwrap().clear();
+        cleanup_archived_clone_turn(&api_del, tid, "c-arch", 101, Id::new(8899001999), false);
+        let recorded = calls_del.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, "DELETE");
+        assert!(recorded[0].1.contains("/messages/8899001999"));
+
+        // 2. execute_clone_turn where the clone is archived mid-turn returns Err("clone_archived"),
+        //    emits zero POST/PATCH calls, and records zero recent_completions entry for that thread.
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-midturn-arch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("state")).unwrap();
+
+        let started_flag = dir.join("started.flag");
+        let archived_flag = dir.join("archived.flag");
+        let fake_agy = dir.join("fake-agy.sh");
+        fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\ntouch {}\ni=0\nwhile [ ! -f {} ] && [ \"$i\" -lt 200 ]; do\n  sleep 0.02\n  i=$((i+1))\ndone\nexit 137\n",
+                started_flag.display(),
+                archived_flag.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "quota": {"agy_executable": fake_agy},
+            "bots": [{"actor_key": "ops", "bot": 11, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "ops-solo",
+                "channel": 200,
+                "bot_actor": "ops",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "agy",
+                    "cwd": dir,
+                    "executable": fake_agy,
+                    "conversation": "11111111-2222-3333-4444-555555555555",
+                    "profile": 7,
+                    "worker": 6,
+                    "models": ["neon"]
+                }
+            }]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                crate::daemon_config::DaemonConfig::from_json_bytes(
+                    &serde_json::to_vec(&doc).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let clones = Arc::new(CloneRegistry::open(&dir.join("state")).unwrap());
+        let unique_tid = 777000000000000000 + (std::process::id() as u64);
+        let rec = CloneRecord {
+            clone_id: "c-self".to_owned(),
+            owner_bot: "ops".to_owned(),
+            parent_channel: 200,
+            thread_id: unique_tid,
+            name: "Self Archive".to_owned(),
+            engine: ActiveEngine::Agy,
+            model: Some("neon".to_owned()),
+            planner: None,
+            effort: None,
+            fast: None,
+            trust_domain: "personal".to_owned(),
+            status: CloneStatus::Active,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            cwd: dir.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
+            created_epoch: 1,
+            archived_epoch: None,
+            watermark: 0,
+            desktop_actor: None,
+            desktop_conversation: None,
+            desktop_transcript_path: None,
+            pending_fork: false,
+            transport: Some(crate::daemon_config::TransportMode::OneShot),
+            mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+        };
+        clones.insert(rec).unwrap();
+
+        let calls_turn = Arc::new(Mutex::new(Vec::new()));
+        let api_turn = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(RecordingMw {
+                    calls: Arc::clone(&calls_turn),
+                    delete_status: 400,
+                    delete_body: br#"{"code":50083}"#,
+                }),
+                Id::new(11).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let clones_bg = Arc::clone(&clones);
+        let started_bg = started_flag.clone();
+        let archived_bg = archived_flag.clone();
+        let archiver = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !started_bg.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = clones_bg.archive("c-self");
+            let _ = fs::write(&archived_bg, b"1");
+        });
+        let overrides = Arc::new(RuntimeOverridesStore::open(&dir.join("state")));
+        let conv_locks = Arc::new(ConversationLocks::default());
+        let model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        ));
+        let session_pool = Arc::new(super::super::codex_app_server::EngineSessionPool::new());
+        let live = Arc::new(AtomicBool::new(true));
+        let res = execute_clone_turn(
+            &daemon,
+            &clones,
+            &api_turn,
+            &conv_locks,
+            &overrides,
+            &model_catalog,
+            &session_pool,
+            &live,
+            "c-self",
+            707,
+            "archive yourself",
+            None,
+            CloneTurnNotifyMode::OwnerDirect {
+                reply_to: Id::new(707).unwrap(),
+            },
+        );
+        archiver.join().unwrap();
+        assert_eq!(res.unwrap_err(), "clone_archived");
+        let turn_calls = calls_turn.lock().unwrap().clone();
+        assert!(
+            turn_calls
+                .iter()
+                .all(|(m, p)| !(m == "POST" && p.contains("/messages"))
+                    && !(m == "PATCH" && p.contains("/messages"))),
+            "archived clone must not POST or PATCH messages: {turn_calls:?}"
+        );
+        assert!(
+            !super::super::cockpit::mark_channel_seen_in_global_for_test(unique_tid),
+            "archived clone must not record a recent_completion"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

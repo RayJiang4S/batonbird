@@ -1011,7 +1011,6 @@ enum MirrorTurnKind {
 pub struct DesktopMirrorState {
     target_key: String,
     channel: Id,
-    transcript_path: PathBuf,
     workspace_root: Option<PathBuf>,
     home_dir: Option<PathBuf>,
     scope: MirrorScope,
@@ -1022,8 +1021,7 @@ pub struct DesktopMirrorState {
     mirror_enabled: bool,
     auto_reply_enabled: bool,
     async_auto_reply_anchor: Option<(u64, u64)>,
-    tail_offset: u64,
-    partial: String,
+    reader: crate::desktop_pull::IncrementalTranscriptReader,
     in_user_turn: bool,
     turn_kind: Option<MirrorTurnKind>,
     active_wakeup_header: Option<String>,
@@ -1061,7 +1059,10 @@ impl DesktopMirrorState {
         Self {
             target_key,
             channel,
-            transcript_path,
+            reader: crate::desktop_pull::IncrementalTranscriptReader::new(
+                transcript_path,
+                tail_offset,
+            ),
             workspace_root,
             home_dir,
             scope: MirrorScope::default(),
@@ -1072,8 +1073,6 @@ impl DesktopMirrorState {
             mirror_enabled: true,
             auto_reply_enabled: false,
             async_auto_reply_anchor: None,
-            tail_offset,
-            partial: String::new(),
             in_user_turn: false,
             turn_kind: None,
             active_wakeup_header: None,
@@ -1150,7 +1149,15 @@ impl DesktopMirrorState {
     }
 
     pub fn transcript_path(&self) -> &Path {
-        &self.transcript_path
+        self.reader.path()
+    }
+
+    pub(crate) fn tail_offset(&self) -> u64 {
+        self.reader.offset()
+    }
+
+    pub(crate) fn sync_tail_offset(&mut self, offset: u64) {
+        self.reader.sync_offset(offset);
     }
 
     fn clear_async_anchor(&mut self) {
@@ -1325,30 +1332,38 @@ impl DesktopMirrorState {
         hub: Option<&crate::desktop_pull::DesktopHub>,
         clones: Option<&super::clone::CloneRegistry>,
     ) {
+        let batch = self.reader.poll();
+        self.tick_at_with_pre_read_batch(
+            api,
+            cursors,
+            current_reply_gen,
+            locale,
+            now,
+            hub,
+            clones,
+            &batch,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick_at_with_pre_read_batch(
+        &mut self,
+        api: &DiscordPreview,
+        cursors: &MirrorCursorStore,
+        current_reply_gen: u64,
+        locale: Locale,
+        now: Instant,
+        hub: Option<&crate::desktop_pull::DesktopHub>,
+        clones: Option<&super::clone::CloneRegistry>,
+        batch: &crate::desktop_pull::TranscriptPollBatch,
+    ) {
         let mut sent_in_tick = false;
-        if let Ok(meta) = fs::metadata(&self.transcript_path) {
-            let len = meta.len();
-            if len < self.tail_offset {
-                self.tail_offset = 0;
-                self.partial.clear();
-            }
-            if len > self.tail_offset
-                && let Ok(mut file) = File::open(&self.transcript_path)
-                && file.seek(SeekFrom::Start(self.tail_offset)).is_ok()
-            {
-                let mut buf = Vec::new();
-                if let Ok(read_n) = file.read_to_end(&mut buf)
-                    && read_n > 0
-                {
-                    self.tail_offset = self.tail_offset.saturating_add(read_n as u64);
-                    self.partial.push_str(&String::from_utf8_lossy(&buf));
-                    self.auto_reply_idle_since = None;
-                }
-            }
+        self.reader.sync_offset(batch.offset);
+        if batch.bytes_read > 0 {
+            self.auto_reply_idle_since = None;
         }
 
-        while let Some(nl) = self.partial.find('\n') {
-            let line: String = self.partial.drain(..=nl).collect();
+        for line in &batch.lines {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1372,7 +1387,7 @@ impl DesktopMirrorState {
                     let mut full_found = false;
                     let raw = if content_truncated {
                         let fetched = lookup_full_transcript_content_with_retry(
-                            &self.transcript_path,
+                            self.reader.path(),
                             step_index,
                             "USER_INPUT",
                         );
@@ -1982,7 +1997,7 @@ impl DesktopMirrorState {
                     };
                     let raw = if has_truncated_content(&val) {
                         lookup_full_transcript_content_with_retry(
-                            &self.transcript_path,
+                            self.reader.path(),
                             step_index,
                             "PLANNER_RESPONSE",
                         )

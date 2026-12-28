@@ -441,16 +441,6 @@ fn run_headless_engine_turn(
     let siblings = sibling_lane_keys(&ctx.daemon, &ctx.route);
     let last_active = ov.as_ref().and_then(|o| o.last_active_engine);
 
-    let configured_agy_conv = match &ctx.route.spec.runtime {
-        DaemonRuntimeSpec::Agy { conversation, .. } => clean_session_id(conversation),
-        _ => None,
-    };
-    let configured_codex_sid = match &ctx.route.spec.runtime {
-        DaemonRuntimeSpec::Codex { session_id, .. } => {
-            session_id.as_deref().and_then(clean_session_id)
-        }
-        _ => None,
-    };
     let force_fresh = ov
         .as_ref()
         .is_some_and(|o| o.fresh_engines.contains(active_engine.as_str()));
@@ -464,10 +454,11 @@ fn run_headless_engine_turn(
                     .and_then(|s| clean_session_id(s))
                     .map(str::to_owned)
             })
-            .or_else(|| match active_engine {
-                ActiveEngine::Agy => configured_agy_conv.map(str::to_owned),
-                ActiveEngine::Codex => configured_codex_sid.map(str::to_owned),
-                ActiveEngine::Grok => None,
+            .or_else(|| {
+                active_engine
+                    .adapter()
+                    .configured_session_id(&ctx.route.spec.runtime)
+                    .map(str::to_owned)
             })
     };
 

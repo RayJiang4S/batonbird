@@ -711,10 +711,8 @@ pub(crate) struct PassiveObserverState {
     bot_key: String,
     channel: Id,
     workspace_root: Option<PathBuf>,
-    transcript_path: PathBuf,
+    reader: crate::desktop_pull::IncrementalTranscriptReader,
     parser: Arc<dyn TranscriptParser>,
-    tail_offset: u64,
-    partial: String,
     last_origin: TurnOrigin,
     last_model: Option<String>,
     trace: Option<LiveTraceCard>,
@@ -850,10 +848,11 @@ impl PassiveObserverState {
             bot_key,
             channel,
             workspace_root,
-            transcript_path,
+            reader: crate::desktop_pull::IncrementalTranscriptReader::new(
+                transcript_path,
+                snap.file_len,
+            ),
             parser,
-            tail_offset: snap.file_len,
-            partial: String::new(),
             last_origin,
             last_model: snap.last_model,
             trace,
@@ -889,40 +888,20 @@ impl PassiveObserverState {
         }
     }
 
+    pub(crate) fn tail_offset(&self) -> u64 {
+        self.reader.offset()
+    }
+
     pub(crate) fn with_actor_resolver(mut self, resolver: ActorDisplayResolver) -> Self {
         self.actor_resolver = Some(resolver);
         self
     }
 
-    /// Read unread transcript lines without advancing `tail_offset` or `partial`
-    /// so an early `wait --replace` fold never misses `schedule` / `peer send`
-    /// emitted in the same final tool batch.
-    fn peek_unread_outcome_for_current_turn(&mut self) {
-        let Ok(meta) = fs::metadata(&self.transcript_path) else {
-            return;
-        };
-        if meta.len() <= self.tail_offset {
-            return;
-        }
-        let Ok(mut file) = File::open(&self.transcript_path) else {
-            return;
-        };
-        if file.seek(SeekFrom::Start(self.tail_offset)).is_err() {
-            return;
-        }
-        let mut buf = Vec::new();
-        let Ok(read_n) = file.take(INITIAL_TAIL_SCAN_BYTES).read_to_end(&mut buf) else {
-            return;
-        };
-        if read_n == 0 {
-            return;
-        }
-        let mut combined = self.partial.clone();
-        combined.push_str(&String::from_utf8_lossy(&buf));
-        for line in combined.split_inclusive('\n') {
-            if !line.ends_with('\n') {
-                break;
-            }
+    /// Scan already-read transcript lines without re-opening disk so an early
+    /// `wait --replace` fold never misses `schedule` / `peer send` emitted in
+    /// the same final tool batch.
+    fn scan_lines_for_silent_outcome(&mut self, lines: &[String]) {
+        for line in lines {
             let ev = self.parser.parse_line(line);
             if ev.origin_change.is_some() {
                 break;
@@ -1259,6 +1238,7 @@ impl PassiveObserverState {
         );
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick_with_signals_and_peer_outcomes(
         &mut self,
@@ -1271,6 +1251,34 @@ impl PassiveObserverState {
         peer_outcomes: &[SilentFinishOutcome],
         now: Instant,
     ) {
+        let batch = self.reader.poll();
+        self.tick_with_pre_read_batch(
+            api,
+            registry,
+            explicit_active,
+            fold_state,
+            channel_reply_gen,
+            passive_progress,
+            peer_outcomes,
+            &batch,
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick_with_pre_read_batch(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        explicit_active: bool,
+        fold_state: (u64, bool),
+        channel_reply_gen: u64,
+        passive_progress: Option<(u64, String)>,
+        peer_outcomes: &[SilentFinishOutcome],
+        batch: &crate::desktop_pull::TranscriptPollBatch,
+        now: Instant,
+    ) {
+        self.reader.sync_offset(batch.offset);
         let mut peer_outcomes_consumed = false;
         let merge_outcomes = |target: &mut SilentFinishOutcome, consumed: &mut bool| {
             if !*consumed && !peer_outcomes.is_empty() {
@@ -1300,7 +1308,7 @@ impl PassiveObserverState {
             } else {
                 self.recent_wait_fold_at = Some(now);
                 if self.active_card.is_some() {
-                    self.peek_unread_outcome_for_current_turn();
+                    self.scan_lines_for_silent_outcome(&batch.lines);
                     if self.last_origin == TurnOrigin::SystemMessage && !explicit_active {
                         merge_outcomes(&mut self.silent_outcome, &mut peer_outcomes_consumed);
                     }
@@ -1338,222 +1346,188 @@ impl PassiveObserverState {
         }
 
         let mut force_patch_wait = false;
-        if let Ok(meta) = fs::metadata(&self.transcript_path) {
-            let len = meta.len();
-            if len < self.tail_offset {
-                self.tail_offset = 0;
-                self.partial.clear();
+        for line in &batch.lines {
+            let ev = self.parser.parse_line(line);
+            if let Some(m) = ev.model.clone() {
+                self.last_model = Some(crate::desktop_pull::merge_trace_model(
+                    self.last_model.as_deref(),
+                    &m,
+                ));
             }
-            if len > self.tail_offset
-                && let Ok(mut file) = File::open(&self.transcript_path)
-                && file.seek(SeekFrom::Start(self.tail_offset)).is_ok()
-            {
-                let mut buf = Vec::new();
-                if let Ok(read_n) = file.read_to_end(&mut buf)
-                    && read_n > 0
+            if let Some(new_origin) = ev.origin_change {
+                if new_origin == TurnOrigin::SystemMessage
+                    && matches!(self.task_state, ObserverTaskState::Waiting { .. })
+                    && self.active_card.is_some()
+                    && !explicit_active
                 {
-                    self.tail_offset = self.tail_offset.saturating_add(read_n as u64);
-                    self.partial.push_str(&String::from_utf8_lossy(&buf));
-
-                    while let Some(nl) = self.partial.find('\n') {
-                        let line: String = self.partial.drain(..=nl).collect();
-                        let ev = self.parser.parse_line(&line);
-                        if let Some(m) = ev.model.clone() {
-                            self.last_model = Some(crate::desktop_pull::merge_trace_model(
-                                self.last_model.as_deref(),
-                                &m,
-                            ));
-                        }
-                        if let Some(new_origin) = ev.origin_change {
-                            if new_origin == TurnOrigin::SystemMessage
-                                && matches!(self.task_state, ObserverTaskState::Waiting { .. })
-                                && self.active_card.is_some()
-                                && !explicit_active
-                            {
-                                // Single-card continuity: keep current card alive across subagent callbacks.
-                                self.last_origin = TurnOrigin::SystemMessage;
-                                self.task_state = ObserverTaskState::Active;
-                                self.last_activity_at = now;
-                                self.pending_subagents.clear();
-                                self.pending_background_task = false;
-                                self.pending_background_label = None;
-                                self.last_had_non_self_cmd = false;
-                                self.last_non_self_cmd_label = None;
-                                self.last_batch_had_self_wait = false;
-                                continue;
-                            }
-                            if self.active_card.is_some() {
-                                if self.suppress_new_cards_this_turn {
-                                    self.delete_active(api, registry, now);
-                                } else {
-                                    merge_outcomes(
-                                        &mut self.silent_outcome,
-                                        &mut peer_outcomes_consumed,
-                                    );
-                                    self.finish_silent_active(api, registry, now);
-                                }
-                            } else {
-                                self.first_meaningful_at = None;
-                                self.silent_outcome = SilentFinishOutcome::HandledSilently;
-                                self.reset_wait_state();
-                            }
-                            self.last_origin = new_origin;
-                            self.step_seq = 0;
-                            self.adopted_awaiting_data = false;
-                            self.suppress_new_cards_this_turn = false;
-                            self.recent_wait_fold_at = None;
-                            self.last_activity_at = now;
-                            let loc = crate::i18n::process_locale();
-                            self.trace = (new_origin == TurnOrigin::SystemMessage
-                                && !explicit_active)
-                                .then(|| {
-                                    let is_generic =
-                                        ev.structured_header.is_none() && ev.trigger_kind.is_some();
-                                    let hdr = ev.structured_header.or_else(|| {
-                                        ev.trigger_kind.map(|k| {
-                                            crate::i18n::passive_trigger_header(loc, k).to_owned()
-                                        })
-                                    });
-                                    let mut t = LiveTraceCard::new(self.workspace_root.clone())
-                                        .with_locale(loc)
-                                        .with_header_note(hdr)
-                                        .with_generic_header(is_generic);
-                                    if let Some(ref m) = self.last_model {
-                                        t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
-                                    }
-                                    t
-                                });
-                            continue;
-                        }
-                        // Strict privacy isolation: never push Discord updates on direct desktop USER turns
-                        // or while an explicit `DesktopTraceSession` already owns this bot.
-                        if explicit_active || self.last_origin != TurnOrigin::SystemMessage {
-                            continue;
-                        }
-                        if ev.generic_background_running {
-                            if self.last_had_non_self_cmd
-                                && (!self.last_batch_had_self_wait
-                                    || ev.generic_background_explicit)
-                            {
-                                self.pending_background_task = true;
-                                self.pending_background_label = self
-                                    .last_non_self_cmd_label
-                                    .clone()
-                                    .or(ev.generic_background_label);
-                                self.last_activity_at = now;
-                            }
-                            continue;
-                        }
-                        let saw_planner_progress = ev.recovered;
-                        let saw_tools = !ev.tool_calls.is_empty();
-                        apply_silent_outcome_from_record(
-                            &mut self.silent_outcome,
-                            &ev.peer_sends,
-                            ev.scheduled_timer_secs,
-                        );
-                        if saw_planner_progress {
-                            self.last_had_non_self_cmd = ev.has_non_self_run_command;
-                            self.last_non_self_cmd_label = ev.last_non_self_cmd_label;
-                            self.last_batch_had_self_wait = ev.has_self_wait;
-                            if ev.has_self_reply_or_send {
-                                self.suppress_new_cards_this_turn = true;
-                            }
-                            self.last_activity_at = now;
-                        }
-                        if !ev.subagent_waits.is_empty() {
-                            self.pending_subagents.extend(ev.subagent_waits);
-                            self.last_activity_at = now;
-                        }
-                        let next_step_base = self.step_seq;
-                        let mut added_steps = 0u64;
-                        let has_meaningful = {
-                            let trace = self.ensure_trace(now);
-                            if let Some(m) = ev.model {
-                                trace.apply(LiveEvent::ModelInfo { model: m }, now);
-                            }
-                            if ev.recovered {
-                                trace.apply(LiveEvent::UpstreamRecovered, now);
-                            }
-                            if let Some((attempt, reason)) = ev.api_retry {
-                                trace.apply(LiveEvent::UpstreamRetry { attempt, reason }, now);
-                            }
-                            if let Some(focus) = ev.focus {
-                                trace.apply(LiveEvent::FocusUpdate { focus }, now);
-                            }
-                            if let Some(steps) = ev.steps {
-                                trace.apply(LiveEvent::StepsUpdate { steps }, now);
-                            }
-                            for (name, detail) in ev.tool_calls {
-                                added_steps = added_steps.saturating_add(1);
-                                trace.apply(
-                                    LiveEvent::StepStart {
-                                        step_index: Some(
-                                            next_step_base.saturating_add(added_steps),
-                                        ),
-                                        kind: name,
-                                        detail: Some(detail),
-                                    },
-                                    now,
-                                );
-                            }
-                            trace.has_meaningful_activity()
-                        };
-                        self.step_seq = next_step_base.saturating_add(added_steps);
-                        if saw_tools && matches!(self.task_state, ObserverTaskState::Idle) {
-                            self.task_state = ObserverTaskState::Active;
-                        }
-                        let recent_wait_race = self.recent_wait_fold_at.is_some_and(|t| {
-                            now.saturating_duration_since(t) <= WAIT_RACE_SUPPRESS_WINDOW
-                        });
-                        if self.active_card.is_none()
-                            && has_meaningful
-                            && !self.suppress_new_cards_this_turn
-                            && !(ev.has_self_wait && recent_wait_race)
-                        {
-                            let first_at = *self.first_meaningful_at.get_or_insert(now);
-                            if now.saturating_duration_since(first_at) >= self.card_post_delay {
-                                self.post_or_patch_now(api, registry, now);
-                            }
-                        }
-                        if ev.turn_finished {
-                            if !self.pending_subagents.is_empty() || self.pending_background_task {
-                                let wait_label = format_waiting_label(
-                                    crate::i18n::process_locale(),
-                                    &self.pending_subagents,
-                                    self.pending_background_label.as_deref(),
-                                );
-                                let trace = self.ensure_trace(now);
-                                trace.apply(
-                                    LiveEvent::EphemeralStatus {
-                                        text: Some(wait_label),
-                                    },
-                                    now,
-                                );
-                                self.task_state = ObserverTaskState::Waiting { since: now };
-                                self.last_activity_at = now;
-                                force_patch_wait = true;
-                            } else if self.active_card.is_some() {
-                                if self.suppress_new_cards_this_turn {
-                                    self.delete_active(api, registry, now);
-                                    super::cockpit::clear_stale_failure_for_channel(
-                                        self.channel.get(),
-                                    );
-                                } else {
-                                    merge_outcomes(
-                                        &mut self.silent_outcome,
-                                        &mut peer_outcomes_consumed,
-                                    );
-                                    self.finish_silent_active(api, registry, now);
-                                }
-                            } else {
-                                self.trace = None;
-                                self.first_meaningful_at = None;
-                                self.silent_outcome = SilentFinishOutcome::HandledSilently;
-                                self.reset_wait_state();
-                                super::cockpit::clear_stale_failure_for_channel(self.channel.get());
-                            }
-                        }
+                    // Single-card continuity: keep current card alive across subagent callbacks.
+                    self.last_origin = TurnOrigin::SystemMessage;
+                    self.task_state = ObserverTaskState::Active;
+                    self.last_activity_at = now;
+                    self.pending_subagents.clear();
+                    self.pending_background_task = false;
+                    self.pending_background_label = None;
+                    self.last_had_non_self_cmd = false;
+                    self.last_non_self_cmd_label = None;
+                    self.last_batch_had_self_wait = false;
+                    continue;
+                }
+                if self.active_card.is_some() {
+                    if self.suppress_new_cards_this_turn {
+                        self.delete_active(api, registry, now);
+                    } else {
+                        merge_outcomes(&mut self.silent_outcome, &mut peer_outcomes_consumed);
+                        self.finish_silent_active(api, registry, now);
                     }
+                } else {
+                    self.first_meaningful_at = None;
+                    self.silent_outcome = SilentFinishOutcome::HandledSilently;
+                    self.reset_wait_state();
+                }
+                self.last_origin = new_origin;
+                self.step_seq = 0;
+                self.adopted_awaiting_data = false;
+                self.suppress_new_cards_this_turn = false;
+                self.recent_wait_fold_at = None;
+                self.last_activity_at = now;
+                let loc = crate::i18n::process_locale();
+                self.trace =
+                    (new_origin == TurnOrigin::SystemMessage && !explicit_active).then(|| {
+                        let is_generic =
+                            ev.structured_header.is_none() && ev.trigger_kind.is_some();
+                        let hdr = ev.structured_header.or_else(|| {
+                            ev.trigger_kind
+                                .map(|k| crate::i18n::passive_trigger_header(loc, k).to_owned())
+                        });
+                        let mut t = LiveTraceCard::new(self.workspace_root.clone())
+                            .with_locale(loc)
+                            .with_header_note(hdr)
+                            .with_generic_header(is_generic);
+                        if let Some(ref m) = self.last_model {
+                            t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
+                        }
+                        t
+                    });
+                continue;
+            }
+            // Strict privacy isolation: never push Discord updates on direct desktop USER turns
+            // or while an explicit `DesktopTraceSession` already owns this bot.
+            if explicit_active || self.last_origin != TurnOrigin::SystemMessage {
+                continue;
+            }
+            if ev.generic_background_running {
+                if self.last_had_non_self_cmd
+                    && (!self.last_batch_had_self_wait || ev.generic_background_explicit)
+                {
+                    self.pending_background_task = true;
+                    self.pending_background_label = self
+                        .last_non_self_cmd_label
+                        .clone()
+                        .or(ev.generic_background_label);
+                    self.last_activity_at = now;
+                }
+                continue;
+            }
+            let saw_planner_progress = ev.recovered;
+            let saw_tools = !ev.tool_calls.is_empty();
+            apply_silent_outcome_from_record(
+                &mut self.silent_outcome,
+                &ev.peer_sends,
+                ev.scheduled_timer_secs,
+            );
+            if saw_planner_progress {
+                self.last_had_non_self_cmd = ev.has_non_self_run_command;
+                self.last_non_self_cmd_label = ev.last_non_self_cmd_label;
+                self.last_batch_had_self_wait = ev.has_self_wait;
+                if ev.has_self_reply_or_send {
+                    self.suppress_new_cards_this_turn = true;
+                }
+                self.last_activity_at = now;
+            }
+            if !ev.subagent_waits.is_empty() {
+                self.pending_subagents.extend(ev.subagent_waits);
+                self.last_activity_at = now;
+            }
+            let next_step_base = self.step_seq;
+            let mut added_steps = 0u64;
+            let has_meaningful = {
+                let trace = self.ensure_trace(now);
+                if let Some(m) = ev.model {
+                    trace.apply(LiveEvent::ModelInfo { model: m }, now);
+                }
+                if ev.recovered {
+                    trace.apply(LiveEvent::UpstreamRecovered, now);
+                }
+                if let Some((attempt, reason)) = ev.api_retry {
+                    trace.apply(LiveEvent::UpstreamRetry { attempt, reason }, now);
+                }
+                if let Some(focus) = ev.focus {
+                    trace.apply(LiveEvent::FocusUpdate { focus }, now);
+                }
+                if let Some(steps) = ev.steps {
+                    trace.apply(LiveEvent::StepsUpdate { steps }, now);
+                }
+                for (name, detail) in ev.tool_calls {
+                    added_steps = added_steps.saturating_add(1);
+                    trace.apply(
+                        LiveEvent::StepStart {
+                            step_index: Some(next_step_base.saturating_add(added_steps)),
+                            kind: name,
+                            detail: Some(detail),
+                        },
+                        now,
+                    );
+                }
+                trace.has_meaningful_activity()
+            };
+            self.step_seq = next_step_base.saturating_add(added_steps);
+            if saw_tools && matches!(self.task_state, ObserverTaskState::Idle) {
+                self.task_state = ObserverTaskState::Active;
+            }
+            let recent_wait_race = self
+                .recent_wait_fold_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= WAIT_RACE_SUPPRESS_WINDOW);
+            if self.active_card.is_none()
+                && has_meaningful
+                && !self.suppress_new_cards_this_turn
+                && !(ev.has_self_wait && recent_wait_race)
+            {
+                let first_at = *self.first_meaningful_at.get_or_insert(now);
+                if now.saturating_duration_since(first_at) >= self.card_post_delay {
+                    self.post_or_patch_now(api, registry, now);
+                }
+            }
+            if ev.turn_finished {
+                if !self.pending_subagents.is_empty() || self.pending_background_task {
+                    let wait_label = format_waiting_label(
+                        crate::i18n::process_locale(),
+                        &self.pending_subagents,
+                        self.pending_background_label.as_deref(),
+                    );
+                    let trace = self.ensure_trace(now);
+                    trace.apply(
+                        LiveEvent::EphemeralStatus {
+                            text: Some(wait_label),
+                        },
+                        now,
+                    );
+                    self.task_state = ObserverTaskState::Waiting { since: now };
+                    self.last_activity_at = now;
+                    force_patch_wait = true;
+                } else if self.active_card.is_some() {
+                    if self.suppress_new_cards_this_turn {
+                        self.delete_active(api, registry, now);
+                        super::cockpit::clear_stale_failure_for_channel(self.channel.get());
+                    } else {
+                        merge_outcomes(&mut self.silent_outcome, &mut peer_outcomes_consumed);
+                        self.finish_silent_active(api, registry, now);
+                    }
+                } else {
+                    self.trace = None;
+                    self.first_meaningful_at = None;
+                    self.silent_outcome = SilentFinishOutcome::HandledSilently;
+                    self.reset_wait_state();
+                    super::cockpit::clear_stale_failure_for_channel(self.channel.get());
                 }
             }
         }
@@ -1756,6 +1730,18 @@ pub(crate) fn spawn_passive_observers(
                     .with_mirror_enabled(enable_mirror)
                     .with_auto_reply_enabled(init_auto_reply)
                 });
+                let init_offset = state
+                    .as_ref()
+                    .map(PassiveObserverState::tail_offset)
+                    .or_else(|| mirror.as_ref().map(|m| m.tail_offset()))
+                    .unwrap_or_else(|| fs::metadata(&current_path).map(|m| m.len()).unwrap_or(0));
+                if let Some(ref mut m) = mirror {
+                    m.sync_tail_offset(init_offset);
+                }
+                let mut shared_reader = crate::desktop_pull::IncrementalTranscriptReader::new(
+                    current_path.clone(),
+                    init_offset,
+                );
                 while !stop.load(Ordering::Acquire) {
                     thread::sleep(OBSERVER_STAT_INTERVAL);
                     if stop.load(Ordering::Acquire) {
@@ -1829,13 +1815,39 @@ pub(crate) fn spawn_passive_observers(
                                 .with_auto_reply_enabled(auto_reply_now),
                             );
                         }
+                        let new_offset = state
+                            .as_ref()
+                            .map(PassiveObserverState::tail_offset)
+                            .or_else(|| mirror.as_ref().map(|m| m.tail_offset()))
+                            .unwrap_or_else(|| {
+                                fs::metadata(&current_path).map(|m| m.len()).unwrap_or(0)
+                            });
+                        if let Some(ref mut m) = mirror {
+                            m.sync_tail_offset(new_offset);
+                        }
+                        shared_reader = crate::desktop_pull::IncrementalTranscriptReader::new(
+                            current_path.clone(),
+                            new_offset,
+                        );
                     }
-                    if let Some(ref mut obs) = state {
+                    let auto_reply_now = mirror.is_some()
+                        && daemon_bg.effective_route_delivery(
+                            &lane_key,
+                            &bot_key,
+                            route_default_delivery,
+                        ) == crate::daemon_config::DesktopDeliveryMode::Push
+                        && daemon_bg
+                            .effective_route_reply_mode(&lane_key, route_default_reply_mode)
+                            == crate::daemon_config::DesktopReplyMode::Auto;
+                    let run_mirror = mirror.is_some() && (enable_mirror || auto_reply_now);
+                    let shared_batch =
+                        (state.is_some() || run_mirror).then(|| shared_reader.poll());
+                    if let (Some(obs), Some(batch)) = (state.as_mut(), shared_batch.as_ref()) {
                         let peer_outcomes = hub_bg
                             .as_deref()
                             .map(|h| h.take_passive_peer_outcomes(&bot_key))
                             .unwrap_or_default();
-                        obs.tick_with_signals_and_peer_outcomes(
+                        obs.tick_with_pre_read_batch(
                             &api,
                             &reg,
                             explicit_active,
@@ -1843,29 +1855,28 @@ pub(crate) fn spawn_passive_observers(
                             reply_gen,
                             passive_prog,
                             &peer_outcomes,
+                            batch,
                             Instant::now(),
                         );
                     }
                     if let Some(ref mut m) = mirror {
-                        let auto_reply_now = daemon_bg.effective_route_delivery(
-                            &lane_key,
-                            &bot_key,
-                            route_default_delivery,
-                        ) == crate::daemon_config::DesktopDeliveryMode::Push
-                            && daemon_bg
-                                .effective_route_reply_mode(&lane_key, route_default_reply_mode)
-                                == crate::daemon_config::DesktopReplyMode::Auto;
                         m.set_mirror_enabled(enable_mirror);
                         m.set_auto_reply_enabled(auto_reply_now);
-                        if enable_mirror || auto_reply_now {
-                            m.tick_with_context(
-                                &api,
-                                &cursors_bg,
-                                reply_gen,
-                                locale,
-                                hub_bg.as_deref(),
-                                None,
-                            );
+                        if let Some(batch) = shared_batch.as_ref() {
+                            if run_mirror {
+                                m.tick_at_with_pre_read_batch(
+                                    &api,
+                                    &cursors_bg,
+                                    reply_gen,
+                                    locale,
+                                    Instant::now(),
+                                    hub_bg.as_deref(),
+                                    None,
+                                    batch,
+                                );
+                            } else {
+                                m.sync_tail_offset(batch.offset);
+                            }
                         }
                     }
                 }
@@ -4492,6 +4503,92 @@ mod tests {
             patches_before + 2,
             "dirty tick at +3s must PATCH promptly"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_incremental_reader_fans_out_single_read_to_observer_and_mirror() {
+        let dir = temp_dir("shared-fanout");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let ch = Id::new(100).unwrap();
+        let reg = ActiveTraceRegistry::open(&dir).unwrap();
+        let cursors = super::super::desktop_mirror::MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+
+        let mut obs = PassiveObserverState::new(
+            "bot-a".to_owned(),
+            ch,
+            Some(dir.clone()),
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_card_delay(Duration::ZERO);
+        let mut mirror = super::super::desktop_mirror::DesktopMirrorState::new(
+            "route:bot-a".to_owned(),
+            ch,
+            tp.clone(),
+            Some(dir.clone()),
+            &cursors,
+            0,
+        )
+        .with_mirror_enabled(true);
+        let mut reader =
+            crate::desktop_pull::IncrementalTranscriptReader::new(tp.clone(), obs.tail_offset());
+        mirror.sync_tail_offset(obs.tail_offset());
+
+        // Write a desktop user turn + final reply and deliver through ONE poll().
+        append_line(
+            &tp,
+            r#"{"type":"USER_INPUT","step_index":1,"source":"USER_EXPLICIT","status":"DONE","content":"Hello from desktop"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","step_index":2,"status":"DONE","content":"Reply from desktop"}"#,
+        );
+        let batch = reader.poll();
+        assert_eq!(batch.lines.len(), 2);
+
+        obs.tick_with_pre_read_batch(&api, &reg, false, (0, false), 0, None, &[], &batch, t0);
+        mirror.tick_at_with_pre_read_batch(
+            &api,
+            &cursors,
+            0,
+            crate::i18n::Locale::En,
+            t0,
+            None,
+            None,
+            &batch,
+        );
+        assert_eq!(obs.tail_offset(), batch.offset);
+        assert_eq!(mirror.tail_offset(), batch.offset);
+        assert_eq!(cursors.get("route:bot-a"), 2);
+
+        // Both user prompt and assistant reply mirrored from the single shared read.
+        let posts: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/v10/channels/100/messages")
+            .map(|(_, _, body)| body["content"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(
+            posts.len(),
+            2,
+            "expected mirrored prompt + reply: {posts:?}"
+        );
+        assert!(posts[0].contains("Hello from desktop"));
+        assert!(posts[1].contains("Reply from desktop"));
+
+        // Second poll sees nothing new.
+        assert!(reader.poll().lines.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

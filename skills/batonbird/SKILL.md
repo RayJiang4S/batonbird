@@ -78,7 +78,7 @@ When the user asks to set up or initialize BatonBird (e.g., "Help me initialize 
   - Rename active clone (syncs Discord Thread title & `clones.json`): `batonbird clone rename <clone_id> --name "<new_title>"`
   - Naming convention: pass a concise `--name` of 4–12 words or a short `<subject> + <action/topic>` phrase, strip filler/prefixes like `[task]` or `clone-`, and never auto-truncate `--brief`.
   - Adopt existing (zero-token):
-    - Headless: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] --engine <agy|codex|grok> --session-id <sid> [--fork]` (note: AGY rejects `--fork` fail-closed).
+    - Headless: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] --engine <agy|codex|grok> --session-id <sid> [--fork]` (AGY `one_shot` and Grok reject `--fork` fail-closed; AGY `persistent` acp uses `session/fork`).
     - Desktop proxy: `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] [--auto-archive <60|1440|4320|10080>] --desktop-actor <actor> [--conversation <uuid>] [--transcript <path>] [--mirror-desktop] [--mirror-scope <all|user_only>]` (zero-restart dynamic registration when `--conversation` or `--transcript` is supplied; `--mirror-scope` defaults to `all`)
     - Toggle mirroring live: `batonbird clone mirror <clone_id> <on|off> [--scope <all|user_only>]`
   - Discord native Thread controls (bidirectional `THREAD_UPDATE` sync):

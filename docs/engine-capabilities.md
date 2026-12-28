@@ -1,4 +1,4 @@
-# AI Engine Capability Matrix (`v0.14.0`)
+# AI Engine Capability Matrix (`v0.15.0`)
 
 BatonBird decouples Discord control-plane logic (`/model`, `/compact`, `/cmd`, `/quota`, Clone Thread adoption, live tracing, and wakeups) from individual AI CLIs using a single declarative capability contract defined in [`src/daemon/engine_capabilities.rs`](../src/daemon/engine_capabilities.rs).
 
@@ -39,9 +39,10 @@ When an existing or new engine introduces a capability worth supporting across B
 3. Gate shared control-plane handlers (slash commands, clone lifecycle, UI rendering) on the capability field rather than matching concrete engine names.
 4. Update the table above and add unit assertions in `engine_capabilities::tests`.
 
-## Checklist for Onboarding a 4th AI Engine
+## Adding a New Engine
 
-1. Implement the engine driver (transport, model discovery, optional quota collector, and session cleanup) in its own module without importing sibling engine drivers.
-2. Add the new `EngineRuntimeKind` variant and complete all 15 slots in `capabilities_for(...)`.
-3. Register persistent session handles in `src/daemon/session_pool.rs` (if persistent transport is supported).
-4. Wire configuration, runtime overrides, and `ActiveEngine` mapping, then run dual-TZ unit tests plus offline privacy/binary checks.
+1. Implement the engine driver (transport, model discovery, optional quota collector, and session cleanup) in its own module under `src/daemon/engines/` (plus an optional persistent driver module) without importing sibling engine drivers.
+2. Implement `EngineAdapter` in `src/daemon/engines/adapter.rs` and register it in `adapter_for(...)` / `ALL_ADAPTERS`.
+3. Add the new `EngineRuntimeKind` variant and complete all 15 slots in `capabilities_for(...)` inside `src/daemon/engine_capabilities.rs`.
+4. Register persistent session handles in `src/daemon/session_pool.rs` (if persistent transport is supported).
+5. Wire configuration, runtime overrides, and `ActiveEngine` mapping, then run dual-TZ unit tests plus decoupling, privacy, and binary checks.

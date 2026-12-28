@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.15.0`
+
+- Split `src/daemon/engines.rs` into pluggable submodules under `src/daemon/engines/` (`adapter.rs`, `handoff.rs`, `codex.rs`, `grok.rs`, `mod.rs`) backed by an object-safe `EngineAdapter` trait and static registry, routing control-plane metadata, badges, default models/efforts, quota pool mapping, model validation, transport lookup, and session extraction through `adapter_for(...)` with zero cross-engine imports between sibling adapters.
+- Split monolithic `src/desktop_pull.rs` (`7,803` lines) into cohesive submodules under `src/desktop_pull/` (`mod.rs`, `queue.rs`, `transcript.rs`, `trace.rs`, `hub.rs`, `ipc.rs`, `tests.rs`) while re-exporting all existing public symbols for 100% compatibility.
+- Add `IncrementalTranscriptReader` / `TranscriptPollBatch` and unify desktop `transcript.jsonl` tailing inside `passive-obs-<bot>` so `PassiveObserverState` and `DesktopMirrorState` share a single incremental read per 1s tick (eliminating duplicate `open`/`seek`/`read_to_end` calls and removing redundant silent-fold disk re-reads).
+- Close all `v0.14.0` review follow-ups: generalize `/compact` session lookup via `EngineAdapter` (removing hardcoded engine-name branches), query the lane's real configured `TransportMode` in `slash_model.rs::build_model_v2_panel_in`, and clarify `AGY one_shot` vs `persistent` `--fork` documentation in `skills/batonbird/SKILL.md`.
+
 ## `v0.14.0`
 
 - Add a strongly typed 15-item AI engine capability contract (`src/daemon/engine_capabilities.rs` and `docs/engine-capabilities.md`) classifying every runtime slot across `AGY Headless`, `AGY Desktop`, `Codex Headless`, and `Grok Headless` as `native`, `compensated`, or `unsupported`.

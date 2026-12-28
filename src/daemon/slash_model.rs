@@ -2,10 +2,7 @@
 //! model/effort/fast mutation helpers with SWR quota refresh.
 use super::{
     engine_capabilities::{EngineRuntimeKind, capabilities_for},
-    engines::{
-        ActiveEngine, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL, DEFAULT_GROK_EFFORT,
-        DEFAULT_GROK_MODEL,
-    },
+    engines::ActiveEngine,
     model_catalog::{AgyModelCatalog, ModelCatalogStore, ModelGroup},
     overrides::{
         LaneRuntimeOverride, RuntimeOverridesStore, clean_session_id, effective_engine_for_route,
@@ -24,7 +21,7 @@ use crate::{
     i18n::Locale,
     lane_runtime::Result,
     live_trace::now_epoch_secs,
-    neon::{MODEL, default_planner_for_agy_model, is_allowed_grok_model, is_valid_effort},
+    neon::{MODEL, default_planner_for_agy_model, is_valid_effort},
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, thread};
@@ -258,63 +255,53 @@ pub(crate) fn effective_lane_model_and_pool(
                         planner,
                         ov.and_then(|o| o.effort.as_deref()),
                     );
-                    let rt_desc = if *sandbox {
-                        locale.pick("💎 AGY sandbox", "💎 AGY 沙箱")
-                    } else {
-                        locale.pick("💎 AGY direct", "💎 AGY 直连")
-                    };
+                    let rt_desc = eng.adapter().runtime_badge(*sandbox, locale);
                     (
                         rt_desc.to_owned(),
                         label,
                         Some(short_id(conversation).to_owned()),
-                        pool_for_model(model, "agy"),
+                        eng.adapter().quota_pool_for_model(model),
                         None,
                     )
                 }
                 ActiveEngine::Codex => {
+                    let adapter = eng.adapter();
                     let eff_model = ov
                         .and_then(|o| o.model.as_deref())
-                        .unwrap_or(DEFAULT_CODEX_MODEL);
+                        .unwrap_or(adapter.default_model());
                     let eff_effort = ov
                         .and_then(|o| o.effort.as_deref())
-                        .unwrap_or(DEFAULT_CODEX_EFFORT);
+                        .unwrap_or(adapter.default_effort());
                     let eff_fast = ov.and_then(|o| o.fast).unwrap_or(false);
                     let sid = ov
-                        .and_then(|o| o.engine_sessions.get("codex"))
+                        .and_then(|o| o.engine_sessions.get(adapter.id()))
                         .map(|s| short_id(s).to_owned());
-                    let rt_desc = if *sandbox {
-                        locale.pick("⚡ Codex sandbox", "⚡ Codex 沙箱")
-                    } else {
-                        locale.pick("⚡ Codex direct", "⚡ Codex 直连")
-                    };
+                    let rt_desc = adapter.runtime_badge(*sandbox, locale);
                     (
                         rt_desc.to_owned(),
                         format!("{eff_model} · {eff_effort}"),
                         sid,
-                        QuotaPool::Codex,
+                        adapter.quota_pool_for_model(eff_model),
                         Some(eff_fast),
                     )
                 }
                 ActiveEngine::Grok => {
+                    let adapter = eng.adapter();
                     let eff_model = ov
                         .and_then(|o| o.model.as_deref())
-                        .unwrap_or(DEFAULT_GROK_MODEL);
+                        .unwrap_or(adapter.default_model());
                     let eff_effort = ov
                         .and_then(|o| o.effort.as_deref())
-                        .unwrap_or(DEFAULT_GROK_EFFORT);
+                        .unwrap_or(adapter.default_effort());
                     let sid = ov
-                        .and_then(|o| o.engine_sessions.get("grok"))
+                        .and_then(|o| o.engine_sessions.get(adapter.id()))
                         .map(|s| short_id(s).to_owned());
-                    let rt_desc = if *sandbox {
-                        locale.pick("🚀 Grok sandbox", "🚀 Grok 沙箱")
-                    } else {
-                        locale.pick("🚀 Grok direct", "🚀 Grok 直连")
-                    };
+                    let rt_desc = adapter.runtime_badge(*sandbox, locale);
                     (
                         rt_desc.to_owned(),
                         format!("{eff_model} · {eff_effort}"),
                         sid,
-                        QuotaPool::Grok,
+                        adapter.quota_pool_for_model(eff_model),
                         None,
                     )
                 }
@@ -338,16 +325,20 @@ pub(crate) fn effective_lane_model_and_pool(
                         .map(String::as_str)
                         .or(session_id.as_deref())
                         .map(|s| short_id(s).to_owned());
+                    let adapter = eng.adapter();
                     (
-                        locale.pick("⚡ Codex direct", "⚡ Codex 直连").to_owned(),
+                        adapter.runtime_badge(false, locale).to_owned(),
                         format!("{eff_model} · {eff_effort}"),
                         sid,
-                        QuotaPool::Codex,
+                        adapter.quota_pool_for_model(eff_model),
                         Some(eff_fast),
                     )
                 }
                 ActiveEngine::Agy => {
-                    let eff_model = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
+                    let adapter = eng.adapter();
+                    let eff_model = ov
+                        .and_then(|o| o.model.as_deref())
+                        .unwrap_or(adapter.default_model());
                     let planner = ov
                         .and_then(|o| o.planner.as_deref())
                         .or_else(|| default_planner_for_agy_model(eff_model));
@@ -357,31 +348,32 @@ pub(crate) fn effective_lane_model_and_pool(
                         ov.and_then(|o| o.effort.as_deref()),
                     );
                     let sid = ov
-                        .and_then(|o| o.engine_sessions.get("agy"))
+                        .and_then(|o| o.engine_sessions.get(adapter.id()))
                         .map(|s| short_id(s).to_owned());
                     (
-                        locale.pick("💎 AGY direct", "💎 AGY 直连").to_owned(),
+                        adapter.runtime_badge(false, locale).to_owned(),
                         label,
                         sid,
-                        pool_for_model(eff_model, "agy"),
+                        adapter.quota_pool_for_model(eff_model),
                         None,
                     )
                 }
                 ActiveEngine::Grok => {
+                    let adapter = eng.adapter();
                     let eff_model = ov
                         .and_then(|o| o.model.as_deref())
-                        .unwrap_or(DEFAULT_GROK_MODEL);
+                        .unwrap_or(adapter.default_model());
                     let eff_effort = ov
                         .and_then(|o| o.effort.as_deref())
-                        .unwrap_or(DEFAULT_GROK_EFFORT);
+                        .unwrap_or(adapter.default_effort());
                     let sid = ov
-                        .and_then(|o| o.engine_sessions.get("grok"))
+                        .and_then(|o| o.engine_sessions.get(adapter.id()))
                         .map(|s| short_id(s).to_owned());
                     (
-                        locale.pick("🚀 Grok direct", "🚀 Grok 直连").to_owned(),
+                        adapter.runtime_badge(false, locale).to_owned(),
                         format!("{eff_model} · {eff_effort}"),
                         sid,
-                        QuotaPool::Grok,
+                        adapter.quota_pool_for_model(eff_model),
                         None,
                     )
                 }
@@ -394,20 +386,16 @@ fn default_model_and_effort_for_engine(
     route: &CompiledRoute,
     engine: ActiveEngine,
 ) -> (String, String) {
-    match engine {
-        ActiveEngine::Agy => (MODEL.to_owned(), "high".to_owned()),
-        ActiveEngine::Codex => match &route.spec.runtime {
-            DaemonRuntimeSpec::Codex { model, effort, .. } => (model.clone(), effort.clone()),
-            _ => (
-                DEFAULT_CODEX_MODEL.to_owned(),
-                DEFAULT_CODEX_EFFORT.to_owned(),
-            ),
-        },
-        ActiveEngine::Grok => (
-            DEFAULT_GROK_MODEL.to_owned(),
-            DEFAULT_GROK_EFFORT.to_owned(),
-        ),
+    if engine == ActiveEngine::Codex
+        && let DaemonRuntimeSpec::Codex { model, effort, .. } = &route.spec.runtime
+    {
+        return (model.clone(), effort.clone());
     }
+    let adapter = engine.adapter();
+    (
+        adapter.default_model().to_owned(),
+        adapter.default_effort().to_owned(),
+    )
 }
 
 fn saved_sessions_summary(
@@ -734,10 +722,12 @@ pub fn build_model_panel_in(
     }
 
     let active_engine = effective_engine_for_route(target, ov);
-    let caps = active_engine.capabilities(crate::daemon_config::TransportMode::Persistent);
+    let adapter = active_engine.adapter();
+    let transport = adapter.configured_transport(&target.spec.runtime);
+    let caps = active_engine.capabilities(transport);
     let row1 = build_engine_row_in(target, active_engine, override_active, locale);
-    let (cur_eff, placeholder, options, catalog_supported_efforts, fast_state) = match active_engine
-    {
+    let placeholder = adapter.model_placeholder(locale);
+    let (cur_eff, options, catalog_supported_efforts, fast_state) = match active_engine {
         ActiveEngine::Agy => {
             let cur_cli = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
             let cur_planner = ov
@@ -757,13 +747,7 @@ pub fn build_model_panel_in(
                 .find_group(cur_base)
                 .map(|g| g.efforts.as_slice())
                 .unwrap_or(&[]);
-            (
-                cur_eff.to_owned(),
-                locale.pick("Select AGY model…", "选择 AGY 模型..."),
-                options,
-                supported,
-                None,
-            )
+            (cur_eff.to_owned(), options, supported, None)
         }
         ActiveEngine::Codex => {
             let (def_m, def_e) = default_model_and_effort_for_engine(target, ActiveEngine::Codex);
@@ -781,7 +765,6 @@ pub fn build_model_panel_in(
             let options = build_catalog_select_options(&codex_models, cur_m, quota);
             (
                 cur_e.to_owned(),
-                locale.pick("Select Codex model…", "选择 Codex 模型..."),
                 options,
                 &[][..],
                 Some((cur_f, restricted)),
@@ -790,19 +773,13 @@ pub fn build_model_panel_in(
         ActiveEngine::Grok => {
             let cur_m = ov
                 .and_then(|o| o.model.as_deref())
-                .unwrap_or(DEFAULT_GROK_MODEL);
+                .unwrap_or(adapter.default_model());
             let cur_e = ov
                 .and_then(|o| o.effort.as_deref())
-                .unwrap_or(DEFAULT_GROK_EFFORT);
+                .unwrap_or(adapter.default_effort());
             let grok_models = model_catalog.cached_grok();
             let options = build_catalog_select_options(&grok_models, cur_m, quota);
-            (
-                cur_e.to_owned(),
-                locale.pick("Select Grok model…", "选择 Grok 模型..."),
-                options,
-                &[][..],
-                None,
-            )
+            (cur_e.to_owned(), options, &[][..], None)
         }
     };
     let mut eff_btns = Vec::new();
@@ -1129,9 +1106,10 @@ pub fn apply_model_command(
             let mut next = current.unwrap_or_default();
             if let Some(raw) = model_arg {
                 let trimmed = raw.trim();
-                if trimmed.is_empty()
-                    || trimmed.starts_with('-')
-                    || trimmed.chars().any(char::is_control)
+                if ActiveEngine::Codex
+                    .adapter()
+                    .validate_model_name(trimmed)
+                    .is_err()
                 {
                     return "非法模型名称。".to_owned();
                 }
@@ -1155,14 +1133,15 @@ pub fn apply_model_command(
             )
         }
         ActiveEngine::Grok => {
+            let adapter = ActiveEngine::Grok.adapter();
             let before_m = current
                 .as_ref()
                 .and_then(|o| o.model.as_deref())
-                .unwrap_or(DEFAULT_GROK_MODEL);
+                .unwrap_or(adapter.default_model());
             let before_e = current
                 .as_ref()
                 .and_then(|o| o.effort.as_deref())
-                .unwrap_or(DEFAULT_GROK_EFFORT);
+                .unwrap_or(adapter.default_effort());
             let before_label = format!("{before_m} · {before_e}");
             let mut next = current.unwrap_or_default();
             next.engine = Some(ActiveEngine::Grok);
@@ -1170,7 +1149,7 @@ pub fn apply_model_command(
             next.fast = None;
             if let Some(raw) = model_arg {
                 let trimmed = raw.trim();
-                if validate_grok_model_switch(trimmed).is_err() {
+                if adapter.validate_model_name(trimmed).is_err() {
                     return format!("Grok 仅允许 `grok-*` 模型（已拦截 `{trimmed}` 防额外扣费）。");
                 }
                 next.model = Some(trimmed.to_owned());
@@ -1182,8 +1161,8 @@ pub fn apply_model_command(
             if overrides.set_for_lanes(&siblings, next.clone()).is_err() {
                 return "写入 `runtime-overrides.json` 失败。".to_owned();
             }
-            let m = next.model.as_deref().unwrap_or(DEFAULT_GROK_MODEL);
-            let e = next.effort.as_deref().unwrap_or(DEFAULT_GROK_EFFORT);
+            let m = next.model.as_deref().unwrap_or(adapter.default_model());
+            let e = next.effort.as_deref().unwrap_or(adapter.default_effort());
             format!(
                 "✅ 已切换：{before_label} → {m} · {e}（下一条消息生效；恢复默认敲 /model reset）{busy_note}"
             )
@@ -1192,11 +1171,7 @@ pub fn apply_model_command(
 }
 
 pub fn validate_grok_model_switch(model: &str) -> Result<()> {
-    if is_allowed_grok_model(model.trim()) {
-        Ok(())
-    } else {
-        Err("grok_model_not_allowed")
-    }
+    ActiveEngine::Grok.adapter().validate_model_name(model)
 }
 
 #[allow(clippy::too_many_arguments)]

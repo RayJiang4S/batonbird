@@ -120,8 +120,6 @@ pub(crate) fn find_exact_target_for_channel(
         .map(|r| ExactSlashTarget::Route(Box::new(r)))
 }
 
-use super::engine_capabilities::CompactCapability;
-
 fn target_engine_and_transport(
     target: &ExactSlashTarget,
     overrides: &RuntimeOverridesStore,
@@ -400,75 +398,41 @@ pub(crate) fn validate_compact_request(
                 .to_owned(),
         });
     }
-    match caps.compact {
-        CompactCapability::Unsupported => unreachable!("checked above"),
-        CompactCapability::Native => {
-            let codex_fresh = ov
-                .as_ref()
-                .is_some_and(|o| o.fresh_engines.contains("codex"));
-            let sid = if codex_fresh {
-                None
-            } else {
-                ov.as_ref()
-                    .and_then(|o| o.engine_sessions.get("codex").cloned())
-                    .or_else(|| match target {
-                        ExactSlashTarget::Clone(c) => c.engine_sessions.get("codex").cloned(),
-                        ExactSlashTarget::Route(r) => match &r.spec.runtime {
-                            DaemonRuntimeSpec::Codex { session_id, .. } => session_id.clone(),
-                            _ => None,
-                        },
-                    })
-                    .filter(|s| !s.trim().is_empty())
-            }
-            .ok_or_else(|| {
-                locale
-                    .pick(
-                        "No Codex session exists yet on this channel. Send at least one message first.",
-                        "当前频道还没有可压缩的 Codex 会话，请先发送一条消息。",
-                    )
-                    .to_owned()
-            })?;
-            Ok(CompactPlan {
-                engine,
-                transport,
-                session_id: sid,
-                focus,
+    let adapter = engine.adapter();
+    let eng_key = adapter.id();
+    let eng_fresh = ov
+        .as_ref()
+        .is_some_and(|o| o.fresh_engines.contains(eng_key));
+    let sid = if eng_fresh {
+        None
+    } else {
+        ov.as_ref()
+            .and_then(|o| o.engine_sessions.get(eng_key).cloned())
+            .or_else(|| match target {
+                ExactSlashTarget::Clone(c) => c.engine_sessions.get(eng_key).cloned(),
+                ExactSlashTarget::Route(r) => adapter
+                    .configured_session_id(&r.spec.runtime)
+                    .map(str::to_owned),
             })
-        }
-        CompactCapability::NativeWithFocus => {
-            let agy_fresh = ov.as_ref().is_some_and(|o| o.fresh_engines.contains("agy"));
-            let sid = if agy_fresh {
-                None
-            } else {
-                ov.as_ref()
-                    .and_then(|o| o.engine_sessions.get("agy").cloned())
-                    .or_else(|| match target {
-                        ExactSlashTarget::Clone(c) => c.engine_sessions.get("agy").cloned(),
-                        ExactSlashTarget::Route(r) => match &r.spec.runtime {
-                            DaemonRuntimeSpec::Agy { conversation, .. } => {
-                                Some(conversation.clone())
-                            }
-                            _ => None,
-                        },
-                    })
-                    .filter(|s| !s.trim().is_empty() && s != PLACEHOLDER_AGY_CONV_ID)
-            }
-            .ok_or_else(|| {
-                locale
-                    .pick(
-                        "No AGY session exists yet on this channel. Send at least one message first.",
-                        "当前频道还没有可压缩的 AGY 会话，请先发送一条消息。",
-                    )
-                    .to_owned()
-            })?;
-            Ok(CompactPlan {
-                engine,
-                transport,
-                session_id: sid,
-                focus,
-            })
-        }
+            .and_then(|s| clean_session_id(&s).map(str::to_owned))
     }
+    .ok_or_else(|| {
+        let label = adapter.display_name();
+        match locale {
+            Locale::En => format!(
+                "No {label} session exists yet on this channel. Send at least one message first."
+            ),
+            Locale::ZhCn => {
+                format!("当前频道还没有可压缩的 {label} 会话，请先发送一条消息。")
+            }
+        }
+    })?;
+    Ok(CompactPlan {
+        engine,
+        transport,
+        session_id: sid,
+        focus,
+    })
 }
 
 pub(crate) fn validate_cmd_request(

@@ -1,4 +1,4 @@
-# BatonBird V2 Architecture (`v0.8.5`)
+# BatonBird V2 Architecture (`v0.15.0`)
 
 BatonBird is a single-process, fail-closed Rust daemon that turns Discord into a transparent, multi-assistant control plane over local AI CLI runtimes and desktop agent sessions.
 
@@ -30,9 +30,10 @@ flowchart TB
    - `ConversationLocks` serialize lanes sharing the same `(runtime_kind, conversation_id)` UUID so concurrent triggers never collide on CLI session locks.
    - `batonbird drain` pauses intake, returns HTTP `503` for new inbound federation dispatches, waits for active work to finish, and latches draining for zero-interruption restarts.
 
-2. **Persistent & One-Shot Engine Adapters (`src/daemon/engine_capabilities.rs`, `src/daemon/session_pool.rs`, `src/daemon/codex_app_server.rs`, `src/daemon/agy_acp.rs`, `src/daemon/engines.rs`, `src/desktop_pull.rs`)**
-   - Shared control-plane UI and slash gating read the declarative 15-item [`EngineCapabilities` matrix](engine-capabilities.md) (`native` / `compensated` / `unsupported`) instead of hardcoded engine branches.
-   - `session_pool.rs` owns `EngineSessionPool` so sibling engine drivers (`agy_acp.rs` and `codex_app_server.rs`) remain strictly isolated from each other.
+2. **Pluggable Engine Adapters & Desktop Runtime (`src/daemon/engine_capabilities.rs`, `src/daemon/engines/`, `src/daemon/session_pool.rs`, `src/daemon/codex_app_server.rs`, `src/daemon/agy_acp.rs`, `src/desktop_pull/`)**
+   - Shared control-plane UI and slash gating read the declarative 15-item [`EngineCapabilities` matrix](engine-capabilities.md) (`native` / `compensated` / `unsupported`) and the object-safe `EngineAdapter` registry (`src/daemon/engines/adapter.rs`) instead of hardcoded engine branches.
+   - `src/daemon/engines/` isolates `codex.rs`, `grok.rs`, `handoff.rs`, and `adapter.rs` with zero cross-engine imports between sibling adapters; `src/daemon/session_pool.rs` owns `EngineSessionPool` so `agy_acp.rs` and `codex_app_server.rs` remain strictly isolated from each other.
+   - `src/desktop_pull/` splits the desktop runtime into cohesive submodules (`queue.rs`, `transcript.rs`, `trace.rs`, `hub.rs`, `ipc.rs`) and exposes `IncrementalTranscriptReader` so `PassiveObserverState` and `DesktopMirrorState` share one incremental `transcript.jsonl` read per tick on each desktop route.
    - **Codex**: Persistent `app-server` transport with native mid-turn `turn/steer`, dynamic model/effort selection, and `thread/compact/start`, plus `one_shot` fallback to `codex exec --json`.
    - **AGY**: Persistent `acp --stdio` transport with native mid-turn steer, `session/resume`, and `session/cancel`, plus `one_shot` fallback to `agy -p` with `ProcessTreeLiveness` renewal.
    - **Grok Build**: `grok -p --output-format stream-json` (`-r` / `--fork-session`, allowlisted `grok-*` models, post-tool text deduplication).

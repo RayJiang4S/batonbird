@@ -1180,8 +1180,19 @@ pub(crate) fn handle_desktop_send_ex(
 fn collect_sidecar_watch_targets(
     ctx: &DesktopIpcContext,
 ) -> Vec<crate::desktop_pull::SidecarWatchTarget> {
-    let mut out = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    use crate::daemon_config::DesktopDeliveryMode;
+    let mut merged: BTreeMap<(String, String), DesktopDeliveryMode> = BTreeMap::new();
+    let mut record = |actor: String, conv: String, delivery: DesktopDeliveryMode| {
+        if conv.trim().is_empty() {
+            return;
+        }
+        let entry = merged
+            .entry((actor, conv))
+            .or_insert(DesktopDeliveryMode::Pull);
+        if delivery == DesktopDeliveryMode::Push {
+            *entry = DesktopDeliveryMode::Push;
+        }
+    };
     for route in &ctx.daemon.routes {
         if !route.spec.mode.is_live() {
             continue;
@@ -1191,14 +1202,13 @@ fn collect_sidecar_watch_targets(
             delivery,
             ..
         } = &route.spec.runtime
-            && !conversation.trim().is_empty()
-            && seen.insert((route.bot.actor_key.clone(), conversation.clone()))
         {
-            out.push(crate::desktop_pull::SidecarWatchTarget {
-                actor: route.bot.actor_key.clone(),
-                conversation_id: conversation.clone(),
-                delivery: delivery.as_str().to_owned(),
-            });
+            record(route.bot.actor_key.clone(), conversation.clone(), *delivery);
+        }
+    }
+    for lp in ctx.daemon.enabled_local_peers() {
+        if let Some(conv) = lp.effective_conversation() {
+            record(lp.actor_key.clone(), conv, lp.delivery);
         }
     }
     for rec in ctx.clones.list(None, false) {
@@ -1207,18 +1217,25 @@ fn collect_sidecar_watch_targets(
         }
         if let (Some(actor), Some(conv)) = (
             rec.desktop_actor.as_deref(),
-            rec.desktop_conversation.as_deref(),
-        ) && !conv.trim().is_empty()
-            && seen.insert((actor.to_owned(), conv.to_owned()))
-        {
-            out.push(crate::desktop_pull::SidecarWatchTarget {
-                actor: actor.to_owned(),
-                conversation_id: conv.to_owned(),
-                delivery: rec.desktop_delivery.as_str().to_owned(),
-            });
+            super::clone::effective_clone_desktop_conversation(&ctx.daemon, &rec),
+        ) {
+            record(
+                actor.to_owned(),
+                conv,
+                super::clone::effective_clone_desktop_delivery(&ctx.daemon, &rec),
+            );
         }
     }
-    out
+    merged
+        .into_iter()
+        .map(
+            |((actor, conversation_id), delivery)| crate::desktop_pull::SidecarWatchTarget {
+                actor,
+                conversation_id,
+                delivery: delivery.as_str().to_owned(),
+            },
+        )
+        .collect()
 }
 
 fn handle_desktop_guard(
@@ -1258,9 +1275,21 @@ fn handle_desktop_guard(
                     return None;
                 }
                 let actor = c.desktop_actor.as_ref()?;
-                let conv = c.desktop_conversation.as_deref()?;
+                let conv = super::clone::effective_clone_desktop_conversation(&ctx.daemon, &c)?;
+                conv.eq_ignore_ascii_case(cid).then(|| {
+                    (
+                        actor.clone(),
+                        true,
+                        super::clone::effective_clone_desktop_delivery(&ctx.daemon, &c),
+                    )
+                })
+            })
+        })
+        .or_else(|| {
+            ctx.daemon.enabled_local_peers().into_iter().find_map(|lp| {
+                let conv = lp.effective_conversation()?;
                 conv.eq_ignore_ascii_case(cid)
-                    .then(|| (actor.clone(), true, c.desktop_delivery))
+                    .then(|| (lp.actor_key.clone(), false, lp.delivery))
             })
         });
     let Some((actor, is_clone, delivery)) = target else {
@@ -3291,6 +3320,396 @@ mod tests {
         );
         assert_eq!(r_push_guard["requires_waiter"], false);
         assert_eq!(r_push_guard["delivery"], "push");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_peers_push_watch_targets_guard_and_clone_push_actor_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-lp-push-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lp_push_id = "dddddddd-0000-0000-0000-000000000001";
+        let lp_pull_id = "dddddddd-0000-0000-0000-000000000002";
+        let lp_clone_id = "dddddddd-0000-0000-0000-000000000003";
+        let dyn_clone_id = "eeeeeeee-0000-0000-0000-000000000004";
+        let lp_keep_push_id = "dddddddd-0000-0000-0000-000000000005";
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "bot-d", "bot": 20, "keychain_service": "s", "keychain_account": "d"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "bot-d-solo",
+                    "channel": 200,
+                    "bot_actor": "bot-d",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-d"),
+                        "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    }
+                }
+            ],
+            "local_peers": [
+                {
+                    "actor_key": "lp-push",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-lp-push"),
+                    "transcript_path": dir.join(format!("brain/{lp_push_id}/.system_generated/logs/transcript.jsonl")),
+                    "delivery": "push"
+                },
+                {
+                    "actor_key": "lp-pull",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-lp-pull"),
+                    "transcript_path": dir.join(format!("brain/{lp_pull_id}/.system_generated/logs/transcript.jsonl")),
+                    "delivery": "pull"
+                },
+                {
+                    "actor_key": "lp-for-clone",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-lp-clone"),
+                    "transcript_path": dir.join(format!("brain/{lp_clone_id}/.system_generated/logs/transcript.jsonl")),
+                    "delivery": "pull"
+                },
+                {
+                    "actor_key": "lp-keep-push",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-lp-keep"),
+                    "transcript_path": dir.join(format!("brain/{lp_keep_push_id}/.system_generated/logs/transcript.jsonl")),
+                    "delivery": "push"
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+        let mut queues = BTreeMap::new();
+        for (k, p) in [
+            ("bot-d", "q-d"),
+            ("lp-push", "q-lp-push"),
+            ("lp-pull", "q-lp-pull"),
+            ("lp-for-clone", "q-lp-clone"),
+            ("lp-keep-push", "q-lp-keep"),
+            ("dyn-push", "q-dyn-push"),
+        ] {
+            queues.insert(
+                k.to_owned(),
+                crate::desktop_pull::DesktopQueue::open(&dir.join(p)).unwrap(),
+            );
+        }
+        let hub = Arc::new(DesktopHub::new(queues));
+        hub.set_push_actor("lp-push", true);
+        hub.set_push_actor("lp-keep-push", true);
+        hub.set_push_actor("dyn-push", true);
+
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon,
+            hub: Some(Arc::clone(&hub)),
+            telemetry: Arc::new(DaemonTelemetry::new(
+                &ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+                )
+                .unwrap(),
+            )),
+            socket_path: dir.join("test.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&clones),
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &state_dir,
+            )),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        let base_clone =
+            |clone_id: &str,
+             thread_id: u64,
+             actor: &str,
+             conv: Option<&str>,
+             delivery: crate::daemon_config::DesktopDeliveryMode| {
+                super::super::clone::CloneRecord {
+                    clone_id: clone_id.to_owned(),
+                    owner_bot: "bot-d".to_owned(),
+                    parent_channel: 200,
+                    thread_id,
+                    name: clone_id.to_owned(),
+                    engine: super::super::engines::ActiveEngine::Agy,
+                    model: None,
+                    planner: None,
+                    effort: None,
+                    fast: None,
+                    trust_domain: "personal".to_owned(),
+                    status: super::super::clone::CloneStatus::Active,
+                    engine_sessions: BTreeMap::new(),
+                    last_active_engine: None,
+                    cwd: dir.clone(),
+                    add_dirs: Vec::new(),
+                    system_prompt_file: None,
+                    sandbox: false,
+                    linked_clones: std::collections::BTreeSet::new(),
+                    linked_roots: std::collections::BTreeSet::new(),
+                    created_epoch: 1,
+                    archived_epoch: None,
+                    watermark: 0,
+                    desktop_actor: Some(actor.to_owned()),
+                    desktop_conversation: conv.map(str::to_owned),
+                    desktop_transcript_path: None,
+                    pending_fork: false,
+                    transport: None,
+                    mirror_desktop_turns: false,
+                    mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+                    desktop_delivery: delivery,
+                }
+            };
+
+        ctx.clones
+            .insert(base_clone(
+                "clone-inherit",
+                4001,
+                "lp-for-clone",
+                None,
+                crate::daemon_config::DesktopDeliveryMode::Pull,
+            ))
+            .unwrap();
+        ctx.clones
+            .insert(base_clone(
+                "clone-dyn-push",
+                4002,
+                "dyn-push",
+                Some(dyn_clone_id),
+                crate::daemon_config::DesktopDeliveryMode::Push,
+            ))
+            .unwrap();
+        ctx.clones
+            .insert(base_clone(
+                "clone-keep-push",
+                4003,
+                "lp-keep-push",
+                None,
+                crate::daemon_config::DesktopDeliveryMode::Pull,
+            ))
+            .unwrap();
+
+        // 1. Enqueue item for lp-push and poll via SidecarPoll -> claimed + watch_targets include both local_peers.
+        let lp_item = DesktopQueueItem {
+            seq: 1,
+            bot: "lp-push".to_owned(),
+            lane_key: "local-lp-push".to_owned(),
+            guild: 0,
+            channel: 0,
+            channel_alias: Some("local_peer".to_owned()),
+            msg_id: 901,
+            reference_id: None,
+            sender_id: 0,
+            sender_is_bot: true,
+            sender_actor: Some("bot-d".to_owned()),
+            sender_label: "bot-d".to_owned(),
+            content: "ping".to_owned(),
+            prompt: "ping".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 901,
+            hop: 1,
+            effective_max_hops: 10,
+            one_way_wakeup: true,
+            received_epoch: crate::live_trace::now_epoch_secs(),
+            trace_channel: 0,
+            trace_card_id: None,
+            offline_notified: true,
+        };
+        let _ = hub.enqueue_local_notify(lp_item).unwrap();
+        let poll = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::SidecarPoll {
+                timeout_secs: Some(1),
+                version: Some(super::super::VERSION.to_owned()),
+            },
+        );
+        assert_eq!(poll["ok"], true);
+        let items = poll["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["actor"], "lp-push");
+        assert_eq!(items[0]["conversation_id"], lp_push_id);
+
+        let wt = poll["watch_targets"].as_array().unwrap();
+        assert!(wt.iter().any(|t| {
+            t["actor"] == "lp-push" && t["conversation_id"] == lp_push_id && t["delivery"] == "push"
+        }));
+        assert!(wt.iter().any(|t| {
+            t["actor"] == "lp-pull" && t["conversation_id"] == lp_pull_id && t["delivery"] == "pull"
+        }));
+        assert!(wt.iter().any(|t| {
+            t["actor"] == "lp-keep-push"
+                && t["conversation_id"] == lp_keep_push_id
+                && t["delivery"] == "push"
+        }));
+
+        // Legacy wait on push local_peer exits cleanly with desktop_push.
+        let w_lp = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Wait {
+                bot: "lp-push".to_owned(),
+                replace: true,
+                timeout_secs: Some(1),
+            },
+        );
+        assert_eq!(w_lp["ok"], true);
+        assert_eq!(w_lp["mode"], "desktop_push");
+
+        // DesktopGuard recognizes push and pull local_peers by transcript_path UUID.
+        let g_push = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: lp_push_id.to_ascii_uppercase(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(g_push["managed"], true);
+        assert_eq!(g_push["actor"], "lp-push");
+        assert_eq!(g_push["is_clone"], false);
+        assert_eq!(g_push["delivery"], "push");
+        assert_eq!(g_push["requires_waiter"], false);
+
+        let g_pull = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: lp_pull_id.to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(g_pull["managed"], true);
+        assert_eq!(g_pull["actor"], "lp-pull");
+        assert_eq!(g_pull["is_clone"], false);
+        assert_eq!(g_pull["delivery"], "pull");
+        assert_eq!(g_pull["requires_waiter"], true);
+
+        // 2. Clone bound to local_peer with desktop_conversation: None inherits UUID and toggles to push.
+        let toggle = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::CloneDesktopDelivery {
+                clone_id: "clone-inherit".to_owned(),
+                delivery: "push".to_owned(),
+            },
+        );
+        assert_eq!(toggle["ok"], true);
+        assert_eq!(toggle["desktop_delivery"], "push");
+        assert!(hub.is_push_actor("lp-for-clone"));
+        let wt_after_toggle = collect_sidecar_watch_targets(&ctx);
+        assert!(wt_after_toggle.iter().any(|t| {
+            t.actor == "lp-for-clone" && t.conversation_id == lp_clone_id && t.delivery == "push"
+        }));
+
+        // 3. Archiving dynamic push clone removes it from push_actors & watch_targets; revive restores both.
+        let arch = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::CloneArchive {
+                clone_id: "clone-dyn-push".to_owned(),
+                summary: None,
+            },
+        );
+        assert_eq!(arch["ok"], true);
+        assert!(!hub.is_push_actor("dyn-push"));
+        assert!(
+            !collect_sidecar_watch_targets(&ctx)
+                .iter()
+                .any(|t| t.actor == "dyn-push")
+        );
+
+        let rev = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::CloneRevive {
+                clone_id: "clone-dyn-push".to_owned(),
+            },
+        );
+        assert_eq!(rev["ok"], true);
+        assert!(hub.is_push_actor("dyn-push"));
+        assert!(
+            collect_sidecar_watch_targets(&ctx)
+                .iter()
+                .any(|t| t.actor == "dyn-push" && t.delivery == "push")
+        );
+
+        // 4. Native thread lock removes dynamic push clone from push_actors; native unlock restores it.
+        let dec_lock = super::super::clone::handle_thread_update_sync(
+            &ctx,
+            "bot-d",
+            &super::super::clone::ThreadUpdateEvent {
+                guild_id: 3,
+                thread_id: 4002,
+                archived: true,
+                locked: true,
+                name: Some("clone-dyn-push".to_owned()),
+            },
+            std::time::Instant::now(),
+        );
+        assert_eq!(
+            dec_lock,
+            super::super::clone::ThreadSyncDecision::SyncedArchive
+        );
+        assert!(!hub.is_push_actor("dyn-push"));
+
+        let dec_unlock = super::super::clone::handle_thread_update_sync(
+            &ctx,
+            "bot-d",
+            &super::super::clone::ThreadUpdateEvent {
+                guild_id: 3,
+                thread_id: 4002,
+                archived: false,
+                locked: false,
+                name: Some("✅ clone-dyn-push".to_owned()),
+            },
+            std::time::Instant::now(),
+        );
+        assert_eq!(
+            dec_unlock,
+            super::super::clone::ThreadSyncDecision::SyncedRevive
+        );
+        assert!(hub.is_push_actor("dyn-push"));
+
+        // 5. Archiving a clone bound to a push local_peer preserves that local_peer in push_actors.
+        let arch_keep = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::CloneArchive {
+                clone_id: "clone-keep-push".to_owned(),
+                summary: None,
+            },
+        );
+        assert_eq!(arch_keep["ok"], true);
+        assert!(hub.is_push_actor("lp-keep-push"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

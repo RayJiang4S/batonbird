@@ -281,6 +281,11 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             hub_arc.set_push_actor(&route.bot.actor_key, true);
         }
     }
+    for lp in daemon.enabled_local_peers() {
+        if lp.delivery == crate::daemon_config::DesktopDeliveryMode::Push {
+            hub_arc.set_push_actor(&lp.actor_key, true);
+        }
+    }
     for rec in clones.list(None, false) {
         if rec.desktop_delivery == crate::daemon_config::DesktopDeliveryMode::Push
             && let Some(ref actor) = rec.desktop_actor

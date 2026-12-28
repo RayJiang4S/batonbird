@@ -1058,6 +1058,123 @@ pub(crate) fn resolve_clone_desktop_meta(
     ))
 }
 
+pub(crate) fn resolve_actor_conversation(
+    daemon: &ValidatedDaemon,
+    actor: &str,
+    explicit_conv: Option<&str>,
+    explicit_transcript: Option<&Path>,
+) -> Option<String> {
+    if let Some(conv) = explicit_conv.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(conv.to_owned());
+    }
+    if let Some(tp) = explicit_transcript
+        && let Some(conv) = crate::daemon_config::extract_conversation_id_from_transcript_path(tp)
+    {
+        return Some(conv);
+    }
+    if let Some(lp) = daemon.local_peers.get(actor)
+        && lp.enabled
+        && let Some(conv) = lp.effective_conversation()
+    {
+        return Some(conv);
+    }
+    daemon.routes.iter().find_map(|r| {
+        if !r.spec.mode.is_live() || r.bot.actor_key != actor {
+            return None;
+        }
+        match &r.spec.runtime {
+            DaemonRuntimeSpec::DesktopPull { conversation, .. }
+                if !conversation.trim().is_empty() =>
+            {
+                Some(conversation.clone())
+            }
+            _ => None,
+        }
+    })
+}
+
+pub(crate) fn effective_clone_desktop_conversation(
+    daemon: &ValidatedDaemon,
+    rec: &CloneRecord,
+) -> Option<String> {
+    let actor = rec.desktop_actor.as_deref()?;
+    resolve_actor_conversation(
+        daemon,
+        actor,
+        rec.desktop_conversation.as_deref(),
+        rec.desktop_transcript_path.as_deref(),
+    )
+}
+
+pub(crate) fn effective_clone_desktop_delivery(
+    daemon: &ValidatedDaemon,
+    rec: &CloneRecord,
+) -> crate::daemon_config::DesktopDeliveryMode {
+    use crate::daemon_config::DesktopDeliveryMode;
+    if rec.desktop_delivery == DesktopDeliveryMode::Push {
+        return DesktopDeliveryMode::Push;
+    }
+    let Some(actor) = rec.desktop_actor.as_deref() else {
+        return DesktopDeliveryMode::Pull;
+    };
+    if daemon
+        .local_peers
+        .get(actor)
+        .is_some_and(|lp| lp.enabled && lp.delivery == DesktopDeliveryMode::Push)
+    {
+        return DesktopDeliveryMode::Push;
+    }
+    if daemon.routes.iter().any(|r| {
+        r.spec.mode == crate::daemon_config::LaneMode::Active
+            && r.bot.actor_key == actor
+            && matches!(
+                r.spec.runtime,
+                DaemonRuntimeSpec::DesktopPull {
+                    delivery: DesktopDeliveryMode::Push,
+                    ..
+                }
+            )
+    }) {
+        return DesktopDeliveryMode::Push;
+    }
+    DesktopDeliveryMode::Pull
+}
+
+fn actor_has_active_push_source(ctx: &DesktopIpcContext, actor: &str) -> bool {
+    use crate::daemon_config::DesktopDeliveryMode;
+    if ctx.daemon.routes.iter().any(|r| {
+        r.spec.mode == crate::daemon_config::LaneMode::Active
+            && r.bot.actor_key == actor
+            && matches!(
+                r.spec.runtime,
+                DaemonRuntimeSpec::DesktopPull {
+                    delivery: DesktopDeliveryMode::Push,
+                    ..
+                }
+            )
+    }) {
+        return true;
+    }
+    if ctx
+        .daemon
+        .local_peers
+        .get(actor)
+        .is_some_and(|lp| lp.enabled && lp.delivery == DesktopDeliveryMode::Push)
+    {
+        return true;
+    }
+    ctx.clones
+        .find_active_by_desktop_actor(actor)
+        .into_iter()
+        .any(|c| c.desktop_delivery == DesktopDeliveryMode::Push)
+}
+
+pub(crate) fn sync_push_actor_state(ctx: &DesktopIpcContext, actor: &str) {
+    if let Some(hub) = ctx.hub.as_ref() {
+        hub.set_push_actor(actor, actor_has_active_push_source(ctx, actor));
+    }
+}
+
 pub(crate) fn resolve_desktop_actor_meta(
     daemon: &ValidatedDaemon,
     actor: &str,
@@ -2463,6 +2580,9 @@ pub(crate) fn handle_thread_update_sync(
                 return ThreadSyncDecision::IgnoredAlreadyInState;
             };
             ctx.session_pool.evict_scope(&archived_rec.clone_id);
+            if let Some(ref actor) = archived_rec.desktop_actor {
+                sync_push_actor_state(ctx, actor);
+            }
             ctx.clones.begin_thread_sync(ev.thread_id, now);
             #[cfg(test)]
             {
@@ -2485,6 +2605,15 @@ pub(crate) fn handle_thread_update_sync(
             let Ok(Some(revived_rec)) = ctx.clones.revive_if_archived(&rec.clone_id) else {
                 return ThreadSyncDecision::IgnoredAlreadyInState;
             };
+            if let Some(ref actor) = revived_rec.desktop_actor {
+                if let Some(hub) = ctx.hub.as_ref()
+                    && let Some((q_dir, _, _)) =
+                        resolve_clone_desktop_meta(&ctx.daemon, &revived_rec)
+                {
+                    let _ = hub.ensure_queue(actor, &q_dir);
+                }
+                sync_push_actor_state(ctx, actor);
+            }
             ctx.clones.begin_thread_sync(ev.thread_id, now);
             #[cfg(test)]
             {
@@ -2518,6 +2647,9 @@ pub(crate) fn handle_clone_archive_core(
         let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.archive(clone_id.trim())?;
         ctx.session_pool.evict_scope(&rec.clone_id);
+        if let Some(ref actor) = rec.desktop_actor {
+            sync_push_actor_state(ctx, actor);
+        }
         let mut thread_archived = false;
         let mut thread_locked = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
@@ -2599,11 +2731,13 @@ pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Va
     let res: Result<Value> = (|| {
         let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.revive(clone_id.trim())?;
-        if let Some(ref actor) = rec.desktop_actor
-            && let Some(hub) = ctx.hub.as_ref()
-            && let Some((q_dir, _, _)) = resolve_clone_desktop_meta(&ctx.daemon, &rec)
-        {
-            hub.ensure_queue(actor, &q_dir)?;
+        if let Some(ref actor) = rec.desktop_actor {
+            if let Some(hub) = ctx.hub.as_ref()
+                && let Some((q_dir, _, _)) = resolve_clone_desktop_meta(&ctx.daemon, &rec)
+            {
+                hub.ensure_queue(actor, &q_dir)?;
+            }
+            sync_push_actor_state(ctx, actor);
         }
         let mut thread_revived = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
@@ -2837,6 +2971,17 @@ pub(crate) fn handle_clone_adopt(
                 let hub = ctx.hub.as_ref().ok_or("desktop_hub_missing")?;
                 hub.ensure_queue(actor, &q_dir)?;
             }
+            if desktop_delivery == crate::daemon_config::DesktopDeliveryMode::Push
+                && resolve_actor_conversation(
+                    &ctx.daemon,
+                    actor,
+                    desktop_conversation.as_deref(),
+                    desktop_transcript_path.as_deref(),
+                )
+                .is_none()
+            {
+                return Err("clone_missing_desktop_conversation");
+            }
             (
                 "desktop_proxy",
                 ActiveEngine::Agy,
@@ -2987,13 +3132,8 @@ pub(crate) fn handle_clone_adopt(
             desktop_delivery,
         };
         ctx.clones.insert(rec.clone())?;
-        if let Some(ref actor) = desktop_actor
-            && let Some(ref hub) = ctx.hub
-        {
-            hub.set_push_actor(
-                actor,
-                desktop_delivery == crate::daemon_config::DesktopDeliveryMode::Push,
-            );
+        if let Some(ref actor) = desktop_actor {
+            sync_push_actor_state(ctx, actor);
         }
         if desktop_actor.is_none() {
             let _ = ctx.overrides.set_for_lanes(
@@ -3045,10 +3185,7 @@ pub(crate) fn handle_clone_desktop_delivery(
                 .clone()
                 .ok_or("clone_delivery_requires_desktop_actor")?;
             if mode == crate::daemon_config::DesktopDeliveryMode::Push
-                && rec
-                    .desktop_conversation
-                    .as_deref()
-                    .is_none_or(|c| c.trim().is_empty())
+                && effective_clone_desktop_conversation(&ctx.daemon, rec).is_none()
             {
                 return Err("clone_missing_desktop_conversation");
             }
@@ -3057,12 +3194,7 @@ pub(crate) fn handle_clone_desktop_delivery(
             ctx.clones.persist_locked(&state)?;
             (updated, actor)
         };
-        if let Some(ref hub) = ctx.hub {
-            hub.set_push_actor(
-                &actor,
-                mode == crate::daemon_config::DesktopDeliveryMode::Push,
-            );
-        }
+        sync_push_actor_state(ctx, &actor);
         Ok(json!({
             "ok": true,
             "clone_id": updated.clone_id,

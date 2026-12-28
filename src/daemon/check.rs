@@ -98,6 +98,11 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
                 )
         })
         .count();
+    let desktop_push_local_peers = daemon
+        .enabled_local_peers()
+        .into_iter()
+        .filter(|lp| lp.delivery == crate::daemon_config::DesktopDeliveryMode::Push)
+        .count();
     let federation_enabled = daemon.config.federation.as_ref().is_some_and(|f| f.enabled);
     let federation_nodes = daemon
         .config
@@ -117,6 +122,7 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "collab_routes": collab_routes,
         "shared_locked_routes": shared_locked_routes,
         "desktop_push_routes": desktop_push_routes,
+        "desktop_push_local_peers": desktop_push_local_peers,
         "federation_enabled": federation_enabled,
         "federation_nodes": federation_nodes,
         "cockpit_enabled": cockpit_enabled,

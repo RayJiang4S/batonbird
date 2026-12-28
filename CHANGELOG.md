@@ -2,6 +2,16 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.11.1`
+
+- Extend Sidecar `watch_targets`, `desktop_push` delivery, startup push registration, and `batonbird hook agy-stop-guard` to cover enabled `local_peers`:
+  - Add optional `conversation` and `delivery` (`"pull"` default / `"push"`) fields to `LocalPeerSpec`, with `extract_conversation_id_from_transcript_path` automatically inferring the canonical lowercase conversation UUID from `.../brain/<uuid>/...` when `conversation` is omitted.
+  - Validate malformed explicit `local_peers[].conversation` values (`daemon_local_peer_config`) and fail closed when an enabled `delivery: "push"` local peer has no resolvable conversation (`daemon_local_peer_push_missing_conversation`).
+  - Let desktop clones bound to `local_peers` (or live desktop routes) inherit effective conversation IDs and push delivery mode cleanly when adopting or toggling `batonbird clone delivery <clone_id> push`.
+  - Expose `desktop_push_local_peers` alongside `desktop_push_routes` in `--offline-check` / `--check` JSON summaries.
+- Keep `sidecar.push_actors` strictly synchronized across clone lifecycle transitions:
+  - `clone archive`, native Discord thread lock, `clone revive`, native unlock, `clone adopt`, and `clone delivery` recompute active push sources (`sync_push_actor_state`), removing archived dynamic clone actors immediately without clobbering still-active `push` routes or `local_peers`.
+
 ## `v0.11.0`
 
 - Add optional Antigravity App Sidecar push bridge (`batonbird sidecar install|run|status`) eliminating per-conversation `batonbird wait` processes for `desktop_pull` routes opted into `"delivery": "push"` (or clones switched live via `batonbird clone delivery <clone_id> <pull|push>` or `clone adopt --desktop-delivery push`):

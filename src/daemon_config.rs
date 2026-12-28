@@ -297,11 +297,56 @@ pub struct LocalPeerSpec {
     pub trust_domain: String,
     pub queue_dir: PathBuf,
     #[serde(default)]
+    pub conversation: Option<String>,
+    #[serde(default)]
     pub transcript_path: Option<PathBuf>,
     #[serde(default)]
     pub workspace_root: Option<PathBuf>,
+    #[serde(default)]
+    pub delivery: DesktopDeliveryMode,
     #[serde(default = "default_true")]
     pub enabled: bool,
+}
+
+pub(crate) fn extract_conversation_id_from_transcript_path(path: &Path) -> Option<String> {
+    let segments: Vec<&str> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    for pair in segments.windows(2) {
+        if pair[0] == "brain" {
+            let cand = pair[1].trim().to_ascii_lowercase();
+            if crate::neon::NeonRoot::valid_id(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    for seg in segments.iter().rev() {
+        let cand = seg.trim().to_ascii_lowercase();
+        if crate::neon::NeonRoot::valid_id(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+impl LocalPeerSpec {
+    pub(crate) fn effective_conversation(&self) -> Option<String> {
+        if let Some(conv) = self
+            .conversation
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(conv.to_owned());
+        }
+        self.transcript_path
+            .as_deref()
+            .and_then(extract_conversation_id_from_transcript_path)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -800,6 +845,10 @@ impl ValidatedDaemon {
                 || bots.contains_key(&lp.actor_key)
                 || !valid_abs_no_parent(&lp.queue_dir)
                 || lp
+                    .conversation
+                    .as_deref()
+                    .is_some_and(|c| !crate::neon::NeonRoot::valid_id(c.trim()))
+                || lp
                     .transcript_path
                     .as_deref()
                     .is_some_and(|p| !valid_abs_no_parent(p))
@@ -809,6 +858,12 @@ impl ValidatedDaemon {
                     .is_some_and(|p| !valid_abs_no_parent(p))
             {
                 return Err("daemon_local_peer_config");
+            }
+            if lp.enabled
+                && lp.delivery == DesktopDeliveryMode::Push
+                && lp.effective_conversation().is_none()
+            {
+                return Err("daemon_local_peer_push_missing_conversation");
             }
             if is_restricted_shared_domain(&lp.trust_domain) {
                 return Err("restricted_local_peer_forbidden");
@@ -2260,6 +2315,90 @@ mod tests {
         assert_eq!(
             ValidatedDaemon::compile(
                 DaemonConfig::from_json_bytes(&serde_json::to_vec(&collide).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_local_peer_config"
+        );
+    }
+
+    #[test]
+    fn local_peer_conversation_extraction_and_push_validation() {
+        let mut doc = synthetic_multi_bot_json();
+        let explicit_id = "11111111-2222-3333-4444-555555555555";
+        let path_id = "aaaaaaaa-bbbb-cccc-dddd-000000000042";
+        doc["local_peers"] = json!([
+            {
+                "actor_key": "lp-explicit",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-exp",
+                "conversation": explicit_id,
+                "transcript_path": format!("/private/tmp/.gemini/antigravity/brain/{path_id}/.system_generated/logs/transcript.jsonl"),
+                "delivery": "push"
+            },
+            {
+                "actor_key": "lp-from-path",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-path",
+                "transcript_path": format!("/private/tmp/.gemini/antigravity/brain/{}/.system_generated/logs/transcript.jsonl", path_id.to_ascii_uppercase()),
+                "delivery": "push"
+            },
+            {
+                "actor_key": "lp-disabled-push",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-dis",
+                "delivery": "push",
+                "enabled": false
+            }
+        ]);
+        let d = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            d.local_peers["lp-explicit"]
+                .effective_conversation()
+                .as_deref(),
+            Some(explicit_id)
+        );
+        assert_eq!(
+            d.local_peers["lp-from-path"]
+                .effective_conversation()
+                .as_deref(),
+            Some(path_id)
+        );
+        assert_eq!(
+            d.local_peers["lp-disabled-push"].effective_conversation(),
+            None
+        );
+
+        let mut missing_conv = doc.clone();
+        missing_conv["local_peers"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "actor_key": "lp-no-conv",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-missing",
+                "delivery": "push"
+            }));
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&missing_conv).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_local_peer_push_missing_conversation"
+        );
+
+        let mut bad_conv = doc;
+        bad_conv["local_peers"].as_array_mut().unwrap().push(json!({
+            "actor_key": "lp-bad-conv",
+            "trust_domain": "personal",
+            "queue_dir": "/private/tmp/q-badconv",
+            "conversation": "not-a-uuid"
+        }));
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_conv).unwrap()).unwrap()
             )
             .unwrap_err(),
             "daemon_local_peer_config"

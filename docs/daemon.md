@@ -459,17 +459,24 @@ window between checking `status --json` (`idle == true`) and running
   (never `--as-user`, so `transcript.jsonl` stays `SYSTEM_MESSAGE`) and
   reports authoritative `ConversationService/GetConversation` `runState` back
   to the daemon every 5 seconds:
-  - Set `"delivery": "push"` (default `"pull"`) on any `desktop_pull` route in
-    `daemon.json`, pass `--desktop-delivery push` to `clone adopt`, or switch
-    an active desktop clone live with `batonbird clone delivery <clone_id> push`.
+  - Set `"delivery": "push"` (default `"pull"`) on any `desktop_pull` route or
+    enabled `local_peers` entry in `daemon.json` (`local_peers[].conversation`
+    is optional when `transcript_path` contains `.../brain/<uuid>/...`, which
+    is extracted automatically), pass `--desktop-delivery push` to `clone adopt`,
+    or switch an active desktop clone live with
+    `batonbird clone delivery <clone_id> push` (clones bound to a `local_peer`
+    inherit its resolved conversation UUID).
   - Install and enable the Sidecar:
     `batonbird sidecar install --enable` (writes
     `~/.gemini/config/sidecars/batonbird-bridge/sidecar.json` with
     `restart_policy: "always"` and sets `sidecars.batonbird-bridge.enabled: true`
     in `~/.gemini/config/config.json` preserving mode `0600`).
   - Inspect health: `batonbird sidecar status [--json]` (also included under
-    `"sidecar"` in `batonbird status --json`, with `desktop_push_routes` in
-    `--offline-check` / `--check`).
+    `"sidecar"` in `batonbird status --json`, with `desktop_push_routes` and
+    `desktop_push_local_peers` in `--offline-check` / `--check`). Archiving or
+    locking a dynamic `desktop_push` clone removes its actor from
+    `sidecar.push_actors` immediately (without disturbing any active `push`
+    route or `local_peer`), and reviving/unlocking restores it.
   - Security & anti-echo: enforces loopback-only `ANTIGRAVITY_LS_ADDRESS`
     (`localhost`, `127.0.0.1`, `[::1]`), never logs `ANTIGRAVITY_CSRF_TOKEN`,
     marks human Discord pushes with `[BATONBIRD_DISCORD_INBOUND | ...]` so

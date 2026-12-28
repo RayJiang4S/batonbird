@@ -3096,3 +3096,142 @@ fn sidecar_idle_grace_auto_heals_orphan_in_flight_without_clearing_live_claims()
     assert!(reopened.in_flight("perf").is_none());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persisted_auto_reply_meta_roundtrips_and_clears_on_complete_or_requeue() {
+    let dir = temp_dir("auto-reply-meta-wal");
+    let q_dir = dir.join("q");
+    fs::create_dir_all(&q_dir).unwrap();
+
+    // Legacy v0.15.1 desktop-queue.json without `in_flight_auto_reply` must deserialize cleanly.
+    let legacy = json!({
+        "version": 1,
+        "next_seq": 2,
+        "pending": [],
+        "in_flight": {
+            "lead": sample_item("lead", 5001)
+        }
+    });
+    fs::write(
+        q_dir.join("desktop-queue.json"),
+        serde_json::to_vec(&legacy).unwrap(),
+    )
+    .unwrap();
+    let mut q = DesktopQueue::open(&q_dir).unwrap();
+    assert_eq!(q.in_flight("lead").map(|i| i.msg_id), Some(5001));
+    assert!(q.in_flight_auto_reply("lead").is_none());
+
+    // Write meta and matched user step, verify round-trip across reopen.
+    let meta = PersistedAutoReplyMeta {
+        msg_id: 5001,
+        channel: 100,
+        fingerprint: 0xdead_beef,
+        prefix_fingerprint: Some((256, 0x1234)),
+        matched_user_step: None,
+    };
+    assert!(q.set_in_flight_auto_reply("lead", meta.clone()).unwrap());
+    assert!(q.set_in_flight_matched_user_step("lead", 5001, 42).unwrap());
+    assert!(
+        !q.set_in_flight_matched_user_step("lead", 5001, 42).unwrap(),
+        "idempotent update should return false"
+    );
+    let mut reopened = DesktopQueue::open(&q_dir).unwrap();
+    let got = reopened.in_flight_auto_reply("lead").unwrap();
+    assert_eq!(got.msg_id, 5001);
+    assert_eq!(got.fingerprint, 0xdead_beef);
+    assert_eq!(got.prefix_fingerprint, Some((256, 0x1234)));
+    assert_eq!(got.matched_user_step, Some(42));
+
+    // Requeue clears meta.
+    let item = reopened.in_flight("lead").unwrap();
+    reopened.requeue_front("lead", item).unwrap();
+    assert!(reopened.in_flight_auto_reply("lead").is_none());
+
+    // Claim again, attach meta, complete clears meta.
+    let _ = reopened.claim_next_push_with_policy("lead", true).unwrap();
+    assert!(reopened.set_in_flight_auto_reply("lead", meta).unwrap());
+    let _ = reopened.complete_in_flight("lead", Some(5001)).unwrap();
+    let reopened2 = DesktopQueue::open(&q_dir).unwrap();
+    assert!(reopened2.in_flight("lead").is_none());
+    assert!(reopened2.in_flight_auto_reply("lead").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hub_rehydrates_unmatched_auto_reply_push_and_resumes_in_flight_trace_preserving_card() {
+    let dir = temp_dir("rehydrate-and-resume");
+    let q_dir = dir.join("q");
+    let tp = dir.join("transcript.jsonl");
+    fs::write(&tp, "").unwrap();
+    let mut q = DesktopQueue::open(&q_dir).unwrap();
+    let mut item = sample_item("lead", 6101);
+    item.received_epoch = crate::live_trace::now_epoch_secs() - 30;
+    q.enqueue(item.clone()).unwrap();
+    let _ = q.claim_next_push_with_policy("lead", true).unwrap();
+    q.set_in_flight_auto_reply(
+        "lead",
+        PersistedAutoReplyMeta {
+            msg_id: 6101,
+            channel: 100,
+            fingerprint: normalize_inbound_fingerprint("resume me"),
+            prefix_fingerprint: None,
+            matched_user_step: None,
+        },
+    )
+    .unwrap();
+    drop(q);
+
+    // Simulate daemon restart opening a fresh DesktopHub from disk.
+    let reopened = DesktopQueue::open(&q_dir).unwrap();
+    let mut queues = BTreeMap::new();
+    queues.insert("lead".to_owned(), reopened);
+    let hub = DesktopHub::new(queues);
+
+    // Unmatched WAL entry is rehydrated so a post-restart USER_INPUT still matches anti-echo.
+    assert_eq!(
+        hub.match_pushed_inbound_user_input("lead", 77, normalize_inbound_fingerprint("resume me")),
+        Some((6101, 100, 0))
+    );
+    assert_eq!(
+        hub.in_flight_auto_reply("lead")
+            .and_then(|m| m.matched_user_step),
+        Some(77)
+    );
+
+    // Resume trace session using existing Discord card ID 88001.
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let api = mock_api(Arc::clone(&calls));
+    let seed = InitialTraceSeed {
+        started_epoch: item.received_epoch,
+        header_note: Some("-# 📨 Active".to_owned()),
+        model: Some("gemini-4-neon-high".to_owned()),
+        focus: None,
+        steps: None,
+        recent_tool_calls: vec![("read_file".to_owned(), "src/lib.rs".to_owned())],
+        current_turn_step_count: 5,
+    };
+    assert!(hub.resume_in_flight_trace(
+        &item,
+        Arc::clone(&api),
+        Some(dir.clone()),
+        Some(tp),
+        Id::new(88001),
+        seed,
+        Some(0),
+    ));
+    assert!(hub.has_active_trace("lead"));
+    // Duplicate resume must fail closed without clobbering active trace.
+    assert!(!hub.resume_in_flight_trace(
+        &item,
+        Arc::clone(&api),
+        Some(dir.clone()),
+        None,
+        Id::new(88002),
+        InitialTraceSeed::default(),
+        Some(0),
+    ));
+    let finished = hub.finish_active_trace("lead", true);
+    assert_eq!(finished.map(|(_, card, _)| card.get()), Some(88001));
+    assert!(!hub.has_active_trace("lead"));
+    let _ = fs::remove_dir_all(&dir);
+}

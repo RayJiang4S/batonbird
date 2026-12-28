@@ -34,6 +34,20 @@ const TRACE_STALE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub type TraceFinishOutcome = (Id, String, Option<String>);
 pub type TraceFinishV2Outcome = (Id, String, Option<String>, Option<Value>);
 
+/// Seed state extracted from an in-flight desktop transcript across a daemon
+/// restart so a resumed `DesktopTraceSession` preserves elapsed time, header,
+/// model, plan steps, and recent tool activity without blanking the card.
+#[derive(Clone, Debug, Default)]
+pub struct InitialTraceSeed {
+    pub started_epoch: i64,
+    pub header_note: Option<String>,
+    pub model: Option<String>,
+    pub focus: Option<String>,
+    pub steps: Option<Vec<crate::live_trace::PlanStep>>,
+    pub recent_tool_calls: Vec<(String, String)>,
+    pub current_turn_step_count: usize,
+}
+
 pub struct DesktopTraceSession {
     done: Arc<AtomicBool>,
     succeeded: Arc<AtomicBool>,
@@ -145,6 +159,39 @@ impl DesktopTraceSession {
         actor_key: String,
         actor_resolver: Option<ActorDisplayResolver>,
     ) -> Self {
+        Self::start_resumed(
+            api,
+            channel,
+            original,
+            workspace_root,
+            header_note,
+            standalone,
+            existing_card,
+            transcript_path,
+            lazy_post,
+            actor_key,
+            actor_resolver,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_resumed(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        standalone: bool,
+        existing_card: Option<Id>,
+        transcript_path: Option<PathBuf>,
+        lazy_post: bool,
+        actor_key: String,
+        actor_resolver: Option<ActorDisplayResolver>,
+        seed: Option<InitialTraceSeed>,
+        initial_tail_offset: Option<u64>,
+    ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
         let succeeded = Arc::new(AtomicBool::new(false));
@@ -165,13 +212,53 @@ impl DesktopTraceSession {
             if !lazy_post {
                 let _ = api.trigger_typing(channel);
             }
-            let mut trace = LiveTraceCard::new(workspace_root)
-                .with_locale(crate::i18n::process_locale())
-                .with_header_note(header_note);
+            let has_seed = seed.is_some();
+            let mut step_seq = 0u64;
+            let mut trace = if let Some(s) = seed {
+                let started_epoch = if s.started_epoch > 0 {
+                    s.started_epoch
+                } else {
+                    crate::live_trace::now_epoch_secs()
+                };
+                let recent_count = s.recent_tool_calls.len();
+                let prior = s.current_turn_step_count.saturating_sub(recent_count);
+                let mut t = LiveTraceCard::with_start(workspace_root, started_epoch, started)
+                    .with_locale(crate::i18n::process_locale())
+                    .with_adopted(existing_card.is_some())
+                    .with_header_note(s.header_note.or(header_note))
+                    .with_prior_steps(prior);
+                if let Some(m) = s.model {
+                    t.apply(LiveEvent::ModelInfo { model: m }, started);
+                }
+                if let Some(f) = s.focus {
+                    t.apply(LiveEvent::FocusUpdate { focus: f }, started);
+                }
+                if let Some(steps) = s.steps {
+                    t.apply(LiveEvent::StepsUpdate { steps }, started);
+                }
+                for (idx, (kind, detail)) in s.recent_tool_calls.into_iter().enumerate() {
+                    let sidx = (prior + idx + 1) as u64;
+                    t.apply(
+                        LiveEvent::StepStart {
+                            step_index: Some(sidx),
+                            kind,
+                            detail: Some(detail),
+                        },
+                        started,
+                    );
+                }
+                step_seq = s.current_turn_step_count as u64;
+                t
+            } else {
+                LiveTraceCard::new(workspace_root)
+                    .with_locale(crate::i18n::process_locale())
+                    .with_header_note(header_note)
+            };
             let mut card = existing_card;
+            let mut adopted_awaiting_data =
+                existing_card.is_some() && !trace.has_meaningful_activity();
             let mut last_rendered: Option<Value> = None;
             let mut last_patch = Instant::now();
-            let mut step_seq = 0u64;
             let mut pending_subagents: Vec<Option<String>> = Vec::new();
             let mut pending_background_task = false;
             let mut pending_background_label: Option<String> = None;
@@ -179,12 +266,14 @@ impl DesktopTraceSession {
             let mut last_non_self_cmd_label: Option<String> = None;
             let mut silent_outcome = SilentFinishOutcome::HandledSilently;
 
-            // If the transcript already exists at turn start, seek to EOF so prior turns never replay.
-            let mut tail_offset = transcript_path
-                .as_deref()
-                .and_then(|p| fs::metadata(p).ok())
-                .map(|m| m.len())
-                .unwrap_or(0);
+            // If the transcript already exists at turn start, seek to EOF (or resume offset).
+            let mut tail_offset = initial_tail_offset.unwrap_or_else(|| {
+                transcript_path
+                    .as_deref()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+            });
             let mut partial = String::new();
 
             let drain_transcript = |trace: &mut LiveTraceCard,
@@ -372,11 +461,14 @@ impl DesktopTraceSession {
                     let _ = api.trigger_typing(channel);
                     last_typing = now;
                 }
-                let ready_to_post = if lazy_post {
+                let ready_to_post = if lazy_post || has_seed {
                     trace.has_meaningful_activity()
                 } else {
                     now.duration_since(started) >= PROGRESS_CARD_DELAY
                 };
+                if trace.has_meaningful_activity() {
+                    adopted_awaiting_data = false;
+                }
                 if card.is_none() && ready_to_post {
                     let v2 = trace.render_running_v2(now, &[]);
                     let posted = if standalone {
@@ -407,6 +499,9 @@ impl DesktopTraceSession {
                         last_patch = now;
                     }
                 } else if let Some(id) = card {
+                    if adopted_awaiting_data {
+                        continue;
+                    }
                     let patch_interval = if trace.is_dirty() {
                         PROGRESS_PATCH_INTERVAL
                     } else {

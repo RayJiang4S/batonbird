@@ -59,6 +59,9 @@ const FULL_LOOKUP_MAX_SCAN_LINES: usize = 20_000;
 const FULL_LOOKUP_RETRY_ATTEMPTS: usize = 3;
 const FULL_LOOKUP_RETRY_SLEEP_MS: u64 = 50;
 const AUTO_REPLY_IDLE_BACKSTOP_GRACE: Duration = Duration::from_secs(8);
+const IN_FLIGHT_RECOVERY_MAX_AGE_SECS: i64 = 2 * 3600;
+const IN_FLIGHT_RECOVERY_MAX_SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const IN_FLIGHT_RECOVERY_CHUNK_BYTES: u64 = 256 * 1024;
 const SAME_TICK_PACE_MS: u64 = 150;
 const ASYNC_ANCHOR_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_ASYNC_REPLIES_PER_TURN: u32 = 3;
@@ -1007,6 +1010,104 @@ enum MirrorTurnKind {
     DiscordAutoReply { msg_id: u64, channel: u64 },
 }
 
+pub(crate) enum StartupAutoReplyRecovery {
+    None,
+    ResumedActive {
+        item: Box<crate::desktop_pull::DesktopQueueItem>,
+        seed: crate::desktop_pull::InitialTraceSeed,
+        scan_end_offset: u64,
+    },
+    DeliveredMissed {
+        #[cfg_attr(not(test), allow(dead_code))]
+        msg_id: u64,
+        #[cfg_attr(not(test), allow(dead_code))]
+        step: u64,
+        scan_end_offset: u64,
+    },
+    SettledWithoutSend {
+        #[allow(dead_code)]
+        msg_id: u64,
+        scan_end_offset: u64,
+    },
+}
+
+fn find_latest_explicit_user_input(path: &Path) -> Option<(u64, u64, u64, Value)> {
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+    let mut end = file_len;
+    let mut scan_end_offset: Option<u64> = None;
+    let mut tail_carry: Vec<u8> = Vec::new();
+    while end > 0 && file_len.saturating_sub(end) < IN_FLIGHT_RECOVERY_MAX_SCAN_BYTES {
+        let remaining = IN_FLIGHT_RECOVERY_MAX_SCAN_BYTES.saturating_sub(file_len - end);
+        let chunk_len = end.min(IN_FLIGHT_RECOVERY_CHUNK_BYTES).min(remaining);
+        if chunk_len == 0 {
+            break;
+        }
+        let start = end - chunk_len;
+        let mut chunk = vec![0u8; chunk_len as usize];
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut chunk).ok()?;
+        let mut combined = chunk;
+        combined.extend_from_slice(&tail_carry);
+        let skip_first = start > 0;
+        let mut first_skipped = false;
+        let mut next_carry_end = 0usize;
+        let mut lines: Vec<(u64, usize, usize)> = Vec::new();
+        let mut cursor = 0usize;
+        while let Some(rel_nl) = combined[cursor..].iter().position(|&b| b == b'\n') {
+            let nl_pos = cursor + rel_nl;
+            if skip_first && !first_skipped {
+                first_skipped = true;
+                next_carry_end = nl_pos + 1;
+            } else {
+                lines.push((start + cursor as u64, cursor, nl_pos));
+            }
+            cursor = nl_pos + 1;
+        }
+        if scan_end_offset.is_none() {
+            if let Some(&(_, _, last_nl)) = lines.last() {
+                scan_end_offset = Some(start + last_nl as u64 + 1);
+            } else if skip_first && first_skipped {
+                scan_end_offset = Some(start + next_carry_end as u64);
+            }
+        }
+        let final_end = scan_end_offset.unwrap_or(0);
+        for &(line_start, s_idx, e_idx) in lines.iter().rev() {
+            let Ok(text) = std::str::from_utf8(&combined[s_idx..e_idx]) else {
+                continue;
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() || !trimmed.contains("\"USER_INPUT\"") {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if val["type"].as_str() == Some("USER_INPUT")
+                && val["source"].as_str() == Some("USER_EXPLICIT")
+                && val["status"].as_str() == Some("DONE")
+                && let Some(step_index) = val["step_index"].as_u64()
+            {
+                let line_end = line_start.saturating_add((e_idx - s_idx + 1) as u64);
+                return Some((final_end.max(line_end), line_end, step_index, val));
+            }
+        }
+        if start == 0 {
+            break;
+        }
+        tail_carry = if first_skipped {
+            combined[..next_carry_end].to_vec()
+        } else {
+            combined
+        };
+        end = start;
+    }
+    None
+}
+
 /// Per-target 0-token mirror tailer. Starts strictly at EOF (`backfill = 0`).
 pub struct DesktopMirrorState {
     target_key: String,
@@ -1270,6 +1371,501 @@ impl DesktopMirrorState {
         }));
         self.reset_active_turn();
         self.clear_async_anchor();
+    }
+
+    /// Crash-safe startup recovery for `desktop_push` `auto` turns interrupted
+    /// by a daemon restart. Reconstructs trace state, in-flight mirror anchor,
+    /// and delivers at most once if the final `PLANNER_RESPONSE(DONE)` landed
+    /// during downtime. Never hijacks newer local desktop prompts.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn recover_in_flight_auto_reply_on_startup(
+        &mut self,
+        api: &DiscordPreview,
+        cursors: &MirrorCursorStore,
+        current_reply_gen: u64,
+        locale: Locale,
+        now: Instant,
+        hub: &crate::desktop_pull::DesktopHub,
+        clones: Option<&super::clone::CloneRegistry>,
+    ) -> StartupAutoReplyRecovery {
+        if !self.auto_reply_enabled {
+            return StartupAutoReplyRecovery::None;
+        }
+        let Some(actor) = self.actor_key.clone() else {
+            return StartupAutoReplyRecovery::None;
+        };
+        let Some(item) = hub.in_flight(&actor) else {
+            return StartupAutoReplyRecovery::None;
+        };
+        let now_epoch = crate::live_trace::now_epoch_secs();
+        if item.one_way_wakeup
+            || item.channel != self.channel.get()
+            || item.received_epoch <= 0
+            || now_epoch.saturating_sub(item.received_epoch) > IN_FLIGHT_RECOVERY_MAX_AGE_SECS
+        {
+            return StartupAutoReplyRecovery::None;
+        }
+        let Some((scan_end_offset, user_line_end, user_step, user_val)) =
+            find_latest_explicit_user_input(self.reader.path())
+        else {
+            return StartupAutoReplyRecovery::None;
+        };
+        let meta = hub.in_flight_auto_reply(&actor);
+        let meta_matches_item = meta.as_ref().filter(|m| m.msg_id == item.msg_id);
+        let matched = if meta_matches_item.is_some_and(|m| m.matched_user_step == Some(user_step))
+            || (meta_matches_item.is_none_or(|m| m.matched_user_step.is_none())
+                && self.last_mirrored_step > 0
+                && user_step == self.last_mirrored_step)
+        {
+            true
+        } else if meta_matches_item.is_none_or(|m| m.matched_user_step.is_none())
+            && user_step > self.last_mirrored_step
+        {
+            let content_truncated = has_truncated_content(&user_val);
+            let mut full_found = false;
+            let raw = if content_truncated {
+                let fetched = lookup_full_transcript_content_with_retry(
+                    self.reader.path(),
+                    user_step,
+                    "USER_INPUT",
+                );
+                full_found = fetched.is_some();
+                fetched.or_else(|| user_val["content"].as_str().map(str::to_owned))
+            } else {
+                user_val["content"].as_str().map(str::to_owned)
+            }
+            .unwrap_or_default();
+            let cleaned = strip_desktop_user_input_wrappers(&raw);
+            if cleaned.trim().is_empty() {
+                false
+            } else {
+                let fp = crate::desktop_pull::normalize_inbound_fingerprint(&cleaned);
+                let trunc_prefix_fp = (content_truncated && !full_found)
+                    .then(|| {
+                        crate::desktop_pull::normalize_inbound_prefix_fingerprint(&cleaned)
+                            .map(|(_, pfp)| pfp)
+                    })
+                    .flatten();
+                let (expected_fp, expected_prefix_fp) = if let Some(m) = meta_matches_item {
+                    (m.fingerprint, m.prefix_fingerprint)
+                } else {
+                    let (_, expected_content) =
+                        super::sidecar::format_push_payload_with_mode(&item, locale, true);
+                    (
+                        crate::desktop_pull::normalize_inbound_fingerprint(&expected_content),
+                        crate::desktop_pull::normalize_inbound_prefix_fingerprint(
+                            &expected_content,
+                        ),
+                    )
+                };
+                let fp_ok = fp == expected_fp
+                    || trunc_prefix_fp
+                        .is_some_and(|pfp| expected_prefix_fp.is_some_and(|(_, ep)| ep == pfp));
+                if fp_ok {
+                    if user_step > self.last_mirrored_step {
+                        self.last_mirrored_step = user_step;
+                        cursors.advance(&self.target_key, user_step);
+                    }
+                    hub.mark_in_flight_matched_user_step(
+                        &actor,
+                        item.msg_id,
+                        item.channel,
+                        expected_fp,
+                        expected_prefix_fp,
+                        user_step,
+                    );
+                }
+                fp_ok
+            }
+        } else {
+            false
+        };
+        if !matched {
+            return StartupAutoReplyRecovery::None;
+        }
+
+        // Forward-replay lines strictly after the matched USER_INPUT up to scan_end_offset.
+        let mut seed = crate::desktop_pull::InitialTraceSeed {
+            started_epoch: item.received_epoch,
+            ..crate::desktop_pull::InitialTraceSeed::default()
+        };
+        let mut pending_task_ids = BTreeSet::new();
+        let mut pending_subagent_ids = BTreeSet::new();
+        let mut has_async_delegation = false;
+        let mut last_cmd_summary: Option<String> = None;
+        let mut last_subagent_role: Option<String> = None;
+        let mut scheduled_tasks: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut bg_task_labels: BTreeMap<String, String> = BTreeMap::new();
+        let mut subagent_roles: BTreeMap<String, String> = BTreeMap::new();
+        let mut waiting_for_user_tool = false;
+        let mut last_turn_error: Option<String> = None;
+        let mut saw_self_sent = false;
+        let mut saw_hard_cancel = false;
+        let mut last_final_response: Option<(u64, String)> = None;
+
+        if scan_end_offset > user_line_end
+            && let Ok(mut f) = File::open(self.reader.path())
+            && f.seek(SeekFrom::Start(user_line_end)).is_ok()
+        {
+            let reader = BufReader::new(f.take(scan_end_offset - user_line_end));
+            for line_res in reader.lines() {
+                let Ok(line) = line_res else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let rec = crate::desktop_pull::parse_transcript_record(trimmed);
+                if let Some(m) = rec.model {
+                    seed.model = Some(crate::desktop_pull::merge_trace_model(
+                        seed.model.as_deref(),
+                        &m,
+                    ));
+                }
+                if let Some(focus) = rec.focus {
+                    seed.focus = Some(focus);
+                }
+                if let Some(steps) = rec.steps {
+                    seed.steps = Some(steps);
+                }
+                if !rec.tool_calls.is_empty() {
+                    for tc in rec.tool_calls {
+                        seed.current_turn_step_count =
+                            seed.current_turn_step_count.saturating_add(1);
+                        seed.recent_tool_calls.push(tc);
+                        if seed.recent_tool_calls.len() > 3 {
+                            let drop_n = seed.recent_tool_calls.len() - 3;
+                            seed.recent_tool_calls.drain(..drop_n);
+                        }
+                    }
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                match val["type"].as_str() {
+                    Some("GENERIC") => {
+                        let content = val["content"].as_str().unwrap_or("");
+                        if let Some(tid) = extract_background_task_id(content) {
+                            if let Some(desc) = extract_generic_task_description(content) {
+                                if is_passive_schedule_description(&desc) {
+                                    bounded_insert_map(
+                                        &mut scheduled_tasks,
+                                        tid.clone(),
+                                        extract_schedule_task_label(&desc),
+                                    );
+                                } else if classify_generic_background_task(&val).0 {
+                                    let label = last_cmd_summary.take().unwrap_or_else(|| {
+                                        let red =
+                                            crate::live_trace::redact_and_clip(&desc, None, 48);
+                                        crate::live_trace::format_command_step_detail(&red)
+                                    });
+                                    if !label.trim().is_empty() {
+                                        bounded_insert_map(&mut bg_task_labels, tid.clone(), label);
+                                    }
+                                }
+                            }
+                            if classify_generic_background_task(&val).0 {
+                                bounded_insert(&mut pending_task_ids, tid);
+                                has_async_delegation = true;
+                            }
+                        }
+                        if let Some(cid) = extract_created_subagent_id(content) {
+                            if let Some(role) = last_subagent_role.take() {
+                                bounded_insert_map(&mut subagent_roles, cid.clone(), role);
+                            }
+                            bounded_insert(&mut pending_subagent_ids, cid);
+                            has_async_delegation = true;
+                        }
+                    }
+                    Some("ERROR_MESSAGE") => {
+                        let raw_err = val["error"].as_str().unwrap_or("");
+                        let summary = crate::live_trace::redact_and_clip(
+                            raw_err,
+                            self.workspace_root.as_deref(),
+                            120,
+                        );
+                        last_turn_error = Some(summary);
+                    }
+                    Some("SYSTEM_MESSAGE") => {
+                        let env = parse_system_message_envelope(&val);
+                        let sender = env.sender.as_str();
+                        let content = env.body.as_str();
+                        if content.contains("stopped due to server restart")
+                            || content.contains("stopped due to user force cancellation")
+                        {
+                            saw_hard_cancel = true;
+                            continue;
+                        }
+                        if let Some(tid) = extract_finished_task_id(content)
+                            .or_else(|| sender.contains("/task-").then(|| sender.to_owned()))
+                        {
+                            pending_task_ids.remove(&tid);
+                        } else if is_uuid_like(sender) {
+                            pending_subagent_ids.remove(sender);
+                        }
+                    }
+                    Some("PLANNER_RESPONSE") => {
+                        if let Some(calls) = val["tool_calls"].as_array()
+                            && !calls.is_empty()
+                        {
+                            last_turn_error = None;
+                            last_final_response = None;
+                            waiting_for_user_tool = calls
+                                .iter()
+                                .any(|c| c["name"].as_str() == Some("ask_question"));
+                            for call in calls {
+                                let name = call["name"].as_str().unwrap_or("");
+                                let args = &call["args"];
+                                if matches!(name, "invoke_subagent" | "run_workflow") {
+                                    has_async_delegation = true;
+                                }
+                                if name == "invoke_subagent" {
+                                    let role = args["Role"]
+                                        .as_str()
+                                        .or_else(|| args["TypeName"].as_str())
+                                        .map(unquote_json_string)
+                                        .map(|s| s.trim().to_owned())
+                                        .filter(|s| !s.is_empty());
+                                    if role.is_some() {
+                                        last_subagent_role = role;
+                                    }
+                                } else if name == "run_command" {
+                                    let cmdline = args["CommandLine"]
+                                        .as_str()
+                                        .map(unquote_json_string)
+                                        .unwrap_or_default();
+                                    if !is_self_reply_or_send_command_str(&cmdline)
+                                        && !cmdline.contains("batonbird wait")
+                                        && !cmdline.contains("agent-relay wait")
+                                    {
+                                        let sum = args["toolSummary"]
+                                            .as_str()
+                                            .map(unquote_json_string)
+                                            .map(|s| s.trim().to_owned())
+                                            .filter(|s| !s.is_empty() && s != "run_command");
+                                        last_cmd_summary = sum.or_else(|| {
+                                            (!cmdline.trim().is_empty()).then(|| {
+                                                let red = crate::live_trace::redact_and_clip(
+                                                    &cmdline, None, 48,
+                                                );
+                                                crate::live_trace::format_command_step_detail(&red)
+                                            })
+                                        });
+                                    }
+                                }
+                                let cmdline = args["CommandLine"]
+                                    .as_str()
+                                    .map(unquote_json_string)
+                                    .unwrap_or_default();
+                                let summary = args["toolSummary"]
+                                    .as_str()
+                                    .map(unquote_json_string)
+                                    .unwrap_or_default();
+                                if is_self_reply_or_send_command_str(&cmdline)
+                                    || is_self_reply_or_send_command_str(&summary)
+                                {
+                                    saw_self_sent = true;
+                                }
+                            }
+                            continue;
+                        }
+                        let status = val["status"].as_str();
+                        if matches!(status, Some("CANCELED" | "CANCELLED" | "ERROR" | "FAILED")) {
+                            saw_hard_cancel = true;
+                            continue;
+                        }
+                        if status == Some("DONE")
+                            && let Some(step_index) = val["step_index"].as_u64()
+                        {
+                            last_turn_error = None;
+                            waiting_for_user_tool = false;
+                            let raw = if has_truncated_content(&val) {
+                                lookup_full_transcript_content_with_retry(
+                                    self.reader.path(),
+                                    step_index,
+                                    "PLANNER_RESPONSE",
+                                )
+                                .or_else(|| val["content"].as_str().map(str::to_owned))
+                            } else {
+                                val["content"].as_str().map(str::to_owned)
+                            }
+                            .unwrap_or_default();
+                            last_final_response = Some((step_index, raw));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        self.reader.sync_offset(scan_end_offset);
+        self.scheduled_tasks = scheduled_tasks;
+        self.bg_task_labels = bg_task_labels;
+        self.subagent_roles = subagent_roles;
+        self.last_cmd_summary = last_cmd_summary;
+        self.last_subagent_role = last_subagent_role;
+
+        if saw_self_sent {
+            let _ = hub.complete_turn(&actor, Some(item.msg_id), true);
+            hub.clear_unreplied_human_turn(&actor, Some(item.channel), Some(item.msg_id));
+            return StartupAutoReplyRecovery::SettledWithoutSend {
+                msg_id: item.msg_id,
+                scan_end_offset,
+            };
+        }
+        if saw_hard_cancel {
+            let _ = hub.complete_turn(&actor, Some(item.msg_id), false);
+            hub.clear_unreplied_human_turn(&actor, Some(item.channel), Some(item.msg_id));
+            return StartupAutoReplyRecovery::SettledWithoutSend {
+                msg_id: item.msg_id,
+                scan_end_offset,
+            };
+        }
+
+        let has_pending_async = !pending_task_ids.is_empty() || !pending_subagent_ids.is_empty();
+        if let Some((resp_step, raw)) = last_final_response {
+            if resp_step <= self.last_mirrored_step {
+                if has_pending_async {
+                    self.pending_task_ids = pending_task_ids;
+                    self.pending_subagent_ids = pending_subagent_ids;
+                    self.has_async_delegation = has_async_delegation;
+                    self.awaiting_async_finish = true;
+                    self.async_auto_reply_anchor = Some((item.msg_id, item.channel));
+                    self.async_anchor_at = Some(now);
+                    return StartupAutoReplyRecovery::ResumedActive {
+                        item: Box::new(item),
+                        seed,
+                        scan_end_offset,
+                    };
+                }
+                let _ = hub.complete_turn(&actor, Some(item.msg_id), true);
+                hub.clear_unreplied_human_turn(&actor, Some(item.channel), Some(item.msg_id));
+                return StartupAutoReplyRecovery::SettledWithoutSend {
+                    msg_id: item.msg_id,
+                    scan_end_offset,
+                };
+            }
+            if raw.trim().is_empty() && has_pending_async {
+                self.pending_task_ids = pending_task_ids;
+                self.pending_subagent_ids = pending_subagent_ids;
+                self.has_async_delegation = has_async_delegation;
+                self.awaiting_async_finish = true;
+                self.async_auto_reply_anchor = Some((item.msg_id, item.channel));
+                self.async_anchor_at = Some(now);
+                return StartupAutoReplyRecovery::ResumedActive {
+                    item: Box::new(item),
+                    seed,
+                    scan_end_offset,
+                };
+            }
+            if is_silent_reply_marker(&raw) {
+                self.last_mirrored_step = resp_step;
+                cursors.advance(&self.target_key, resp_step);
+                let _ = hub.complete_turn_ex(&actor, Some(item.msg_id), true, false);
+                hub.clear_unreplied_human_turn(&actor, Some(item.channel), Some(item.msg_id));
+                return StartupAutoReplyRecovery::SettledWithoutSend {
+                    msg_id: item.msg_id,
+                    scan_end_offset,
+                };
+            }
+            let target_ch = Id::new(item.channel).unwrap_or(self.channel);
+            let sent_opt = Id::new(item.msg_id).and_then(|reply_to| {
+                send_l1_auto_reply(
+                    api,
+                    target_ch,
+                    reply_to,
+                    &raw,
+                    self.owner_id,
+                    self.workspace_root.as_deref(),
+                    self.home_dir.as_deref(),
+                    locale,
+                    self.max_inline_chars,
+                )
+            });
+            if let Some(sent_ids) = sent_opt {
+                self.last_mirrored_step = resp_step;
+                cursors.advance(&self.target_key, resp_step);
+                let _ = hub.complete_turn(&actor, Some(item.msg_id), true);
+                hub.clear_unreplied_human_turn(&actor, Some(item.channel), Some(item.msg_id));
+                hub.bump_passive_fold(&actor);
+                hub.bump_channel_reply_gen(item.channel);
+                if let (Some(cs), Some(cid), Some(last_id)) =
+                    (clones, self.clone_id.as_deref(), sent_ids.last())
+                {
+                    cs.update_watermark(cid, last_id.get());
+                }
+                let summary = crate::live_trace::extract_task_subject(
+                    raw.trim(),
+                    self.workspace_root.as_deref(),
+                    80,
+                );
+                super::cockpit::record_recent_completion(
+                    &actor,
+                    item.channel,
+                    sent_ids.first().copied().map(Id::get),
+                    false,
+                    true,
+                    summary.as_deref(),
+                );
+                super::telemetry::record_mirror_sent();
+                let _ = super::emit(serde_json::json!({
+                    "desktop_auto_reply_recovered": item.msg_id,
+                    "actor": actor,
+                    "channel": item.channel,
+                    "reply_id": sent_ids.first().map(|i| i.get()),
+                    "parts": sent_ids.len(),
+                    "step": resp_step,
+                }));
+                if has_pending_async {
+                    self.pending_task_ids = pending_task_ids;
+                    self.pending_subagent_ids = pending_subagent_ids;
+                    self.has_async_delegation = has_async_delegation;
+                    self.awaiting_async_finish = true;
+                    self.async_auto_reply_anchor = Some((item.msg_id, item.channel));
+                    self.async_anchor_at = Some(now);
+                    self.async_replies_mirrored = self.async_replies_mirrored.saturating_add(1);
+                }
+                return StartupAutoReplyRecovery::DeliveredMissed {
+                    msg_id: item.msg_id,
+                    step: resp_step,
+                    scan_end_offset,
+                };
+            }
+            super::telemetry::record_mirror_fail();
+            let _ = super::emit(serde_json::json!({
+                "desktop_auto_reply_recover_failed": item.msg_id,
+                "actor": actor,
+                "channel": item.channel,
+                "step": resp_step,
+            }));
+            return StartupAutoReplyRecovery::None;
+        }
+
+        // Still mid-turn: restore active `DiscordAutoReply` mirror anchor and resume trace.
+        self.in_user_turn = true;
+        self.turn_kind = Some(MirrorTurnKind::DiscordAutoReply {
+            msg_id: item.msg_id,
+            channel: item.channel,
+        });
+        self.async_auto_reply_anchor = Some((item.msg_id, item.channel));
+        self.async_anchor_at = Some(now);
+        self.pending_task_ids = pending_task_ids;
+        self.pending_subagent_ids = pending_subagent_ids;
+        self.has_async_delegation = has_async_delegation;
+        self.waiting_for_user_tool = waiting_for_user_tool;
+        self.last_turn_error = last_turn_error;
+        self.turn_start_reply_gen = current_reply_gen;
+        let _ = super::emit(serde_json::json!({
+            "desktop_auto_reply_resumed": item.msg_id,
+            "actor": actor,
+            "user_step": user_step,
+        }));
+        StartupAutoReplyRecovery::ResumedActive {
+            item: Box::new(item),
+            seed,
+            scan_end_offset,
+        }
     }
 
     pub fn tick(
@@ -3781,5 +4377,495 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
                 .contains("Matched via prefix.")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn push_human_in_flight(
+        hub: &crate::desktop_pull::DesktopHub,
+        actor: &str,
+        msg_id: u64,
+        text: &str,
+        received_epoch: i64,
+    ) -> crate::desktop_pull::DesktopQueueItem {
+        let mut item = human_clone_for_test();
+        item.bot = actor.to_owned();
+        item.msg_id = msg_id;
+        item.chain_root = msg_id;
+        item.content = text.to_owned();
+        item.prompt = text.to_owned();
+        item.received_epoch = received_epoch;
+        hub.enqueue_local_notify(item.clone()).unwrap();
+        let _ = hub.sidecar_poll(
+            &[SidecarWatchTarget {
+                actor: actor.to_owned(),
+                conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+                delivery: "push".to_owned(),
+                as_user_human: true,
+            }],
+            Locale::En,
+            Duration::ZERO,
+            Some("0.15.2"),
+            &AtomicBool::new(false),
+        );
+        item
+    }
+
+    #[test]
+    fn startup_recovery_resumes_mid_turn_auto_reply_and_delivers_later_response() {
+        // Sub-case A: matched_user_step recorded in WAL before restart.
+        let dir = temp_dir("recover-mid-turn-wal");
+        let q_dir = dir.join("q");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let now_epoch = crate::live_trace::now_epoch_secs();
+
+        {
+            let mut queues = BTreeMap::new();
+            queues.insert(
+                "perf".to_owned(),
+                crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap(),
+            );
+            let hub = crate::desktop_pull::DesktopHub::new(queues);
+            hub.set_push_actor("perf", true);
+            let _item = push_human_in_flight(&hub, "perf", 8101, "run full audit", now_epoch - 40);
+            let mut mirror = DesktopMirrorState::new(
+                "route:perf".to_owned(),
+                Id::new(222).unwrap(),
+                tp.clone(),
+                None,
+                &cursors,
+                0,
+            )
+            .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+            .with_auto_reply_enabled(true);
+            append_line(
+                &tp,
+                r#"{"step_index":10,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nrun full audit\n</USER_REQUEST>"}"#,
+            );
+            append_line(
+                &tp,
+                r#"{"step_index":11,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"a.rs\""}}]}"#,
+            );
+            mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+            assert_eq!(
+                hub.in_flight_auto_reply("perf")
+                    .and_then(|m| m.matched_user_step),
+                Some(10)
+            );
+        }
+
+        // Simulate daemon restart: reopen queue + fresh hub + fresh mirror.
+        {
+            let mut queues = BTreeMap::new();
+            queues.insert(
+                "perf".to_owned(),
+                crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap(),
+            );
+            let hub = crate::desktop_pull::DesktopHub::new(queues);
+            let mut mirror = DesktopMirrorState::new(
+                "route:perf".to_owned(),
+                Id::new(222).unwrap(),
+                tp.clone(),
+                None,
+                &cursors,
+                0,
+            )
+            .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+            .with_auto_reply_enabled(true);
+            match mirror.recover_in_flight_auto_reply_on_startup(
+                &api,
+                &cursors,
+                0,
+                Locale::En,
+                Instant::now(),
+                &hub,
+                None,
+            ) {
+                StartupAutoReplyRecovery::ResumedActive { item, seed, .. } => {
+                    assert_eq!(item.msg_id, 8101);
+                    assert_eq!(seed.current_turn_step_count, 1);
+                    assert_eq!(seed.model.as_deref(), Some("gemini-4-neon-high"));
+                }
+                _ => panic!("expected ResumedActive for WAL-matched mid-turn"),
+            }
+            assert!(calls.lock().unwrap().is_empty());
+
+            append_line(
+                &tp,
+                r#"{"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"Audit complete."}"#,
+            );
+            mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+            assert!(hub.in_flight("perf").is_none());
+            let sent = calls.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0].2["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Audit complete.")
+            );
+            assert_eq!(
+                sent[0].2["message_reference"]["message_id"].as_str(),
+                Some("8101")
+            );
+        }
+
+        // Sub-case B: pre-v0.15.2 fallback (no WAL meta, last_mirrored_step == user_step).
+        let dir2 = temp_dir("recover-mid-turn-legacy");
+        let q_dir2 = dir2.join("q");
+        let tp2 = dir2.join("transcript.jsonl");
+        fs::write(&tp2, "").unwrap();
+        let cursors2 = MirrorCursorStore::open(&dir2).unwrap();
+        cursors2.advance("route:perf", 20);
+        let calls2 = Arc::new(Mutex::new(Vec::new()));
+        let api2 = mock_api(Arc::clone(&calls2));
+        let mut q2 = crate::desktop_pull::DesktopQueue::open(&q_dir2).unwrap();
+        let mut legacy_item = human_clone_for_test();
+        legacy_item.bot = "perf".to_owned();
+        legacy_item.msg_id = 8102;
+        legacy_item.chain_root = 8102;
+        legacy_item.received_epoch = now_epoch - 30;
+        q2.enqueue(legacy_item).unwrap();
+        let _ = q2.claim_next_push_with_policy("perf", true).unwrap();
+        assert!(q2.in_flight_auto_reply("perf").is_none());
+        let mut queues2 = BTreeMap::new();
+        queues2.insert("perf".to_owned(), q2);
+        let hub2 = crate::desktop_pull::DesktopHub::new(queues2);
+        append_line(
+            &tp2,
+            r#"{"step_index":20,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\nlegacy prompt\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp2,
+            r#"{"step_index":21,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"echo hi\""}}]}"#,
+        );
+        let mut mirror2 = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp2.clone(),
+            None,
+            &cursors2,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_auto_reply_enabled(true);
+        assert!(matches!(
+            mirror2.recover_in_flight_auto_reply_on_startup(
+                &api2,
+                &cursors2,
+                0,
+                Locale::En,
+                Instant::now(),
+                &hub2,
+                None,
+            ),
+            StartupAutoReplyRecovery::ResumedActive { .. }
+        ));
+        append_line(
+            &tp2,
+            r#"{"step_index":22,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"Legacy resumed reply."}"#,
+        );
+        mirror2.tick_with_context(&api2, &cursors2, 0, Locale::En, Some(&hub2), None);
+        assert!(hub2.in_flight("perf").is_none());
+        assert_eq!(calls2.lock().unwrap().len(), 1);
+        assert!(
+            calls2.lock().unwrap()[0].2["content"]
+                .as_str()
+                .unwrap()
+                .contains("Legacy resumed reply.")
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn startup_recovery_delivers_missed_reply_finished_during_downtime_idempotently() {
+        let dir = temp_dir("recover-missed-reply");
+        let q_dir = dir.join("q");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let now_epoch = crate::live_trace::now_epoch_secs();
+
+        {
+            let mut queues = BTreeMap::new();
+            queues.insert(
+                "perf".to_owned(),
+                crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap(),
+            );
+            let hub = crate::desktop_pull::DesktopHub::new(queues);
+            hub.set_push_actor("perf", true);
+            let _ = push_human_in_flight(&hub, "perf", 8201, "status please", now_epoch - 50);
+            let mut mirror = DesktopMirrorState::new(
+                "route:perf".to_owned(),
+                Id::new(222).unwrap(),
+                tp.clone(),
+                None,
+                &cursors,
+                0,
+            )
+            .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+            .with_auto_reply_enabled(true);
+            append_line(
+                &tp,
+                r#"{"step_index":30,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nstatus please\n</USER_REQUEST>"}"#,
+            );
+            mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+        }
+
+        // Final reply lands while daemon is down.
+        append_line(
+            &tp,
+            r#"{"step_index":31,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"All green after downtime."}"#,
+        );
+
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap(),
+        );
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        let mut mirror = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_auto_reply_enabled(true);
+        assert!(matches!(
+            mirror.recover_in_flight_auto_reply_on_startup(
+                &api,
+                &cursors,
+                0,
+                Locale::En,
+                Instant::now(),
+                &hub,
+                None,
+            ),
+            StartupAutoReplyRecovery::DeliveredMissed {
+                msg_id: 8201,
+                step: 31,
+                ..
+            }
+        ));
+        assert!(hub.in_flight("perf").is_none());
+        assert_eq!(cursors.get("route:perf"), 31);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(
+            calls.lock().unwrap()[0].2["content"]
+                .as_str()
+                .unwrap()
+                .contains("All green after downtime.")
+        );
+
+        // Second startup recovery is strictly idempotent (no duplicate send).
+        assert!(matches!(
+            mirror.recover_in_flight_auto_reply_on_startup(
+                &api,
+                &cursors,
+                0,
+                Locale::En,
+                Instant::now(),
+                &hub,
+                None,
+            ),
+            StartupAutoReplyRecovery::None
+        ));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_recovery_matches_downtime_user_input_by_fingerprint() {
+        let dir = temp_dir("recover-timing1-fp");
+        let q_dir = dir.join("q");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let now_epoch = crate::live_trace::now_epoch_secs();
+
+        {
+            let mut queues = BTreeMap::new();
+            queues.insert(
+                "perf".to_owned(),
+                crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap(),
+            );
+            let hub = crate::desktop_pull::DesktopHub::new(queues);
+            hub.set_push_actor("perf", true);
+            // Push occurs right before restart, BEFORE transcript USER_INPUT is written.
+            let _ = push_human_in_flight(&hub, "perf", 8301, "timing one check", now_epoch - 15);
+            assert!(
+                hub.in_flight_auto_reply("perf")
+                    .and_then(|m| m.matched_user_step)
+                    .is_none()
+            );
+        }
+
+        // During downtime, Sidecar's send-message lands in transcript.jsonl + final reply.
+        append_line(
+            &tp,
+            r#"{"step_index":40,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\ntiming one check\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":41,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"Timing one recovered."}"#,
+        );
+
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap(),
+        );
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        let mut mirror = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_auto_reply_enabled(true);
+        assert!(matches!(
+            mirror.recover_in_flight_auto_reply_on_startup(
+                &api,
+                &cursors,
+                0,
+                Locale::En,
+                Instant::now(),
+                &hub,
+                None,
+            ),
+            StartupAutoReplyRecovery::DeliveredMissed {
+                msg_id: 8301,
+                step: 41,
+                ..
+            }
+        ));
+        assert!(hub.in_flight("perf").is_none());
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(
+            calls.lock().unwrap()[0].2["content"]
+                .as_str()
+                .unwrap()
+                .contains("Timing one recovered.")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_recovery_refuses_newer_local_desktop_prompt_and_stale_orphan() {
+        let dir = temp_dir("recover-negative-safety");
+        let q_dir = dir.join("q");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let now_epoch = crate::live_trace::now_epoch_secs();
+
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap(),
+        );
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        hub.set_push_actor("perf", true);
+        let _ = push_human_in_flight(&hub, "perf", 8401, "discord task", now_epoch - 30);
+
+        // User wrote a brand-new private local desktop prompt (step 51 != discord task).
+        append_line(
+            &tp,
+            r#"{"step_index":51,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\nprivate local note\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":52,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"Private answer."}"#,
+        );
+        let mut mirror = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_auto_reply_enabled(true);
+        assert!(matches!(
+            mirror.recover_in_flight_auto_reply_on_startup(
+                &api,
+                &cursors,
+                0,
+                Locale::En,
+                Instant::now(),
+                &hub,
+                None,
+            ),
+            StartupAutoReplyRecovery::None
+        ));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "must never leak private local desktop reply to Discord"
+        );
+        assert_eq!(hub.in_flight("perf").map(|i| i.msg_id), Some(8401));
+
+        // Stale orphan older than 2h must also be refused.
+        let dir2 = temp_dir("recover-stale-orphan");
+        let q_dir2 = dir2.join("q");
+        let tp2 = dir2.join("transcript.jsonl");
+        fs::write(&tp2, "").unwrap();
+        let cursors2 = MirrorCursorStore::open(&dir2).unwrap();
+        let mut queues2 = BTreeMap::new();
+        queues2.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&q_dir2).unwrap(),
+        );
+        let hub2 = crate::desktop_pull::DesktopHub::new(queues2);
+        hub2.set_push_actor("perf", true);
+        let _ = push_human_in_flight(&hub2, "perf", 8402, "very old task", now_epoch - 3 * 3600);
+        append_line(
+            &tp2,
+            r#"{"step_index":60,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nvery old task\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp2,
+            r#"{"step_index":61,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"Old answer."}"#,
+        );
+        let mut mirror2 = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp2.clone(),
+            None,
+            &cursors2,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_auto_reply_enabled(true);
+        assert!(matches!(
+            mirror2.recover_in_flight_auto_reply_on_startup(
+                &api,
+                &cursors2,
+                0,
+                Locale::En,
+                Instant::now(),
+                &hub2,
+                None,
+            ),
+            StartupAutoReplyRecovery::None
+        ));
+        assert!(calls.lock().unwrap().is_empty());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
     }
 }

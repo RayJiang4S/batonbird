@@ -47,12 +47,27 @@ pub struct DesktopQueueItem {
     pub offline_notified: bool,
 }
 
+/// Durable crash-safe metadata tying an active `desktop_push` `auto` reply
+/// `in_flight` item to its injected `USER_INPUT` transcript step and fingerprint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedAutoReplyMeta {
+    pub msg_id: u64,
+    pub channel: u64,
+    pub fingerprint: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_fingerprint: Option<(usize, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_user_step: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedQueue {
     version: u32,
     next_seq: u64,
     pending: VecDeque<DesktopQueueItem>,
     in_flight: BTreeMap<String, DesktopQueueItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    in_flight_auto_reply: BTreeMap<String, PersistedAutoReplyMeta>,
 }
 
 /// Single-process durable queue for one or more `desktop_pull` bots sharing a directory.
@@ -80,6 +95,7 @@ impl DesktopQueue {
                 next_seq: 1,
                 pending: VecDeque::new(),
                 in_flight: BTreeMap::new(),
+                in_flight_auto_reply: BTreeMap::new(),
             }
         };
         Ok(Self {
@@ -150,6 +166,7 @@ impl DesktopQueue {
         // One-way terminal wakeups (`[完结]`/`[通知]`/`[失败通知]`) have no paired
         // reply to close them, so never occupy `in_flight` or report fake BUSY status.
         if !item.one_way_wakeup {
+            self.state.in_flight_auto_reply.remove(bot);
             self.state.in_flight.insert(bot.to_owned(), item.clone());
         }
         self.persist()?;
@@ -165,6 +182,7 @@ impl DesktopQueue {
             .is_some_and(|cur| cur.msg_id == item.msg_id)
         {
             self.state.in_flight.remove(bot);
+            self.state.in_flight_auto_reply.remove(bot);
         }
         self.state.pending.push_front(item);
         self.persist()
@@ -203,6 +221,7 @@ impl DesktopQueue {
         let displaced = if item.one_way_wakeup {
             None
         } else {
+            self.state.in_flight_auto_reply.remove(bot);
             self.state.in_flight.insert(bot.to_owned(), item.clone())
         };
         self.persist()?;
@@ -211,6 +230,55 @@ impl DesktopQueue {
 
     pub fn in_flight(&self, bot: &str) -> Option<DesktopQueueItem> {
         self.state.in_flight.get(bot).cloned()
+    }
+
+    pub fn in_flight_auto_reply(&self, bot: &str) -> Option<PersistedAutoReplyMeta> {
+        let cur = self.state.in_flight.get(bot)?;
+        let meta = self.state.in_flight_auto_reply.get(bot)?;
+        (meta.msg_id == cur.msg_id).then(|| meta.clone())
+    }
+
+    pub fn set_in_flight_auto_reply(
+        &mut self,
+        bot: &str,
+        meta: PersistedAutoReplyMeta,
+    ) -> Result<bool> {
+        let matches = self
+            .state
+            .in_flight
+            .get(bot)
+            .is_some_and(|cur| cur.msg_id == meta.msg_id);
+        if !matches {
+            return Ok(false);
+        }
+        self.state.in_flight_auto_reply.insert(bot.to_owned(), meta);
+        self.persist()?;
+        Ok(true)
+    }
+
+    pub fn set_in_flight_matched_user_step(
+        &mut self,
+        bot: &str,
+        msg_id: u64,
+        step_index: u64,
+    ) -> Result<bool> {
+        let matches = self
+            .state
+            .in_flight
+            .get(bot)
+            .is_some_and(|cur| cur.msg_id == msg_id);
+        if !matches {
+            return Ok(false);
+        }
+        let Some(meta) = self.state.in_flight_auto_reply.get_mut(bot) else {
+            return Ok(false);
+        };
+        if meta.msg_id != msg_id || meta.matched_user_step == Some(step_index) {
+            return Ok(false);
+        }
+        meta.matched_user_step = Some(step_index);
+        self.persist()?;
+        Ok(true)
     }
 
     pub fn has_pending(&self, bot: &str, msg_id: u64) -> bool {
@@ -263,6 +331,7 @@ impl DesktopQueue {
             return Ok(None);
         }
         let removed = self.state.in_flight.remove(bot);
+        self.state.in_flight_auto_reply.remove(bot);
         self.persist()?;
         Ok(removed)
     }

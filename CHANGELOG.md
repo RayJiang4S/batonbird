@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.15.2`
+
+- Persist crash-safe `in_flight_auto_reply` write-ahead metadata (`msg_id`, `channel`, `fingerprint`, `prefix_fingerprint`, `matched_user_step`) in `desktop-queue.json` (`src/desktop_pull/queue.rs`, `src/desktop_pull/hub.rs`) and rehydrate unmatched pushes plus unreplied human guards on daemon startup, maintaining 100% backward compatibility with legacy `version: 1` queue files.
+- Add `DesktopTraceSession::start_resumed` with `InitialTraceSeed`, initial tail offset, and `adopted_awaiting_data` protection (`src/desktop_pull/trace.rs`), plus `DesktopHub::resume_in_flight_trace`, so mid-turn desktop runs preserve their existing Discord trace card, elapsed time, model, plan steps, and recent tool activity across daemon restarts without blanking the card.
+- Add `DesktopMirrorState::recover_in_flight_auto_reply_on_startup` (`src/daemon/desktop_mirror.rs`) using bounded reverse-chunk transcript scanning (`<= 8 MiB`) and fail-closed ownership matching (`matched_user_step`, pre-WAL `last_mirrored_step`, or downtime fingerprint match) to either resume mid-turn `DiscordAutoReply` anchors or deliver a missed `PLANNER_RESPONSE(DONE)` at most once after downtime without hijacking newer local desktop prompts or stale orphans (`> 2h`).
+- Expand `reconcile_startup_traces` (`src/daemon/trace_observer.rs`) to include derived-transcript `desktop_pull` routes and active `desktop_actor` Clone Threads, and wire startup recovery deterministically before observer spawning and leftover card cleanup (including manual-mode `in_flight` resumption).
+
 ## `v0.15.1`
 
 - Exclude live Components V2 progress cards (`FLAG_IS_COMPONENTS_V2` or `nonce == "bb:p:<original>"`) inside `ReservedReply::reconcile_mode` and `readback_mode` (`src/gateway/wire/discord.rs`) so transient POST readback checks never misclassify a bot's own empty-content progress card as `receipt_content` or hide a missing reply behind a false `has_pair` match.

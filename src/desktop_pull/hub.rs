@@ -1,8 +1,8 @@
 //! Central coordinator owning queues, waiters, Sidecar push state, inbound
 //! auto-reply fingerprints, peer outcomes, and live trace session lifecycle.
 use super::{
-    ActorDisplayResolver, DesktopQueue, DesktopQueueItem, DesktopTraceSession,
-    TRANSCRIPT_ACTIVE_WINDOW, is_transcript_recently_active,
+    ActorDisplayResolver, DesktopQueue, DesktopQueueItem, DesktopTraceSession, InitialTraceSeed,
+    PersistedAutoReplyMeta, TRANSCRIPT_ACTIVE_WINDOW, is_transcript_recently_active,
 };
 use crate::{lane_runtime::Result, live_trace::SilentFinishOutcome, preview::DiscordPreview};
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,7 @@ pub(super) const PUSH_BACKOFF_STEPS_SECS: [u64; 4] = [2, 5, 15, 30];
 pub(super) const AUTO_REPLY_PUSH_TTL: Duration = Duration::from_secs(30 * 60);
 pub(super) const AUTO_REPLY_PUSH_CAP_PER_ACTOR: usize = 16;
 const AUTO_REPLY_PREFIX_FP_CHARS: usize = 256;
+const REHYDRATE_AUTO_REPLY_MAX_AGE_SECS: i64 = 2 * 3600;
 pub(super) const ONE_WAY_IDLE_SETTLE_GRACE: Duration = Duration::from_secs(15);
 pub(super) const ORPHAN_IN_FLIGHT_IDLE_GRACE: Duration = Duration::from_secs(60);
 
@@ -330,6 +331,59 @@ fn record_recent_item_locked(inner: &mut HubInner, item: &DesktopQueueItem) {
     }
 }
 
+fn rehydrate_persisted_in_flight_locked(inner: &mut HubInner, bot: &str, now: Instant) {
+    let now_epoch = crate::live_trace::now_epoch_secs();
+    let Some(q) = inner.queues.get(bot) else {
+        return;
+    };
+    let Some(item) = q.in_flight(bot) else {
+        return;
+    };
+    if item.one_way_wakeup {
+        return;
+    }
+    if let Some(meta) = q.in_flight_auto_reply(bot)
+        && meta.matched_user_step.is_none()
+        && (item.received_epoch <= 0
+            || now_epoch.saturating_sub(item.received_epoch) <= REHYDRATE_AUTO_REPLY_MAX_AGE_SECS)
+    {
+        let reply_gen_at_push = inner
+            .channel_reply_gen
+            .get(&meta.channel)
+            .copied()
+            .unwrap_or(0);
+        let buf = inner.auto_reply_pushes.entry(bot.to_owned()).or_default();
+        if !buf.iter().any(|e| e.msg_id == meta.msg_id) {
+            while buf.len() >= AUTO_REPLY_PUSH_CAP_PER_ACTOR {
+                buf.pop_front();
+            }
+            buf.push_back(PendingAutoReply {
+                channel: meta.channel,
+                msg_id: meta.msg_id,
+                fingerprint: meta.fingerprint,
+                prefix_fingerprint: meta.prefix_fingerprint,
+                pushed_at: now,
+                reply_gen_at_push,
+                matched_step: None,
+            });
+        }
+    }
+    if !item.sender_is_bot
+        && item.received_epoch > 0
+        && now_epoch.saturating_sub(item.received_epoch) <= UNREPLIED_GUARD_TTL_SECS
+    {
+        inner.unreplied_human_turns.insert(
+            bot.to_owned(),
+            UnrepliedHumanTurn {
+                msg_id: item.msg_id,
+                channel: item.channel,
+                claimed_epoch: item.received_epoch,
+                notified: false,
+            },
+        );
+    }
+}
+
 /// Coordinates persistent queues, blocking `wait` consumers, 3s offline notices,
 /// and 0-token `DesktopTraceSession` cards across all `desktop_pull` bots.
 pub struct DesktopHub {
@@ -341,33 +395,39 @@ pub struct DesktopHub {
 
 impl DesktopHub {
     pub fn new(queues: BTreeMap<String, DesktopQueue>) -> Self {
+        let now = Instant::now();
+        let bots: Vec<String> = queues.keys().cloned().collect();
+        let mut inner = HubInner {
+            queues,
+            waiters: BTreeMap::new(),
+            traces: BTreeMap::new(),
+            trace_meta: BTreeMap::new(),
+            trace_configs: BTreeMap::new(),
+            recent_items: BTreeMap::new(),
+            unreplied_human_turns: BTreeMap::new(),
+            passive_fold_state: BTreeMap::new(),
+            passive_peer_outcomes: BTreeMap::new(),
+            passive_observed_actors: std::collections::BTreeSet::new(),
+            channel_reply_gen: BTreeMap::new(),
+            passive_progress: BTreeMap::new(),
+            push_actors: std::collections::BTreeSet::new(),
+            sidecar_last_seen: None,
+            sidecar_version: None,
+            sidecar_conv_states: BTreeMap::new(),
+            sidecar_idle_since: BTreeMap::new(),
+            sidecar_inflight_pushes: BTreeMap::new(),
+            auto_reply_pushes: BTreeMap::new(),
+            next_sidecar_cmd_id: 1,
+            pending_sidecar_commands: VecDeque::new(),
+            inflight_sidecar_commands: BTreeMap::new(),
+            push_backoff: BTreeMap::new(),
+            next_gen: 1,
+        };
+        for bot in bots {
+            rehydrate_persisted_in_flight_locked(&mut inner, &bot, now);
+        }
         Self {
-            inner: Mutex::new(HubInner {
-                queues,
-                waiters: BTreeMap::new(),
-                traces: BTreeMap::new(),
-                trace_meta: BTreeMap::new(),
-                trace_configs: BTreeMap::new(),
-                recent_items: BTreeMap::new(),
-                unreplied_human_turns: BTreeMap::new(),
-                passive_fold_state: BTreeMap::new(),
-                passive_peer_outcomes: BTreeMap::new(),
-                passive_observed_actors: std::collections::BTreeSet::new(),
-                channel_reply_gen: BTreeMap::new(),
-                passive_progress: BTreeMap::new(),
-                push_actors: std::collections::BTreeSet::new(),
-                sidecar_last_seen: None,
-                sidecar_version: None,
-                sidecar_conv_states: BTreeMap::new(),
-                sidecar_idle_since: BTreeMap::new(),
-                sidecar_inflight_pushes: BTreeMap::new(),
-                auto_reply_pushes: BTreeMap::new(),
-                next_sidecar_cmd_id: 1,
-                pending_sidecar_commands: VecDeque::new(),
-                inflight_sidecar_commands: BTreeMap::new(),
-                push_backoff: BTreeMap::new(),
-                next_gen: 1,
-            }),
+            inner: Mutex::new(inner),
             draining: AtomicBool::new(false),
             sidecar_signal: Arc::new((Mutex::new(0), Condvar::new())),
             actor_resolver: None,
@@ -545,6 +605,18 @@ impl DesktopHub {
                         inner.channel_reply_gen.get(&channel).copied().unwrap_or(0);
                     let fp = normalize_inbound_fingerprint(&content);
                     let prefix_fingerprint = normalize_inbound_prefix_fingerprint(&content);
+                    if let Some(queue) = inner.queues.get_mut(actor) {
+                        let _ = queue.set_in_flight_auto_reply(
+                            actor,
+                            PersistedAutoReplyMeta {
+                                msg_id,
+                                channel,
+                                fingerprint: fp,
+                                prefix_fingerprint,
+                                matched_user_step: None,
+                            },
+                        );
+                    }
                     let q = inner.auto_reply_pushes.entry(actor.to_owned()).or_default();
                     q.retain(|e| now.duration_since(e.pushed_at) <= AUTO_REPLY_PUSH_TTL);
                     while q.len() >= AUTO_REPLY_PUSH_CAP_PER_ACTOR {
@@ -876,7 +948,13 @@ impl DesktopHub {
             })?;
         let found = q.get_mut(found_idx)?;
         found.matched_step = Some(step_index);
-        Some((found.msg_id, found.channel, found.reply_gen_at_push))
+        let msg_id = found.msg_id;
+        let channel = found.channel;
+        let reply_gen_at_push = found.reply_gen_at_push;
+        if let Some(queue) = inner.queues.get_mut(actor) {
+            let _ = queue.set_in_flight_matched_user_step(actor, msg_id, step_index);
+        }
+        Some((msg_id, channel, reply_gen_at_push))
     }
 
     pub fn sidecar_report_states(&self, states: Vec<SidecarConvState>) -> Value {
@@ -1044,6 +1122,7 @@ impl DesktopHub {
         }
         let queue = DesktopQueue::open(queue_dir)?;
         inner.queues.insert(bot.to_owned(), queue);
+        rehydrate_persisted_in_flight_locked(&mut inner, bot, Instant::now());
         Ok(())
     }
 
@@ -1715,6 +1794,117 @@ impl DesktopHub {
 
     pub fn in_flight(&self, bot: &str) -> Option<DesktopQueueItem> {
         self.inner.lock().ok()?.queues.get(bot)?.in_flight(bot)
+    }
+
+    pub fn in_flight_auto_reply(&self, bot: &str) -> Option<PersistedAutoReplyMeta> {
+        self.inner
+            .lock()
+            .ok()?
+            .queues
+            .get(bot)?
+            .in_flight_auto_reply(bot)
+    }
+
+    /// Persist `matched_user_step` for an in-flight auto-reply item, creating
+    /// metadata on demand when upgrading an active pre-WAL `in_flight` item.
+    pub fn mark_in_flight_matched_user_step(
+        &self,
+        bot: &str,
+        msg_id: u64,
+        channel: u64,
+        fingerprint: u64,
+        prefix_fingerprint: Option<(usize, u64)>,
+        step_index: u64,
+    ) {
+        if let Ok(mut inner) = self.inner.lock()
+            && let Some(queue) = inner.queues.get_mut(bot)
+        {
+            if queue
+                .in_flight_auto_reply(bot)
+                .is_some_and(|m| m.msg_id == msg_id)
+            {
+                let _ = queue.set_in_flight_matched_user_step(bot, msg_id, step_index);
+            } else {
+                let _ = queue.set_in_flight_auto_reply(
+                    bot,
+                    PersistedAutoReplyMeta {
+                        msg_id,
+                        channel,
+                        fingerprint,
+                        prefix_fingerprint,
+                        matched_user_step: Some(step_index),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Resume a `DesktopTraceSession` for an already `in_flight` item after a
+    /// daemon restart without displacing any newer active trace.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_in_flight_trace(
+        &self,
+        item: &DesktopQueueItem,
+        api: Arc<DiscordPreview>,
+        workspace_root: Option<PathBuf>,
+        transcript_path: Option<PathBuf>,
+        existing_card: Option<Id>,
+        seed: InitialTraceSeed,
+        initial_tail_offset: Option<u64>,
+    ) -> bool {
+        let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
+            return false;
+        };
+        let resumed = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return false;
+            };
+            if inner.traces.contains_key(&item.bot) {
+                return false;
+            }
+            let matches_in_flight = inner
+                .queues
+                .get(&item.bot)
+                .and_then(|q| q.in_flight(&item.bot))
+                .is_some_and(|cur| cur.msg_id == item.msg_id);
+            if !matches_in_flight {
+                return false;
+            }
+            let standalone = item.deliver_to_home && item.is_collab;
+            let header_note = seed.header_note.clone();
+            let sess = DesktopTraceSession::start_resumed(
+                Arc::clone(&api),
+                ch,
+                orig,
+                workspace_root,
+                header_note,
+                standalone,
+                existing_card,
+                transcript_path,
+                false,
+                item.bot.clone(),
+                self.actor_resolver.clone(),
+                Some(seed),
+                initial_tail_offset,
+            );
+            inner.traces.insert(item.bot.clone(), sess);
+            inner.trace_meta.insert(
+                item.bot.clone(),
+                ActiveTraceMeta {
+                    channel: ch,
+                    orig_msg_id: orig,
+                    api,
+                    one_way_wakeup: false,
+                    started_at: Instant::now(),
+                },
+            );
+            true
+        };
+        if resumed {
+            crate::daemon::cockpit::notify_cockpit_dirty();
+            crate::daemon::telemetry::notify_work_idle_changed();
+        }
+        resumed
     }
 
     pub fn in_flight_items(&self) -> Vec<DesktopQueueItem> {

@@ -238,22 +238,23 @@ pub(crate) fn reconcile_startup_traces(
     clients: &BTreeMap<String, Arc<DiscordPreview>>,
     registry: &ActiveTraceRegistry,
 ) -> BTreeMap<String, ActiveTraceEntry> {
-    let eligible_desktop_actors: BTreeSet<String> = daemon
+    let mut eligible_desktop_actors: BTreeSet<String> = daemon
         .routes
         .iter()
         .filter(|r| {
             r.spec.mode.is_live()
                 && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
-                && matches!(
-                    r.spec.runtime,
-                    DaemonRuntimeSpec::DesktopPull {
-                        transcript_path: Some(_),
-                        ..
-                    }
-                )
+                && matches!(r.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
         })
         .map(|r| r.bot.actor_key.clone())
         .collect();
+    for rec in clones.list(None, false) {
+        if rec.status == super::clone::CloneStatus::Active
+            && let Some(ref actor) = rec.desktop_actor
+        {
+            eligible_desktop_actors.insert(actor.clone());
+        }
+    }
     let now_epoch = now_epoch_secs();
     let mut adopted_desktop: BTreeMap<String, ActiveTraceEntry> = BTreeMap::new();
     for entry in registry.list() {
@@ -890,6 +891,10 @@ impl PassiveObserverState {
 
     pub(crate) fn tail_offset(&self) -> u64 {
         self.reader.offset()
+    }
+
+    pub(crate) fn sync_tail_offset(&mut self, offset: u64) {
+        self.reader.sync_offset(offset);
     }
 
     pub(crate) fn with_actor_resolver(mut self, resolver: ActorDisplayResolver) -> Self {
@@ -1679,18 +1684,141 @@ pub(crate) fn spawn_passive_observers(
             h.register_passive_observed_actor(&bot_key);
         }
 
+        let init_fold = hub_bg
+            .as_deref()
+            .map(|h| h.passive_fold_state(&bot_key).0)
+            .unwrap_or(0);
+        let init_reply_gen = hub_bg
+            .as_deref()
+            .map(|h| h.channel_reply_gen(ch.get()))
+            .unwrap_or(0);
+        let init_auto_reply = can_attach_bridge
+            && daemon_bg.effective_route_delivery(&lane_key, &bot_key, route_default_delivery)
+                == crate::daemon_config::DesktopDeliveryMode::Push
+            && daemon_bg.effective_route_reply_mode(&lane_key, route_default_reply_mode)
+                == crate::daemon_config::DesktopReplyMode::Auto;
+        let mut init_mirror = can_attach_bridge.then(|| {
+            super::desktop_mirror::DesktopMirrorState::new(
+                format!("route:{bot_key}"),
+                ch,
+                initial_path.clone(),
+                ws.clone(),
+                &cursors_bg,
+                init_reply_gen,
+            )
+            .with_scope(mirror_scope)
+            .with_max_inline_chars(max_inline_chars)
+            .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
+            .with_mirror_enabled(enable_mirror)
+            .with_auto_reply_enabled(init_auto_reply)
+        });
+        let mut resume_offset: Option<u64> = None;
+        let mut route_adopted_entry: Option<ActiveTraceEntry> = None;
+        if init_auto_reply && let (Some(m), Some(h)) = (init_mirror.as_mut(), hub_bg.as_deref()) {
+            match m.recover_in_flight_auto_reply_on_startup(
+                &api,
+                &cursors_bg,
+                init_reply_gen,
+                locale,
+                Instant::now(),
+                h,
+                None,
+            ) {
+                super::desktop_mirror::StartupAutoReplyRecovery::ResumedActive {
+                    item,
+                    mut seed,
+                    scan_end_offset,
+                } => {
+                    let prev_entry = adopted_entry;
+                    if let Some(ref entry) = prev_entry {
+                        if entry.started_epoch > 0 {
+                            seed.started_epoch = entry.started_epoch;
+                        }
+                        if entry.header_note.is_some() {
+                            seed.header_note = entry.header_note.clone();
+                        }
+                    }
+                    let resumed = h.resume_in_flight_trace(
+                        &item,
+                        Arc::clone(&api),
+                        ws.clone(),
+                        Some(initial_path.clone()),
+                        prev_entry.as_ref().and_then(|e| Id::new(e.card_msg_id)),
+                        seed,
+                        Some(scan_end_offset),
+                    );
+                    if !resumed && let Some(old) = prev_entry {
+                        collapse_and_unregister_desktop(daemon, clients, &registry, &old);
+                    }
+                    resume_offset = Some(scan_end_offset);
+                }
+                super::desktop_mirror::StartupAutoReplyRecovery::DeliveredMissed {
+                    scan_end_offset,
+                    ..
+                }
+                | super::desktop_mirror::StartupAutoReplyRecovery::SettledWithoutSend {
+                    scan_end_offset,
+                    ..
+                } => {
+                    if let Some(old) = adopted_entry {
+                        collapse_and_unregister_desktop(daemon, clients, &registry, &old);
+                    }
+                    resume_offset = Some(scan_end_offset);
+                }
+                super::desktop_mirror::StartupAutoReplyRecovery::None => {
+                    route_adopted_entry = adopted_entry;
+                }
+            }
+        } else if !init_auto_reply
+            && let Some(h) = hub_bg.as_deref()
+            && let Some(item) = h.in_flight(&bot_key).filter(|i| !i.one_way_wakeup)
+            && adopted_entry.is_some()
+        {
+            let snap = scan_initial_transcript_tail(&initial_path, parser.as_ref());
+            let file_age_secs = fs::metadata(&initial_path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map_or(u64::MAX, |d| d.as_secs());
+            if !snap.last_turn_finished && file_age_secs <= ADOPTED_FRESH_MAX_AGE_SECS {
+                let prev_entry = adopted_entry.expect("checked is_some");
+                let seed = crate::desktop_pull::InitialTraceSeed {
+                    started_epoch: if prev_entry.started_epoch > 0 {
+                        prev_entry.started_epoch
+                    } else {
+                        item.received_epoch
+                    },
+                    header_note: prev_entry.header_note.clone(),
+                    model: snap.last_model,
+                    focus: snap.current_focus,
+                    steps: snap.current_steps,
+                    recent_tool_calls: snap.recent_tool_calls,
+                    current_turn_step_count: snap.current_turn_step_count,
+                };
+                let resumed = h.resume_in_flight_trace(
+                    &item,
+                    Arc::clone(&api),
+                    ws.clone(),
+                    Some(initial_path.clone()),
+                    Id::new(prev_entry.card_msg_id),
+                    seed,
+                    Some(snap.file_len),
+                );
+                if !resumed {
+                    collapse_and_unregister_desktop(daemon, clients, &registry, &prev_entry);
+                }
+                resume_offset = Some(snap.file_len);
+            } else {
+                route_adopted_entry = adopted_entry;
+            }
+        } else {
+            route_adopted_entry = adopted_entry;
+        }
+
         if let Ok(handle) = thread::Builder::new()
             .name(format!("passive-obs-{bot_key}"))
             .spawn(move || {
                 let mut current_path = initial_path;
-                let init_fold = hub_bg
-                    .as_deref()
-                    .map(|h| h.passive_fold_state(&bot_key).0)
-                    .unwrap_or(0);
-                let init_reply_gen = hub_bg
-                    .as_deref()
-                    .map(|h| h.channel_reply_gen(ch.get()))
-                    .unwrap_or(0);
                 let mut state = has_explicit_tp.then(|| {
                     PassiveObserverState::new(
                         bot_key.clone(),
@@ -1698,7 +1826,7 @@ pub(crate) fn spawn_passive_observers(
                         ws.clone(),
                         current_path.clone(),
                         Arc::clone(&parser),
-                        adopted_entry,
+                        route_adopted_entry,
                         &api,
                         &reg,
                         init_fold,
@@ -1707,32 +1835,12 @@ pub(crate) fn spawn_passive_observers(
                     .with_initial_reply_gen(init_reply_gen)
                     .with_actor_resolver(Arc::clone(&resolver_bg))
                 });
-                let init_auto_reply = can_attach_bridge
-                    && daemon_bg.effective_route_delivery(
-                        &lane_key,
-                        &bot_key,
-                        route_default_delivery,
-                    ) == crate::daemon_config::DesktopDeliveryMode::Push
-                    && daemon_bg.effective_route_reply_mode(&lane_key, route_default_reply_mode)
-                        == crate::daemon_config::DesktopReplyMode::Auto;
-                let mut mirror = can_attach_bridge.then(|| {
-                    super::desktop_mirror::DesktopMirrorState::new(
-                        format!("route:{bot_key}"),
-                        ch,
-                        current_path.clone(),
-                        ws.clone(),
-                        &cursors_bg,
-                        init_reply_gen,
-                    )
-                    .with_scope(mirror_scope)
-                    .with_max_inline_chars(max_inline_chars)
-                    .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
-                    .with_mirror_enabled(enable_mirror)
-                    .with_auto_reply_enabled(init_auto_reply)
-                });
-                let init_offset = state
-                    .as_ref()
-                    .map(PassiveObserverState::tail_offset)
+                if let (Some(obs), Some(off)) = (state.as_mut(), resume_offset) {
+                    obs.sync_tail_offset(off);
+                }
+                let mut mirror = init_mirror;
+                let init_offset = resume_offset
+                    .or_else(|| state.as_ref().map(PassiveObserverState::tail_offset))
                     .or_else(|| mirror.as_ref().map(|m| m.tail_offset()))
                     .unwrap_or_else(|| fs::metadata(&current_path).map(|m| m.len()).unwrap_or(0));
                 if let Some(ref mut m) = mirror {
@@ -1885,6 +1993,120 @@ pub(crate) fn spawn_passive_observers(
             handles.push(handle);
         }
     }
+    let mut initial_clone_mirrors: BTreeMap<String, super::desktop_mirror::DesktopMirrorState> =
+        BTreeMap::new();
+    {
+        let locale = daemon.default_locale;
+        let max_inline_chars = daemon.config.delivery.max_inline_chars;
+        let owner_id = Some(daemon.config.owner.get());
+        for rec in clones.list(None, false) {
+            if rec.status != super::clone::CloneStatus::Active
+                || crate::collab::is_restricted_shared_domain(&rec.trust_domain)
+            {
+                continue;
+            }
+            let eff_auto_reply = super::clone::effective_clone_desktop_delivery(daemon, &rec)
+                == crate::daemon_config::DesktopDeliveryMode::Push
+                && super::clone::effective_clone_desktop_reply_mode(daemon, &rec)
+                    == crate::daemon_config::DesktopReplyMode::Auto;
+            if !rec.mirror_desktop_turns && !eff_auto_reply {
+                continue;
+            }
+            let Some(ref actor_key) = rec.desktop_actor else {
+                continue;
+            };
+            let Some(thread_id) = Id::new(rec.thread_id) else {
+                continue;
+            };
+            let Some(api) = clients.get(&rec.owner_bot) else {
+                continue;
+            };
+            let Some((_, tp_opt, ws_opt)) = super::clone::resolve_clone_desktop_meta_with_overrides(
+                daemon,
+                Some(&overrides),
+                &rec,
+            ) else {
+                continue;
+            };
+            let Some(tp) = tp_opt else {
+                continue;
+            };
+            if mirrored_solo_keys.contains(&(thread_id.get(), tp.clone())) {
+                continue;
+            }
+            let reply_gen = hub
+                .as_deref()
+                .map(|h| h.channel_reply_gen(thread_id.get()))
+                .unwrap_or(0);
+            let ws_dir = ws_opt.or_else(|| Some(rec.cwd.clone()));
+            let mut m = super::desktop_mirror::DesktopMirrorState::new(
+                format!("clone:{}", rec.clone_id),
+                thread_id,
+                tp.clone(),
+                ws_dir.clone(),
+                &mirror_cursors,
+                reply_gen,
+            )
+            .with_scope(rec.mirror_scope)
+            .with_max_inline_chars(max_inline_chars)
+            .with_auto_reply_context(
+                Some(actor_key.clone()),
+                Some(rec.clone_id.clone()),
+                owner_id,
+            )
+            .with_mirror_enabled(rec.mirror_desktop_turns)
+            .with_auto_reply_enabled(eff_auto_reply);
+            if eff_auto_reply && let Some(h) = hub.as_deref() {
+                match m.recover_in_flight_auto_reply_on_startup(
+                    api,
+                    &mirror_cursors,
+                    reply_gen,
+                    locale,
+                    Instant::now(),
+                    h,
+                    Some(clones.as_ref()),
+                ) {
+                    super::desktop_mirror::StartupAutoReplyRecovery::ResumedActive {
+                        item,
+                        mut seed,
+                        scan_end_offset,
+                    } => {
+                        let prev_entry = adopted.remove(actor_key);
+                        if let Some(ref entry) = prev_entry {
+                            if entry.started_epoch > 0 {
+                                seed.started_epoch = entry.started_epoch;
+                            }
+                            if entry.header_note.is_some() {
+                                seed.header_note = entry.header_note.clone();
+                            }
+                        }
+                        let resumed = h.resume_in_flight_trace(
+                            &item,
+                            Arc::clone(api),
+                            ws_dir,
+                            Some(tp),
+                            prev_entry.as_ref().and_then(|e| Id::new(e.card_msg_id)),
+                            seed,
+                            Some(scan_end_offset),
+                        );
+                        if !resumed && let Some(old) = prev_entry {
+                            collapse_and_unregister_desktop(daemon, clients, &registry, &old);
+                        }
+                    }
+                    super::desktop_mirror::StartupAutoReplyRecovery::DeliveredMissed { .. }
+                    | super::desktop_mirror::StartupAutoReplyRecovery::SettledWithoutSend {
+                        ..
+                    } => {
+                        if let Some(old) = adopted.remove(actor_key) {
+                            collapse_and_unregister_desktop(daemon, clients, &registry, &old);
+                        }
+                    }
+                    super::desktop_mirror::StartupAutoReplyRecovery::None => {}
+                }
+            }
+            initial_clone_mirrors.insert(rec.clone_id.clone(), m);
+        }
+    }
     for (_, leftover) in adopted {
         collapse_and_unregister_desktop(daemon, clients, &registry, &leftover);
     }
@@ -1901,7 +2123,7 @@ pub(crate) fn spawn_passive_observers(
         .name("clone-desktop-mirror".to_owned())
         .spawn(move || {
             let mut active_mirrors: BTreeMap<String, super::desktop_mirror::DesktopMirrorState> =
-                BTreeMap::new();
+                initial_clone_mirrors;
             let locale = daemon_sup.default_locale;
             let max_inline_chars = daemon_sup.config.delivery.max_inline_chars;
             let owner_id = Some(daemon_sup.config.owner.get());
@@ -4589,6 +4811,184 @@ mod tests {
 
         // Second poll sees nothing new.
         assert!(reader.poll().lines.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_startup_traces_includes_active_desktop_clones_and_resumed_as_user_turn_keeps_card()
+    {
+        let dir = temp_dir("reconcile-desktop-clone-and-as-user");
+        let state_dir = dir.join("state");
+        let q_dir = dir.join("q-derived");
+        let tp = dir.join("as-user-transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&state_dir).unwrap();
+        let now = now_epoch_secs();
+        // Derived-transcript route card + active desktop clone card.
+        reg.register(ActiveTraceEntry {
+            channel_id: 100,
+            card_msg_id: 9001,
+            actor_key: "lead-derived".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: now - 20,
+            is_v2: true,
+            header_note: Some("-# active route".to_owned()),
+        });
+        reg.register(ActiveTraceEntry {
+            channel_id: 101,
+            card_msg_id: 9002,
+            actor_key: "clone-desk".to_owned(),
+            runtime_kind: TraceRuntimeKind::Desktop,
+            started_epoch: now - 15,
+            is_v2: true,
+            header_note: Some("-# active clone".to_owned()),
+        });
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": state_dir,
+            "bots": [
+                {"actor_key": "lead-derived", "bot": 40, "keychain_service": "s", "keychain_account": "a"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-derived-solo",
+                    "channel": 100,
+                    "bot_actor": "lead-derived",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": q_dir,
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "delivery": "push",
+                        "desktop_reply_mode": "auto"
+                    }
+                }
+            ]
+        });
+        let daemon = crate::daemon_config::ValidatedDaemon::compile(
+            crate::daemon_config::DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let clones = CloneRegistry::open(&state_dir).unwrap();
+        clones
+            .insert(super::super::clone::CloneRecord {
+                clone_id: "clone-desk".to_owned(),
+                owner_bot: "lead-derived".to_owned(),
+                parent_channel: 100,
+                thread_id: 101,
+                name: "Desk Clone".to_owned(),
+                engine: super::super::engines::ActiveEngine::Agy,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: Some(false),
+                trust_domain: "private_solo".to_owned(),
+                status: super::super::clone::CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: BTreeSet::new(),
+                linked_roots: BTreeSet::new(),
+                created_epoch: now - 60,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: Some("clone-desk".to_owned()),
+                desktop_conversation: Some("22222222-2222-3333-4444-555555555555".to_owned()),
+                desktop_transcript_path: Some(tp.clone()),
+                pending_fork: false,
+                transport: None,
+                mirror_desktop_turns: true,
+                mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            })
+            .unwrap();
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut clients = BTreeMap::new();
+        clients.insert("lead-derived".to_owned(), Arc::clone(&api));
+
+        let adopted = reconcile_startup_traces(&daemon, &clones, &clients, &reg);
+        assert_eq!(
+            adopted.get("lead-derived").map(|e| e.card_msg_id),
+            Some(9001)
+        );
+        assert_eq!(adopted.get("clone-desk").map(|e| e.card_msg_id), Some(9002));
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "neither derived-transcript route nor active desktop clone card may be collapsed"
+        );
+
+        // Verify resumed `--as-user` USER_INPUT turn keeps card 9001 alive inside DesktopHub.
+        let mut q = crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap();
+        let item = crate::desktop_pull::DesktopQueueItem {
+            seq: 1,
+            bot: "lead-derived".to_owned(),
+            lane_key: "lead-derived-solo".to_owned(),
+            guild: 3,
+            channel: 100,
+            channel_alias: None,
+            msg_id: 9101,
+            sender_id: 1,
+            sender_label: "Owner".to_owned(),
+            sender_is_bot: false,
+            sender_actor: None,
+            content: "long task".to_owned(),
+            prompt: "long task".to_owned(),
+            reference_id: None,
+            received_epoch: now - 20,
+            is_collab: false,
+            deliver_to_home: false,
+            one_way_wakeup: false,
+            hop: 0,
+            effective_max_hops: 0,
+            chain_root: 9101,
+            trace_channel: 100,
+            trace_card_id: Some(9001),
+            offline_notified: false,
+        };
+        q.enqueue(item.clone()).unwrap();
+        let _ = q.claim_next_push_with_policy("lead-derived", true).unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert("lead-derived".to_owned(), q);
+        let hub = DesktopHub::new(queues);
+        let entry = &adopted["lead-derived"];
+        let resumed = hub.resume_in_flight_trace(
+            &item,
+            Arc::clone(&api),
+            Some(dir.clone()),
+            Some(tp),
+            Id::new(entry.card_msg_id),
+            crate::desktop_pull::InitialTraceSeed {
+                started_epoch: entry.started_epoch,
+                header_note: entry.header_note.clone(),
+                model: Some("gemini-4-neon-high".to_owned()),
+                focus: None,
+                steps: None,
+                recent_tool_calls: vec![("read_file".to_owned(), "src/main.rs".to_owned())],
+                current_turn_step_count: 3,
+            },
+            Some(0),
+        );
+        assert!(resumed);
+        assert!(hub.has_active_trace("lead-derived"));
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "DELETE" && p.ends_with("/9001")),
+            "resumed --as-user turn must preserve pre-restart trace card"
+        );
+        let _ = hub.finish_active_trace("lead-derived", true);
         let _ = fs::remove_dir_all(&dir);
     }
 }

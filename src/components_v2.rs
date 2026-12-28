@@ -90,6 +90,16 @@ pub struct CollapsibleItem {
 
 /// Components V2 `Collapsible` (`type: 24`, up to 10 expandable items).
 pub fn collapsible(items: Vec<CollapsibleItem>) -> Option<Value> {
+    collapsible_inner(None, items)
+}
+
+/// Components V2 `Collapsible` (`type: 24`) with an explicit positive component `id`
+/// so Discord clients keep each drawer's expand/collapse state isolated across edits.
+pub fn collapsible_with_id(id: u32, items: Vec<CollapsibleItem>) -> Option<Value> {
+    collapsible_inner((id > 0).then_some(id), items)
+}
+
+fn collapsible_inner(id: Option<u32>, items: Vec<CollapsibleItem>) -> Option<Value> {
     let built: Vec<Value> = items
         .into_iter()
         .take(MAX_COLLAPSIBLE_ITEMS)
@@ -115,10 +125,14 @@ pub fn collapsible(items: Vec<CollapsibleItem>) -> Option<Value> {
         })
         .collect();
     (!built.is_empty()).then(|| {
-        json!({
+        let mut val = json!({
             "type": 24,
             "items": built
-        })
+        });
+        if let Some(cid) = id {
+            val["id"] = json!(cid);
+        }
+        val
     })
 }
 

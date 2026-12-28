@@ -2,6 +2,11 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.11.4`
+
+- Isolate Live Cockpit `Collapsible` (`type: 24`) drawers with stable positive component IDs (`collapsible_with_id` in `components_v2.rs`): `1001` (`Unread Completions`), `1002` (`Idle`), and `1003` (`Federation`). Clearing `Unread Completions` no longer shifts `Idle` to index `0` or inherits its expanded state in Discord clients.
+- Render Live Cockpit `Unread Completions` summaries as plain text followed by fixed short jump links (`[Jump](url)` / localized equivalent, or `[View reply](url)` when summary-less) instead of putting dynamic emoji/CJK text inside Markdown link brackets, permanently preventing raw `https://discord.com/channels/...` URL leaks on Discord iOS.
+
 ## `v0.11.3`
 
 - Suppress writes to Clone Threads archived mid-turn (e.g. self-archive evicting an active Codex/AGY turn):

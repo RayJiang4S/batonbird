@@ -1766,8 +1766,12 @@ pub(crate) fn render_cockpit_v2(
 
     let body = join_lines_within_char_budget(&body_lines, MAX_BODY_CHARS, locale);
 
-    // 3. Collapsed bottom drawers (optional Unread Completions above Idle & Federation).
-    let mut items = Vec::new();
+    // 3. Collapsed bottom drawers: each drawer lives in its own `type: 24` block with a
+    //    stable component `id` so clearing Unread Completions never shifts Idle's expand state.
+    const COCKPIT_DRAWER_ID_RECENT: u32 = 1001;
+    const COCKPIT_DRAWER_ID_IDLE: u32 = 1002;
+    const COCKPIT_DRAWER_ID_FEDERATION: u32 = 1003;
+    let mut extra: Vec<Value> = Vec::new();
     if !snap.recent_completions.is_empty() {
         let recent_lines: Vec<String> = snap
             .recent_completions
@@ -1775,35 +1779,45 @@ pub(crate) fn render_cockpit_v2(
             .take(MAX_RECENT_COMPLETIONS)
             .map(|it| {
                 let icon = if it.ok { "✅" } else { "❌" };
-                let label = it
+                let clean_summary = it
                     .summary
                     .as_deref()
                     .map(|s| sanitize_markdown_link_label(s, MAX_RECENT_SUMMARY_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        if it.ok {
-                            locale.pick("View reply", "查看回复").to_owned()
-                        } else {
-                            locale.pick("View error", "查看异常").to_owned()
-                        }
-                    });
-                let summary_link = if let Some(mid) = it.message_id {
-                    format!(
-                        "[{label}](https://discord.com/channels/{}/{}/{})",
+                    .filter(|s| !s.is_empty());
+                let detail = if let Some(mid) = it.message_id {
+                    let url = format!(
+                        "https://discord.com/channels/{}/{}/{}",
                         snap.guild_id, it.channel_id, mid
-                    )
+                    );
+                    match clean_summary {
+                        Some(summary) => {
+                            let jump = locale.pick("Jump", "直达");
+                            format!("{summary} · [{jump}]({url})")
+                        }
+                        None => {
+                            let fallback = if it.ok {
+                                locale.pick("View reply", "查看回复")
+                            } else {
+                                locale.pick("View error", "查看异常")
+                            };
+                            format!("[{fallback}]({url})")
+                        }
+                    }
                 } else {
-                    label
+                    clean_summary.unwrap_or_else(|| {
+                        if it.ok {
+                            locale.pick("Done", "已完成").to_owned()
+                        } else {
+                            locale.pick("Failed", "执行异常").to_owned()
+                        }
+                    })
                 };
                 let target = if it.is_clone {
                     format!("**{}** › 🧬 <#{}>", it.owner_display, it.channel_id)
                 } else {
                     format!("<#{}>", it.channel_id)
                 };
-                format!(
-                    "{icon} {target} · {summary_link} · <t:{}:R>",
-                    it.ended_epoch
-                )
+                format!("{icon} {target} · {detail} · <t:{}:R>", it.ended_epoch)
             })
             .collect();
         let recent_text = join_lines_within_char_budget(&recent_lines, MAX_RECENT_CHARS, locale);
@@ -1811,19 +1825,24 @@ pub(crate) fn render_cockpit_v2(
             Locale::En => format!("📬 Unread Completions ({})", snap.recent_completions.len()),
             Locale::ZhCn => format!("📬 待查看完成（{}）", snap.recent_completions.len()),
         };
-        items.push(CollapsibleItem {
-            label: recent_label,
-            description: Some(
-                locale
-                    .pick(
-                        "Tap summary to jump · auto-clears on reply",
-                        "点击摘要直达 · 回复后自动消项",
-                    )
-                    .to_owned(),
-            ),
-            expanded: false,
-            components: vec![components_v2::text_display(recent_text)],
-        });
+        if let Some(block) = components_v2::collapsible_with_id(
+            COCKPIT_DRAWER_ID_RECENT,
+            vec![CollapsibleItem {
+                label: recent_label,
+                description: Some(
+                    locale
+                        .pick(
+                            "Tap Jump to open · reply or react ✅ to clear",
+                            "点「直达」跳转 · 回复或点 ✅ 消项",
+                        )
+                        .to_owned(),
+                ),
+                expanded: false,
+                components: vec![components_v2::text_display(recent_text)],
+            }],
+        ) {
+            extra.push(block);
+        }
     }
     let idle_mains = snap.idle_groups.iter().filter(|g| !g.main_busy).count();
     let total_idle_clones: usize = snap.idle_groups.iter().map(|g| g.idle_clones.len()).sum();
@@ -1935,16 +1954,21 @@ pub(crate) fn render_cockpit_v2(
             format!("🟢 空闲总览（{idle_mains} 主 · {total_idle_clones} 分身）")
         }
     };
-    items.push(CollapsibleItem {
-        label: idle_label,
-        description: Some(
-            locale
-                .pick("Grouped by main channel", "按主频道聚合")
-                .to_owned(),
-        ),
-        expanded: false,
-        components: idle_components,
-    });
+    if let Some(block) = components_v2::collapsible_with_id(
+        COCKPIT_DRAWER_ID_IDLE,
+        vec![CollapsibleItem {
+            label: idle_label,
+            description: Some(
+                locale
+                    .pick("Grouped by main channel", "按主频道聚合")
+                    .to_owned(),
+            ),
+            expanded: false,
+            components: idle_components,
+        }],
+    ) {
+        extra.push(block);
+    }
 
     if snap.federation_enabled {
         let fed_lines: Vec<String> = if snap.remote_nodes.is_empty() {
@@ -2064,15 +2088,19 @@ pub(crate) fn render_cockpit_v2(
                 Locale::ZhCn => format!("{ok_nodes} 台在线"),
             }
         };
-        items.push(CollapsibleItem {
-            label: fed_label,
-            description: Some(fed_desc),
-            expanded: false,
-            components: vec![components_v2::text_display(fed_text)],
-        });
+        if let Some(block) = components_v2::collapsible_with_id(
+            COCKPIT_DRAWER_ID_FEDERATION,
+            vec![CollapsibleItem {
+                label: fed_label,
+                description: Some(fed_desc),
+                expanded: false,
+                components: vec![components_v2::text_display(fed_text)],
+            }],
+        ) {
+            extra.push(block);
+        }
     }
 
-    let extra: Vec<Value> = components_v2::collapsible(items).into_iter().collect();
     let footer_owned = manual_refreshed_epoch.map(|ep| match locale {
         Locale::En => format!("Updated <t:{ep}:R>"),
         Locale::ZhCn => format!("上次变动 <t:{ep}:R>"),
@@ -3176,19 +3204,107 @@ mod tests {
         let idle_pos = rs.find("空闲总览").unwrap();
         assert!(recent_pos < idle_pos);
         assert!(!rs.contains("[<#"));
-        assert!(
-            rs.contains(
-                "**Chief** › 🧬 <#209> · [Patched](https://discord.com/channels/3/209/909)"
-            )
-        );
+        assert!(rs.contains(
+            "**Chief** › 🧬 <#209> · Patched · [直达](https://discord.com/channels/3/209/909)"
+        ));
+        assert!(rs.contains("点「直达」跳转 · 回复或点 ✅ 消项"));
         assert!(rs.contains("bb:cockpit_clear_recent"));
         assert!(rs.contains("✓ 全部已读"));
-        assert!(
-            render_cockpit_v2(&with_recent, Locale::En, None)
-                .to_string()
-                .contains("✓ Mark all read")
-        );
+        let en_recent = render_cockpit_v2(&with_recent, Locale::En, None).to_string();
+        assert!(en_recent.contains("✓ Mark all read"));
+        assert!(en_recent.contains(
+            "**Chief** › 🧬 <#209> · Patched · [Jump](https://discord.com/channels/3/209/909)"
+        ));
+        assert!(en_recent.contains("Tap Jump to open · reply or react ✅ to clear"));
         assert!(!rs.contains("bb:cockpit_refresh"));
+
+        // Stable independent collapsible IDs (1001 recent, 1002 idle, 1003 federation)
+        // plus emoji/CJK summaries rendered outside Markdown link brackets.
+        let tricky = CockpitSnapshot {
+            guild_id: 3,
+            federation_enabled: true,
+            recent_completions: vec![
+                CockpitRecentItem {
+                    owner_bot: "chief".to_owned(),
+                    owner_display: "Chief".to_owned(),
+                    channel_id: 210,
+                    message_id: Some(910),
+                    is_clone: true,
+                    ok: true,
+                    ended_epoch: t0 + 30,
+                    summary: Some("第三项已确认 ✅ 历史记录不追溯。；第四项...".to_owned()),
+                },
+                CockpitRecentItem {
+                    owner_bot: "chief".to_owned(),
+                    owner_display: "Chief".to_owned(),
+                    channel_id: 211,
+                    message_id: Some(911),
+                    is_clone: false,
+                    ok: true,
+                    ended_epoch: t0 + 31,
+                    summary: None,
+                },
+            ],
+            ..CockpitSnapshot::default()
+        };
+        let tricky_zh = render_cockpit_v2(&tricky, Locale::ZhCn, None);
+        let tricky_en = render_cockpit_v2(&tricky, Locale::En, None);
+        let tricky_zs = tricky_zh.to_string();
+        let tricky_es = tricky_en.to_string();
+        assert!(tricky_zs.contains(
+            "第三项已确认 ✅ 历史记录不追溯。；第四项... · [直达](https://discord.com/channels/3/210/910)"
+        ));
+        assert!(tricky_es.contains(
+            "第三项已确认 ✅ 历史记录不追溯。；第四项... · [Jump](https://discord.com/channels/3/210/910)"
+        ));
+        assert!(tricky_zs.contains("[查看回复](https://discord.com/channels/3/211/911)"));
+        assert!(tricky_es.contains("[View reply](https://discord.com/channels/3/211/911)"));
+        assert!(!tricky_zs.contains("[第三项已确认"));
+        assert!(components_v2::count_v2_components(&tricky_zh) <= 40);
+        assert!(tricky_zs.chars().count() < 4000);
+
+        let drawers_with: Vec<(u64, String)> = tricky_zh[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == 24)
+            .map(|c| {
+                assert_eq!(c["items"].as_array().unwrap().len(), 1);
+                (
+                    c["id"].as_u64().unwrap(),
+                    c["items"][0]["label"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(drawers_with.len(), 3);
+        assert_eq!(drawers_with[0].0, 1001);
+        assert!(drawers_with[0].1.contains("待查看完成"));
+        assert_eq!(drawers_with[1].0, 1002);
+        assert!(drawers_with[1].1.contains("空闲总览"));
+        assert_eq!(drawers_with[2].0, 1003);
+        assert!(drawers_with[2].1.contains("跨机联邦"));
+
+        let mut cleared = tricky;
+        cleared.recent_completions.clear();
+        let cleared_zh = render_cockpit_v2(&cleared, Locale::ZhCn, None);
+        let drawers_without: Vec<(u64, String)> = cleared_zh[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == 24)
+            .map(|c| {
+                assert_eq!(c["items"].as_array().unwrap().len(), 1);
+                (
+                    c["id"].as_u64().unwrap(),
+                    c["items"][0]["label"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(drawers_without.len(), 2);
+        assert_eq!(drawers_without[0].0, 1002);
+        assert!(drawers_without[0].1.contains("空闲总览"));
+        assert_eq!(drawers_without[1].0, 1003);
+        assert!(drawers_without[1].1.contains("跨机联邦"));
 
         // Persist recent_completions + last_change_epoch in `0600` cockpit.json & backward-compat load.
         let dir = temp_dir("persist-inbox");
@@ -3849,12 +3965,12 @@ mod tests {
         assert!(zs.contains("🔴 `peer-c` · 失联"));
         assert!(!zs.contains("点击展开"));
 
-        // Federation collapsible stays collapsed by default even when degraded.
+        // Federation collapsible stays collapsed by default in its own id=1003 drawer even when degraded.
         let coll = zh[0]["components"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|c| c["type"] == 24)
+            .find(|c| c["type"] == 24 && c["id"] == 1003)
             .unwrap();
         let fed_item = coll["items"]
             .as_array()

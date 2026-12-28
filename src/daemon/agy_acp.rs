@@ -757,6 +757,79 @@ impl AgyAcpHandle {
     }
 }
 
+struct AgyOutputAccumulator {
+    committed_segments: Vec<String>,
+    committed_len: usize,
+    current_segment: String,
+    fallback_segment: Option<String>,
+    saw_tool_after_text: bool,
+    max_chars: usize,
+}
+
+impl AgyOutputAccumulator {
+    fn new(max_chars: usize) -> Self {
+        Self {
+            committed_segments: Vec::new(),
+            committed_len: 0,
+            current_segment: String::new(),
+            fallback_segment: None,
+            saw_tool_after_text: false,
+            max_chars,
+        }
+    }
+
+    /// Record a tool/plan boundary without discarding `current_segment`, so a
+    /// trailing housekeeping tool call never swallows a completed final reply.
+    fn on_tool_or_plan(&mut self) {
+        if !self.current_segment.trim().is_empty() {
+            self.saw_tool_after_text = true;
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &str) {
+        if self.saw_tool_after_text {
+            if chunk.trim().is_empty() {
+                return;
+            }
+            self.fallback_segment = Some(std::mem::take(&mut self.current_segment));
+            self.saw_tool_after_text = false;
+        }
+        let budget = self.max_chars.saturating_sub(self.committed_len);
+        if self.current_segment.len() + chunk.len() <= budget {
+            self.current_segment.push_str(chunk);
+        }
+    }
+
+    fn on_prompt_superseded(&mut self) {
+        let seg = if !self.current_segment.trim().is_empty() {
+            std::mem::take(&mut self.current_segment)
+        } else {
+            self.fallback_segment.take().unwrap_or_default()
+        };
+        let trimmed = seg.trim();
+        if !trimmed.is_empty() {
+            let sep_cost = if self.committed_segments.is_empty() {
+                0
+            } else {
+                2
+            };
+            let budget = self.max_chars.saturating_sub(self.committed_len);
+            if sep_cost + trimmed.len() <= budget {
+                self.committed_len = self.committed_len.saturating_add(sep_cost + trimmed.len());
+                self.committed_segments.push(trimmed.to_owned());
+            }
+        }
+        self.current_segment.clear();
+        self.fallback_segment = None;
+        self.saw_tool_after_text = false;
+    }
+
+    fn finish(mut self) -> String {
+        self.on_prompt_superseded();
+        self.committed_segments.join("\n\n")
+    }
+}
+
 fn extract_chunk_text(update: &Value) -> Option<String> {
     if let Some(s) = update
         .pointer("/content/text")
@@ -1111,8 +1184,7 @@ pub(crate) fn run_agy_turn_on_pool(
     let mut open_schedule_calls: HashSet<String> = HashSet::new();
     let mut active_schedule_until: Option<Instant> = None;
     let mut active_schedule_unbounded = false;
-    let mut output = String::new();
-    let mut need_segment_sep = false;
+    let mut output_acc = AgyOutputAccumulator::new(MAX_OUTPUT_CHARS);
     let mut output_bytes: u64 = 0;
     let mut cancel_sent_at: Option<Instant> = None;
     let transcript_path = std::env::var_os("HOME")
@@ -1189,7 +1261,7 @@ pub(crate) fn run_agy_turn_on_pool(
             Ok(AgyTurnEvent::PromptSuperseded) => {
                 watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
                 handle.touch();
-                need_segment_sep = true;
+                output_acc.on_prompt_superseded();
             }
             Ok(AgyTurnEvent::Notification {
                 session_id: ev_sid,
@@ -1207,6 +1279,7 @@ pub(crate) fn run_agy_turn_on_pool(
                 let kind_tag = update["sessionUpdate"].as_str().unwrap_or("");
                 match kind_tag {
                     "tool_call" => {
+                        output_acc.on_tool_or_plan();
                         if !watchdog.first_fired() {
                             watchdog.mark_first_fired();
                             on_first_step();
@@ -1271,6 +1344,7 @@ pub(crate) fn run_agy_turn_on_pool(
                         if matches!(status, "completed" | "failed" | "error" | "cancelled")
                             && !call_id.is_empty()
                         {
+                            output_acc.on_tool_or_plan();
                             open_schedule_calls.remove(call_id);
                             if completed_steps.insert(call_id.to_owned())
                                 && let Some(idx) = step_map.get(call_id).copied()
@@ -1290,21 +1364,7 @@ pub(crate) fn run_agy_turn_on_pool(
                         }
                         if let Some(chunk) = extract_chunk_text(&update) {
                             output_bytes = output_bytes.saturating_add(chunk.len() as u64);
-                            if need_segment_sep
-                                && !output.is_empty()
-                                && !output.ends_with('\n')
-                                && !chunk.starts_with('\n')
-                            {
-                                if output.len() + 2 <= MAX_OUTPUT_CHARS {
-                                    output.push_str("\n\n");
-                                }
-                                need_segment_sep = false;
-                            } else if need_segment_sep {
-                                need_segment_sep = false;
-                            }
-                            if output.len() + chunk.len() <= MAX_OUTPUT_CHARS {
-                                output.push_str(&chunk);
-                            }
+                            output_acc.push_chunk(&chunk);
                             if let Some(ref tx) = progress_tx {
                                 let _ = tx.try_send(LiveEvent::StreamPreview { text: chunk });
                             }
@@ -1322,10 +1382,11 @@ pub(crate) fn run_agy_turn_on_pool(
                     }
                     "plan" => {
                         let steps = extract_plan_steps(&update);
-                        if !steps.is_empty()
-                            && let Some(ref tx) = progress_tx
-                        {
-                            let _ = tx.try_send(LiveEvent::StepsUpdate { steps });
+                        if !steps.is_empty() {
+                            output_acc.on_tool_or_plan();
+                            if let Some(ref tx) = progress_tx {
+                                let _ = tx.try_send(LiveEvent::StepsUpdate { steps });
+                            }
                         }
                     }
                     _ => {}
@@ -1343,7 +1404,7 @@ pub(crate) fn run_agy_turn_on_pool(
                     "cancelled" => Err("cancelled"),
                     "error" | "failed" => Err("agy_turn_failed"),
                     _ => Ok(EngineTurnOutput {
-                        text: output.trim().to_owned(),
+                        text: output_acc.finish(),
                         session_id: Some(session_id),
                     }),
                 };
@@ -1426,6 +1487,22 @@ def finish_prompt_chain(sid, req_id, base_text):
         p = subprocess.Popen(["sleep", "60"])
         with open(PID_FILE, "w") as pf:
             pf.write(str(p.pid))
+    if MODE == "intermediate_chatter":
+        emit_update(sid, {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Starting background task..."}}}})
+        emit_update(sid, {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "kind": "execute", "title": "run job"}})
+        emit_update(sid, {{"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed"}})
+        emit_update(sid, {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Waiting for upload..."}}}})
+        emit_update(sid, {{"sessionUpdate": "tool_call", "toolCallId": "tc-2", "kind": "execute", "title": "upload"}})
+        emit_update(sid, {{"sessionUpdate": "tool_call_update", "toolCallId": "tc-2", "status": "completed"}})
+        emit_update(sid, {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Final grading report."}}}})
+        finish_send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+        return
+    if MODE == "trailing_tool":
+        emit_update(sid, {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Complete final reply."}}}})
+        emit_update(sid, {{"sessionUpdate": "tool_call", "toolCallId": "tc-1", "kind": "execute", "title": "update_steps"}})
+        emit_update(sid, {{"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed"}})
+        finish_send({{"jsonrpc": "2.0", "id": req_id, "result": {{"stopReason": "end_turn"}}}})
+        return
 
     emit_update(sid, {{"sessionUpdate": "agent_thought_chunk", "content": {{"type": "text", "text": "SECRET_THOUGHT_LEAK"}}}})
     emit_update(sid, {{"sessionUpdate": "usage_update", "used": 10, "size": 100}})
@@ -2310,5 +2387,134 @@ for raw in sys.stdin:
             resolve_agy_timeout_stage("first_timeout", Some("schedule"), &open, true, None, now),
             "first_timeout"
         );
+    }
+
+    #[test]
+    fn agy_output_accumulator_strips_pre_tool_chatter_preserves_trailing_tool_and_steer_epochs() {
+        // 1. Multiple tool_call boundaries strip earlier narration and keep only final report.
+        let mut a1 = AgyOutputAccumulator::new(MAX_OUTPUT_CHARS);
+        a1.push_chunk("Starting job...");
+        a1.on_tool_or_plan();
+        a1.push_chunk("Waiting upload...");
+        a1.on_tool_or_plan();
+        a1.push_chunk("Final report.");
+        assert_eq!(a1.finish(), "Final report.");
+
+        // 2. Terminal tool_call_update flips when new non-empty text arrives after completion.
+        let mut a2 = AgyOutputAccumulator::new(MAX_OUTPUT_CHARS);
+        a2.push_chunk("Job launched...");
+        a2.on_tool_or_plan();
+        a2.push_chunk("Grading done.");
+        assert_eq!(a2.finish(), "Grading done.");
+
+        // 3. Final reply followed by trailing housekeeping tool_call + whitespace stays intact.
+        let mut a3 = AgyOutputAccumulator::new(MAX_OUTPUT_CHARS);
+        a3.push_chunk("Complete answer.");
+        a3.on_tool_or_plan();
+        a3.push_chunk("\n  ");
+        assert_eq!(a3.finish(), "Complete answer.");
+
+        // 4. Mid-turn Steer (PromptSuperseded) preserves final segment of each epoch joined by \n\n.
+        let mut a4 = AgyOutputAccumulator::new(MAX_OUTPUT_CHARS);
+        a4.push_chunk("narr1");
+        a4.on_tool_or_plan();
+        a4.push_chunk("ans1");
+        a4.on_prompt_superseded();
+        a4.push_chunk("narr2");
+        a4.on_tool_or_plan();
+        a4.push_chunk("ans2");
+        assert_eq!(a4.finish(), "ans1\n\nans2");
+
+        // 5. Multi-chunk text inside a single segment preserves spaces verbatim.
+        let mut a5 = AgyOutputAccumulator::new(MAX_OUTPUT_CHARS);
+        a5.push_chunk("Hello");
+        a5.push_chunk(" ");
+        a5.push_chunk("world");
+        assert_eq!(a5.finish(), "Hello world");
+    }
+
+    #[test]
+    fn persistent_agy_deferred_segment_flip_e2e_strips_chatter_and_keeps_trailing_tool_answer() {
+        let dir = base_dir("deferred-flip");
+        let models = test_models();
+
+        // Case 1: intermediate narration before tool calls is stripped from final reply
+        // while still forwarded live via StreamPreview.
+        let exe1 = write_mock_agy(&dir, "intermediate_chatter");
+        let pool1 = EngineSessionPool::new();
+        let (tx1, rx1) = mpsc::sync_channel(64);
+        let s1 = AgyTurnSpec {
+            guild: Id::new(1).unwrap(),
+            owner: Id::new(2).unwrap(),
+            bot: Id::new(3).unwrap(),
+            channel: Id::new(4).unwrap(),
+            profile: Id::new(5).unwrap(),
+            worker: Id::new(6).unwrap(),
+            conversation: "11111111-2222-3333-4444-555555555555",
+            models: &models,
+            executable: &exe1,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: std::slice::from_ref(&dir),
+            system_prompt_file: None,
+            sandbox: true,
+            model_override: None,
+            planner_override: None,
+            effort_override: None,
+            dynamic_models: &[],
+        };
+        let out1 = pool1
+            .run_agy_turn(
+                "flip-1",
+                &s1,
+                false,
+                "grade",
+                Some("11111111-2222-3333-4444-555555555555"),
+                false,
+                None,
+                Some(tx1),
+                &|| true,
+                || {},
+            )
+            .unwrap();
+        assert_eq!(out1.text, "Final grading report.");
+        let mut previews = Vec::new();
+        while let Ok(ev) = rx1.try_recv() {
+            if let LiveEvent::StreamPreview { text } = ev {
+                previews.push(text);
+            }
+        }
+        assert!(
+            previews
+                .iter()
+                .any(|p| p.contains("Starting background task...")),
+            "intermediate narration must still stream to Live Trace: {previews:?}"
+        );
+        pool1.shutdown_all();
+
+        // Case 2: complete reply before a trailing housekeeping tool call stays intact.
+        let exe2 = write_mock_agy(&dir, "trailing_tool");
+        let pool2 = EngineSessionPool::new();
+        let s2 = AgyTurnSpec {
+            executable: &exe2,
+            ..s1
+        };
+        let out2 = pool2
+            .run_agy_turn(
+                "flip-2",
+                &s2,
+                false,
+                "finish",
+                Some("11111111-2222-3333-4444-555555555555"),
+                false,
+                None,
+                None,
+                &|| true,
+                || {},
+            )
+            .unwrap();
+        assert_eq!(out2.text, "Complete final reply.");
+        pool2.shutdown_all();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

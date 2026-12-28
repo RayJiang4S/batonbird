@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.13.2`
+
+- Add deferred segment flip and steer-epoch accumulation (`AgyOutputAccumulator`) for persistent headless `agy acp`:
+  - Marks `tool_call`, terminal `tool_call_update` (`completed`/`failed`/`error`/`cancelled`), and non-empty `plan` boundaries without clearing the active segment, rolling prior narration into a fallback only when new non-whitespace `agent_message_chunk` text arrives afterward.
+  - Prevents pre-tool background waiting chatter from being concatenated onto final Discord replies (matching AGY one-shot, Codex, and desktop auto-reply behavior) while still streaming live previews to the trace card and preserving final replies emitted before trailing housekeeping tool calls.
+  - Commits each `PromptSuperseded` (mid-turn `Steer`) epoch cleanly so multi-epoch steered responses remain joined with `\n\n`.
+
 ## `v0.13.1`
 
 - Converge desktop live trace ownership onto a single source of truth and eliminate zombie progress cards:

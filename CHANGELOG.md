@@ -2,6 +2,14 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.12.2`
+
+- Enrich `reaction_hooks` stdin JSON payload with deterministic, 0-token rich text extraction while keeping all existing fields (including raw `content`) backwards compatible:
+  - Adds `extracted_title` (UTF-8 safe `<= 100` chars, light Markdown cleanup), `extracted_text` (`<= 8192` bytes across cleaned `content`, `embeds`, Components V2, forwarded `message_snapshots[0].message`, and attachment names while stripping pure `-# <@...>` / `<@...>` mention-noise lines), `embed_title`, `embed_description`, `attachment_names` (cap `20`), `referenced_title`, and `referenced_text` (`<= 2048` bytes).
+  - Safely walks Components V2 content nodes (`type: 10`, `9` ignoring `accessory`, `17`, and `24` `label`/`description`/children) with hard limits (`MAX_DEPTH = 8`, `MAX_NODES = 128`, `MAX_TEXT_BYTES = 8192`) while skipping interactive chrome (`type: 1/2/3/14/25/26`).
+  - Adds a strict same-channel 1-hop `fetch_message_optional` fallback when `referenced_message` is omitted from single-message GET responses (failing closed on cross-channel references).
+- Add optional `fail_emoji: Option<String>` on `ReactionHookSpec` (default `None`, hot-reloadable via `batonbird reload`) to react on hook failures without posting public channel messages.
+
 ## `v0.12.1`
 
 - Add native persistent one-shot delayed wake primitive (`batonbird wake add|list|cancel`):

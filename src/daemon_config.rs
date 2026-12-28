@@ -576,6 +576,8 @@ pub struct ReactionHookSpec {
     pub command: Vec<String>,
     #[serde(default)]
     pub ack_emoji: Option<String>,
+    #[serde(default)]
+    pub fail_emoji: Option<String>,
     #[serde(default = "default_reaction_hook_timeout_secs")]
     pub timeout_sec: u64,
 }
@@ -940,6 +942,17 @@ impl ValidatedDaemon {
                 if a.is_empty()
                     || a.len() > 64
                     || a.chars().any(|c| {
+                        c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#')
+                    })
+                {
+                    return Err("daemon_reaction_hook_config");
+                }
+            }
+            if let Some(ref fail) = hook.fail_emoji {
+                let f = fail.trim();
+                if f.is_empty()
+                    || f.len() > 64
+                    || f.chars().any(|c| {
                         c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#')
                     })
                 {
@@ -2764,6 +2777,7 @@ mod tests {
             "emoji": "📌",
             "command": ["/usr/bin/true"],
             "ack_emoji": "✅",
+            "fail_emoji": "❌",
             "timeout_sec": 15
         }]);
         let compiled = ValidatedDaemon::compile(
@@ -2771,6 +2785,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(compiled.config.reaction_hooks.len(), 1);
+        assert_eq!(
+            compiled.config.reaction_hooks[0].fail_emoji.as_deref(),
+            Some("❌")
+        );
+
+        for bad_fail in ["", "bad/emoji", "a b"] {
+            let mut bad_fail_doc = base.clone();
+            bad_fail_doc["reaction_hooks"] = json!([{
+                "emoji": "📌",
+                "command": ["/usr/bin/true"],
+                "fail_emoji": bad_fail
+            }]);
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_fail_doc).unwrap())
+                        .unwrap()
+                )
+                .unwrap_err(),
+                "daemon_reaction_hook_config"
+            );
+        }
+
+        // Hot reload detects `fail_emoji` updates cleanly.
+        let mut updated_doc = ok_doc.clone();
+        updated_doc["reaction_hooks"][0]["fail_emoji"] = json!("⚠️");
+        let fresh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&updated_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = compiled.apply_hot_reload(&fresh);
+        assert!(report.reloaded_fields.iter().any(|f| f == "reaction_hooks"));
+        assert_eq!(
+            compiled.hot_reaction_hooks()[0].fail_emoji.as_deref(),
+            Some("⚠️")
+        );
 
         let mut rel_doc = base.clone();
         rel_doc["reaction_hooks"] = json!([{"emoji": "📌", "command": ["scripts/hook.sh"]}]);

@@ -1518,18 +1518,24 @@ pub(crate) fn spawn_passive_observers(
             workspace_root,
             mirror_desktop_turns,
             mirror_scope,
+            delivery,
+            desktop_reply_mode,
             ..
         } = &route.spec.runtime
         else {
             continue;
         };
         let mirror_scope = *mirror_scope;
+        let mirror_enabled = *mirror_desktop_turns;
+        let route_default_delivery = *delivery;
+        let route_default_reply_mode = *desktop_reply_mode;
         let lane_key = route.spec.lane_key.clone();
         let initial_ov = overrides.get(&lane_key);
         let eff_tp =
             super::overrides::effective_route_desktop_transcript_path(route, initial_ov.as_ref());
+        let is_restricted = crate::collab::is_restricted_shared_domain(&route.spec.trust_domain);
         let resolved_tp = eff_tp.or_else(|| {
-            if *mirror_desktop_turns {
+            if !is_restricted {
                 std::env::var_os("HOME").and_then(|h| {
                     super::context_tokens::agy_desktop_transcript_path(Path::new(&h), conversation)
                 })
@@ -1550,8 +1556,10 @@ pub(crate) fn spawn_passive_observers(
         let hub_bg = hub.clone();
         let stop = Arc::clone(&stopping);
         let adopted_entry = adopted.remove(&bot_key);
-        let enable_mirror = *mirror_desktop_turns
-            && !crate::collab::is_restricted_shared_domain(&route.spec.trust_domain);
+        let enable_mirror = mirror_enabled && !is_restricted;
+        let can_attach_bridge = !is_restricted;
+        let owner_id = Some(daemon.config.owner.get());
+        let daemon_bg = Arc::clone(daemon);
         if enable_mirror {
             mirrored_solo_keys.insert((ch.get(), initial_path.clone()));
         }
@@ -1595,7 +1603,15 @@ pub(crate) fn spawn_passive_observers(
                     .with_initial_reply_gen(init_reply_gen)
                     .with_actor_resolver(Arc::clone(&resolver_bg))
                 });
-                let mut mirror = enable_mirror.then(|| {
+                let init_auto_reply = can_attach_bridge
+                    && daemon_bg.effective_route_delivery(
+                        &lane_key,
+                        &bot_key,
+                        route_default_delivery,
+                    ) == crate::daemon_config::DesktopDeliveryMode::Push
+                    && daemon_bg.effective_route_reply_mode(&lane_key, route_default_reply_mode)
+                        == crate::daemon_config::DesktopReplyMode::Auto;
+                let mut mirror = can_attach_bridge.then(|| {
                     super::desktop_mirror::DesktopMirrorState::new(
                         format!("route:{bot_key}"),
                         ch,
@@ -1606,6 +1622,9 @@ pub(crate) fn spawn_passive_observers(
                     )
                     .with_scope(mirror_scope)
                     .with_max_inline_chars(max_inline_chars)
+                    .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
+                    .with_mirror_enabled(enable_mirror)
+                    .with_auto_reply_enabled(init_auto_reply)
                 });
                 while !stop.load(Ordering::Acquire) {
                     thread::sleep(OBSERVER_STAT_INTERVAL);
@@ -1653,7 +1672,17 @@ pub(crate) fn spawn_passive_observers(
                             .with_initial_reply_gen(reply_gen)
                             .with_actor_resolver(Arc::clone(&resolver_bg)),
                         );
-                        if enable_mirror {
+                        if can_attach_bridge {
+                            let auto_reply_now = daemon_bg.effective_route_delivery(
+                                &lane_key,
+                                &bot_key,
+                                route_default_delivery,
+                            )
+                                == crate::daemon_config::DesktopDeliveryMode::Push
+                                && daemon_bg.effective_route_reply_mode(
+                                    &lane_key,
+                                    route_default_reply_mode,
+                                ) == crate::daemon_config::DesktopReplyMode::Auto;
                             mirror = Some(
                                 super::desktop_mirror::DesktopMirrorState::new(
                                     format!("route:{bot_key}"),
@@ -1664,7 +1693,10 @@ pub(crate) fn spawn_passive_observers(
                                     reply_gen,
                                 )
                                 .with_scope(mirror_scope)
-                                .with_max_inline_chars(max_inline_chars),
+                                .with_max_inline_chars(max_inline_chars)
+                                .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
+                                .with_mirror_enabled(enable_mirror)
+                                .with_auto_reply_enabled(auto_reply_now),
                             );
                         }
                     }
@@ -1680,7 +1712,26 @@ pub(crate) fn spawn_passive_observers(
                         );
                     }
                     if let Some(ref mut m) = mirror {
-                        m.tick(&api, &cursors_bg, reply_gen, locale);
+                        let auto_reply_now = daemon_bg.effective_route_delivery(
+                            &lane_key,
+                            &bot_key,
+                            route_default_delivery,
+                        ) == crate::daemon_config::DesktopDeliveryMode::Push
+                            && daemon_bg
+                                .effective_route_reply_mode(&lane_key, route_default_reply_mode)
+                                == crate::daemon_config::DesktopReplyMode::Auto;
+                        m.set_mirror_enabled(enable_mirror);
+                        m.set_auto_reply_enabled(auto_reply_now);
+                        if enable_mirror || auto_reply_now {
+                            m.tick_with_context(
+                                &api,
+                                &cursors_bg,
+                                reply_gen,
+                                locale,
+                                hub_bg.as_deref(),
+                                None,
+                            );
+                        }
                     }
                 }
             })
@@ -1707,6 +1758,7 @@ pub(crate) fn spawn_passive_observers(
                 BTreeMap::new();
             let locale = daemon_sup.default_locale;
             let max_inline_chars = daemon_sup.config.delivery.max_inline_chars;
+            let owner_id = Some(daemon_sup.config.owner.get());
             while !stop_sup.load(Ordering::Acquire) {
                 thread::sleep(OBSERVER_STAT_INTERVAL);
                 if stop_sup.load(Ordering::Acquire) {
@@ -1715,14 +1767,21 @@ pub(crate) fn spawn_passive_observers(
                 let mut live_ids = BTreeSet::new();
                 for rec in clones_sup.list(None, false) {
                     if rec.status != super::clone::CloneStatus::Active
-                        || !rec.mirror_desktop_turns
                         || crate::collab::is_restricted_shared_domain(&rec.trust_domain)
                     {
                         continue;
                     }
-                    if rec.desktop_actor.is_none() {
+                    let eff_auto_reply =
+                        super::clone::effective_clone_desktop_delivery(&daemon_sup, &rec)
+                            == crate::daemon_config::DesktopDeliveryMode::Push
+                            && super::clone::effective_clone_desktop_reply_mode(&daemon_sup, &rec)
+                                == crate::daemon_config::DesktopReplyMode::Auto;
+                    if !rec.mirror_desktop_turns && !eff_auto_reply {
                         continue;
                     }
+                    let Some(ref actor_key) = rec.desktop_actor else {
+                        continue;
+                    };
                     let Some(thread_id) = Id::new(rec.thread_id) else {
                         continue;
                     };
@@ -1762,6 +1821,13 @@ pub(crate) fn spawn_passive_observers(
                             )
                             .with_scope(rec.mirror_scope)
                             .with_max_inline_chars(max_inline_chars)
+                            .with_auto_reply_context(
+                                Some(actor_key.clone()),
+                                Some(rec.clone_id.clone()),
+                                owner_id,
+                            )
+                            .with_mirror_enabled(rec.mirror_desktop_turns)
+                            .with_auto_reply_enabled(eff_auto_reply)
                         });
                     if entry.channel() != thread_id || entry.transcript_path() != tp.as_path() {
                         if entry.transcript_path() != tp.as_path() {
@@ -1776,11 +1842,29 @@ pub(crate) fn spawn_passive_observers(
                             reply_gen,
                         )
                         .with_scope(rec.mirror_scope)
-                        .with_max_inline_chars(max_inline_chars);
-                    } else if entry.scope() != rec.mirror_scope {
-                        entry.set_scope(rec.mirror_scope);
+                        .with_max_inline_chars(max_inline_chars)
+                        .with_auto_reply_context(
+                            Some(actor_key.clone()),
+                            Some(rec.clone_id.clone()),
+                            owner_id,
+                        )
+                        .with_mirror_enabled(rec.mirror_desktop_turns)
+                        .with_auto_reply_enabled(eff_auto_reply);
+                    } else {
+                        if entry.scope() != rec.mirror_scope {
+                            entry.set_scope(rec.mirror_scope);
+                        }
+                        entry.set_mirror_enabled(rec.mirror_desktop_turns);
+                        entry.set_auto_reply_enabled(eff_auto_reply);
                     }
-                    entry.tick(api, &cursors_sup, reply_gen, locale);
+                    entry.tick_with_context(
+                        api,
+                        &cursors_sup,
+                        reply_gen,
+                        locale,
+                        hub_sup.as_deref(),
+                        Some(&clones_sup),
+                    );
                 }
                 active_mirrors.retain(|cid, _| live_ids.contains(cid));
             }

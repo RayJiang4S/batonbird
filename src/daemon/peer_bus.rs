@@ -1750,6 +1750,7 @@ mod tests {
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
         };
         clones
             .insert(mk("c-a1", "lead-main", 1001, "personal"))
@@ -1971,6 +1972,7 @@ mod tests {
                     mirror_desktop_turns: false,
                     mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
                     desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                    desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 };
             clones
                 .insert(mk("c-a1", "lead-main", 2001, "personal"))

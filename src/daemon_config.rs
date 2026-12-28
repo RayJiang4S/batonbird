@@ -220,7 +220,34 @@ pub enum DaemonRuntimeSpec {
         mirror_scope: MirrorScope,
         #[serde(default)]
         delivery: DesktopDeliveryMode,
+        #[serde(default)]
+        desktop_reply_mode: DesktopReplyMode,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopReplyMode {
+    #[default]
+    Manual,
+    Auto,
+}
+
+impl DesktopReplyMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "manual" => Some(Self::Manual),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +331,8 @@ pub struct LocalPeerSpec {
     pub workspace_root: Option<PathBuf>,
     #[serde(default)]
     pub delivery: DesktopDeliveryMode,
+    #[serde(default)]
+    pub desktop_reply_mode: DesktopReplyMode,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -736,6 +765,7 @@ pub struct CompiledRoute {
 #[derive(Clone, Debug)]
 pub(crate) struct HotDaemonState {
     pub(crate) route_deliveries: BTreeMap<String, DesktopDeliveryMode>,
+    pub(crate) route_reply_modes: BTreeMap<String, DesktopReplyMode>,
     pub(crate) ephemeral_deliveries: BTreeMap<String, DesktopDeliveryMode>,
     pub(crate) local_peers: BTreeMap<String, LocalPeerSpec>,
     pub(crate) lifecycle_hooks: Vec<LifecycleHookSpec>,
@@ -889,6 +919,11 @@ impl ValidatedDaemon {
             }
             if is_restricted_shared_domain(&lp.trust_domain) {
                 return Err("restricted_local_peer_forbidden");
+            }
+            if lp.desktop_reply_mode == DesktopReplyMode::Auto
+                && is_restricted_shared_domain(&lp.trust_domain)
+            {
+                return Err("daemon_desktop_reply_mode_forbidden");
             }
             if local_peers
                 .insert(lp.actor_key.clone(), lp.clone())
@@ -1059,6 +1094,18 @@ impl ValidatedDaemon {
                 || !matches!(spec.surface, RouteSurfaceSpec::PrivateSolo))
             {
                 return Err("desktop_mirror_surface_forbidden");
+            }
+            if matches!(
+                spec.runtime,
+                DaemonRuntimeSpec::DesktopPull {
+                    desktop_reply_mode: DesktopReplyMode::Auto,
+                    ..
+                }
+            ) && (restricted
+                || is_shared_locked
+                || !matches!(spec.surface, RouteSurfaceSpec::PrivateSolo))
+            {
+                return Err("daemon_desktop_reply_mode_forbidden");
             }
             if let RouteSurfaceSpec::SharedLocked {
                 allowed_senders, ..
@@ -1297,13 +1344,21 @@ impl ValidatedDaemon {
         }
 
         let mut route_deliveries = BTreeMap::new();
+        let mut route_reply_modes = BTreeMap::new();
         for route in &routes {
-            if let DaemonRuntimeSpec::DesktopPull { delivery, .. } = &route.spec.runtime {
+            if let DaemonRuntimeSpec::DesktopPull {
+                delivery,
+                desktop_reply_mode,
+                ..
+            } = &route.spec.runtime
+            {
                 route_deliveries.insert(route.spec.lane_key.clone(), *delivery);
+                route_reply_modes.insert(route.spec.lane_key.clone(), *desktop_reply_mode);
             }
         }
         let hot = Arc::new(RwLock::new(HotDaemonState {
             route_deliveries,
+            route_reply_modes,
             ephemeral_deliveries: BTreeMap::new(),
             local_peers: local_peers.clone(),
             lifecycle_hooks: cfg.lifecycle_hooks.clone(),
@@ -1408,6 +1463,32 @@ impl ValidatedDaemon {
         fallback
     }
 
+    pub(crate) fn effective_route_reply_mode(
+        &self,
+        lane_key: &str,
+        fallback: DesktopReplyMode,
+    ) -> DesktopReplyMode {
+        if let Ok(hot) = self.hot.read()
+            && let Some(m) = hot.route_reply_modes.get(lane_key)
+        {
+            return *m;
+        }
+        fallback
+    }
+
+    pub(crate) fn effective_local_peer_reply_mode(
+        &self,
+        actor_key: &str,
+        fallback: DesktopReplyMode,
+    ) -> DesktopReplyMode {
+        if let Ok(hot) = self.hot.read()
+            && let Some(lp) = hot.local_peers.get(actor_key)
+        {
+            return lp.desktop_reply_mode;
+        }
+        fallback
+    }
+
     pub(crate) fn hot_local_peer(&self, actor_key: &str) -> Option<LocalPeerSpec> {
         self.hot.read().ok()?.local_peers.get(actor_key).cloned()
     }
@@ -1477,8 +1558,14 @@ impl ValidatedDaemon {
                 .iter()
                 .map(|r| {
                     let mut copy = r.clone();
-                    if let DaemonRuntimeSpec::DesktopPull { delivery, .. } = &mut copy.runtime {
+                    if let DaemonRuntimeSpec::DesktopPull {
+                        delivery,
+                        desktop_reply_mode,
+                        ..
+                    } = &mut copy.runtime
+                    {
                         *delivery = DesktopDeliveryMode::Pull;
+                        *desktop_reply_mode = DesktopReplyMode::Manual;
                     }
                     copy
                 })
@@ -1504,9 +1591,16 @@ impl ValidatedDaemon {
         }
 
         let mut fresh_route_deliveries = BTreeMap::new();
+        let mut fresh_route_reply_modes = BTreeMap::new();
         for route in &fresh.routes {
-            if let DaemonRuntimeSpec::DesktopPull { delivery, .. } = &route.spec.runtime {
+            if let DaemonRuntimeSpec::DesktopPull {
+                delivery,
+                desktop_reply_mode,
+                ..
+            } = &route.spec.runtime
+            {
                 fresh_route_deliveries.insert(route.spec.lane_key.clone(), *delivery);
+                fresh_route_reply_modes.insert(route.spec.lane_key.clone(), *desktop_reply_mode);
             }
         }
         let mut touched: BTreeSet<String> = BTreeSet::new();
@@ -1537,6 +1631,9 @@ impl ValidatedDaemon {
             if hot.route_deliveries != fresh_route_deliveries || cleared_ephemeral_count > 0 {
                 reloaded_fields.push("routes.delivery".to_owned());
             }
+            if hot.route_reply_modes != fresh_route_reply_modes {
+                reloaded_fields.push("routes.desktop_reply_mode".to_owned());
+            }
             if hot.local_peers != fresh.local_peers {
                 reloaded_fields.push("local_peers".to_owned());
             }
@@ -1550,6 +1647,7 @@ impl ValidatedDaemon {
                 reloaded_fields.push("peer_bus".to_owned());
             }
             hot.route_deliveries = fresh_route_deliveries;
+            hot.route_reply_modes = fresh_route_reply_modes;
             hot.ephemeral_deliveries.clear();
             hot.local_peers = fresh.local_peers.clone();
             hot.lifecycle_hooks = fresh.config.lifecycle_hooks.clone();
@@ -3514,6 +3612,83 @@ mod tests {
         assert_eq!(
             d.effective_local_peer_delivery("sub-new", DesktopDeliveryMode::Pull),
             DesktopDeliveryMode::Push
+        );
+    }
+
+    #[test]
+    fn desktop_reply_mode_defaults_manual_hot_reloads_and_fails_closed_on_restricted() {
+        let mut doc = synthetic_multi_bot_json();
+        doc["routes"][2]["mode"] = json!("active");
+        doc["routes"][2]["runtime"]["delivery"] = json!("push");
+        doc["routes"][2]["runtime"]["desktop_reply_mode"] = json!("auto");
+        doc["local_peers"] = json!([
+            {
+                "actor_key": "sub-auto",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-auto",
+                "transcript_path": "/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl",
+                "delivery": "push",
+                "desktop_reply_mode": "auto"
+            }
+        ]);
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.effective_route_reply_mode("lead-main-solo", DesktopReplyMode::Manual),
+            DesktopReplyMode::Auto
+        );
+        assert_eq!(
+            compiled.effective_local_peer_reply_mode("sub-auto", DesktopReplyMode::Manual),
+            DesktopReplyMode::Auto
+        );
+
+        // Hot-reload toggling routes[].runtime.desktop_reply_mode must NOT require restart.
+        let mut next = doc.clone();
+        next["routes"][2]["runtime"]["desktop_reply_mode"] = json!("manual");
+        let fresh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&next).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = compiled.apply_hot_reload(&fresh);
+        assert!(
+            report
+                .reloaded_fields
+                .iter()
+                .any(|f| f == "routes.desktop_reply_mode")
+        );
+        assert!(!report.restart_required.iter().any(|f| f == "routes"));
+        assert_eq!(
+            compiled.effective_route_reply_mode("lead-main-solo", DesktopReplyMode::Auto),
+            DesktopReplyMode::Manual
+        );
+
+        // Restricted surfaces / domains fail closed with daemon_desktop_reply_mode_forbidden.
+        for bad_surface in [
+            json!({"kind": "private_collab", "deliver_to_home": true, "peers": []}),
+            json!({"kind": "shared_locked", "allowed_senders": [1], "require_mention": true}),
+        ] {
+            let mut bad = doc.clone();
+            bad["routes"][2]["surface"] = bad_surface;
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad).unwrap()).unwrap()
+                )
+                .unwrap_err(),
+                "daemon_desktop_reply_mode_forbidden"
+            );
+        }
+        let mut bad_dom = doc.clone();
+        bad_dom["routes"][2]["trust_domain"] = json!("family_restricted");
+        bad_dom["routes"][2]["surface"] =
+            json!({"kind": "shared_locked", "allowed_senders": [1], "require_mention": true});
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_dom).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_desktop_reply_mode_forbidden"
         );
     }
 }

@@ -1261,23 +1261,31 @@ fn collect_sidecar_watch_targets(
     ctx: &DesktopIpcContext,
 ) -> Vec<crate::desktop_pull::SidecarWatchTarget> {
     use crate::daemon_config::DesktopDeliveryMode;
-    let mut merged: BTreeMap<(String, String), DesktopDeliveryMode> = BTreeMap::new();
-    let mut record = |actor: String, conv: String, delivery: DesktopDeliveryMode| {
+    let mut merged: BTreeMap<(String, String), (DesktopDeliveryMode, bool)> = BTreeMap::new();
+    let mut record = |actor: String, conv: String, delivery: DesktopDeliveryMode, as_user: bool| {
         if conv.trim().is_empty() {
             return;
         }
         let entry = merged
             .entry((actor, conv))
-            .or_insert(DesktopDeliveryMode::Pull);
+            .or_insert((DesktopDeliveryMode::Pull, false));
         if delivery == DesktopDeliveryMode::Push {
-            *entry = DesktopDeliveryMode::Push;
+            entry.0 = DesktopDeliveryMode::Push;
+        }
+        if as_user {
+            entry.1 = true;
         }
     };
     for route in &ctx.daemon.routes {
         if !route.spec.mode.is_live() {
             continue;
         }
-        if let DaemonRuntimeSpec::DesktopPull { delivery, .. } = &route.spec.runtime {
+        if let DaemonRuntimeSpec::DesktopPull {
+            delivery,
+            desktop_reply_mode,
+            ..
+        } = &route.spec.runtime
+        {
             let ov = ctx.overrides.get(&route.spec.lane_key);
             if let Some(conv) =
                 super::overrides::effective_route_desktop_conversation(route, ov.as_ref())
@@ -1287,7 +1295,14 @@ fn collect_sidecar_watch_targets(
                     &route.bot.actor_key,
                     *delivery,
                 );
-                record(route.bot.actor_key.clone(), conv, eff);
+                let eff_reply = ctx
+                    .daemon
+                    .effective_route_reply_mode(&route.spec.lane_key, *desktop_reply_mode);
+                let as_user = eff == DesktopDeliveryMode::Push
+                    && eff_reply == crate::daemon_config::DesktopReplyMode::Auto
+                    && matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                    && !crate::collab::is_restricted_shared_domain(&route.spec.trust_domain);
+                record(route.bot.actor_key.clone(), conv, eff, as_user);
             }
         }
     }
@@ -1301,7 +1316,13 @@ fn collect_sidecar_watch_targets(
             let eff = ctx
                 .daemon
                 .effective_local_peer_delivery(&lp.actor_key, lp.delivery);
-            record(lp.actor_key, conv, eff);
+            let eff_reply = ctx
+                .daemon
+                .effective_local_peer_reply_mode(&lp.actor_key, lp.desktop_reply_mode);
+            let as_user = eff == DesktopDeliveryMode::Push
+                && eff_reply == crate::daemon_config::DesktopReplyMode::Auto
+                && !crate::collab::is_restricted_shared_domain(&lp.trust_domain);
+            record(lp.actor_key, conv, eff, as_user);
         }
     }
     for rec in ctx.clones.list(None, false) {
@@ -1316,21 +1337,23 @@ fn collect_sidecar_watch_targets(
                 &rec,
             ),
         ) {
-            record(
-                actor.to_owned(),
-                conv,
-                super::clone::effective_clone_desktop_delivery(&ctx.daemon, &rec),
-            );
+            let eff = super::clone::effective_clone_desktop_delivery(&ctx.daemon, &rec);
+            let eff_reply = super::clone::effective_clone_desktop_reply_mode(&ctx.daemon, &rec);
+            let as_user = eff == DesktopDeliveryMode::Push
+                && eff_reply == crate::daemon_config::DesktopReplyMode::Auto
+                && !crate::collab::is_restricted_shared_domain(&rec.trust_domain);
+            record(actor.to_owned(), conv, eff, as_user);
         }
     }
     merged
         .into_iter()
-        .map(|((actor, conversation_id), delivery)| {
+        .map(|((actor, conversation_id), (delivery, as_user_human))| {
             let final_delivery = ctx.daemon.ephemeral_delivery(&actor).unwrap_or(delivery);
             crate::desktop_pull::SidecarWatchTarget {
                 actor,
                 conversation_id,
                 delivery: final_delivery.as_str().to_owned(),
+                as_user_human: final_delivery == DesktopDeliveryMode::Push && as_user_human,
             }
         })
         .collect()
@@ -1359,7 +1382,11 @@ fn handle_desktop_guard(
                 return None;
             }
             match &r.spec.runtime {
-                DaemonRuntimeSpec::DesktopPull { delivery, .. } => {
+                DaemonRuntimeSpec::DesktopPull {
+                    delivery,
+                    desktop_reply_mode,
+                    ..
+                } => {
                     let ov = ctx.overrides.get(&r.spec.lane_key);
                     let conv =
                         super::overrides::effective_route_desktop_conversation(r, ov.as_ref())?;
@@ -1372,6 +1399,8 @@ fn handle_desktop_guard(
                                 &r.bot.actor_key,
                                 *delivery,
                             ),
+                            ctx.daemon
+                                .effective_route_reply_mode(&r.spec.lane_key, *desktop_reply_mode),
                         )
                     })
                 }
@@ -1394,6 +1423,7 @@ fn handle_desktop_guard(
                         actor.clone(),
                         true,
                         super::clone::effective_clone_desktop_delivery(&ctx.daemon, &c),
+                        super::clone::effective_clone_desktop_reply_mode(&ctx.daemon, &c),
                     )
                 })
             })
@@ -1413,11 +1443,14 @@ fn handle_desktop_guard(
                     let eff = ctx
                         .daemon
                         .effective_local_peer_delivery(&lp.actor_key, lp.delivery);
+                    let eff_reply = ctx
+                        .daemon
+                        .effective_local_peer_reply_mode(&lp.actor_key, lp.desktop_reply_mode);
                     conv.eq_ignore_ascii_case(cid)
-                        .then_some((lp.actor_key, false, eff))
+                        .then_some((lp.actor_key, false, eff, eff_reply))
                 })
         });
-    let Some((actor, is_clone, delivery)) = target else {
+    let Some((actor, is_clone, delivery, reply_mode)) = target else {
         return json!({"ok": true, "managed": false});
     };
     let st = hub.inspect_desktop_guard(
@@ -1429,6 +1462,18 @@ fn handle_desktop_guard(
     let requires_waiter = !startup_grace
         && delivery == crate::daemon_config::DesktopDeliveryMode::Pull
         && !(hub.is_push_actor(&actor) && hub.is_sidecar_healthy());
+    let auto_reply_active = delivery == crate::daemon_config::DesktopDeliveryMode::Push
+        && reply_mode == crate::daemon_config::DesktopReplyMode::Auto;
+    let unreplied_human_turn = if auto_reply_active {
+        None
+    } else {
+        st.unreplied_human_turn.map(|(msg_id, channel)| {
+            json!({
+                "msg_id": msg_id,
+                "channel": channel,
+            })
+        })
+    };
     json!({
         "ok": true,
         "managed": true,
@@ -1437,14 +1482,12 @@ fn handle_desktop_guard(
         "actor": actor,
         "is_clone": is_clone,
         "delivery": delivery.as_str(),
+        "desktop_reply_mode": reply_mode.as_str(),
         "locale": ctx.daemon.default_locale.code(),
         "requires_waiter": requires_waiter,
         "has_waiter": st.has_waiter,
         "pending_count": st.pending_count,
-        "unreplied_human_turn": st.unreplied_human_turn.map(|(msg_id, channel)| json!({
-            "msg_id": msg_id,
-            "channel": channel,
-        })),
+        "unreplied_human_turn": unreplied_human_turn,
     })
 }
 
@@ -2823,6 +2866,7 @@ mod tests {
                 mirror_desktop_turns: false,
                 mirror_scope: crate::daemon_config::MirrorScope::default(),
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             })
             .unwrap();
         let ok_clone = handle_session_rotate(&ctx, "c-1", None, None, None, None, false);
@@ -4113,6 +4157,7 @@ mod tests {
                     mirror_desktop_turns: false,
                     mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
                     desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                    desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 })
                 .unwrap();
         }
@@ -4467,6 +4512,7 @@ mod tests {
                     mirror_desktop_turns: false,
                     mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
                     desktop_delivery: delivery,
+                    desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 }
             };
 
@@ -4684,6 +4730,157 @@ mod tests {
         );
         assert_eq!(arch_keep["ok"], true);
         assert!(hub.is_push_actor("lp-keep-push"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_reply_mode_sets_as_user_human_target_and_suppresses_desktop_guard_prompt() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-v0130-ipc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let conv_id = "cccccccc-0000-0000-0000-000000000001";
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "bot-d", "bot": 20, "keychain_service": "s", "keychain_account": "d"}
+            ],
+            "local_peers": [{
+                "actor_key": "perf-auto",
+                "trust_domain": "personal",
+                "queue_dir": dir.join("q-perf"),
+                "conversation": conv_id,
+                "delivery": "push",
+                "desktop_reply_mode": "auto"
+            }],
+            "routes": [{
+                "lane_key": "bot-d-solo",
+                "channel": 200,
+                "bot_actor": "bot-d",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-d"),
+                    "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                    "delivery": "push",
+                    "desktop_reply_mode": "manual"
+                }
+            }]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "bot-d".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-d")).unwrap(),
+        );
+        queues.insert(
+            "perf-auto".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-perf")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        hub.set_push_actor("perf-auto", true);
+        let clones =
+            Arc::new(super::super::clone::CloneRegistry::open(&daemon.config.state_dir).unwrap());
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: Some(Arc::clone(&hub)),
+            telemetry: Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("desktop.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones,
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &daemon.config.state_dir,
+            )),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+                &daemon,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(
+                super::super::ask::AskStore::open(&daemon.config.state_dir).unwrap(),
+            ),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        let wt = collect_sidecar_watch_targets(&ctx);
+        assert!(
+            wt.iter()
+                .any(|t| { t.actor == "perf-auto" && t.delivery == "push" && t.as_user_human })
+        );
+        assert!(
+            wt.iter()
+                .any(|t| { t.actor == "bot-d" && t.delivery == "push" && !t.as_user_human })
+        );
+
+        // Enqueue + ACK human message so unreplied_human_turn is recorded inside hub.
+        let item = crate::desktop_pull::DesktopQueueItem {
+            seq: 1,
+            bot: "perf-auto".to_owned(),
+            lane_key: "local-perf-auto".to_owned(),
+            guild: 3,
+            channel: 200,
+            channel_alias: None,
+            msg_id: 9501,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "hi".to_owned(),
+            prompt: "hi".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 9501,
+            hop: 0,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: crate::live_trace::now_epoch_secs(),
+            trace_channel: 200,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_local_notify(item).unwrap();
+        let _ = hub.sidecar_poll(
+            &wt,
+            crate::i18n::Locale::ZhCn,
+            Duration::from_millis(0),
+            Some("0.13.0"),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hub.sidecar_ack("perf-auto", 9501, true, None)["ok"], true);
+
+        let guard = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: conv_id.to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(guard["ok"], true);
+        assert_eq!(guard["desktop_reply_mode"], "auto");
+        assert!(guard["unreplied_human_turn"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

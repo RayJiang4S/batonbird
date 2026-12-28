@@ -202,6 +202,8 @@ pub struct CloneRecord {
     pub mirror_scope: crate::daemon_config::MirrorScope,
     #[serde(default)]
     pub desktop_delivery: crate::daemon_config::DesktopDeliveryMode,
+    #[serde(default)]
+    pub desktop_reply_mode: crate::daemon_config::DesktopReplyMode,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1260,6 +1262,27 @@ pub(crate) fn effective_clone_desktop_delivery(
     DesktopDeliveryMode::Pull
 }
 
+pub(crate) fn effective_clone_desktop_reply_mode(
+    daemon: &ValidatedDaemon,
+    rec: &CloneRecord,
+) -> crate::daemon_config::DesktopReplyMode {
+    use crate::daemon_config::DesktopReplyMode;
+    if crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+        return DesktopReplyMode::Manual;
+    }
+    if rec.desktop_reply_mode == DesktopReplyMode::Auto {
+        return DesktopReplyMode::Auto;
+    }
+    if let Some(actor) = rec.desktop_actor.as_deref()
+        && daemon
+            .hot_local_peer(actor)
+            .is_some_and(|lp| lp.enabled && lp.desktop_reply_mode == DesktopReplyMode::Auto)
+    {
+        return DesktopReplyMode::Auto;
+    }
+    DesktopReplyMode::Manual
+}
+
 fn actor_has_active_push_source(ctx: &DesktopIpcContext, actor: &str) -> bool {
     use crate::daemon_config::DesktopDeliveryMode;
     if let Some(ov) = ctx.daemon.ephemeral_delivery(actor) {
@@ -1359,6 +1382,7 @@ pub fn synthesize_compiled_route(
             mirror_desktop_turns: rec.mirror_desktop_turns,
             mirror_scope: rec.mirror_scope,
             delivery: rec.desktop_delivery,
+            desktop_reply_mode: rec.desktop_reply_mode,
         }
     } else {
         let (profile, worker, models) = fallback_agy_ids(daemon, bot.bot);
@@ -2560,6 +2584,7 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
                 mirror_desktop_turns,
                 mirror_scope,
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Push,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             };
             ctx.clones.insert(rec.clone())?;
             sync_push_actor_state(ctx, &clone_id);
@@ -2670,6 +2695,7 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
         };
         ctx.clones.insert(rec.clone())?;
         let _ = ctx.overrides.set_for_lanes(
@@ -2872,16 +2898,30 @@ fn apply_native_lock_sync(
         &archived_rec.name,
         &archived_rec.clone_id,
     );
-    let _ = super::peer_bus::dispatch_peer_send_inner(
-        ctx,
-        &archived_rec.clone_id,
-        &archived_rec.owner_bot,
-        "handback",
-        Some(&archived_rec.clone_id),
-        &body,
-        true,
-        true,
-    );
+    // Item 5 Option A: manual Discord thread lock posts a 0-Token L3 silent
+    // receipt in the parent channel instead of waking the owner bot's LLM via
+    // peer_bus (CLI/agent `clone archive` still dispatches a normal handback).
+    let receipt_line = format!("-# 🗄️ {body}");
+    let receipt = ctx.clients.get(&archived_rec.owner_bot).and_then(|api| {
+        let parent_ch = Id::new(archived_rec.parent_channel)?;
+        let mid = api.send_standalone_segment(
+            parent_ch,
+            &receipt_line,
+            FLAG_SUPPRESS_NOTIFICATIONS,
+            None,
+            &[],
+        )?;
+        Some(super::lifecycle_hooks::LifecycleReceiptTarget::PlainText {
+            channel: parent_ch,
+            message_id: mid,
+            base_content: receipt_line.clone(),
+        })
+    });
+    let _ = super::emit(json!({
+        "clone_native_lock_silent_archive": archived_rec.clone_id,
+        "owner_bot": archived_rec.owner_bot,
+        "parent_channel": archived_rec.parent_channel,
+    }));
     ctx.lifecycle_runner.spawn_hooks(
         &ctx.daemon.hot_lifecycle_hooks(),
         LifecycleHookEvent::CloneArchive,
@@ -2890,7 +2930,7 @@ fn apply_native_lock_sync(
         None,
         ctx.daemon.config.state_dir.clone(),
         ctx.clients.get(&archived_rec.owner_bot).cloned(),
-        None,
+        receipt,
     );
 }
 
@@ -3560,6 +3600,7 @@ pub(crate) fn handle_clone_adopt(
             mirror_desktop_turns,
             mirror_scope,
             desktop_delivery,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
         };
         ctx.clones.insert(rec.clone())?;
         if let Some(ref actor) = desktop_actor {
@@ -3953,6 +3994,7 @@ mod tests {
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
         };
         reg.insert(make_rec(&id_a, "lead-main", 1001, "personal"))
             .unwrap();
@@ -4044,6 +4086,7 @@ mod tests {
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
         })
         .unwrap();
 
@@ -4796,7 +4839,8 @@ mod tests {
             CloneStatus::Active
         );
 
-        // Native Lock archives, strips bilateral links, renames with `✅ `, sends 1 handback.
+        // Native Lock archives, strips bilateral links, renames with `✅ `,
+        // and posts 1 silent L3 parent receipt WITHOUT waking the owner bot LLM.
         let before_hb = hub2.bot_statuses()[0]["pending"].as_u64().unwrap_or(0);
         let ev_lock = ThreadUpdateEvent {
             guild_id: 3,
@@ -4816,19 +4860,34 @@ mod tests {
         );
         assert_eq!(
             hub2.bot_statuses()[0]["pending"].as_u64().unwrap_or(0),
-            before_hb + 1
+            before_hb
         );
-        // Duplicate echo right after Lock is suppressed without a second handback.
+        // Duplicate echo right after Lock is suppressed without a second silent receipt.
         assert_eq!(
             handle_thread_update_sync(&ctx_arch, "lead-work", &ev_lock, Instant::now()),
             ThreadSyncDecision::IgnoredSuppressed
         );
         assert_eq!(
             hub2.bot_statuses()[0]["pending"].as_u64().unwrap_or(0),
-            before_hb + 1
+            before_hb
         );
-        // Confirm rename happened BEFORE archive+lock.
+        // Confirm rename happened BEFORE archive+lock, and 1 silent L3 receipt landed on parent channel 300.
         let lock_calls = calls.lock().unwrap().clone();
+        let silent_receipts: Vec<_> = lock_calls
+            .iter()
+            .filter(|(m, p, b)| {
+                m == "POST"
+                    && p == "/api/v10/channels/300/messages"
+                    && b.get("flags") == Some(&json!(FLAG_SUPPRESS_NOTIFICATIONS))
+            })
+            .collect();
+        assert_eq!(silent_receipts.len(), 1);
+        assert!(
+            silent_receipts[0].2["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("-# 🗄️ ")
+        );
         let rename_pos = lock_calls
             .iter()
             .position(|(m, p, b)| {
@@ -5144,6 +5203,7 @@ mod tests {
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
         };
         let en = build_clone_identity_prompt(&rec, "Owner", crate::i18n::Locale::En);
         assert!(en.contains("independent Clone Thread"));
@@ -5474,6 +5534,7 @@ mod tests {
                 mirror_desktop_turns: false,
                 mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             })
             .unwrap();
         let ctx = Arc::new(DesktopIpcContext {
@@ -5778,6 +5839,7 @@ mod tests {
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
         };
         clones.insert(rec).unwrap();
 
@@ -5934,6 +5996,7 @@ mod tests {
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
         };
         clones
             .insert(mk_clone("c-dyn", 8001, "dyn-actor-1", "personal"))

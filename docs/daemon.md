@@ -90,6 +90,11 @@ batonbird-daemon progress <bot> --for <msg_id> --text <str> [--socket <path>]
 batonbird-daemon status [--json] [--socket <path>]
 ```
 
+- **`v0.13.0` Single-Write Bridge (`desktop_reply_mode`) & silent `ThreadLock` receipt**:
+  - Optional `desktop_reply_mode: "manual" | "auto"` (default `"manual"`, hot-reloadable via `batonbird reload` on `routes.desktop_reply_mode` and `local_peers`; fails closed on `shared_locked` / `family_restricted` / `shared_room`) enables 0-token single-write Discord symmetry on `desktop_push` conversations.
+  - In `auto` mode, human Discord messages push via `agentapi send-message --as-user` (omitting `--title` and `--model`, prefixed with `📱 Discord`; one-way `peer_bus` wakeups stay `SYSTEM_MESSAGE`). A claim-time normalized FNV-1a fingerprint ledger suppresses echo and routes the final `PLANNER_RESPONSE` back to Discord as an L1 reply (`reply_to`, continuations `flags: 4096`) while suppressing duplicate sends and `DesktopGuard` `unreplied_human_turn` prompts.
+  - Manual Discord thread locking (`apply_native_lock_sync`) now posts a 0-token L3 silent receipt to the parent channel (still attaching `lifecycle_hooks`) instead of waking the owner bot's LLM; CLI/agent `batonbird clone archive` keeps its normal `handback`.
+
 - **`v0.12.3` runtime resilience & desktop model accuracy**:
   - Desktop `transcript.jsonl` model detection falls back to a cached reverse chunked scan (`512 KiB` chunks carrying straddling partial lines) past `768 KiB` and upgrades `Gemini Neon` / `Gemini Carbon` to `Orchestrator` when native `Plan mode is off/on` `SYSTEM_MESSAGE` transitions appear after the latest `<USER_SETTINGS_CHANGE>`.
   - Headless `agy acp` performs `1` pre-prompt idempotent handshake retry (`1.5s` backoff) on transient `rpc_error`/`rpc_timeout`/`stream` failures and logs sanitized `agy_rpc_error` details; post-prompt failures are never retried.

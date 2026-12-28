@@ -2,6 +2,15 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.13.0`
+
+- Add opt-in Single-Write Bridge (`desktop_reply_mode: "manual" | "auto"`, default `"manual"`) for `desktop_push` routes, active desktop Clone Threads, and `local_peers`:
+  - Uses `agentapi send-message --as-user` strictly for human Discord messages (never for `peer_bus` or one-way wakeups), omitting `--title` (forbidden alongside `--as-user`) and `--model` (preserving the conversation's existing model) with a compact first-line source marker.
+  - Records a bounded claim-time push-fingerprint ledger (`(actor, step_index, normalized FNV-1a hash)`, 30m TTL, cap `16`/actor) so `desktop_mirror` never echoes injected `USER_EXPLICIT` turns back to Discord and attributes the final `PLANNER_RESPONSE` back to the originating `msg_id` (preserving Plan/Execute Orchestrator transitions and async continuations).
+  - Delivers the final desktop reply automatically as L1 (`reply_to`, segment 0 unmuted, continuations `flags: 4096`), completes the hub turn, updates clone watermarks and Live Cockpit completions, suppresses duplicate auto-delivery when the agent already called `batonbird reply`/`send`, and suppresses `unreplied_human_turn` nagging inside `DesktopGuard`.
+  - Supports zero-restart hot reload via `batonbird reload` (`routes.desktop_reply_mode` / `local_peers`) and fails closed on restricted domains (`shared_locked`, `family_restricted`, `shared_room`).
+- Post a 0-Token L3 silent receipt (`flags: 4096`) to the parent channel on manual Discord `ThreadLock` archive (`apply_native_lock_sync`) instead of waking the owner bot's LLM via `peer_bus`, while keeping `lifecycle_hooks` receipt patching intact and preserving normal `handback` on CLI/agent `batonbird clone archive`.
+
 ## `v0.12.3`
 
 - Add pre-prompt idempotent handshake retry and `rpc_error` diagnostics for headless `agy acp`:

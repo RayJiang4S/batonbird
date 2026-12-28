@@ -5,9 +5,10 @@
 //! - Strictly validates `ANTIGRAVITY_LS_ADDRESS` is loopback-only (`localhost`,
 //!   `127.0.0.1`, or `[::1]` with numeric port, no scheme/path/query/userinfo).
 //! - Never logs `ANTIGRAVITY_CSRF_TOKEN`.
-//! - Never passes `--as-user` to `agentapi send-message` for pushed Discord or
-//!   peer-bus messages so `transcript.jsonl` stays `SYSTEM_MESSAGE` (`source: SYSTEM`)
-//!   and never spoofs `USER_EXPLICIT` desktop typing.
+//! - Opt-in `--as-user` strictly for human Discord messages when a route,
+//!   clone, or local peer enables `desktop_reply_mode: "auto"` (Single-Write
+//!   Bridge). Never passes `--as-user` for `peer_bus` / one-way wakeups, and
+//!   never combines `--as-user` with `--title` or `--model`.
 //! - Exits cleanly (`Ok(())`) when `daemon_version` diverges from the sidecar
 //!   binary's version so Antigravity App's `restart_policy: "always"` restarts
 //!   the sidecar on the upgraded binary automatically.
@@ -240,12 +241,25 @@ pub(crate) fn validate_loopback_ls_address(raw: &str) -> Option<String> {
     Some(format!("{host}:{port}"))
 }
 
-/// Format a queued desktop message for `agentapi send-message` (never `--as-user`).
-/// Human Discord turns lead with `[BATONBIRD_DISCORD_INBOUND | ...]` so
-/// `desktop_mirror` never echoes them back; one-way bus wakeups preserve their
-/// original `[PEER_BUS | ...]` / `[LOCAL_NOTIFY | ...]` / `[FEDERATION | ...]`
-/// line 1 intact for clean mirror parsing.
+/// Format a queued desktop message for `agentapi send-message`.
+/// When `as_user` is true for a human Discord message (`!one_way_wakeup`),
+/// returns an empty title (Antigravity forbids `--title` with `--as-user`) and
+/// a minimal `📱 Discord\n<prompt>` body so the desktop bubble matches cleanly.
+/// Otherwise preserves legacy `[BATONBIRD_DISCORD_INBOUND | ...]` /
+/// `[PEER_BUS | ...]` formatting verbatim.
+#[cfg(test)]
 pub(crate) fn format_push_payload(item: &DesktopQueueItem, locale: Locale) -> (String, String) {
+    format_push_payload_with_mode(item, locale, false)
+}
+
+pub(crate) fn format_push_payload_with_mode(
+    item: &DesktopQueueItem,
+    locale: Locale,
+    as_user: bool,
+) -> (String, String) {
+    if as_user && !item.one_way_wakeup {
+        return (String::new(), format!("📱 Discord\n{}", item.prompt));
+    }
     if !item.one_way_wakeup {
         let header = format!(
             "{DISCORD_INBOUND_MARKER} | actor={} | channel={} | msg_id={} | from={}]",
@@ -623,20 +637,38 @@ pub(crate) fn execute_sidecar_command_job(
 }
 
 /// Push a single message to a desktop Antigravity conversation via official
-/// `agentapi send-message` (never passes `--as-user`).
+/// `agentapi send-message`. When `as_user` is true, omits `--title` and
+/// `--model` (Antigravity rejects `--title` alongside `--as-user`, and
+/// omitting `--model` preserves the conversation's existing model).
+#[cfg(test)]
 pub(crate) fn push_via_agentapi(
     agentapi_bin: &Path,
     conv_id: &str,
     title: &str,
     content: &str,
 ) -> std::result::Result<(), String> {
+    push_via_agentapi_with_mode(agentapi_bin, conv_id, title, content, false)
+}
+
+pub(crate) fn push_via_agentapi_with_mode(
+    agentapi_bin: &Path,
+    conv_id: &str,
+    title: &str,
+    content: &str,
+    as_user: bool,
+) -> std::result::Result<(), String> {
     let cid = conv_id.trim();
     if cid.is_empty() || cid.starts_with('-') || cid.chars().any(char::is_control) {
         return Err("invalid_conversation_id".to_owned());
     }
-    let mut child = Command::new(agentapi_bin)
-        .arg("send-message")
-        .arg(format!("--title={title}"))
+    let mut cmd = Command::new(agentapi_bin);
+    cmd.arg("send-message");
+    if as_user {
+        cmd.arg("--as-user");
+    } else {
+        cmd.arg(format!("--title={title}"));
+    }
+    let mut child = cmd
         .arg(cid)
         .arg(content)
         .stdin(Stdio::null())
@@ -901,16 +933,24 @@ pub(crate) fn run_sidecar_loop(
         }
         if let Some(items) = resp["items"].as_array() {
             for item in items {
-                let (Some(actor), Some(conv_id), Some(msg_id), Some(title), Some(content)) = (
+                let (Some(actor), Some(conv_id), Some(msg_id), Some(content)) = (
                     item["actor"].as_str(),
                     item["conversation_id"].as_str(),
                     item["msg_id"].as_u64(),
-                    item["title"].as_str(),
                     item["content"].as_str(),
                 ) else {
                     continue;
                 };
-                let (ok, error) = match push_via_agentapi(&agentapi_bin, conv_id, title, content) {
+                let title = item["title"].as_str().unwrap_or("");
+                let as_user = item["as_user"].as_bool().unwrap_or(false)
+                    && !item["one_way_wakeup"].as_bool().unwrap_or(false);
+                let (ok, error) = match push_via_agentapi_with_mode(
+                    &agentapi_bin,
+                    conv_id,
+                    title,
+                    content,
+                    as_user,
+                ) {
                     Ok(()) => (true, None),
                     Err(e) => (false, Some(e)),
                 };
@@ -1316,6 +1356,7 @@ mod tests {
             actor: "ops".to_owned(),
             conversation_id: "conv-1".to_owned(),
             delivery: "push".to_owned(),
+            as_user_human: false,
         };
         let st = fetch_conversation_state(&addr, "secret-token", &target);
         assert!(st.reachable);
@@ -1478,6 +1519,81 @@ mod tests {
         let meta = get_conversation_metadata_via_agentapi(&script, "conv-1").unwrap();
         assert_eq!(meta["root_conversation_id"], "r1");
         assert_eq!(meta["workspace_uris"], json!(["file:///w"]));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn as_user_mode_formats_clean_prompt_and_omits_title_and_model_flags() {
+        let human = DesktopQueueItem {
+            seq: 1,
+            bot: "perf".to_owned(),
+            lane_key: "perf".to_owned(),
+            guild: 1,
+            channel: 2,
+            channel_alias: None,
+            msg_id: 901,
+            reference_id: None,
+            sender_id: 42,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "hello".to_owned(),
+            prompt: "hello".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 901,
+            hop: 0,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: 100,
+            trace_channel: 2,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let (title_auto, body_auto) = format_push_payload_with_mode(&human, Locale::ZhCn, true);
+        assert_eq!(title_auto, "");
+        assert_eq!(body_auto, "📱 Discord\nhello");
+
+        // One-way peer wakeups must NEVER use `--as-user` format even if `as_user = true`.
+        let mut peer = human;
+        peer.one_way_wakeup = true;
+        peer.prompt = "[PEER_BUS | from=aiaa | intent=notify]\n\nDone".to_owned();
+        let (title_p, body_p) = format_push_payload_with_mode(&peer, Locale::ZhCn, true);
+        assert_eq!(title_p, "BatonBird Peer");
+        assert!(body_p.starts_with("[PEER_BUS | from=aiaa | intent=notify]"));
+
+        // Mock agentapi records argv to prove `--as-user` omits `--title` and `--model`.
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-sidecar-as-user-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let argv_file = dir.join("argv.txt");
+        let script = dir.join("mock-agentapi");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n",
+                argv_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        push_via_agentapi_with_mode(&script, "conv-1", "Ignored Title", "📱 Discord\nhi", true)
+            .unwrap();
+        let recorded = fs::read_to_string(&argv_file).unwrap();
+        let args: Vec<&str> = recorded.lines().collect();
+        assert_eq!(args[0], "send-message");
+        assert_eq!(args[1], "--as-user");
+        assert_eq!(args[2], "conv-1");
+        assert!(!recorded.contains("--title"));
+        assert!(!recorded.contains("--model"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

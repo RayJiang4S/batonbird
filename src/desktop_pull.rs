@@ -2478,6 +2478,30 @@ const SIDECAR_PUSH_ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const SIDECAR_POLL_MAX_BATCH: usize = 8;
 const SIDECAR_COMMAND_QUEUE_CAP: usize = 16;
 const PUSH_BACKOFF_STEPS_SECS: [u64; 4] = [2, 5, 15, 30];
+const AUTO_REPLY_PUSH_TTL: Duration = Duration::from_secs(30 * 60);
+const AUTO_REPLY_PUSH_CAP_PER_ACTOR: usize = 16;
+
+/// Deterministic 64-bit FNV-1a fingerprint over normalized inbound Discord text
+/// (`\r\n` -> `\n`, per-line trailing horizontal whitespace stripped, outer
+/// whitespace trimmed) for exact anti-echo matching against `USER_EXPLICIT`
+/// transcript entries injected via `agentapi send-message --as-user`.
+pub(crate) fn normalize_inbound_fingerprint(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut first_line = true;
+    for line in text.replace("\r\n", "\n").trim().split('\n') {
+        if !first_line {
+            hash ^= b'\n' as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        first_line = false;
+        let trimmed = line.trim_end_matches([' ', '\t']);
+        for &b in trimmed.as_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -2523,6 +2547,8 @@ pub struct SidecarWatchTarget {
     pub actor: String,
     pub conversation_id: String,
     pub delivery: String,
+    #[serde(default)]
+    pub as_user_human: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2545,12 +2571,25 @@ pub struct SidecarDeliveryItem {
     pub sender_label: String,
     pub title: String,
     pub content: String,
+    #[serde(default)]
+    pub as_user: bool,
 }
 
 struct PendingSidecarPush {
     item: DesktopQueueItem,
     conversation_id: String,
     claimed_at: Instant,
+    as_user: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingAutoReply {
+    channel: u64,
+    msg_id: u64,
+    fingerprint: u64,
+    pushed_at: Instant,
+    reply_gen_at_push: u64,
+    matched_step: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2587,6 +2626,7 @@ struct HubInner {
     sidecar_version: Option<String>,
     sidecar_conv_states: BTreeMap<String, (SidecarConvState, Instant)>,
     sidecar_inflight_pushes: BTreeMap<(String, u64), PendingSidecarPush>,
+    auto_reply_pushes: BTreeMap<String, VecDeque<PendingAutoReply>>,
     next_sidecar_cmd_id: u64,
     pending_sidecar_commands: VecDeque<SidecarCommandJob>,
     inflight_sidecar_commands: BTreeMap<u64, SidecarCommandWaiter>,
@@ -2645,6 +2685,7 @@ impl DesktopHub {
                 sidecar_version: None,
                 sidecar_conv_states: BTreeMap::new(),
                 sidecar_inflight_pushes: BTreeMap::new(),
+                auto_reply_pushes: BTreeMap::new(),
                 next_sidecar_cmd_id: 1,
                 pending_sidecar_commands: VecDeque::new(),
                 inflight_sidecar_commands: BTreeMap::new(),
@@ -2788,17 +2829,38 @@ impl DesktopHub {
                 if let Some(prev) = displaced {
                     record_recent_item_locked(inner, &prev);
                 }
-                let (title, content) = crate::daemon::sidecar::format_push_payload(&item, locale);
+                let as_user = target.as_user_human && !item.one_way_wakeup;
+                let (title, content) =
+                    crate::daemon::sidecar::format_push_payload_with_mode(&item, locale, as_user);
                 let msg_id = item.msg_id;
                 let channel = item.channel;
                 let one_way_wakeup = item.one_way_wakeup;
                 let sender_label = item.sender_label.clone();
+                if as_user {
+                    let reply_gen_at_push =
+                        inner.channel_reply_gen.get(&channel).copied().unwrap_or(0);
+                    let fp = normalize_inbound_fingerprint(&content);
+                    let q = inner.auto_reply_pushes.entry(actor.to_owned()).or_default();
+                    q.retain(|e| now.duration_since(e.pushed_at) <= AUTO_REPLY_PUSH_TTL);
+                    while q.len() >= AUTO_REPLY_PUSH_CAP_PER_ACTOR {
+                        q.pop_front();
+                    }
+                    q.push_back(PendingAutoReply {
+                        channel,
+                        msg_id,
+                        fingerprint: fp,
+                        pushed_at: now,
+                        reply_gen_at_push,
+                        matched_step: None,
+                    });
+                }
                 inner.sidecar_inflight_pushes.insert(
                     (actor.to_owned(), msg_id),
                     PendingSidecarPush {
                         item,
                         conversation_id: target.conversation_id.clone(),
                         claimed_at: now,
+                        as_user,
                     },
                 );
                 batch.push(SidecarDeliveryItem {
@@ -2810,6 +2872,7 @@ impl DesktopHub {
                     sender_label,
                     title,
                     content,
+                    as_user,
                 });
             }
         }
@@ -3022,9 +3085,13 @@ impl DesktopHub {
                         "bot": actor,
                         "conversation": pending.conversation_id,
                         "one_way_wakeup": pending.item.one_way_wakeup,
+                        "as_user": pending.as_user,
                     }),
                 )
             } else {
+                if let Some(q) = inner.auto_reply_pushes.get_mut(actor) {
+                    q.retain(|e| !(e.msg_id == msg_id && e.matched_step.is_none()));
+                }
                 if let Some(q) = inner.queues.get_mut(actor) {
                     let _ = q.requeue_front(actor, pending.item);
                 }
@@ -3051,6 +3118,30 @@ impl DesktopHub {
         let _ = crate::daemon::emit(emit_payload);
         crate::daemon::cockpit::notify_cockpit_dirty();
         resp
+    }
+
+    pub fn match_pushed_inbound_user_input(
+        &self,
+        actor: &str,
+        step_index: u64,
+        fingerprint: u64,
+    ) -> Option<(u64, u64, u64)> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().ok()?;
+        let q = inner.auto_reply_pushes.get_mut(actor)?;
+        q.retain(|e| now.duration_since(e.pushed_at) <= AUTO_REPLY_PUSH_TTL);
+        if let Some(existing) = q.iter().find(|e| e.matched_step == Some(step_index)) {
+            return Some((
+                existing.msg_id,
+                existing.channel,
+                existing.reply_gen_at_push,
+            ));
+        }
+        let found = q
+            .iter_mut()
+            .find(|e| e.matched_step.is_none() && e.fingerprint == fingerprint)?;
+        found.matched_step = Some(step_index);
+        Some((found.msg_id, found.channel, found.reply_gen_at_push))
     }
 
     pub fn sidecar_report_states(&self, states: Vec<SidecarConvState>) -> Value {
@@ -4606,6 +4697,7 @@ mod tests {
             actor: "ops".to_owned(),
             conversation_id: "conv-1".to_owned(),
             delivery: "push".to_owned(),
+            as_user_human: false,
         };
         let item = DesktopQueueItem {
             seq: 1,
@@ -4690,6 +4782,95 @@ mod tests {
         assert_eq!(st[0]["conv_reachable"], true);
         assert_eq!(st[0]["waiter_online"], true);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inbound_fingerprint_ledger_matches_at_claim_time_clears_on_nack_and_skips_one_way() {
+        assert_eq!(
+            normalize_inbound_fingerprint("📱 Discord\r\nhello   \nworld\t"),
+            normalize_inbound_fingerprint("📱 Discord\nhello\nworld")
+        );
+        let dir = temp_dir("auto-reply-ledger");
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        hub.set_push_actor("perf", true);
+        let target = SidecarWatchTarget {
+            actor: "perf".to_owned(),
+            conversation_id: "conv-p".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+        };
+        let mut item = sample_item("perf", 801);
+        item.prompt = "Check OKR".to_owned();
+        let _ = hub.enqueue_local_notify(item).unwrap();
+        let stop = AtomicBool::new(false);
+        let poll = hub.sidecar_poll(
+            std::slice::from_ref(&target),
+            crate::i18n::Locale::ZhCn,
+            Duration::from_millis(0),
+            Some("0.13.0"),
+            &stop,
+        );
+        assert_eq!(poll["items"][0]["as_user"], true);
+        let fp = normalize_inbound_fingerprint("📱 Discord\nCheck OKR");
+        // Failed ACK removes unmatched claim-time entry.
+        let nack = hub.sidecar_ack("perf", 801, false, Some("exit_1"));
+        assert_eq!(nack["requeued"], true);
+        assert!(hub.match_pushed_inbound_user_input("perf", 1, fp).is_none());
+
+        // Fresh actor verifies claim-time match (pre-ACK), idempotency, and one-way exclusion.
+        let mut queues2 = BTreeMap::new();
+        queues2.insert(
+            "p2".to_owned(),
+            DesktopQueue::open(&dir.join("q2")).unwrap(),
+        );
+        let hub2 = DesktopHub::new(queues2);
+        hub2.set_push_actor("p2", true);
+        let t2 = SidecarWatchTarget {
+            actor: "p2".to_owned(),
+            conversation_id: "conv-p2".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+        };
+        let mut peer = sample_item("p2", 802);
+        peer.one_way_wakeup = true;
+        peer.prompt = "[PEER_BUS | from=aiaa | intent=notify]\nDone".to_owned();
+        let _ = hub2.enqueue_local_notify(peer).unwrap();
+        let p_peer = hub2.sidecar_poll(
+            std::slice::from_ref(&t2),
+            crate::i18n::Locale::ZhCn,
+            Duration::from_millis(0),
+            Some("0.13.0"),
+            &stop,
+        );
+        assert_eq!(p_peer["items"][0]["as_user"], false);
+        let _ = hub2.sidecar_ack("p2", 802, true, None);
+
+        let mut human = sample_item("p2", 803);
+        human.prompt = "Check OKR".to_owned();
+        let _ = hub2.enqueue_local_notify(human).unwrap();
+        let p_human = hub2.sidecar_poll(
+            std::slice::from_ref(&t2),
+            crate::i18n::Locale::ZhCn,
+            Duration::from_millis(0),
+            Some("0.13.0"),
+            &stop,
+        );
+        assert_eq!(p_human["items"][0]["as_user"], true);
+        assert_eq!(
+            hub2.match_pushed_inbound_user_input("p2", 12, fp),
+            Some((803, 100, 0))
+        );
+        assert_eq!(
+            hub2.match_pushed_inbound_user_input("p2", 12, fp),
+            Some((803, 100, 0))
+        );
+        assert!(hub2.match_pushed_inbound_user_input("p2", 15, fp).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

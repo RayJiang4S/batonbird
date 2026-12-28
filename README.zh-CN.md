@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.13.0-2563EB?style=flat-square" alt="Version v0.13.0"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.15.0-2563EB?style=flat-square" alt="Version v0.15.0"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20(arm64%2Fx64)-111827?style=flat-square&logo=apple" alt="macOS">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -56,13 +56,13 @@ AI 会先执行 `batonbird init --check-env --json` 探测本机 CLI，引导你
 ### 方式二：5 分钟手动快速开始
 
 ```sh
-# 1a. 快速安装（Apple Silicon macOS）：直接下载 v0.13.0 预编译包
+# 1a. 快速安装（Apple Silicon macOS）：直接下载 v0.15.0 预编译包
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.13.0-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.15.0-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.13.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.13.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.13.0-macos-arm64
+install -m 755 /tmp/batonbird-v0.15.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.15.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.15.0-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. 或从源码编译（主程序约 9.8 MB + 冻结 TCC 启动壳 484 KB）
@@ -89,7 +89,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## 为什么选择 BatonBird
 
-| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.13.0`) |
+| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.15.0`) |
 | :--- | :--- | :--- | :--- |
 | **运行体积** | 终端窗口常驻 | Node.js / Python + 大量依赖 | **单个约 9.8 MB Rust 二进制**（7 个直接依赖 + `libc`） |
 | **忙时中途 `Steer`** | 手动 Ctrl-C 或干等 | 直接中断重跑 | **原生 `turn/steer`**（`codex app-server`、`agy acp`） |
@@ -106,16 +106,17 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ### 1. 持久化三引擎适配与原生中途 `Steer`
 - 内置 **Codex**（`app-server` 持久传输，保留 `codex exec --json` 一键回退）、**AGY**（`acp --stdio` 持久传输，保留单次模式回退）与 **Grok Build**（`grok -p --output-format stream-json`）。
+- **声明式能力矩阵与可插拔引擎注册表（`v0.14.0`–`v0.15.0`）**：通过强类型 15 项 [`EngineCapabilities` 契约](docs/engine-capabilities.md)（`native` / `compensated` / `unsupported`）与对象安全 `EngineAdapter` 注册表（`src/daemon/engines/`）统一驱动 `/model`、`/compact`、`/cmd` 与分身 `--fork` 门控，`EngineSessionPool`（`src/daemon/session_pool.rs`）确保各引擎驱动物理零互引；持久化 `agy acp` 另支持延迟段翻转（`v0.13.2`），消除工具调用前的等待过渡废话并保留最终回复与多纪元 `Steer` 结果。
 - 通过 `/model` 或 `batonbird clone switch` 原地热切引擎。各引擎的 `session_id` 独立保存于 `runtime-overrides.json`（`0600`），首次切换自动注入精简记忆交接，切回原引擎无缝续聊。
 - 可通过 `batonbird session rotate <target>` 在不重启守护进程、不改写 `daemon.json` 的前提下无损轮换过长会话，同时覆盖无头车道/分身与桌面会话（`routes`、桌面分身、`local_peers`），旧会话以只读形式完整保留在磁盘上。
 
 ### 2. 0-Token 手机端控制面
 7 大仅主人可见（`flags: 64`）斜线命令统一挂在单个主协调 Bot 下，避免多 Bot 频道出现重复 `/` 菜单（刻意不提供 `/new`，防止与分身线程混淆及误清记忆）：
 - `/status [current|all]`：查看在线态、模型、额度池余量、**0-Token 上下文 Token 水位**（`<= 64 KiB` 只读尾段扫描）、联邦监听状态，并在主频道底部内嵌 `Spawn Clone` 原生弹窗按钮。
-- `/quota`：10 格彩色进度条展示 AGY（Gemini + Claude/GPT）、Codex（`app-server`）与 Grok（原生 POSIX PTY `/usage`）实时余量，每 5 分钟后台 SWR 静默保活，自动隐藏本机未安装的引擎。
+- `/quota`：平铺式 Components V2 视图（`v0.13.3`），10 格彩色进度条直观展示 AGY（Gemini + Claude/GPT）、Codex（`app-server`）与 Grok（原生 POSIX PTY `/usage`）实时余量，每 5 分钟后台 SWR 静默保活，自动隐藏本机未安装的引擎。
 - `/model`：零参数直弹选型卡片，无头车道原地切模型/思考强度/Fast/引擎，桌面车道诚实只读提示。
 - `/stop`：即时中断在途无头回合，或在协作频道触发急刹。
-- `/jobs`：多维度只读定时任务看板（读取 `quota.jobs_dir` 或 `BATONBIRD_JOBS_DIR`），支持异常置顶与一键派负责人排查；存在待触发单次唤醒时自动展示持久化延迟唤醒列表（`batonbird wake add|list|cancel`，`v0.12.1`）。
+- `/jobs`：多维度只读定时任务看板（支持热重载的 `quota.jobs_dir`，`v0.13.3`，或 `BATONBIRD_JOBS_DIR`），支持异常置顶与一键派负责人排查；存在待触发单次唤醒时自动展示持久化延迟唤醒列表（`batonbird wake add|list|cancel`，`v0.12.1`）。
 - `/compact [focus]`：仅主人、需空闲，在私人 1:1 频道或活跃分身线程触发原生上下文压缩并对比压缩前后水位。
 - `/cmd <command> [prompt]`：按当前频道/分身实际引擎动态过滤补全候选项并原生执行。
 
@@ -127,7 +128,8 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 <p align="center"><img src="docs/assets/02-zero-token-control-plane.png" alt="0-Token /quota 彩色条、/status 上下文水位与 7 大斜线命令" width="100%"></p>
 
-### 3. Antigravity 官方 Sidecar 推送与 0-Token 桌面镜像（`v0.8.2`–`v0.13.0`）
+### 3. Antigravity 官方 Sidecar 推送与 0-Token 桌面镜像（`v0.8.2`–`v0.15.0`）
+- **统一单读与可靠回执（`v0.13.4`–`v0.15.0`）**：模块化 `src/desktop_pull/` 运行时内置 `IncrementalTranscriptReader`，`passive-obs-<bot>` 每 1s 仅读盘一次并同时扇出至 `PassiveObserverState` 与 `DesktopMirrorState`（彻底消除重复读盘与静默收口重读）；同时结合发件侧权威 `peer_bus` 结果台账与截断 JSON 反转义，确保长命令被截断时仍完整保留静默进度卡回执。
 - **Antigravity 官方 Sidecar `desktop_push`（`v0.11.0`–`v0.11.6`）**：按路线、`local_peer` 或桌面分身（`batonbird clone delivery`）显式开启 `"delivery": "push"` 后，Discord 与总线消息通过 `agentapi send-message`（免 `batonbird wait` 轮询；`peer_bus` 与旧 `manual` 模式绝不传 `--as-user`）直推唤醒桌面会话，并实时上报权威 `GetConversation.runState`。配套 fail-open 的 `batonbird hook agy-stop-guard` 守护 `pull` 监听与未回复的主人消息。
 - **一写双显 Single-Write Bridge（`desktop_reply_mode: "auto"`，`v0.13.0`）**：按 `desktop_push` 路线、桌面分身或 `local_peer` 显式开启（默认 `"manual"`，支持 `batonbird reload` 热重载，受限域 fail-closed）。仅真人 Discord 消息走 `agentapi send-message --as-user`（不传 `--title`/`--model`，首行极简 `📱 Discord`），认领时刻写入规范化 FNV-1a 防回声指纹台账，自动将最终 `PLANNER_RESPONSE`（兼容 Orchestrator 两阶段与异步子代理续跑）作为 L1 `reply_to` 回传 Discord（续段 `flags: 4096`），防双发并抑制 `DesktopGuard` 催促。
 - **Sidecar 双向命令、桌面分身全生命周期与无损轮转（`v0.12.0`）**：支持 `batonbird clone spawn --desktop --brief -` 直接创建桌面分身 Thread（自动继承 `projectId`/`environmentId`、强制携带非空引导 `prompt` 确保后续推送稳唤醒，并将 `rename`/`archive`/`revive` 异步同步至 `UpdateConversation` 注解）；支持 `batonbird sidecar metadata <target>` 查询实时元数据；支持 `batonbird session rotate <target> [--handoff <text|->] [--archive-old]` 无损轮换桌面会话（结果落盘 `runtime-overrides.json` / `clones.json`，自动热重绑观察器、镜像游标、`/status`、`/model` 与 `DesktopGuard`）。
@@ -139,8 +141,8 @@ batonbird --serve ~/.config/batonbird/daemon.json
 - 默认 7 天自动隐藏（`10080` 分钟，支持 `--auto-archive <60|1440|4320|10080>`）。双向同步 Discord 原生 `THREAD_UPDATE`：`Close Thread` 保持冷备 `Active`，`Lock Thread` 自动归档并向父频道发 0-Token L3 静默回执（`v0.13.0`，不唤醒主脑 LLM；`lifecycle_hooks` 照常补注，CLI `clone archive` 保留正常 `handback`），`Unlock` 自动复活恢复原会话。
 - 本机 Unix Socket 结构化总线（`dispatch` / `followup` / `handback` / `escalate` / `notify`）按 `trust_domain` 强隔离（永久锁死 `family_restricted` / `shared_room`），配套护栏 2.0（按链核算跳数与轮次、60s 乒乓熔断、重复输出检测、显式回传去重与急刹反应）。
 
-### 5. 面向长期稳态的多主机运维（`v0.6.0`–`v0.13.0`）
-- **实时运行中枢 Live Cockpit（`v0.10.0`–`v0.11.6`）**：可选单消息 Components V2 原地刷新看板（独立私有频道，**0 未读黑点、0 推送、空闲 0 `PATCH`**），支持红/琥珀/蓝/绿四态语义色条、**仅统计本机**的「主频道 → 名下分身」树状层级（`├`/`└` 缩进，含 headless 与桌面代理分身）、待主人处理审批（`asks.json` `0600` 重启持久化、附父级归属路径与直达摘要链接）、独立折叠抽屉 ID、24 小时/上限 12 条持久化「待查看完成」收件箱（回复及主人 `✅`/`☑️`/`✔️` 勾选反应自动消项、`✅`/`⚠️`/`❌` 三态图标配 `soft_stale` 观察超时自动自愈、仅非空时显示 `✓ 全部已读`，闲时 0 按钮）、带 1 行下拉选择器（`bb:cockpit_browse_clones`）的紧凑空闲总览（仅自己可见返回分身直达目录）、独立默认收起的 2 行跨机联邦摘要（不输出内部英文 actor 列表）及 390px 手机端主频道去重名排版。
+### 5. 面向长期稳态的多主机运维（`v0.6.0`–`v0.15.0`）
+- **实时运行中枢 Live Cockpit（`v0.10.0`–`v0.13.4`）**：可选单消息 Components V2 原地刷新看板（独立私有频道，**0 未读黑点、0 推送、空闲 0 `PATCH`**），支持红/琥珀/蓝/绿四态语义色条、**仅统计本机**的「主频道 → 名下分身」树状层级（`├`/`└` 缩进，含 headless 与桌面代理分身）、待主人处理审批（`asks.json` `0600` 重启持久化、附父级归属路径与直达摘要链接）、独立折叠抽屉 ID、24 小时/上限 12 条持久化「待查看完成」收件箱（回复、主人 `✅`/`☑️`/`✔️` 勾选反应及 `batonbird cockpit seen <target|--all>` 自动/手动消项、`✅`/`⚠️`/`❌` 三态图标配 `soft_stale` 观察超时自动自愈、仅非空时显示 `✓ 全部已读`，闲时 0 按钮）、带 1 行下拉选择器（`bb:cockpit_browse_clones`）的紧凑空闲总览（仅自己可见返回分身直达目录）、独立默认收起的 2 行跨机联邦摘要（不输出内部英文 actor 列表）及 390px 手机端主频道去重名排版。
 - **未读黑点与小红点治理建议**：Discord 协议层 `SUPPRESS_NOTIFICATIONS`（`4096`）无法隐藏未读黑点；建议对后台/镜像频道使用 **Mute Channel（按频道静音，切勿 Mute Server 静音整个服务器）**，即可彻底隐藏 L3 普通小黑点，同时 100% 保留 L1（`replied_user: true`）与 L2（`<@owner>`）带数字小红点。
 - **跨机零信任单向联邦**（默认关闭）：通过回环、RFC1918 私网或 Tailscale（`100.64/10`）连接多台 `batonbird-daemon`，采用双向 HMAC-SHA256 验签、Nonce 防重放、有向角色白名单及仅存 SHA-256 摘要的一次性 `reply_token` 仅可回复租约（详见 [`docs/federation.md`](docs/federation.md)）。
 - **冷启动与 Tailscale 闪断抗性（`v0.8.4`）**：合法私网/Tailscale `listen_addr` 暂不可绑时，主进程与 Discord 通道照常运行，后台独立监听线程按 `2s → 5s → 15s → 30s` 指数退避自动重绑；`status --json` 与 `federation status --json` 如实暴露 `listener_bound`、`last_bind_error`、`bind_attempts`、`rebind_count`。
@@ -172,7 +174,7 @@ flowchart TB
 
 <p align="center"><img src="docs/assets/03-architecture-and-mirror.png" alt="BatonBird 单二进制架构、冻结 TCC 启动壳、桌面镜像与 Tailscale 联邦" width="100%"></p>
 
-延伸阅读：[`docs/architecture.md`](docs/architecture.md) · [`docs/daemon.md`](docs/daemon.md) · [`docs/collab.md`](docs/collab.md) · [`docs/federation.md`](docs/federation.md) · [`docs/shim.md`](docs/shim.md)。
+延伸阅读：[`docs/architecture.md`](docs/architecture.md) · [`docs/engine-capabilities.md`](docs/engine-capabilities.md) · [`docs/daemon.md`](docs/daemon.md) · [`docs/collab.md`](docs/collab.md) · [`docs/federation.md`](docs/federation.md) · [`docs/shim.md`](docs/shim.md)。
 
 ---
 
@@ -208,6 +210,7 @@ batonbird status [--json] [--stats]
 batonbird drain [--wait-idle <secs>] [--timeout <secs>] [--cancel] [--json]
 batonbird reload [--json]
 batonbird delivery set <actor|all> <pull|push> [--json]
+batonbird cockpit seen <channel_id|actor_key|clone_id|--all> [--json]
 batonbird session rotate <bot|lane|clone|local_peer> [--engine <agy|codex|grok>] [--model <m>] [--title <t>] [--handoff <text|->] [--archive-old] [--json]
 batonbird permissions check [--config <path>] [--shim <path>] [--json]
 batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]

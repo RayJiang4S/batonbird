@@ -541,6 +541,79 @@ pub fn passive_trigger_header(locale: Locale, kind: PassiveTriggerKind) -> &'sta
     }
 }
 
+pub fn passive_peer_bus_header(locale: Locale, sender: &str, intent: Option<&str>) -> String {
+    let Some(clean) = sanitize_header_sender_capped(sender, 32) else {
+        return passive_trigger_header(locale, PassiveTriggerKind::PeerBus).to_owned();
+    };
+    let intent_key = intent.map(|s| s.trim().to_ascii_lowercase());
+    match locale {
+        Locale::ZhCn => {
+            let action = match intent_key.as_deref() {
+                Some("dispatch") => "派单",
+                Some("followup") => "跟进",
+                Some("handback") => "回执",
+                Some("escalate") => "升级",
+                Some("notify") => "通知",
+                _ => "协作",
+            };
+            format!("-# 📨 来自 {clean} {action}")
+        }
+        Locale::En => {
+            let action = match intent_key.as_deref() {
+                Some("dispatch") => "dispatch",
+                Some("followup") => "follow-up",
+                Some("handback") => "handback",
+                Some("escalate") => "escalation",
+                Some("notify") => "notice",
+                _ => "collab",
+            };
+            format!("-# 📨 From {clean} · {action}")
+        }
+    }
+}
+
+pub fn passive_local_notify_header(locale: Locale, sender: &str) -> String {
+    let Some(clean) = sanitize_header_sender_capped(sender, 32) else {
+        return passive_trigger_header(locale, PassiveTriggerKind::LocalNotify).to_owned();
+    };
+    match locale {
+        Locale::ZhCn => format!("-# 🔔 来自 {clean} 通知"),
+        Locale::En => format!("-# 🔔 Notice from {clean}"),
+    }
+}
+
+pub fn desktop_auto_reply_cancelled_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "⚠️ Desktop turn was cancelled or interrupted before replying.",
+        "⚠️ 桌面会话在回复前已被取消或中断。",
+    )
+}
+
+pub fn desktop_auto_reply_error_notice(locale: Locale, reason: &str) -> String {
+    let clean: String = reason
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect();
+    if clean.is_empty() {
+        return locale
+            .pick(
+                "⚠️ Desktop turn ended with an error before replying.",
+                "⚠️ 桌面会话在回复前因异常终止。",
+            )
+            .to_owned();
+    }
+    match locale {
+        Locale::En => format!("⚠️ Desktop turn ended with an error before replying: {clean}"),
+        Locale::ZhCn => format!("⚠️ 桌面会话在回复前因异常终止：{clean}"),
+    }
+}
+
 pub fn is_generic_passive_trigger_header(header: &str) -> bool {
     let trimmed = header.trim();
     const ALL_KINDS: [PassiveTriggerKind; 6] = [
@@ -576,7 +649,7 @@ pub fn mirror_desktop_reply_header(locale: Locale) -> &'static str {
     locale.pick("-# 💻 Desktop reply", "-# 💻 桌面端回复")
 }
 
-fn sanitize_header_sender(raw: &str) -> Option<String> {
+fn sanitize_header_sender_capped(raw: &str, max_chars: usize) -> Option<String> {
     let clean: String = raw
         .chars()
         .filter(|c| !c.is_control())
@@ -587,8 +660,12 @@ fn sanitize_header_sender(raw: &str) -> Option<String> {
     if clean.is_empty() {
         return None;
     }
-    let truncated: String = clean.chars().take(40).collect();
+    let truncated: String = clean.chars().take(max_chars).collect();
     Some(truncated)
+}
+
+fn sanitize_header_sender(raw: &str) -> Option<String> {
+    sanitize_header_sender_capped(raw, 40)
 }
 
 pub fn mirror_collab_wakeup_header(

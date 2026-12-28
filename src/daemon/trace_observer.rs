@@ -43,6 +43,7 @@ const ADOPTED_FRESH_MAX_AGE_SECS: u64 = 60;
 const ADOPTED_STALE_CLEANUP_SECS: i64 = 6 * 3600;
 pub(crate) const STALE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub(crate) const STALE_ACTIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const IDLE_HEARTBEAT_PATCH_INTERVAL: Duration = Duration::from_secs(15);
 const WAIT_RACE_SUPPRESS_WINDOW: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -360,6 +361,7 @@ pub(crate) fn build_actor_display_resolver(
 pub struct ObservedTranscriptEvent {
     pub origin_change: Option<TurnOrigin>,
     pub trigger_kind: Option<crate::i18n::PassiveTriggerKind>,
+    pub structured_header: Option<String>,
     pub model: Option<String>,
     pub focus: Option<String>,
     pub steps: Option<Vec<PlanStep>>,
@@ -421,6 +423,51 @@ pub fn classify_system_message_trigger_ex(
     }
 }
 
+/// Extract strictly sanitized structured sender + intent metadata from the
+/// opening `[PEER_BUS | ...]` or `[LOCAL_NOTIFY | ...]` bracket header only.
+/// Never inspects message body lines, paths, URLs, or secrets.
+fn extract_structured_system_header(body: &str, locale: crate::i18n::Locale) -> Option<String> {
+    let header_line = body
+        .lines()
+        .map(str::trim_start)
+        .find(|l| l.starts_with("[PEER_BUS |") || l.starts_with("[LOCAL_NOTIFY |"))?;
+    let end = header_line.find(']')?;
+    let inside = &header_line[1..end];
+    let is_local_notify = inside.starts_with("LOCAL_NOTIFY");
+    let mut sender: Option<String> = None;
+    let mut intent: Option<&str> = None;
+    for part in inside.split('|').skip(1).map(str::trim) {
+        if let Some(raw_from) = part.strip_prefix("from=") {
+            let trimmed = raw_from.trim();
+            let chosen = if let Some((_, rest)) = trimmed.split_once('(') {
+                rest.strip_suffix(')').unwrap_or(rest).trim()
+            } else {
+                trimmed
+            };
+            let clean: String = chosen
+                .chars()
+                .filter(|c| !c.is_control() && *c != ']' && *c != '|')
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !clean.is_empty() && !clean.contains('=') {
+                sender = Some(clean);
+            }
+        } else if let Some(raw_intent) = part.strip_prefix("intent=") {
+            intent = Some(raw_intent.trim());
+        }
+    }
+    let sender = sender?;
+    if is_local_notify {
+        Some(crate::i18n::passive_local_notify_header(locale, &sender))
+    } else {
+        Some(crate::i18n::passive_peer_bus_header(
+            locale, &sender, intent,
+        ))
+    }
+}
+
 /// Snapshot of the current tail window used for safe hot-restart card adoption.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitialTailSnapshot {
@@ -429,6 +476,7 @@ pub struct InitialTailSnapshot {
     pub last_turn_finished: bool,
     pub last_model: Option<String>,
     pub trigger_kind: Option<crate::i18n::PassiveTriggerKind>,
+    pub structured_header: Option<String>,
     pub current_focus: Option<String>,
     pub current_steps: Option<Vec<PlanStep>>,
     pub recent_tool_calls: Vec<(String, String)>,
@@ -445,6 +493,7 @@ impl Default for InitialTailSnapshot {
             last_turn_finished: true,
             last_model: None,
             trigger_kind: None,
+            structured_header: None,
             current_focus: None,
             current_steps: None,
             recent_tool_calls: Vec::new(),
@@ -481,9 +530,12 @@ impl TranscriptParser for AgyTranscriptParser {
             },
             Some("SYSTEM_MESSAGE") => {
                 let env = parse_system_message_envelope(&val);
+                let loc = crate::i18n::process_locale();
+                let structured_header = extract_structured_system_header(&env.body, loc);
                 ObservedTranscriptEvent {
                     origin_change: Some(TurnOrigin::SystemMessage),
                     trigger_kind: Some(classify_system_message_trigger_ex(&env.sender, &env.body)),
+                    structured_header,
                     ..ObservedTranscriptEvent::default()
                 }
             }
@@ -540,6 +592,7 @@ impl TranscriptParser for AgyTranscriptParser {
                     generic_background_label: None,
                     scheduled_timer_secs: rec.scheduled_timer_secs,
                     peer_sends: rec.peer_sends,
+                    structured_header: None,
                 }
             }
             _ => ObservedTranscriptEvent::default(),
@@ -584,6 +637,9 @@ pub fn scan_initial_transcript_tail(
             snap.last_turn_finished = false;
             snap.trigger_kind = (o == TurnOrigin::SystemMessage)
                 .then_some(ev.trigger_kind)
+                .flatten();
+            snap.structured_header = (o == TurnOrigin::SystemMessage)
+                .then_some(ev.structured_header)
                 .flatten();
             snap.current_focus = None;
             snap.current_steps = None;
@@ -732,8 +788,10 @@ impl PassiveObserverState {
                 registry.unregister(entry.card_msg_id);
             } else {
                 let restored_header = entry.header_note.clone().or_else(|| {
-                    snap.trigger_kind
-                        .map(|k| crate::i18n::passive_trigger_header(loc, k).to_owned())
+                    snap.structured_header.clone().or_else(|| {
+                        snap.trigger_kind
+                            .map(|k| crate::i18n::passive_trigger_header(loc, k).to_owned())
+                    })
                 });
                 let is_generic = restored_header
                     .as_deref()
@@ -949,6 +1007,9 @@ impl PassiveObserverState {
                 self.active_card = Some(card_id);
                 self.active_card_is_v2 = true;
                 self.adopted_awaiting_data = false;
+                if let Some(t) = self.trace.as_mut() {
+                    t.mark_clean();
+                }
                 self.last_rendered = Some(v2);
                 self.last_patch = now;
             }
@@ -968,12 +1029,18 @@ impl PassiveObserverState {
             let v2 = trace.render_running_v2(now, &[]);
             let changed = self.last_rendered.as_ref().is_none_or(|prev| prev != &v2);
             if changed && api.trace_patch_v2_by_id(self.channel, card_id, &v2) {
+                if let Some(t) = self.trace.as_mut() {
+                    t.mark_clean();
+                }
                 self.last_rendered = Some(v2);
                 self.last_patch = now;
             }
         } else {
             let (content, embed) = trace.render_running_embed(now);
             if api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
+                if let Some(t) = self.trace.as_mut() {
+                    t.mark_clean();
+                }
                 self.last_rendered = Some(embed);
                 self.last_patch = now;
             }
@@ -1298,13 +1365,17 @@ impl PassiveObserverState {
                             self.trace = (new_origin == TurnOrigin::SystemMessage
                                 && !explicit_active)
                                 .then(|| {
-                                    let hdr = ev.trigger_kind.map(|k| {
-                                        crate::i18n::passive_trigger_header(loc, k).to_owned()
+                                    let is_generic =
+                                        ev.structured_header.is_none() && ev.trigger_kind.is_some();
+                                    let hdr = ev.structured_header.or_else(|| {
+                                        ev.trigger_kind.map(|k| {
+                                            crate::i18n::passive_trigger_header(loc, k).to_owned()
+                                        })
                                     });
                                     let mut t = LiveTraceCard::new(self.workspace_root.clone())
                                         .with_locale(loc)
                                         .with_header_note(hdr)
-                                        .with_generic_header(ev.trigger_kind.is_some());
+                                        .with_generic_header(is_generic);
                                     if let Some(ref m) = self.last_model {
                                         t.apply(LiveEvent::ModelInfo { model: m.clone() }, now);
                                     }
@@ -1478,9 +1549,14 @@ impl PassiveObserverState {
             return;
         }
 
+        let patch_interval = if self.trace.as_ref().is_some_and(LiveTraceCard::is_dirty) {
+            PROGRESS_PATCH_INTERVAL
+        } else {
+            IDLE_HEARTBEAT_PATCH_INTERVAL
+        };
         if !explicit_active
             && self.active_card.is_some()
-            && now.duration_since(self.last_patch) >= PROGRESS_PATCH_INTERVAL
+            && now.duration_since(self.last_patch) >= patch_interval
         {
             self.post_or_patch_now(api, registry, now);
         }
@@ -1574,6 +1650,10 @@ pub(crate) fn spawn_passive_observers(
         let resolver_bg = Arc::clone(&actor_resolver);
         let route_bg = route.clone();
         let overrides_bg = Arc::clone(&overrides);
+
+        if has_explicit_tp && let Some(ref h) = hub_bg {
+            h.register_passive_observed_actor(&bot_key);
+        }
 
         if let Ok(handle) = thread::Builder::new()
             .name(format!("passive-obs-{bot_key}"))
@@ -4143,6 +4223,169 @@ mod tests {
 
         let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch_soft);
         let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch_hard);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_peer_bus_and_local_notify_headers_sanitize_and_never_leak_body() {
+        let parser = AgyTranscriptParser;
+        // Bare [PEER_BUS] without from= keeps generic trigger header (no structured override).
+        let bare = parser
+            .parse_line(r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] SUPER_SECRET_PAYLOAD"}"#);
+        assert_eq!(
+            bare.trigger_kind,
+            Some(crate::i18n::PassiveTriggerKind::PeerBus)
+        );
+        assert!(bare.structured_header.is_none());
+
+        // Structured [PEER_BUS | from=...| intent=...] extracts only display name + closed intent word.
+        let env_line = r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS | from=alpha(Alpha Bot) | intent=handback | thread=t-1]\nSECRET_BODY_DO_NOT_LEAK token=abc123"}"#;
+        let ev = parser.parse_line(env_line);
+        let hdr = ev.structured_header.expect("expected structured header");
+        assert!(hdr.contains("Alpha Bot"), "hdr={hdr}");
+        assert!(!hdr.contains("SECRET_BODY"), "hdr={hdr}");
+        assert!(!hdr.contains("token="), "hdr={hdr}");
+
+        // Direct helper check for both locales and LOCAL_NOTIFY.
+        assert_eq!(
+            extract_structured_system_header(
+                "[PEER_BUS | from=ops(Ops Lead) | intent=dispatch]\nPRIVATE_PATH=/etc/passwd",
+                crate::i18n::Locale::ZhCn
+            )
+            .as_deref(),
+            Some("-# 📨 来自 Ops Lead 派单")
+        );
+        assert_eq!(
+            extract_structured_system_header(
+                "[LOCAL_NOTIFY | from=watcher]\nPRIVATE_BODY",
+                crate::i18n::Locale::En
+            )
+            .as_deref(),
+            Some("-# 🔔 Notice from watcher")
+        );
+        assert_eq!(
+            extract_structured_system_header(
+                "[PEER_BUS | from=ops | intent=evil_custom_payload]\nPRIVATE",
+                crate::i18n::Locale::En
+            )
+            .as_deref(),
+            Some("-# 📨 From ops · collab")
+        );
+    }
+
+    #[test]
+    fn passive_observer_adaptive_patch_interval_throttles_idle_ticks() {
+        let dir = temp_dir("adaptive-patch");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+        let mut obs = PassiveObserverState::new(
+            "worker".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_card_delay(Duration::ZERO);
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS | from=lead | intent=dispatch]"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _, _)| m == "POST")
+                .count(),
+            1
+        );
+        let patches_before = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _, _)| m == "PATCH")
+            .count();
+
+        // At +3s with NO new events, clean trace must wait for 15s idle heartbeat.
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _, _)| m == "PATCH")
+                .count(),
+            patches_before,
+            "idle tick at +3s must not PATCH"
+        );
+
+        // At +16s, idle heartbeat PATCH fires once.
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(16),
+        );
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _, _)| m == "PATCH")
+                .count(),
+            patches_before + 1,
+            "idle tick at +16s must send heartbeat PATCH"
+        );
+
+        // Adding a new tool call marks dirty and PATCHes at +3s (fast cadence).
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/b.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(19),
+        );
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _, _)| m == "PATCH")
+                .count(),
+            patches_before + 2,
+            "dirty tick at +3s must PATCH promptly"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -56,6 +56,9 @@ const MIRROR_CURSORS_FILE: &str = "mirror-cursors.json";
 const FULL_TRANSCRIPT_NAME: &str = "transcript_full.jsonl";
 const FULL_LOOKUP_TAIL_BYTES: u64 = 512 * 1024;
 const FULL_LOOKUP_MAX_SCAN_LINES: usize = 20_000;
+const FULL_LOOKUP_RETRY_ATTEMPTS: usize = 3;
+const FULL_LOOKUP_RETRY_SLEEP_MS: u64 = 50;
+const AUTO_REPLY_IDLE_BACKSTOP_GRACE: Duration = Duration::from_secs(8);
 const SAME_TICK_PACE_MS: u64 = 150;
 const ASYNC_ANCHOR_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_ASYNC_REPLIES_PER_TURN: u32 = 3;
@@ -541,7 +544,10 @@ fn extract_finished_task_id(content: &str) -> Option<String> {
     let after = content.split_once("Task id \"")?.1;
     let (tid, tail) = after.split_once('"')?;
     let clean = tid.trim();
-    (tail.trim_start().starts_with("finished") && !clean.is_empty()).then(|| clean.to_owned())
+    let t = tail.trim_start();
+    ((t.starts_with("finished") || t.starts_with("was canceled") || t.starts_with("was cancelled"))
+        && !clean.is_empty())
+    .then(|| clean.to_owned())
 }
 
 fn sanitize_sender_label(raw: &str) -> Option<String> {
@@ -759,6 +765,26 @@ fn has_truncated_content(val: &Value) -> bool {
     val["truncated_fields"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("content")))
+}
+
+/// On-demand bounded lookup into sibling `transcript_full.jsonl` with a short
+/// retry loop (`<= 150ms` total outside tests) to absorb millisecond flush lag
+/// between compact `transcript.jsonl` and `transcript_full.jsonl`.
+fn lookup_full_transcript_content_with_retry(
+    compact_path: &Path,
+    step_index: u64,
+    expected_type: &str,
+) -> Option<String> {
+    for attempt in 0..FULL_LOOKUP_RETRY_ATTEMPTS {
+        if let Some(found) = lookup_full_transcript_content(compact_path, step_index, expected_type)
+        {
+            return Some(found);
+        }
+        if attempt + 1 < FULL_LOOKUP_RETRY_ATTEMPTS && !cfg!(test) {
+            thread::sleep(Duration::from_millis(FULL_LOOKUP_RETRY_SLEEP_MS));
+        }
+    }
+    None
 }
 
 /// On-demand bounded lookup into sibling `transcript_full.jsonl` when the
@@ -1015,6 +1041,9 @@ pub struct DesktopMirrorState {
     scheduled_tasks: BTreeMap<String, Option<String>>,
     bg_task_labels: BTreeMap<String, String>,
     subagent_roles: BTreeMap<String, String>,
+    last_turn_error: Option<String>,
+    waiting_for_user_tool: bool,
+    auto_reply_idle_since: Option<Instant>,
 }
 
 impl DesktopMirrorState {
@@ -1062,6 +1091,9 @@ impl DesktopMirrorState {
             scheduled_tasks: BTreeMap::new(),
             bg_task_labels: BTreeMap::new(),
             subagent_roles: BTreeMap::new(),
+            last_turn_error: None,
+            waiting_for_user_tool: false,
+            auto_reply_idle_since: None,
         }
     }
 
@@ -1137,11 +1169,100 @@ impl DesktopMirrorState {
             || !self.pending_subagent_ids.is_empty()
     }
 
+    fn is_active_human_turn(&self) -> bool {
+        self.in_user_turn
+            && matches!(
+                self.turn_kind,
+                Some(
+                    MirrorTurnKind::DiscordAutoReply { .. }
+                        | MirrorTurnKind::UserExplicit
+                        | MirrorTurnKind::AsyncContinuation
+                )
+            )
+    }
+
     fn reset_active_turn(&mut self) {
         self.in_user_turn = false;
         self.turn_kind = None;
         self.active_wakeup_header = None;
         self.self_sent_in_turn = false;
+        self.last_turn_error = None;
+        self.waiting_for_user_tool = false;
+        self.auto_reply_idle_since = None;
+    }
+
+    fn check_auto_reply_idle_backstop(
+        &mut self,
+        api: &DiscordPreview,
+        hub: Option<&crate::desktop_pull::DesktopHub>,
+        current_reply_gen: u64,
+        locale: Locale,
+        now: Instant,
+    ) {
+        if !self.auto_reply_enabled
+            || !self.in_user_turn
+            || self.has_pending_async_work()
+            || self.waiting_for_user_tool
+        {
+            self.auto_reply_idle_since = None;
+            return;
+        }
+        let Some(MirrorTurnKind::DiscordAutoReply { msg_id, channel }) = self.turn_kind else {
+            self.auto_reply_idle_since = None;
+            return;
+        };
+        let Some((h, actor)) = hub.zip(self.actor_key.as_deref()) else {
+            return;
+        };
+        if !matches!(h.authoritative_idle_state(actor), Some((true, _))) {
+            self.auto_reply_idle_since = None;
+            return;
+        }
+        if self
+            .async_anchor_at
+            .is_some_and(|t| now.saturating_duration_since(t) < AUTO_REPLY_IDLE_BACKSTOP_GRACE)
+        {
+            return;
+        }
+        let since = *self.auto_reply_idle_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < AUTO_REPLY_IDLE_BACKSTOP_GRACE {
+            return;
+        }
+        let had_error = self.last_turn_error.is_some();
+        if let Some(err_reason) = self.last_turn_error.take() {
+            let _ = h.complete_turn(actor, Some(msg_id), false);
+            h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
+            h.bump_passive_fold(actor);
+            h.bump_channel_reply_gen(channel);
+            if !self.self_sent_in_turn && current_reply_gen <= self.turn_start_reply_gen {
+                let target_ch = Id::new(channel).unwrap_or(self.channel);
+                if let Some(reply_to) = Id::new(msg_id) {
+                    let notice = crate::i18n::desktop_auto_reply_error_notice(locale, &err_reason);
+                    let _ = send_l1_auto_reply(
+                        api,
+                        target_ch,
+                        reply_to,
+                        &notice,
+                        self.owner_id,
+                        self.workspace_root.as_deref(),
+                        self.home_dir.as_deref(),
+                        locale,
+                        self.max_inline_chars,
+                    );
+                }
+            }
+        } else {
+            let _ = h.complete_turn_ex(actor, Some(msg_id), true, false);
+            h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
+            h.bump_passive_fold_with_reply(actor, false);
+        }
+        let _ = super::emit(serde_json::json!({
+            "desktop_auto_reply_idle_settled": msg_id,
+            "actor": actor,
+            "had_error": had_error,
+        }));
+        self.reset_active_turn();
+        self.clear_async_anchor();
     }
 
     pub fn tick(
@@ -1204,34 +1325,28 @@ impl DesktopMirrorState {
         hub: Option<&crate::desktop_pull::DesktopHub>,
         clones: Option<&super::clone::CloneRegistry>,
     ) {
-        let Ok(meta) = fs::metadata(&self.transcript_path) else {
-            return;
-        };
-        let len = meta.len();
-        if len < self.tail_offset {
-            self.tail_offset = 0;
-            self.partial.clear();
-        }
-        if len <= self.tail_offset {
-            return;
-        }
-        let Ok(mut file) = File::open(&self.transcript_path) else {
-            return;
-        };
-        if file.seek(SeekFrom::Start(self.tail_offset)).is_err() {
-            return;
-        }
-        let mut buf = Vec::new();
-        let Ok(read_n) = file.read_to_end(&mut buf) else {
-            return;
-        };
-        if read_n == 0 {
-            return;
-        }
-        self.tail_offset = self.tail_offset.saturating_add(read_n as u64);
-        self.partial.push_str(&String::from_utf8_lossy(&buf));
-
         let mut sent_in_tick = false;
+        if let Ok(meta) = fs::metadata(&self.transcript_path) {
+            let len = meta.len();
+            if len < self.tail_offset {
+                self.tail_offset = 0;
+                self.partial.clear();
+            }
+            if len > self.tail_offset
+                && let Ok(mut file) = File::open(&self.transcript_path)
+                && file.seek(SeekFrom::Start(self.tail_offset)).is_ok()
+            {
+                let mut buf = Vec::new();
+                if let Ok(read_n) = file.read_to_end(&mut buf)
+                    && read_n > 0
+                {
+                    self.tail_offset = self.tail_offset.saturating_add(read_n as u64);
+                    self.partial.push_str(&String::from_utf8_lossy(&buf));
+                    self.auto_reply_idle_since = None;
+                }
+            }
+        }
+
         while let Some(nl) = self.partial.find('\n') {
             let line: String = self.partial.drain(..=nl).collect();
             let trimmed = line.trim();
@@ -1253,13 +1368,16 @@ impl DesktopMirrorState {
                     let Some(step_index) = val["step_index"].as_u64() else {
                         continue;
                     };
-                    let raw = if has_truncated_content(&val) {
-                        lookup_full_transcript_content(
+                    let content_truncated = has_truncated_content(&val);
+                    let mut full_found = false;
+                    let raw = if content_truncated {
+                        let fetched = lookup_full_transcript_content_with_retry(
                             &self.transcript_path,
                             step_index,
                             "USER_INPUT",
-                        )
-                        .or_else(|| val["content"].as_str().map(str::to_owned))
+                        );
+                        full_found = fetched.is_some();
+                        fetched.or_else(|| val["content"].as_str().map(str::to_owned))
                     } else {
                         val["content"].as_str().map(str::to_owned)
                     }
@@ -1269,8 +1387,19 @@ impl DesktopMirrorState {
                         && let Some((h, actor)) = hub.zip(self.actor_key.as_deref())
                     {
                         let fp = crate::desktop_pull::normalize_inbound_fingerprint(&cleaned);
-                        if let Some((msg_id, ch, push_reply_gen)) =
-                            h.match_pushed_inbound_user_input(actor, step_index, fp)
+                        let trunc_prefix_fp = (content_truncated && !full_found)
+                            .then(|| {
+                                crate::desktop_pull::normalize_inbound_prefix_fingerprint(&cleaned)
+                                    .map(|(_, pfp)| pfp)
+                            })
+                            .flatten();
+                        if let Some((msg_id, ch, push_reply_gen)) = h
+                            .match_pushed_inbound_user_input_ex(
+                                actor,
+                                step_index,
+                                fp,
+                                trunc_prefix_fp,
+                            )
                         {
                             // Anti-echo: inbound Discord `--as-user` turn must never mirror back.
                             super::telemetry::record_mirror_skipped();
@@ -1279,19 +1408,16 @@ impl DesktopMirrorState {
                                 cursors.advance(&self.target_key, step_index);
                             }
                             self.clear_async_anchor();
+                            self.reset_active_turn();
                             if self.auto_reply_enabled {
                                 self.in_user_turn = true;
                                 self.turn_kind = Some(MirrorTurnKind::DiscordAutoReply {
                                     msg_id,
                                     channel: ch,
                                 });
-                                self.active_wakeup_header = None;
-                                self.self_sent_in_turn = false;
                                 self.turn_start_reply_gen = current_reply_gen.max(push_reply_gen);
                                 self.async_anchor_at = Some(now);
                                 self.async_auto_reply_anchor = Some((msg_id, ch));
-                            } else {
-                                self.reset_active_turn();
                             }
                             continue;
                         }
@@ -1314,10 +1440,9 @@ impl DesktopMirrorState {
                         continue;
                     }
                     self.clear_async_anchor();
+                    self.reset_active_turn();
                     self.in_user_turn = true;
                     self.turn_kind = Some(MirrorTurnKind::UserExplicit);
-                    self.active_wakeup_header = None;
-                    self.self_sent_in_turn = false;
                     self.turn_start_reply_gen = current_reply_gen;
                     self.async_anchor_at = Some(now);
                     if step_index > self.last_mirrored_step {
@@ -1396,14 +1521,53 @@ impl DesktopMirrorState {
                         }
                     }
                 }
+                Some("ERROR_MESSAGE") => {
+                    if self.in_user_turn {
+                        let raw_err = val["error"].as_str().unwrap_or("");
+                        let summary = crate::live_trace::redact_and_clip(
+                            raw_err,
+                            self.workspace_root.as_deref(),
+                            120,
+                        );
+                        self.last_turn_error = Some(summary);
+                    }
+                }
                 Some("SYSTEM_MESSAGE") => {
                     let env = parse_system_message_envelope(&val);
                     let sender = env.sender.as_str();
                     let content = env.body.as_str();
-                    // Rule 1: hard cancel / server restart always drops pending state.
+                    // Rule 1: hard cancel / server restart always drops pending state
+                    // and settles any active `DiscordAutoReply` turn immediately.
                     if content.contains("stopped due to server restart")
                         || content.contains("stopped due to user force cancellation")
                     {
+                        if let Some(MirrorTurnKind::DiscordAutoReply { msg_id, channel }) =
+                            self.turn_kind
+                            && let (Some(h), Some(actor)) = (hub, self.actor_key.as_deref())
+                        {
+                            let _ = h.complete_turn(actor, Some(msg_id), false);
+                            h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
+                            h.bump_passive_fold(actor);
+                            h.bump_channel_reply_gen(channel);
+                            if !self.self_sent_in_turn
+                                && current_reply_gen <= self.turn_start_reply_gen
+                            {
+                                let target_ch = Id::new(channel).unwrap_or(self.channel);
+                                if let Some(reply_to) = Id::new(msg_id) {
+                                    let _ = send_l1_auto_reply(
+                                        api,
+                                        target_ch,
+                                        reply_to,
+                                        crate::i18n::desktop_auto_reply_cancelled_notice(locale),
+                                        self.owner_id,
+                                        self.workspace_root.as_deref(),
+                                        self.home_dir.as_deref(),
+                                        locale,
+                                        self.max_inline_chars,
+                                    );
+                                }
+                            }
+                        }
                         self.reset_active_turn();
                         self.clear_async_anchor();
                         continue;
@@ -1413,6 +1577,26 @@ impl DesktopMirrorState {
                     if trimmed_content.starts_with("Plan mode is off:")
                         || trimmed_content.starts_with("[plan review]")
                     {
+                        continue;
+                    }
+                    // Mid-turn human protection: never let background task cancellations,
+                    // heartbeat notices, listener churn, or interleaved wakeups clobber an
+                    // in-progress human/auto-reply turn. Only explicit human inbound resets it.
+                    if self.is_active_human_turn() {
+                        if classify_wait_system_message(content)
+                            == Some(WaitSystemKind::DiscordHumanInbound)
+                        {
+                            self.reset_active_turn();
+                            self.clear_async_anchor();
+                            continue;
+                        }
+                        if let Some(tid) = extract_finished_task_id(content)
+                            .or_else(|| sender.contains("/task-").then(|| sender.to_owned()))
+                        {
+                            self.pending_task_ids.remove(&tid);
+                        } else if is_uuid_like(sender) {
+                            self.pending_subagent_ids.remove(sender);
+                        }
                         continue;
                     }
                     // Rule 3: silent run heartbeat preserves async anchor without opening a reply turn.
@@ -1517,6 +1701,8 @@ impl DesktopMirrorState {
                         .and_then(|tid| self.scheduled_tasks.get(tid).cloned());
                     let is_untracked_timer_fire = sender.contains("/task-")
                         && !content.contains("finished with result")
+                        && !content.contains("was canceled with result")
+                        && !content.contains("was cancelled with result")
                         && !content.contains("Command output:")
                         && !owned_by_pending_task
                         && !self.bg_task_labels.contains_key(sender);
@@ -1630,6 +1816,10 @@ impl DesktopMirrorState {
                     if let Some(calls) = val["tool_calls"].as_array()
                         && !calls.is_empty()
                     {
+                        self.last_turn_error = None;
+                        self.waiting_for_user_tool = calls
+                            .iter()
+                            .any(|c| c["name"].as_str() == Some("ask_question"));
                         for call in calls {
                             let name = call["name"].as_str().unwrap_or("");
                             let args = &call["args"];
@@ -1704,9 +1894,65 @@ impl DesktopMirrorState {
                     if !self.in_user_turn {
                         continue;
                     }
-                    if val["status"].as_str() != Some("DONE") {
+                    let status = val["status"].as_str();
+                    if matches!(status, Some("CANCELED" | "CANCELLED" | "ERROR" | "FAILED")) {
+                        if let Some(MirrorTurnKind::DiscordAutoReply { msg_id, channel }) =
+                            self.turn_kind
+                        {
+                            if let (Some(h), Some(actor)) = (hub, self.actor_key.as_deref()) {
+                                let _ = h.complete_turn(actor, Some(msg_id), false);
+                                h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
+                                h.bump_passive_fold(actor);
+                                h.bump_channel_reply_gen(channel);
+                                if let Some(step_index) = val["step_index"].as_u64()
+                                    && step_index > self.last_mirrored_step
+                                    && !self.self_sent_in_turn
+                                    && current_reply_gen <= self.turn_start_reply_gen
+                                {
+                                    let target_ch = Id::new(channel).unwrap_or(self.channel);
+                                    if let Some(reply_to) = Id::new(msg_id) {
+                                        let notice =
+                                            if matches!(status, Some("CANCELED" | "CANCELLED")) {
+                                                crate::i18n::desktop_auto_reply_cancelled_notice(
+                                                    locale,
+                                                )
+                                                .to_owned()
+                                            } else {
+                                                let reason =
+                                                    self.last_turn_error.as_deref().unwrap_or("");
+                                                crate::i18n::desktop_auto_reply_error_notice(
+                                                    locale, reason,
+                                                )
+                                            };
+                                        if send_l1_auto_reply(
+                                            api,
+                                            target_ch,
+                                            reply_to,
+                                            &notice,
+                                            self.owner_id,
+                                            self.workspace_root.as_deref(),
+                                            self.home_dir.as_deref(),
+                                            locale,
+                                            self.max_inline_chars,
+                                        )
+                                        .is_some()
+                                        {
+                                            self.last_mirrored_step = step_index;
+                                            cursors.advance(&self.target_key, step_index);
+                                        }
+                                    }
+                                }
+                            }
+                            self.reset_active_turn();
+                            self.clear_async_anchor();
+                        }
                         continue;
                     }
+                    if status != Some("DONE") {
+                        continue;
+                    }
+                    self.last_turn_error = None;
+                    self.waiting_for_user_tool = false;
                     let kind = self.turn_kind.unwrap_or(MirrorTurnKind::UserExplicit);
                     let wakeup_header = self.active_wakeup_header.take();
                     let tracks_async = matches!(
@@ -1735,7 +1981,7 @@ impl DesktopMirrorState {
                         continue;
                     };
                     let raw = if has_truncated_content(&val) {
-                        lookup_full_transcript_content(
+                        lookup_full_transcript_content_with_retry(
                             &self.transcript_path,
                             step_index,
                             "PLANNER_RESPONSE",
@@ -1931,15 +2177,17 @@ impl DesktopMirrorState {
                 _ => {}
             }
         }
+        self.check_auto_reply_idle_backstop(api, hub, current_reply_gen, locale, now);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_pull::{SidecarConvState, SidecarWatchTarget};
     use crate::preview::PreviewHttp;
     use serde_json::json;
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::AtomicBool};
     use ureq::{
         Body, SendBody,
         http::{Request, Response},
@@ -3111,5 +3359,412 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             trace_card_id: None,
             offline_notified: false,
         }
+    }
+
+    #[test]
+    fn mid_turn_system_messages_preserve_discord_auto_reply_and_user_explicit() {
+        let dir = temp_dir("mid-turn-protect");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        hub.set_push_actor("perf", true);
+
+        let mut mirror = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_scope(MirrorScope::All)
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_mirror_enabled(false)
+        .with_auto_reply_enabled(true);
+
+        let req = human_clone_for_test();
+        let _ = hub.enqueue_local_notify(req).unwrap();
+        let _ = hub.sidecar_poll(
+            &[SidecarWatchTarget {
+                actor: "perf".to_owned(),
+                conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+                delivery: "push".to_owned(),
+                as_user_human: true,
+            }],
+            Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &AtomicBool::new(false),
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nSecond check\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"GENERIC","status":"DONE","content":"Tool is running as a background task with task id: conv-1/task-99\nTask Description: build"}"#,
+        );
+        // Fire every disruptive mid-turn SYSTEM_MESSAGE while the human turn is still running.
+        append_line(
+            &tp,
+            r#"{"step_index":3,"type":"SYSTEM_MESSAGE","sender":"conv-1/task-99","content":"Task id \"conv-1/task-99\" was canceled with result: aborted"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":4,"type":"SYSTEM_MESSAGE","sender":"sys","content":"Background command is still running after 10 seconds"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":5,"type":"SYSTEM_MESSAGE","sender":"sys","content":"[PEER_BUS | from=other(Other Bot) | intent=notify]\ninterleaved ping"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":6,"type":"SYSTEM_MESSAGE","sender":"sys","content":"Command output:\n{\"ok\":false,\"error\":\"timeout\"}"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"Final answer preserved."}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+
+        assert!(
+            hub.in_flight("perf").is_none(),
+            "DiscordAutoReply must complete cleanly despite mid-turn SYSTEM_MESSAGE noise"
+        );
+        let sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 1, "expected 1 L1 auto-reply, got: {:?}", *sent);
+        assert_eq!(sent[0].2["flags"], 0);
+        assert!(
+            sent[0].2["content"]
+                .as_str()
+                .unwrap()
+                .contains("Final answer preserved.")
+        );
+        assert_eq!(sent[0].2["message_reference"]["message_id"], "5002");
+        drop(sent);
+
+        // Also verify UserExplicit turn survives Rule 3 and canceled task notification.
+        let mut m2 = DesktopMirrorState::new(
+            "route:user-exp".to_owned(),
+            Id::new(223).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_scope(MirrorScope::All)
+        .with_mirror_enabled(true);
+        append_line(
+            &tp,
+            r#"{"step_index":8,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\nRun check\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":9,"type":"SYSTEM_MESSAGE","sender":"sys","content":"Background command is still running after 5 seconds"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"User explicit reply."}"#,
+        );
+        m2.tick_with_context(&api, &cursors, 0, Locale::En, None, None);
+        let contents: Vec<String> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, _, p)| p["content"].as_str().map(str::to_owned))
+            .collect();
+        assert!(contents.iter().any(|c| c.contains("User explicit reply.")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_cancel_and_idle_error_backstop_settle_discord_auto_reply_in_flight() {
+        let dir = temp_dir("terminal-cancel-idle");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        hub.set_push_actor("perf", true);
+
+        let target = [SidecarWatchTarget {
+            actor: "perf".to_owned(),
+            conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+        }];
+        let mut mirror = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_mirror_enabled(false)
+        .with_auto_reply_enabled(true);
+
+        // 1. Force cancellation settles in_flight and posts cancelled notice.
+        let mut h1 = human_clone_for_test();
+        h1.msg_id = 6001;
+        h1.chain_root = 6001;
+        h1.content = "Cancel test".to_owned();
+        h1.prompt = "Cancel test".to_owned();
+        hub.enqueue_local_notify(h1).unwrap();
+        let _ = hub.sidecar_poll(
+            &target,
+            Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hub.sidecar_ack("perf", 6001, true, None)["ok"], true);
+        assert_eq!(hub.in_flight("perf").map(|i| i.msg_id), Some(6001));
+        append_line(
+            &tp,
+            r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nCancel test\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"SYSTEM_MESSAGE","sender":"sys","content":"stopped due to user force cancellation"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+        assert!(hub.in_flight("perf").is_none());
+        assert!(
+            calls.lock().unwrap().last().unwrap().2["content"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled")
+        );
+
+        // 2. PLANNER_RESPONSE(status="CANCELED") settles in_flight cleanly.
+        let mut h2 = human_clone_for_test();
+        h2.msg_id = 6002;
+        h2.chain_root = 6002;
+        h2.content = "Planner cancel".to_owned();
+        h2.prompt = "Planner cancel".to_owned();
+        hub.enqueue_local_notify(h2).unwrap();
+        let _ = hub.sidecar_poll(
+            &target,
+            Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hub.sidecar_ack("perf", 6002, true, None)["ok"], true);
+        assert_eq!(hub.in_flight("perf").map(|i| i.msg_id), Some(6002));
+        append_line(
+            &tp,
+            r#"{"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nPlanner cancel\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"CANCELED","content":""}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+        assert!(hub.in_flight("perf").is_none());
+
+        // 3. ERROR_MESSAGE + continuous 8s RUN_STATE_IDLE backstop settles and notifies error.
+        //    First verify ask_question blocks premature backstop firing.
+        let mut h3 = human_clone_for_test();
+        h3.msg_id = 6003;
+        h3.chain_root = 6003;
+        h3.content = "Ask wait".to_owned();
+        h3.prompt = "Ask wait".to_owned();
+        hub.enqueue_local_notify(h3).unwrap();
+        let _ = hub.sidecar_poll(
+            &target,
+            Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hub.sidecar_ack("perf", 6003, true, None)["ok"], true);
+        assert_eq!(hub.in_flight("perf").map(|i| i.msg_id), Some(6003));
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "perf".to_owned(),
+            conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            run_state: "RUN_STATE_IDLE".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        let t0 = Instant::now();
+        append_line(
+            &tp,
+            r#"{"step_index":5,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nAsk wait\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"ask_question","args":{}}]}"#,
+        );
+        mirror.tick_at_with_context(&api, &cursors, 0, Locale::En, t0, Some(&hub), None);
+        mirror.tick_at_with_context(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t0 + Duration::from_secs(20),
+            Some(&hub),
+            None,
+        );
+        assert!(
+            hub.in_flight("perf").is_some(),
+            "ask_question must keep turn open"
+        );
+
+        let mut h4 = human_clone_for_test();
+        h4.msg_id = 6004;
+        h4.chain_root = 6004;
+        h4.content = "Error idle".to_owned();
+        h4.prompt = "Error idle".to_owned();
+        hub.enqueue_local_notify(h4).unwrap();
+        let _ = hub.sidecar_poll(
+            &target,
+            Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hub.sidecar_ack("perf", 6004, true, None)["ok"], true);
+        assert_eq!(hub.in_flight("perf").map(|i| i.msg_id), Some(6004));
+        let t1 = t0 + Duration::from_secs(30);
+        append_line(
+            &tp,
+            r#"{"step_index":7,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nError idle\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":8,"type":"ERROR_MESSAGE","error":"upstream 503 unavailable"}"#,
+        );
+        mirror.tick_at_with_context(&api, &cursors, 0, Locale::En, t1, Some(&hub), None);
+        assert!(
+            hub.in_flight("perf").is_some(),
+            "must wait 8s grace before settling"
+        );
+        mirror.tick_at_with_context(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t1 + Duration::from_secs(9),
+            Some(&hub),
+            None,
+        );
+        mirror.tick_at_with_context(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t1 + Duration::from_secs(18),
+            Some(&hub),
+            None,
+        );
+        assert!(
+            hub.in_flight("perf").is_none(),
+            "error + 8s IDLE must settle in_flight"
+        );
+        assert!(
+            calls.lock().unwrap().last().unwrap().2["content"]
+                .as_str()
+                .unwrap()
+                .contains("upstream 503 unavailable")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_user_input_falls_back_to_prefix_fingerprint_without_echo() {
+        let dir = temp_dir("trunc-prefix-fp");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        hub.set_push_actor("perf", true);
+
+        let long_body = "x".repeat(400);
+        let mut item = human_clone_for_test();
+        item.msg_id = 7001;
+        item.chain_root = 7001;
+        item.content = long_body.clone();
+        item.prompt = long_body.clone();
+        hub.enqueue_local_notify(item).unwrap();
+        let _ = hub.sidecar_poll(
+            &[SidecarWatchTarget {
+                actor: "perf".to_owned(),
+                conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+                delivery: "push".to_owned(),
+                as_user_human: true,
+            }],
+            Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &AtomicBool::new(false),
+        );
+
+        let mut mirror = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_mirror_enabled(true)
+        .with_auto_reply_enabled(true);
+
+        // Compact transcript has truncated_fields=["content"] and no sibling transcript_full.jsonl yet.
+        let truncated_line = json!({
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "source": "USER_EXPLICIT",
+            "status": "DONE",
+            "truncated_fields": ["content"],
+            "content": format!("<USER_REQUEST>\n📱 Discord\n{}\n</USER_REQUEST>", "x".repeat(280)),
+        })
+        .to_string();
+        append_line(&tp, &truncated_line);
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"Matched via prefix."}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+
+        assert!(hub.in_flight("perf").is_none());
+        let sent = calls.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "must NOT echo truncated USER_INPUT back to Discord"
+        );
+        assert!(
+            sent[0].2["content"]
+                .as_str()
+                .unwrap()
+                .contains("Matched via prefix.")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

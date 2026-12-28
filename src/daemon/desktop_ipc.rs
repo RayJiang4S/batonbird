@@ -1795,11 +1795,14 @@ fn collect_in_flight_details(ctx: &DesktopIpcContext) -> Vec<Value> {
         if !lt.is_in_flight() {
             continue;
         }
-        let trace = trace_entries.iter().find(|e| {
-            e.channel_id == route.spec.channel.get()
-                || e.actor_key == route.spec.lane_key
-                || e.actor_key == route.bot.actor_key
-        });
+        let trace = trace_entries
+            .iter()
+            .filter(|e| {
+                e.channel_id == route.spec.channel.get()
+                    || e.actor_key == route.spec.lane_key
+                    || e.actor_key == route.bot.actor_key
+            })
+            .max_by_key(|e| (e.started_epoch, e.card_msg_id));
         let started_epoch = lt
             .in_flight_started_epoch()
             .or_else(|| trace.map(|e| e.started_epoch));
@@ -1828,9 +1831,12 @@ fn collect_in_flight_details(ctx: &DesktopIpcContext) -> Vec<Value> {
     }
     for clone_id in ctx.clones.in_flight_ids() {
         let rec = ctx.clones.get(&clone_id);
-        let trace = trace_entries.iter().find(|e| {
-            rec.as_ref().is_some_and(|r| e.channel_id == r.thread_id) || e.actor_key == clone_id
-        });
+        let trace = trace_entries
+            .iter()
+            .filter(|e| {
+                rec.as_ref().is_some_and(|r| e.channel_id == r.thread_id) || e.actor_key == clone_id
+            })
+            .max_by_key(|e| (e.started_epoch, e.card_msg_id));
         let started_epoch = ctx
             .clones
             .in_flight_started_epoch(&clone_id)
@@ -1857,10 +1863,13 @@ fn collect_in_flight_details(ctx: &DesktopIpcContext) -> Vec<Value> {
     }
     if let Some(hub) = ctx.hub.as_ref() {
         for item in hub.in_flight_items() {
-            let trace = trace_entries.iter().find(|e| {
-                (item.trace_channel != 0 && e.channel_id == item.trace_channel)
-                    || e.actor_key == item.bot
-            });
+            let trace = trace_entries
+                .iter()
+                .filter(|e| {
+                    (item.trace_channel != 0 && e.channel_id == item.trace_channel)
+                        || e.actor_key == item.bot
+                })
+                .max_by_key(|e| (e.started_epoch, e.card_msg_id));
             let elapsed_secs = now_epoch.saturating_sub(item.received_epoch).max(0) as u64;
             out.push(json!({
                 "id": item.bot,
@@ -5551,6 +5560,141 @@ mod tests {
         stop_sc.store(true, Ordering::Release);
         hub.notify_sidecar();
         sc_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_in_flight_details_picks_newest_trace_entry_when_duplicates_exist() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-newest-trace-{}-{}",
+            std::process::id(),
+            crate::live_trace::now_epoch_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": &state_dir,
+            "bots": [
+                {"actor_key": "bot-d", "bot": 20, "keychain_service": "s", "keychain_account": "d"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "bot-d-solo",
+                    "channel": 200,
+                    "bot_actor": "bot-d",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-d"),
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "delivery": "push"
+                    }
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut q = crate::desktop_pull::DesktopQueue::open(&dir.join("q-d")).unwrap();
+        q.enqueue(crate::desktop_pull::DesktopQueueItem {
+            seq: 0,
+            bot: "bot-d".to_owned(),
+            lane_key: "bot-d-solo".to_owned(),
+            guild: 3,
+            channel: 200,
+            channel_alias: None,
+            msg_id: 9001,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "owner".to_owned(),
+            content: "hi".to_owned(),
+            prompt: "hi".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 9001,
+            hop: 0,
+            effective_max_hops: 5,
+            one_way_wakeup: false,
+            received_epoch: 1_800_000_050,
+            trace_channel: 200,
+            trace_card_id: None,
+            offline_notified: false,
+        })
+        .unwrap();
+        let _ = q.claim_next_push_with_policy("bot-d", true).unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert("bot-d".to_owned(), q);
+        let hub = Arc::new(DesktopHub::new(queues));
+
+        let reg =
+            Arc::new(super::super::trace_observer::ActiveTraceRegistry::open(&state_dir).unwrap());
+        super::super::trace_observer::install_global_registry(Arc::clone(&reg));
+        reg.register(super::super::trace_observer::ActiveTraceEntry {
+            channel_id: 200,
+            card_msg_id: 1001,
+            actor_key: "bot-d".to_owned(),
+            runtime_kind: super::super::trace_observer::TraceRuntimeKind::Desktop,
+            started_epoch: 1_800_000_010,
+            is_v2: true,
+            header_note: Some("stale zombie header".to_owned()),
+        });
+        reg.register(super::super::trace_observer::ActiveTraceEntry {
+            channel_id: 200,
+            card_msg_id: 2002,
+            actor_key: "bot-d".to_owned(),
+            runtime_kind: super::super::trace_observer::TraceRuntimeKind::Desktop,
+            started_epoch: 1_800_000_060,
+            is_v2: true,
+            header_note: Some("latest active header".to_owned()),
+        });
+
+        let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+        let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        ));
+        let ctx = DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: Some(hub),
+            telemetry: Arc::new(DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("s.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones,
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides,
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::open(&state_dir).unwrap()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::default()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        };
+
+        let details = collect_in_flight_details(&ctx);
+        let desk = details
+            .iter()
+            .find(|d| d["kind"] == "desktop")
+            .expect("desktop in_flight");
+        assert_eq!(desk["current_step"], "latest active header");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

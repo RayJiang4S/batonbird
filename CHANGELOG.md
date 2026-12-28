@@ -2,6 +2,21 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.13.1`
+
+- Converge desktop live trace ownership onto a single source of truth and eliminate zombie progress cards:
+  - Skips spawning a competing `DesktopTraceSession` for `one_way_wakeup` pushes on desktop routes already managed by `PassiveObserverState`, cleaning up `trace_configs` immediately and extracting strictly sanitized sender/intent metadata from opening `[PEER_BUS | ...]` / `[LOCAL_NOTIFY | ...]` headers without reading message bodies.
+  - Hardens `DesktopTraceSession` with zero-leak displacement cleanup (`start_trace_locked` finishes displaced sessions outside the hub lock and forbids `one_way_wakeup` from overwriting active human traces), a non-blocking `Drop` cleanup guard, `lazy_post` self-settlement on `PLANNER_RESPONSE(DONE)`, and `STALE_ACTIVE_TIMEOUT` (`15m`) / `STALE_WAIT_TIMEOUT` (`10m`) timeouts matching `PassiveObserverState`.
+  - Replaces the dead `in_flight.filter(one_way_wakeup)` check in `sidecar_report_states_with_settled` with `ActiveTraceMeta.one_way_wakeup` (`RUNNING -> IDLE` transition or `IDLE >= 15s` grace fallback for short turns), and updates `collect_in_flight_details` to pick the newest trace entry via `max_by_key((started_epoch, card_msg_id))`.
+  - Adds adaptive trace PATCH throttling (`2.5s` while dirty, `15s` idle heartbeat) across both `DesktopTraceSession` and `PassiveObserverState`.
+- Add Sidecar busy-gating and queue safety:
+  - Defers `one_way_wakeup` deliveries while the actor reports fresh `RUN_STATE_RUNNING` or `RUN_STATE_CANCELLING` without blocking human follow-ups (no head-of-line blocking) and without gating on `in_flight.is_none()` (avoiding orchestrator wait-for-handback deadlocks), flushing immediately upon `RUN_STATE_IDLE`.
+  - Fixes `DesktopQueue::requeue_front` to remove `in_flight` only when `msg_id` matches the item being rolled back.
+- Harden `DesktopMirrorState` against mid-turn clobbering, terminal hangs, and `truncated_fields` flush lag:
+  - Protects active `DiscordAutoReply`, `UserExplicit`, and `AsyncContinuation` turns from mid-turn `SYSTEM_MESSAGE` noise (including `was canceled with result`, `Background command is still running after`, listener churn, and interleaved wakeups, across both `mirror_enabled: true` and `false`), and extends `extract_finished_task_id` to recognize `was canceled`/`was cancelled`.
+  - Settles active `DiscordAutoReply` turns immediately on Rule 1 hard cancellation/restart or abnormal `PLANNER_RESPONSE` statuses (`CANCELED`/`CANCELLED`/`ERROR`/`FAILED`), and adds an `8s` continuous authoritative `RUN_STATE_IDLE` backstop (skipping `ask_question` waits and pending async work) that emits concise sanitized failure notices for unrecovered `ERROR_MESSAGE` entries.
+  - Adds a bounded `3 x 50ms` retry inside `lookup_full_transcript_content_with_retry` plus a `256`-character normalized `prefix_fingerprint` fallback on `USER_INPUT` records whose sibling `transcript_full.jsonl` lags behind.
+
 ## `v0.13.0`
 
 - Add opt-in Single-Write Bridge (`desktop_reply_mode: "manual" | "auto"`, default `"manual"`) for `desktop_push` routes, active desktop Clone Threads, and `local_peers`:

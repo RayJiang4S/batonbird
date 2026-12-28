@@ -263,7 +263,14 @@ impl DesktopQueue {
 
     /// Roll an undelivered claimed item back to the front of `pending` so no message drops.
     pub fn requeue_front(&mut self, bot: &str, item: DesktopQueueItem) -> Result<()> {
-        self.state.in_flight.remove(bot);
+        if self
+            .state
+            .in_flight
+            .get(bot)
+            .is_some_and(|cur| cur.msg_id == item.msg_id)
+        {
+            self.state.in_flight.remove(bot);
+        }
         self.state.pending.push_front(item);
         self.persist()
     }
@@ -276,7 +283,22 @@ impl DesktopQueue {
         &mut self,
         bot: &str,
     ) -> Result<Option<(DesktopQueueItem, Option<DesktopQueueItem>)>> {
-        let pos = self.state.pending.iter().position(|q| q.bot == bot);
+        self.claim_next_push_with_policy(bot, true)
+    }
+
+    /// Policy-aware variant of `claim_next_push`. When `allow_one_way` is false
+    /// (actor is authoritatively running), skips queued `one_way_wakeup` items
+    /// while still allowing replyable human turns to proceed immediately.
+    pub fn claim_next_push_with_policy(
+        &mut self,
+        bot: &str,
+        allow_one_way: bool,
+    ) -> Result<Option<(DesktopQueueItem, Option<DesktopQueueItem>)>> {
+        let pos = self
+            .state
+            .pending
+            .iter()
+            .position(|q| q.bot == bot && (allow_one_way || !q.one_way_wakeup));
         let Some(idx) = pos else {
             return Ok(None);
         };
@@ -459,6 +481,7 @@ pub struct TranscriptRecord {
     pub generic_background_label: Option<String>,
     pub scheduled_timer_secs: Option<u64>,
     pub peer_sends: Vec<(String, String, bool)>,
+    pub turn_finished: bool,
 }
 
 fn extract_one_shot_schedule_secs(args: &Value) -> Option<u64> {
@@ -1049,6 +1072,22 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
             tool_calls.push((name.to_owned(), effective_detail));
         }
     }
+    let raw_calls = val["tool_calls"].as_array();
+    let raw_count = raw_calls.map_or(0, Vec::len);
+    let has_self_call = raw_calls.is_some_and(|calls| {
+        calls.iter().any(|c| {
+            let cmdline = c["args"]["CommandLine"].as_str().unwrap_or("");
+            let summary = c["args"]["toolSummary"].as_str().unwrap_or("");
+            c["name"].as_str() == Some("schedule")
+                || is_self_relay_command_str(cmdline)
+                || is_self_relay_command_str(summary)
+                || arg_is_true(&c["args"]["IsDaemon"])
+        })
+    });
+    let status_done = matches!(val["status"].as_str(), None | Some("DONE"));
+    let has_plan_meta = focus.is_some() || steps.is_some();
+    let turn_finished = (status_done && raw_count == 0 && !has_plan_meta)
+        || (status_done && has_self_call && tool_calls.is_empty() && !has_plan_meta);
     TranscriptRecord {
         model,
         focus,
@@ -1066,6 +1105,7 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         generic_background_label: None,
         scheduled_timer_secs,
         peer_sends,
+        turn_finished,
     }
 }
 
@@ -1599,6 +1639,10 @@ pub fn read_latest_transcript_model(path: &Path) -> Option<String> {
     read_latest_transcript_model_info(path).map(|info| info.model)
 }
 
+const IDLE_HEARTBEAT_PATCH_INTERVAL: Duration = Duration::from_secs(15);
+const TRACE_STALE_ACTIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const TRACE_STALE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// Background 0-token live trace driver fed by manual `progress` events and
 /// optional Antigravity `transcript.jsonl` tailing (seeked to EOF on start).
 pub type TraceFinishOutcome = (Id, String, Option<String>);
@@ -1607,8 +1651,19 @@ pub type TraceFinishV2Outcome = (Id, String, Option<String>, Option<Value>);
 pub struct DesktopTraceSession {
     done: Arc<AtomicBool>,
     succeeded: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+    abandoned: Arc<AtomicBool>,
     tx: mpsc::SyncSender<LiveEvent>,
     thread: Option<thread::JoinHandle<Option<TraceFinishV2Outcome>>>,
+}
+
+impl Drop for DesktopTraceSession {
+    fn drop(&mut self) {
+        if self.thread.take().is_some() {
+            self.abandoned.store(true, Ordering::Release);
+            self.done.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl DesktopTraceSession {
@@ -1708,10 +1763,18 @@ impl DesktopTraceSession {
         let done_bg = Arc::clone(&done);
         let succeeded = Arc::new(AtomicBool::new(false));
         let succeeded_bg = Arc::clone(&succeeded);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let abandoned_bg = Arc::clone(&abandoned);
         let (tx, rx) = mpsc::sync_channel::<LiveEvent>(32);
 
         let thread = thread::spawn(move || {
             let started = Instant::now();
+            let mut last_activity_at = started;
+            let mut waiting_since: Option<Instant> = None;
+            let mut self_settled = false;
+            let mut stale_mode: Option<bool> = None;
             let mut last_typing = Instant::now();
             if !lazy_post {
                 let _ = api.trigger_typing(channel);
@@ -1738,99 +1801,99 @@ impl DesktopTraceSession {
                 .unwrap_or(0);
             let mut partial = String::new();
 
-            let drain_transcript =
-                |trace: &mut LiveTraceCard,
-                 silent_outcome: &mut SilentFinishOutcome,
-                 tail_offset: &mut u64,
-                 partial: &mut String,
-                 step_seq: &mut u64,
-                 pending_subagents: &mut Vec<Option<String>>,
-                 pending_background_task: &mut bool,
-                 pending_background_label: &mut Option<String>,
-                 last_had_non_self_cmd: &mut bool,
-                 last_non_self_cmd_label: &mut Option<String>| {
-                    if let Some(ref path) = transcript_path
-                        && let Ok(mut file) = File::open(path)
-                        && let Ok(meta) = file.metadata()
+            let drain_transcript = |trace: &mut LiveTraceCard,
+                                    silent_outcome: &mut SilentFinishOutcome,
+                                    tail_offset: &mut u64,
+                                    partial: &mut String,
+                                    step_seq: &mut u64,
+                                    pending_subagents: &mut Vec<Option<String>>,
+                                    pending_background_task: &mut bool,
+                                    pending_background_label: &mut Option<String>,
+                                    last_had_non_self_cmd: &mut bool,
+                                    last_non_self_cmd_label: &mut Option<String>,
+                                    last_activity_at: &mut Instant,
+                                    waiting_since: &mut Option<Instant>,
+                                    self_settled: &mut bool,
+                                    allow_self_settle: bool| {
+                if let Some(ref path) = transcript_path
+                    && let Ok(mut file) = File::open(path)
+                    && let Ok(meta) = file.metadata()
+                {
+                    if meta.len() < *tail_offset {
+                        *tail_offset = 0;
+                        partial.clear();
+                    }
+                    if meta.len() > *tail_offset && file.seek(SeekFrom::Start(*tail_offset)).is_ok()
                     {
-                        if meta.len() < *tail_offset {
-                            *tail_offset = 0;
-                            partial.clear();
-                        }
-                        if meta.len() > *tail_offset
-                            && file.seek(SeekFrom::Start(*tail_offset)).is_ok()
+                        let mut buf = Vec::new();
+                        if let Ok(read_n) = file.read_to_end(&mut buf)
+                            && read_n > 0
                         {
-                            let mut buf = Vec::new();
-                            if let Ok(read_n) = file.read_to_end(&mut buf)
-                                && read_n > 0
-                            {
-                                *tail_offset = tail_offset.saturating_add(read_n as u64);
-                                let chunk = String::from_utf8_lossy(&buf);
-                                partial.push_str(&chunk);
-                                while let Some(nl) = partial.find('\n') {
-                                    let line: String = partial.drain(..=nl).collect();
-                                    let rec = parse_transcript_record(&line);
-                                    if rec.generic_background_running {
-                                        if *last_had_non_self_cmd {
-                                            *pending_background_task = true;
-                                            *pending_background_label = last_non_self_cmd_label
-                                                .clone()
-                                                .or(rec.generic_background_label);
-                                        }
-                                        continue;
+                            *tail_offset = tail_offset.saturating_add(read_n as u64);
+                            let chunk = String::from_utf8_lossy(&buf);
+                            partial.push_str(&chunk);
+                            while let Some(nl) = partial.find('\n') {
+                                let line: String = partial.drain(..=nl).collect();
+                                let rec = parse_transcript_record(&line);
+                                let now = Instant::now();
+                                if rec.generic_background_running {
+                                    if *last_had_non_self_cmd {
+                                        *pending_background_task = true;
+                                        *pending_background_label = last_non_self_cmd_label
+                                            .clone()
+                                            .or(rec.generic_background_label);
+                                        *last_activity_at = now;
                                     }
-                                    if let Some((attempt, reason)) = rec.api_retry {
-                                        trace.apply(
-                                            LiveEvent::UpstreamRetry { attempt, reason },
-                                            Instant::now(),
-                                        );
-                                        continue;
-                                    }
-                                    apply_silent_outcome_from_record(
-                                        silent_outcome,
-                                        &rec.peer_sends,
-                                        rec.scheduled_timer_secs,
+                                    continue;
+                                }
+                                if let Some((attempt, reason)) = rec.api_retry {
+                                    *waiting_since = None;
+                                    *last_activity_at = now;
+                                    trace.apply(LiveEvent::UpstreamRetry { attempt, reason }, now);
+                                    continue;
+                                }
+                                apply_silent_outcome_from_record(
+                                    silent_outcome,
+                                    &rec.peer_sends,
+                                    rec.scheduled_timer_secs,
+                                );
+                                if rec.has_progress {
+                                    *last_had_non_self_cmd = rec.has_non_self_run_command;
+                                    *last_non_self_cmd_label = rec.last_non_self_cmd_label;
+                                    *last_activity_at = now;
+                                    trace.apply(LiveEvent::UpstreamRecovered, now);
+                                }
+                                if !rec.subagent_waits.is_empty() {
+                                    pending_subagents.extend(rec.subagent_waits);
+                                    *last_activity_at = now;
+                                }
+                                if let Some(model) = rec.model {
+                                    trace.apply(LiveEvent::ModelInfo { model }, now);
+                                }
+                                if let Some(focus) = rec.focus {
+                                    trace.apply(LiveEvent::FocusUpdate { focus }, now);
+                                }
+                                if let Some(steps) = rec.steps {
+                                    trace.apply(LiveEvent::StepsUpdate { steps }, now);
+                                }
+                                let saw_tools = !rec.tool_calls.is_empty();
+                                if saw_tools {
+                                    *waiting_since = None;
+                                    *last_activity_at = now;
+                                }
+                                for (name, detail) in rec.tool_calls {
+                                    *step_seq = step_seq.saturating_add(1);
+                                    trace.apply(
+                                        LiveEvent::StepStart {
+                                            step_index: Some(*step_seq),
+                                            kind: name,
+                                            detail: Some(detail),
+                                        },
+                                        now,
                                     );
-                                    if rec.has_progress {
-                                        *last_had_non_self_cmd = rec.has_non_self_run_command;
-                                        *last_non_self_cmd_label = rec.last_non_self_cmd_label;
-                                        trace.apply(LiveEvent::UpstreamRecovered, Instant::now());
-                                    }
-                                    if !rec.subagent_waits.is_empty() {
-                                        pending_subagents.extend(rec.subagent_waits);
-                                    }
-                                    if let Some(model) = rec.model {
-                                        trace.apply(LiveEvent::ModelInfo { model }, Instant::now());
-                                    }
-                                    if let Some(focus) = rec.focus {
-                                        trace.apply(
-                                            LiveEvent::FocusUpdate { focus },
-                                            Instant::now(),
-                                        );
-                                    }
-                                    if let Some(steps) = rec.steps {
-                                        trace.apply(
-                                            LiveEvent::StepsUpdate { steps },
-                                            Instant::now(),
-                                        );
-                                    }
-                                    let saw_tools = !rec.tool_calls.is_empty();
-                                    for (name, detail) in rec.tool_calls {
-                                        *step_seq = step_seq.saturating_add(1);
-                                        trace.apply(
-                                            LiveEvent::StepStart {
-                                                step_index: Some(*step_seq),
-                                                kind: name,
-                                                detail: Some(detail),
-                                            },
-                                            Instant::now(),
-                                        );
-                                    }
-                                    if rec.has_progress
-                                        && !saw_tools
-                                        && (!pending_subagents.is_empty()
-                                            || *pending_background_task)
-                                    {
+                                }
+                                if rec.has_progress && !saw_tools {
+                                    if !pending_subagents.is_empty() || *pending_background_task {
                                         let loc = crate::i18n::process_locale();
                                         let wait_label =
                                             crate::daemon::trace_observer::format_waiting_label(
@@ -1842,19 +1905,32 @@ impl DesktopTraceSession {
                                             LiveEvent::EphemeralStatus {
                                                 text: Some(wait_label),
                                             },
-                                            Instant::now(),
+                                            now,
                                         );
+                                        waiting_since.get_or_insert(now);
+                                    } else if allow_self_settle
+                                        && lazy_post
+                                        && !done_bg.load(Ordering::Acquire)
+                                        && rec.turn_finished
+                                        && !rec.has_self_wait
+                                        && !rec.has_self_reply_or_send
+                                        && rec.scheduled_timer_secs.is_none()
+                                    {
+                                        *self_settled = true;
+                                        break;
                                     }
                                 }
                             }
                         }
                     }
-                };
+                }
+            };
 
             while !done_bg.load(Ordering::Acquire) {
                 match rx.recv_timeout(TRANSCRIPT_POLL_INTERVAL) {
                     Ok(ev) => {
                         let now = Instant::now();
+                        last_activity_at = now;
                         trace.apply(ev, now);
                         while let Ok(more) = rx.try_recv() {
                             trace.apply(more, now);
@@ -1878,9 +1954,32 @@ impl DesktopTraceSession {
                     &mut pending_background_label,
                     &mut last_had_non_self_cmd,
                     &mut last_non_self_cmd_label,
+                    &mut last_activity_at,
+                    &mut waiting_since,
+                    &mut self_settled,
+                    true,
                 );
+                if self_settled || done_bg.load(Ordering::Acquire) {
+                    break;
+                }
 
                 let now = Instant::now();
+                if card.is_some() {
+                    if let Some(ws) = waiting_since
+                        && now.saturating_duration_since(ws.max(last_activity_at))
+                            >= TRACE_STALE_WAIT_TIMEOUT
+                    {
+                        stale_mode = Some(true);
+                        break;
+                    }
+                    if waiting_since.is_none()
+                        && now.saturating_duration_since(last_activity_at)
+                            >= TRACE_STALE_ACTIVE_TIMEOUT
+                    {
+                        stale_mode = Some(false);
+                        break;
+                    }
+                }
                 if (!lazy_post || trace.has_meaningful_activity())
                     && now.duration_since(last_typing) >= TYPING_INTERVAL
                 {
@@ -1921,17 +2020,22 @@ impl DesktopTraceSession {
                         trace.mark_clean();
                         last_patch = now;
                     }
-                } else if let Some(id) = card
-                    && now.duration_since(last_patch) >= PROGRESS_PATCH_INTERVAL
-                {
-                    let v2 = trace.render_running_v2(now, &[]);
-                    let changed = last_rendered.as_ref().is_none_or(|prev| prev != &v2);
-                    if (trace.is_dirty() || changed)
-                        && api.trace_patch_v2(channel, original, id, &v2)
-                    {
-                        last_rendered = Some(v2);
-                        trace.mark_clean();
-                        last_patch = now;
+                } else if let Some(id) = card {
+                    let patch_interval = if trace.is_dirty() {
+                        PROGRESS_PATCH_INTERVAL
+                    } else {
+                        IDLE_HEARTBEAT_PATCH_INTERVAL
+                    };
+                    if now.duration_since(last_patch) >= patch_interval {
+                        let v2 = trace.render_running_v2(now, &[]);
+                        let changed = last_rendered.as_ref().is_none_or(|prev| prev != &v2);
+                        if (trace.is_dirty() || changed)
+                            && api.trace_patch_v2(channel, original, id, &v2)
+                        {
+                            last_rendered = Some(v2);
+                            trace.mark_clean();
+                            last_patch = now;
+                        }
                     }
                 }
             }
@@ -1948,9 +2052,83 @@ impl DesktopTraceSession {
                 &mut pending_background_label,
                 &mut last_had_non_self_cmd,
                 &mut last_non_self_cmd_label,
+                &mut last_activity_at,
+                &mut waiting_since,
+                &mut self_settled,
+                false,
             );
 
             let now = Instant::now();
+            if let Some(is_waiting) = stale_mode {
+                if let Some(card_id) = card {
+                    let wait_target = {
+                        let named: Vec<&str> = pending_subagents
+                            .iter()
+                            .filter_map(|s| s.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+                            .collect();
+                        if !named.is_empty() {
+                            Some(named.join(", "))
+                        } else if pending_subagents.len() > 1 {
+                            Some(format!("{} subagents", pending_subagents.len()))
+                        } else if !pending_subagents.is_empty() {
+                            Some("subagent".to_owned())
+                        } else {
+                            pending_background_label.clone()
+                        }
+                    };
+                    let card_v2 = trace.render_stale_v2_card_with_mode(
+                        now,
+                        is_waiting,
+                        wait_target.as_deref(),
+                    );
+                    let _ = api.trace_finalize_v2_by_id(channel, card_id, &card_v2);
+                    crate::daemon::telemetry::record_trace_stale_collapsed();
+                    crate::daemon::cockpit::record_soft_stale_completion(
+                        if actor_key.is_empty() {
+                            "desktop"
+                        } else {
+                            actor_key.as_str()
+                        },
+                        channel.get(),
+                        Some(card_id.get()),
+                        false,
+                        trace.header_note(),
+                    );
+                    let _ = crate::daemon::emit(json!({
+                        "trace_stale_collapsed": actor_key,
+                        "mode": if is_waiting { "waiting_quiet" } else { "active_stalled" },
+                    }));
+                }
+                finished_bg.store(true, Ordering::Release);
+                crate::daemon::cockpit::notify_cockpit_dirty();
+                crate::daemon::telemetry::notify_work_idle_changed();
+                return None;
+            }
+            if self_settled || abandoned_bg.load(Ordering::Acquire) {
+                let ended_epoch = crate::live_trace::now_epoch_secs();
+                let summary = trace.render_final_summary(ended_epoch, now, true);
+                if let Some(card_id) = card {
+                    if self_settled {
+                        let resolved_outcome =
+                            resolve_silent_outcome(&silent_outcome, actor_resolver.as_ref());
+                        if let Some(receipt) =
+                            trace.render_silent_outcome_summary(now, &resolved_outcome)
+                        {
+                            let _ = api.trace_collapse_v2(channel, original, card_id, &receipt);
+                        } else {
+                            let _ =
+                                api.trace_delete_or_collapse_v2_by_id(channel, card_id, &summary);
+                        }
+                        crate::daemon::cockpit::clear_stale_failure_for_channel(channel.get());
+                    } else {
+                        let _ = api.trace_delete_or_collapse_v2_by_id(channel, card_id, &summary);
+                    }
+                }
+                finished_bg.store(true, Ordering::Release);
+                crate::daemon::cockpit::notify_cockpit_dirty();
+                crate::daemon::telemetry::notify_work_idle_changed();
+                return None;
+            }
             let ok = succeeded_bg.load(Ordering::Acquire);
             let ended_epoch = crate::live_trace::now_epoch_secs();
             let summary = trace.render_final_summary(ended_epoch, now, ok);
@@ -1959,15 +2137,24 @@ impl DesktopTraceSession {
                 .then(|| trace.render_silent_outcome_summary(now, &resolved_outcome))
                 .flatten();
             let failure_v2 = (!ok).then(|| trace.render_failure_v2_card(ended_epoch, now, None));
+            finished_bg.store(true, Ordering::Release);
+            crate::daemon::cockpit::notify_cockpit_dirty();
+            crate::daemon::telemetry::notify_work_idle_changed();
             card.map(|id| (id, summary, silent_receipt, failure_v2))
         });
 
         Self {
             done,
             succeeded,
+            finished,
+            abandoned,
             tx,
             thread: Some(thread),
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.finished.load(Ordering::Acquire)
     }
 
     pub fn push_progress(&self, text: &str) {
@@ -2480,12 +2667,10 @@ const SIDECAR_COMMAND_QUEUE_CAP: usize = 16;
 const PUSH_BACKOFF_STEPS_SECS: [u64; 4] = [2, 5, 15, 30];
 const AUTO_REPLY_PUSH_TTL: Duration = Duration::from_secs(30 * 60);
 const AUTO_REPLY_PUSH_CAP_PER_ACTOR: usize = 16;
+const AUTO_REPLY_PREFIX_FP_CHARS: usize = 256;
+const ONE_WAY_IDLE_SETTLE_GRACE: Duration = Duration::from_secs(15);
 
-/// Deterministic 64-bit FNV-1a fingerprint over normalized inbound Discord text
-/// (`\r\n` -> `\n`, per-line trailing horizontal whitespace stripped, outer
-/// whitespace trimmed) for exact anti-echo matching against `USER_EXPLICIT`
-/// transcript entries injected via `agentapi send-message --as-user`.
-pub(crate) fn normalize_inbound_fingerprint(text: &str) -> u64 {
+fn fnv1a_normalized(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     let mut first_line = true;
     for line in text.replace("\r\n", "\n").trim().split('\n') {
@@ -2501,6 +2686,35 @@ pub(crate) fn normalize_inbound_fingerprint(text: &str) -> u64 {
         }
     }
     hash
+}
+
+/// Deterministic 64-bit FNV-1a fingerprint over normalized inbound Discord text
+/// (`\r\n` -> `\n`, per-line trailing horizontal whitespace stripped, outer
+/// whitespace trimmed) for exact anti-echo matching against `USER_EXPLICIT`
+/// transcript entries injected via `agentapi send-message --as-user`.
+pub(crate) fn normalize_inbound_fingerprint(text: &str) -> u64 {
+    fnv1a_normalized(text)
+}
+
+/// Deterministic prefix fingerprint over the first 256 normalized characters
+/// (only emitted when text exceeds 256 characters) as a bounded fallback when
+/// `transcript_full.jsonl` lags behind a truncated compact `USER_INPUT` record.
+pub(crate) fn normalize_inbound_prefix_fingerprint(text: &str) -> Option<(usize, u64)> {
+    let normalized = text
+        .replace("\r\n", "\n")
+        .trim()
+        .split('\n')
+        .map(|l| l.trim_end_matches([' ', '\t']))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if normalized.chars().count() < AUTO_REPLY_PREFIX_FP_CHARS {
+        return None;
+    }
+    let prefix: String = normalized
+        .chars()
+        .take(AUTO_REPLY_PREFIX_FP_CHARS)
+        .collect();
+    Some((AUTO_REPLY_PREFIX_FP_CHARS, fnv1a_normalized(&prefix)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2587,6 +2801,7 @@ struct PendingAutoReply {
     channel: u64,
     msg_id: u64,
     fingerprint: u64,
+    prefix_fingerprint: Option<(usize, u64)>,
     pushed_at: Instant,
     reply_gen_at_push: u64,
     matched_step: Option<u64>,
@@ -2608,7 +2823,24 @@ pub struct DesktopGuardState {
     pub unreplied_human_turn: Option<(u64, u64)>,
 }
 
-type ActiveTraceMeta = (Id, Id, Arc<DiscordPreview>);
+struct ActiveTraceMeta {
+    channel: Id,
+    orig_msg_id: Id,
+    api: Arc<DiscordPreview>,
+    one_way_wakeup: bool,
+    started_at: Instant,
+}
+
+fn finish_displaced_trace(displaced: Option<(DesktopTraceSession, ActiveTraceMeta)>) {
+    if let Some((sess, meta)) = displaced
+        && sess.is_active()
+        && let Some((card_id, summary)) = sess.finish(true)
+    {
+        let _ = meta
+            .api
+            .trace_delete_or_collapse_v2_by_id(meta.channel, card_id, &summary);
+    }
+}
 
 struct HubInner {
     queues: BTreeMap<String, DesktopQueue>,
@@ -2619,6 +2851,7 @@ struct HubInner {
     recent_items: BTreeMap<String, VecDeque<DesktopQueueItem>>,
     unreplied_human_turns: BTreeMap<String, UnrepliedHumanTurn>,
     passive_fold_state: BTreeMap<String, (u64, bool)>,
+    passive_observed_actors: std::collections::BTreeSet<String>,
     channel_reply_gen: BTreeMap<u64, u64>,
     passive_progress: BTreeMap<String, (u64, String)>,
     push_actors: std::collections::BTreeSet<String>,
@@ -2678,6 +2911,7 @@ impl DesktopHub {
                 recent_items: BTreeMap::new(),
                 unreplied_human_turns: BTreeMap::new(),
                 passive_fold_state: BTreeMap::new(),
+                passive_observed_actors: std::collections::BTreeSet::new(),
                 channel_reply_gen: BTreeMap::new(),
                 passive_progress: BTreeMap::new(),
                 push_actors: std::collections::BTreeSet::new(),
@@ -2704,6 +2938,21 @@ impl DesktopHub {
             *generation = generation.saturating_add(1);
             cvar.notify_all();
         }
+    }
+
+    pub fn register_passive_observed_actor(&self, bot: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.passive_observed_actors.insert(bot.to_owned());
+        }
+    }
+
+    pub fn authoritative_idle_state(&self, actor: &str) -> Option<(bool, Instant)> {
+        let inner = self.inner.lock().ok()?;
+        let (st, ts) = inner.sidecar_conv_states.get(actor)?;
+        if !st.reachable || ts.elapsed() > SIDECAR_CONV_STATE_TTL {
+            return None;
+        }
+        Some((st.run_state == "RUN_STATE_IDLE", *ts))
     }
 
     pub fn set_push_actor(&self, bot: &str, is_push: bool) {
@@ -2821,10 +3070,22 @@ impl DesktopHub {
             if !has_pending {
                 continue;
             }
-            let claimed = inner
-                .queues
-                .get_mut(actor)
-                .and_then(|q| q.claim_next_push(actor).ok().flatten());
+            let actor_running = inner
+                .sidecar_conv_states
+                .get(actor)
+                .is_some_and(|(st, ts)| {
+                    st.reachable
+                        && now.saturating_duration_since(*ts) <= SIDECAR_CONV_STATE_TTL
+                        && matches!(
+                            st.run_state.as_str(),
+                            "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+                        )
+                });
+            let claimed = inner.queues.get_mut(actor).and_then(|q| {
+                q.claim_next_push_with_policy(actor, !actor_running)
+                    .ok()
+                    .flatten()
+            });
             if let Some((item, displaced)) = claimed {
                 if let Some(prev) = displaced {
                     record_recent_item_locked(inner, &prev);
@@ -2840,6 +3101,7 @@ impl DesktopHub {
                     let reply_gen_at_push =
                         inner.channel_reply_gen.get(&channel).copied().unwrap_or(0);
                     let fp = normalize_inbound_fingerprint(&content);
+                    let prefix_fingerprint = normalize_inbound_prefix_fingerprint(&content);
                     let q = inner.auto_reply_pushes.entry(actor.to_owned()).or_default();
                     q.retain(|e| now.duration_since(e.pushed_at) <= AUTO_REPLY_PUSH_TTL);
                     while q.len() >= AUTO_REPLY_PUSH_CAP_PER_ACTOR {
@@ -2849,6 +3111,7 @@ impl DesktopHub {
                         channel,
                         msg_id,
                         fingerprint: fp,
+                        prefix_fingerprint,
                         pushed_at: now,
                         reply_gen_at_push,
                         matched_step: None,
@@ -3063,7 +3326,7 @@ impl DesktopHub {
 
     pub fn sidecar_ack(&self, actor: &str, msg_id: u64, ok: bool, error: Option<&str>) -> Value {
         let now = Instant::now();
-        let (resp, emit_payload) = {
+        let (resp, emit_payload, displaced_trace) = {
             let Ok(mut inner) = self.inner.lock() else {
                 return json!({"ok": false, "error": "desktop_hub_lock"});
             };
@@ -3077,7 +3340,14 @@ impl DesktopHub {
             if ok {
                 inner.push_backoff.remove(actor);
                 record_recent_item_locked(&mut inner, &pending.item);
-                self.start_trace_locked(&mut inner, &pending.item);
+                let displaced = if pending.item.one_way_wakeup
+                    && inner.passive_observed_actors.contains(actor)
+                {
+                    inner.trace_configs.remove(&format!("{actor}:{msg_id}"));
+                    None
+                } else {
+                    self.start_trace_locked(&mut inner, &pending.item)
+                };
                 (
                     json!({"ok": true}),
                     json!({
@@ -3087,6 +3357,7 @@ impl DesktopHub {
                         "one_way_wakeup": pending.item.one_way_wakeup,
                         "as_user": pending.as_user,
                     }),
+                    displaced,
                 )
             } else {
                 if let Some(q) = inner.auto_reply_pushes.get_mut(actor) {
@@ -3112,9 +3383,11 @@ impl DesktopHub {
                         "bot": actor,
                         "error": error.unwrap_or("unknown"),
                     }),
+                    None,
                 )
             }
         };
+        finish_displaced_trace(displaced_trace);
         let _ = crate::daemon::emit(emit_payload);
         crate::daemon::cockpit::notify_cockpit_dirty();
         resp
@@ -3125,6 +3398,16 @@ impl DesktopHub {
         actor: &str,
         step_index: u64,
         fingerprint: u64,
+    ) -> Option<(u64, u64, u64)> {
+        self.match_pushed_inbound_user_input_ex(actor, step_index, fingerprint, None)
+    }
+
+    pub fn match_pushed_inbound_user_input_ex(
+        &self,
+        actor: &str,
+        step_index: u64,
+        fingerprint: u64,
+        truncated_prefix_fp: Option<u64>,
     ) -> Option<(u64, u64, u64)> {
         let now = Instant::now();
         let mut inner = self.inner.lock().ok()?;
@@ -3137,9 +3420,17 @@ impl DesktopHub {
                 existing.reply_gen_at_push,
             ));
         }
-        let found = q
-            .iter_mut()
-            .find(|e| e.matched_step.is_none() && e.fingerprint == fingerprint)?;
+        let found_idx = q
+            .iter()
+            .position(|e| e.matched_step.is_none() && e.fingerprint == fingerprint)
+            .or_else(|| {
+                let pfp = truncated_prefix_fp?;
+                q.iter().position(|e| {
+                    e.matched_step.is_none()
+                        && e.prefix_fingerprint.is_some_and(|(_, fp)| fp == pfp)
+                })
+            })?;
+        let found = q.get_mut(found_idx)?;
         found.matched_step = Some(step_index);
         Some((found.msg_id, found.channel, found.reply_gen_at_push))
     }
@@ -3154,12 +3445,9 @@ impl DesktopHub {
     ) -> (Value, Vec<String>) {
         let now = Instant::now();
         let mut dirty = false;
+        let mut should_wake_sidecar = false;
         let mut settled_actors: Vec<String> = Vec::new();
-        let mut settled_traces: Vec<(
-            DesktopQueueItem,
-            DesktopTraceSession,
-            Option<Arc<DiscordPreview>>,
-        )> = Vec::new();
+        let mut settled_traces: Vec<(DesktopTraceSession, ActiveTraceMeta)> = Vec::new();
         if let Ok(mut inner) = self.inner.lock() {
             inner.sidecar_last_seen = Some(now);
             for st in states {
@@ -3168,34 +3456,60 @@ impl DesktopHub {
                     .sidecar_conv_states
                     .get(&actor)
                     .map(|(old, _)| old.run_state.clone());
-                if prev_run_state.as_deref() != Some(st.run_state.as_str()) {
+                let state_changed = prev_run_state.as_deref() != Some(st.run_state.as_str());
+                if state_changed {
                     dirty = true;
                 }
                 let finished_one_way = prev_run_state.as_deref() == Some("RUN_STATE_RUNNING")
                     && st.run_state == "RUN_STATE_IDLE";
+                let is_idle_reachable = st.reachable && st.run_state == "RUN_STATE_IDLE";
                 if finished_one_way && st.reachable {
                     settled_actors.push(actor.clone());
                 }
-                inner.sidecar_conv_states.insert(actor.clone(), (st, now));
-                if finished_one_way
-                    && let Some(item) = inner
+                if is_idle_reachable
+                    && (state_changed || finished_one_way)
+                    && inner
                         .queues
                         .get(&actor)
-                        .and_then(|q| q.in_flight(&actor))
-                        .filter(|i| i.one_way_wakeup)
-                    && let Some(sess) = inner.traces.remove(&actor)
+                        .is_some_and(|q| q.pending_count(&actor) > 0)
                 {
-                    inner.trace_meta.remove(&actor);
-                    let api = inner
-                        .trace_configs
-                        .remove(&format!("{actor}:{}", item.msg_id))
-                        .map(|c| c.api);
-                    settled_traces.push((item, sess, api));
+                    should_wake_sidecar = true;
+                }
+                inner.sidecar_conv_states.insert(actor.clone(), (st, now));
+                let should_settle_trace = is_idle_reachable
+                    && inner.trace_meta.get(&actor).is_some_and(|m| {
+                        m.one_way_wakeup
+                            && (finished_one_way
+                                || now.saturating_duration_since(m.started_at)
+                                    >= ONE_WAY_IDLE_SETTLE_GRACE)
+                    });
+                if should_settle_trace
+                    && let (Some(sess), Some(meta)) =
+                        (inner.traces.remove(&actor), inner.trace_meta.remove(&actor))
+                {
+                    settled_traces.push((sess, meta));
                 }
             }
         }
-        for (item, sess, api) in settled_traces {
-            let _ = finish_trace_session(&item, sess, api, true, false);
+        for (sess, meta) in settled_traces {
+            crate::daemon::cockpit::clear_stale_failure_for_channel(meta.channel.get());
+            if let Some((card_id, summary, silent_receipt)) = sess.finish_with_receipt(true) {
+                if let Some(ref receipt) = silent_receipt {
+                    let _ = meta.api.trace_collapse_v2(
+                        meta.channel,
+                        meta.orig_msg_id,
+                        card_id,
+                        receipt,
+                    );
+                } else {
+                    let _ =
+                        meta.api
+                            .trace_delete_or_collapse_v2_by_id(meta.channel, card_id, &summary);
+                }
+            }
+        }
+        if should_wake_sidecar {
+            self.notify_sidecar();
         }
         crate::daemon::telemetry::notify_work_idle_changed();
         if dirty {
@@ -3240,7 +3554,10 @@ impl DesktopHub {
         };
         let is_busy = q.pending_count(bot) > 0
             || q.in_flight(bot).is_some()
-            || inner.traces.contains_key(bot)
+            || inner
+                .traces
+                .get(bot)
+                .is_some_and(DesktopTraceSession::is_active)
             || inner.waiters.contains_key(bot)
             || inner.sidecar_inflight_pushes.keys().any(|(a, _)| a == bot);
         if is_busy {
@@ -3248,6 +3565,7 @@ impl DesktopHub {
         }
         inner.queues.remove(bot);
         inner.push_actors.remove(bot);
+        inner.passive_observed_actors.remove(bot);
         inner.sidecar_conv_states.remove(bot);
         inner.push_backoff.remove(bot);
         inner.trace_meta.remove(bot);
@@ -3261,37 +3579,41 @@ impl DesktopHub {
 
     /// Wake idle waiting desktop consumers for any items queued durably while draining.
     pub fn deliver_pending_on_undrain(&self) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        let bots: Vec<String> = inner.waiters.keys().cloned().collect();
-        for bot_key in bots {
-            let can_claim = inner
-                .queues
-                .get(&bot_key)
-                .is_some_and(|q| q.in_flight(&bot_key).is_none() && q.pending_count(&bot_key) > 0);
-            if !can_claim {
-                continue;
-            }
-            let Some(waiter) = inner.waiters.remove(&bot_key) else {
-                continue;
-            };
-            let claimed = inner
-                .queues
-                .get_mut(&bot_key)
-                .and_then(|q| q.claim_next(&bot_key).ok().flatten());
-            if let Some(item) = claimed {
-                let fallback = item.clone();
-                record_recent_item_locked(&mut inner, &item);
-                self.start_trace_locked(&mut inner, &item);
-                if !notify_waiter(&waiter.signal, WaitOutcome::Delivered(Box::new(item)))
-                    && let Some(q) = inner.queues.get_mut(&bot_key)
-                {
-                    let _ = q.requeue_front(&bot_key, fallback);
+        let mut displaced_traces = Vec::new();
+        if let Ok(mut inner) = self.inner.lock() {
+            let bots: Vec<String> = inner.waiters.keys().cloned().collect();
+            for bot_key in bots {
+                let can_claim = inner.queues.get(&bot_key).is_some_and(|q| {
+                    q.in_flight(&bot_key).is_none() && q.pending_count(&bot_key) > 0
+                });
+                if !can_claim {
+                    continue;
                 }
-            } else {
-                inner.waiters.insert(bot_key, waiter);
+                let Some(waiter) = inner.waiters.remove(&bot_key) else {
+                    continue;
+                };
+                let claimed = inner
+                    .queues
+                    .get_mut(&bot_key)
+                    .and_then(|q| q.claim_next(&bot_key).ok().flatten());
+                if let Some(item) = claimed {
+                    let fallback = item.clone();
+                    record_recent_item_locked(&mut inner, &item);
+                    if let Some(d) = self.start_trace_locked(&mut inner, &item) {
+                        displaced_traces.push(d);
+                    }
+                    if !notify_waiter(&waiter.signal, WaitOutcome::Delivered(Box::new(item)))
+                        && let Some(q) = inner.queues.get_mut(&bot_key)
+                    {
+                        let _ = q.requeue_front(&bot_key, fallback);
+                    }
+                } else {
+                    inner.waiters.insert(bot_key, waiter);
+                }
             }
+        }
+        for d in displaced_traces {
+            finish_displaced_trace(Some(d));
         }
         self.notify_sidecar();
     }
@@ -3362,7 +3684,7 @@ impl DesktopHub {
         let orig_id = Id::new(msg_id);
         let standalone = item.deliver_to_home && item.is_collab;
 
-        let delivered_now = {
+        let (delivered_now, displaced_trace) = {
             let mut inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
             let q = inner
                 .queues
@@ -3392,44 +3714,28 @@ impl DesktopHub {
                         WaitOutcome::Delivered(Box::new(claimed.clone())),
                     ) {
                         record_recent_item_locked(&mut inner, &claimed);
-                        if let Some(orig) = orig_id {
-                            let lazy = claimed.one_way_wakeup;
-                            let sess = DesktopTraceSession::start_with_actor_and_resolver(
-                                Arc::clone(&api),
-                                trace_ch,
-                                orig,
-                                workspace_root.clone(),
-                                header_note.clone(),
-                                standalone || lazy,
-                                (!lazy)
-                                    .then_some(claimed.trace_card_id.and_then(Id::new))
-                                    .flatten(),
-                                transcript_path.clone(),
-                                lazy,
-                                bot_key.clone(),
-                                self.actor_resolver.clone(),
-                            );
-                            inner.traces.insert(bot_key.clone(), sess);
-                            inner
-                                .trace_meta
-                                .insert(bot_key.clone(), (trace_ch, orig, Arc::clone(&api)));
-                        }
-                        true
+                        let displaced = if orig_id.is_some() {
+                            self.start_trace_locked(&mut inner, &claimed)
+                        } else {
+                            None
+                        };
+                        (true, displaced)
                     } else {
                         if let Some(q) = inner.queues.get_mut(&bot_key) {
                             let _ = q.requeue_front(&bot_key, claimed);
                         }
-                        false
+                        (false, None)
                     }
                 } else {
                     inner.waiters.insert(bot_key.clone(), waiter);
-                    false
+                    (false, None)
                 }
             } else {
                 let _ = enqueued;
-                false
+                (false, None)
             }
         };
+        finish_displaced_trace(displaced_trace);
 
         if !delivered_now {
             let skip_offline_notice = self.inner.lock().ok().is_some_and(|inner| {
@@ -3572,10 +3878,15 @@ impl DesktopHub {
                 .ok_or("desktop_bot_unknown")?
                 .claim_next(&bot_key)?;
             if let Some(claimed) = claimed {
-                self.start_trace_locked(&mut inner, &claimed);
+                let displaced = self.start_trace_locked(&mut inner, &claimed);
                 if notify_waiter(&waiter.signal, WaitOutcome::Delivered(Box::new(claimed))) {
+                    drop(inner);
+                    finish_displaced_trace(displaced);
                     return Ok(true);
                 }
+                drop(inner);
+                finish_displaced_trace(displaced);
+                return Ok(false);
             } else {
                 inner.waiters.insert(bot_key, waiter);
             }
@@ -3593,7 +3904,7 @@ impl DesktopHub {
         stopping: &AtomicBool,
     ) -> Result<Value> {
         self.bump_passive_fold_with_reply(bot, false);
-        let (stale_turn, orphan_trace, next_step) = {
+        let (stale_turn, orphan_trace, displaced_trace, next_step) = {
             let mut inner = self.inner.lock().map_err(|_| "desktop_hub_lock")?;
             if !inner.queues.contains_key(bot) {
                 return Err("desktop_bot_unknown");
@@ -3622,10 +3933,11 @@ impl DesktopHub {
             };
             if let Some(item) = claimed {
                 record_recent_item_locked(&mut inner, &item);
-                self.start_trace_locked(&mut inner, &item);
+                let displaced = self.start_trace_locked(&mut inner, &item);
                 (
                     stale_turn,
                     orphan_trace,
+                    displaced,
                     Ok(json!({"ok": true, "item": item})),
                 )
             } else {
@@ -3639,19 +3951,24 @@ impl DesktopHub {
                         signal: Arc::clone(&signal),
                     },
                 );
-                (stale_turn, orphan_trace, Err((generation, signal)))
+                (stale_turn, orphan_trace, None, Err((generation, signal)))
             }
         };
 
+        finish_displaced_trace(displaced_trace);
         if let Some((item, Some(sess), api)) = stale_turn {
             let _ = finish_trace_session(&item, sess, api, true, false);
-        } else if let Some((sess, (ch, orig, api))) = orphan_trace
+        } else if let Some((sess, meta)) = orphan_trace
             && let Some((card_id, summary, silent_receipt)) = sess.finish_with_receipt(true)
         {
             if let Some(ref receipt) = silent_receipt {
-                let _ = api.trace_collapse_v2(ch, orig, card_id, receipt);
+                let _ =
+                    meta.api
+                        .trace_collapse_v2(meta.channel, meta.orig_msg_id, card_id, receipt);
             } else {
-                let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+                let _ = meta
+                    .api
+                    .trace_delete_or_collapse_v2_by_id(meta.channel, card_id, &summary);
             }
         }
 
@@ -3700,10 +4017,12 @@ impl DesktopHub {
     }
 
     pub fn has_active_trace(&self, bot: &str) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .is_some_and(|inner| inner.traces.contains_key(bot))
+        self.inner.lock().ok().is_some_and(|inner| {
+            inner
+                .traces
+                .get(bot)
+                .is_some_and(DesktopTraceSession::is_active)
+        })
     }
 
     fn remove_waiter_if_gen(&self, bot: &str, generation: u64) {
@@ -3717,14 +4036,32 @@ impl DesktopHub {
         }
     }
 
-    fn start_trace_locked(&self, inner: &mut HubInner, item: &DesktopQueueItem) {
+    fn start_trace_locked(
+        &self,
+        inner: &mut HubInner,
+        item: &DesktopQueueItem,
+    ) -> Option<(DesktopTraceSession, ActiveTraceMeta)> {
         let key = format!("{}:{}", item.bot, item.msg_id);
-        let Some(cfg) = inner.trace_configs.get(&key) else {
-            return;
-        };
+        let cfg = inner.trace_configs.remove(&key)?;
+        if item.one_way_wakeup
+            && inner
+                .traces
+                .get(&item.bot)
+                .is_some_and(DesktopTraceSession::is_active)
+            && inner
+                .trace_meta
+                .get(&item.bot)
+                .is_some_and(|m| !m.one_way_wakeup)
+        {
+            return None;
+        }
         let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
-            return;
+            return None;
         };
+        let displaced = inner
+            .traces
+            .remove(&item.bot)
+            .zip(inner.trace_meta.remove(&item.bot));
         let lazy = item.one_way_wakeup;
         let standalone = lazy || (item.deliver_to_home && item.is_collab);
         let sess = DesktopTraceSession::start_with_actor_and_resolver(
@@ -3743,9 +4080,17 @@ impl DesktopHub {
             self.actor_resolver.clone(),
         );
         inner.traces.insert(item.bot.clone(), sess);
-        inner
-            .trace_meta
-            .insert(item.bot.clone(), (ch, orig, Arc::clone(&cfg.api)));
+        inner.trace_meta.insert(
+            item.bot.clone(),
+            ActiveTraceMeta {
+                channel: ch,
+                orig_msg_id: orig,
+                api: Arc::clone(&cfg.api),
+                one_way_wakeup: item.one_way_wakeup,
+                started_at: Instant::now(),
+            },
+        );
+        displaced
     }
 
     /// Finish any active trace session: delete on clean success (falling back
@@ -3760,7 +4105,7 @@ impl DesktopHub {
         succeeded: bool,
         _delete_card: bool,
     ) -> Option<(Id, Id, String)> {
-        let (sess, (ch, orig, api)) = {
+        let (sess, meta) = {
             let mut inner = self.inner.lock().ok()?;
             let sess = inner.traces.remove(bot)?;
             let meta = inner.trace_meta.remove(bot)?;
@@ -3768,11 +4113,15 @@ impl DesktopHub {
         };
         let (card_id, summary) = sess.finish(succeeded)?;
         if succeeded {
-            let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+            let _ = meta
+                .api
+                .trace_delete_or_collapse_v2_by_id(meta.channel, card_id, &summary);
         } else {
-            let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
+            let _ = meta
+                .api
+                .trace_collapse_v2(meta.channel, meta.orig_msg_id, card_id, &summary);
         }
-        Some((ch, card_id, summary))
+        Some((meta.channel, card_id, summary))
     }
 
     /// Finish an active trace only when its channel matches `channel`: delete
@@ -3784,12 +4133,12 @@ impl DesktopHub {
         channel: Id,
         succeeded: bool,
     ) -> Option<(Id, Id, String)> {
-        let (sess, (ch, orig, api)) = {
+        let (sess, meta) = {
             let mut inner = self.inner.lock().ok()?;
             if !inner
                 .trace_meta
                 .get(bot)
-                .is_some_and(|(ch, _, _)| *ch == channel)
+                .is_some_and(|m| m.channel == channel)
             {
                 return None;
             }
@@ -3799,11 +4148,15 @@ impl DesktopHub {
         };
         let (card_id, summary) = sess.finish(succeeded)?;
         if succeeded {
-            let _ = api.trace_delete_or_collapse_v2_by_id(ch, card_id, &summary);
+            let _ = meta
+                .api
+                .trace_delete_or_collapse_v2_by_id(meta.channel, card_id, &summary);
         } else {
-            let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
+            let _ = meta
+                .api
+                .trace_collapse_v2(meta.channel, meta.orig_msg_id, card_id, &summary);
         }
-        Some((ch, card_id, summary))
+        Some((meta.channel, card_id, summary))
     }
 
     pub fn in_flight(&self, bot: &str) -> Option<DesktopQueueItem> {
@@ -3865,7 +4218,7 @@ impl DesktopHub {
                     "conv_reachable": conv_reachable,
                     "pending": queue.pending_count(bot),
                     "in_flight": queue.in_flight(bot).map(|i| i.msg_id),
-                    "active_trace": inner.traces.contains_key(bot),
+                    "active_trace": inner.traces.get(bot).is_some_and(DesktopTraceSession::is_active),
                 })
             })
             .collect()
@@ -3913,13 +4266,17 @@ impl DesktopHub {
         };
         record_recent_item_locked(inner, &item);
         let sess = inner.traces.remove(bot);
-        inner.trace_meta.remove(bot);
+        let meta = inner.trace_meta.remove(bot);
         let cfg = inner
             .trace_configs
             .remove(&format!("{bot}:{}", item.msg_id));
         crate::daemon::cockpit::notify_cockpit_dirty();
         crate::daemon::telemetry::notify_work_idle_changed();
-        Ok(Some((item, sess, cfg.map(|c| c.api))))
+        Ok(Some((
+            item,
+            sess,
+            meta.map(|m| m.api).or_else(|| cfg.map(|c| c.api)),
+        )))
     }
 
     pub fn complete_turn(
@@ -3951,12 +4308,17 @@ impl DesktopHub {
                 inner.unreplied_human_turns.remove(bot);
             }
             let sess = inner.traces.remove(bot);
-            inner.trace_meta.remove(bot);
+            let meta = inner.trace_meta.remove(bot);
             let cfg = inner
                 .trace_configs
                 .remove(&format!("{bot}:{}", item.msg_id));
-            (item, sess, cfg.map(|c| c.api))
+            (
+                item,
+                sess,
+                meta.map(|m| m.api).or_else(|| cfg.map(|c| c.api)),
+            )
         };
+        self.notify_sidecar();
         crate::daemon::cockpit::notify_cockpit_dirty();
         crate::daemon::telemetry::notify_work_idle_changed();
         if let Some(sess) = trace_sess {
@@ -6837,6 +7199,426 @@ mod tests {
         assert!(q_idle.exists());
         assert!(!hub.remove_queue_if_idle("dyn-idle"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requeue_front_does_not_clear_unrelated_human_in_flight() {
+        let dir = temp_dir("requeue-unrelated");
+        let mut q = DesktopQueue::open(&dir).unwrap();
+        let human = sample_item("ops", 1001);
+        q.enqueue(human).unwrap();
+        let (claimed_human, _) = q.claim_next_push_with_policy("ops", true).unwrap().unwrap();
+        assert_eq!(q.in_flight("ops").unwrap().msg_id, 1001);
+
+        let mut wakeup = sample_item("ops", 1002);
+        wakeup.one_way_wakeup = true;
+        q.requeue_front("ops", wakeup).unwrap();
+        assert_eq!(
+            q.in_flight("ops").map(|i| i.msg_id),
+            Some(claimed_human.msg_id),
+            "requeueing a failed one-way wakeup must not erase active human in_flight"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_busy_gating_defers_one_way_while_running_without_blocking_human_or_deadlocking() {
+        let dir = temp_dir("sidecar-busy-gate");
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "ops".to_owned(),
+            DesktopQueue::open(&dir.join("ops")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        hub.set_push_actor("ops", true);
+
+        let target = [SidecarWatchTarget {
+            actor: "ops".to_owned(),
+            conversation_id: "conv-ops".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+        }];
+        let stop = AtomicBool::new(false);
+
+        // Seed authoritative RUNNING state.
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "ops".to_owned(),
+            conversation_id: "conv-ops".to_owned(),
+            run_state: "RUN_STATE_RUNNING".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+
+        let mut one_way = sample_item("ops", 2001);
+        one_way.one_way_wakeup = true;
+        hub.enqueue_local_notify(one_way).unwrap();
+
+        // While RUNNING, one-way wakeup must wait.
+        let p1 = hub.sidecar_poll(
+            &target,
+            crate::i18n::Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &stop,
+        );
+        assert_eq!(p1["items"].as_array().unwrap().len(), 0);
+
+        // A human message queued behind the deferred one-way wakeup must NOT be head-of-line blocked.
+        let human = sample_item("ops", 2002);
+        hub.enqueue_local_notify(human).unwrap();
+        let p2 = hub.sidecar_poll(
+            &target,
+            crate::i18n::Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &stop,
+        );
+        let items2 = p2["items"].as_array().unwrap();
+        assert_eq!(items2.len(), 1);
+        assert_eq!(items2[0]["msg_id"], 2002);
+        assert_eq!(hub.sidecar_ack("ops", 2002, true, None)["ok"], true);
+        assert!(hub.in_flight("ops").is_some());
+
+        // Even with human in_flight still open, returning to RUN_STATE_IDLE MUST flush the
+        // deferred one-way wakeup immediately (prevents orchestrator wait-for-handback deadlock).
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "ops".to_owned(),
+            conversation_id: "conv-ops".to_owned(),
+            run_state: "RUN_STATE_IDLE".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        let p3 = hub.sidecar_poll(
+            &target,
+            crate::i18n::Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &stop,
+        );
+        let items3 = p3["items"].as_array().unwrap();
+        assert_eq!(items3.len(), 1);
+        assert_eq!(items3[0]["msg_id"], 2001);
+        assert_eq!(items3[0]["one_way_wakeup"], true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn mock_api(log: Arc<Mutex<Vec<(String, String, Value)>>>) -> Arc<DiscordPreview> {
+        use ureq::{
+            Body, SendBody,
+            http::{Request, Response},
+            middleware::{Middleware, MiddlewareNext},
+        };
+        struct PullMock(Arc<Mutex<Vec<(String, String, Value)>>>);
+        impl Middleware for PullMock {
+            fn handle(
+                &self,
+                req: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()))?);
+                }
+                let payload: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                self.0.lock().unwrap().push((method.clone(), path, payload));
+                if method == "DELETE" {
+                    return Ok(Response::builder()
+                        .status(204)
+                        .body(Body::builder().data(Vec::new()))?);
+                }
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(br#"{"id":"9500"}"#.to_vec()))?)
+            }
+        }
+        Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(PullMock(log)),
+                Id::new(40).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn one_way_wakeup_skipped_for_passive_observed_actor_and_cleans_trace_configs() {
+        let dir = temp_dir("passive-single-source");
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "lead".to_owned(),
+            DesktopQueue::open(&dir.join("lead")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        hub.set_push_actor("lead", true);
+        hub.register_passive_observed_actor("lead");
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&log));
+        let mut one_way = sample_item("lead", 3001);
+        one_way.one_way_wakeup = true;
+        one_way.trace_channel = 200;
+        hub.enqueue_inbound(
+            one_way,
+            api,
+            None,
+            None,
+            Some("hdr".to_owned()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+
+        let target = [SidecarWatchTarget {
+            actor: "lead".to_owned(),
+            conversation_id: "conv-lead".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+        }];
+        let stop = AtomicBool::new(false);
+        let p = hub.sidecar_poll(
+            &target,
+            crate::i18n::Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &stop,
+        );
+        assert_eq!(p["items"].as_array().unwrap().len(), 1);
+        assert_eq!(hub.sidecar_ack("lead", 3001, true, None)["ok"], true);
+        assert!(
+            !hub.has_active_trace("lead"),
+            "passive-observed route must NOT start a competing DesktopTraceSession"
+        );
+        assert!(
+            hub.inner.lock().unwrap().trace_configs.is_empty(),
+            "trace_configs entry must be cleaned when skipped for passive observer"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_way_wakeup_on_non_passive_actor_settles_via_sidecar_idle_and_grace() {
+        let dir = temp_dir("non-passive-one-way");
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "clone-d".to_owned(),
+            DesktopQueue::open(&dir.join("c")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        hub.set_push_actor("clone-d", true);
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&log));
+        let target = [SidecarWatchTarget {
+            actor: "clone-d".to_owned(),
+            conversation_id: "conv-c".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: false,
+        }];
+        let stop = AtomicBool::new(false);
+
+        // Case 1: RUNNING -> IDLE transition settles non-passive one_way_wakeup trace.
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "clone-d".to_owned(),
+            conversation_id: "conv-c".to_owned(),
+            run_state: "RUN_STATE_RUNNING".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        let mut w1 = sample_item("clone-d", 4001);
+        w1.one_way_wakeup = true;
+        w1.trace_channel = 200;
+        hub.enqueue_inbound(
+            w1,
+            Arc::clone(&api),
+            None,
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        // Mark IDLE briefly to flush, then start trace while running.
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "clone-d".to_owned(),
+            conversation_id: "conv-c".to_owned(),
+            run_state: "RUN_STATE_IDLE".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        let _ = hub.sidecar_poll(
+            &target,
+            crate::i18n::Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &stop,
+        );
+        assert_eq!(hub.sidecar_ack("clone-d", 4001, true, None)["ok"], true);
+        assert!(hub.has_active_trace("clone-d"));
+        assert!(hub.in_flight("clone-d").is_none());
+
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "clone-d".to_owned(),
+            conversation_id: "conv-c".to_owned(),
+            run_state: "RUN_STATE_RUNNING".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "clone-d".to_owned(),
+            conversation_id: "conv-c".to_owned(),
+            run_state: "RUN_STATE_IDLE".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        assert!(
+            !hub.has_active_trace("clone-d"),
+            "RUNNING -> IDLE must settle one_way_wakeup trace even when in_flight is None"
+        );
+
+        // Case 2: Missed short edge (<5s) settles once IDLE exceeds ONE_WAY_IDLE_SETTLE_GRACE.
+        let mut w2 = sample_item("clone-d", 4002);
+        w2.one_way_wakeup = true;
+        w2.trace_channel = 200;
+        hub.enqueue_inbound(w2, api, None, None, None, Duration::from_secs(5))
+            .unwrap();
+        let _ = hub.sidecar_poll(
+            &target,
+            crate::i18n::Locale::En,
+            Duration::ZERO,
+            Some("0.13.1"),
+            &stop,
+        );
+        assert_eq!(hub.sidecar_ack("clone-d", 4002, true, None)["ok"], true);
+        assert!(hub.has_active_trace("clone-d"));
+        hub.inner
+            .lock()
+            .unwrap()
+            .trace_meta
+            .get_mut("clone-d")
+            .unwrap()
+            .started_at = Instant::now() - ONE_WAY_IDLE_SETTLE_GRACE - Duration::from_secs(1);
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "clone-d".to_owned(),
+            conversation_id: "conv-c".to_owned(),
+            run_state: "RUN_STATE_IDLE".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        assert!(
+            !hub.has_active_trace("clone-d"),
+            "stale IDLE past grace period must settle short one_way_wakeup trace"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_trace_locked_finishes_displaced_session_and_one_way_never_clobbers_human_trace() {
+        let dir = temp_dir("trace-overwrite");
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "ops".to_owned(),
+            DesktopQueue::open(&dir.join("ops")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        hub.set_push_actor("ops", true);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&log));
+
+        let human1 = sample_item("ops", 5001);
+        let mut one_way = sample_item("ops", 5002);
+        one_way.one_way_wakeup = true;
+        let human2 = sample_item("ops", 5003);
+
+        let mut inner = hub.inner.lock().unwrap();
+        inner.trace_configs.insert(
+            "ops:5001".to_owned(),
+            TraceConfig {
+                api: Arc::clone(&api),
+                transcript_path: None,
+                workspace_root: None,
+                header_note: Some("h1".to_owned()),
+            },
+        );
+        assert!(hub.start_trace_locked(&mut inner, &human1).is_none());
+        assert_eq!(inner.trace_meta.get("ops").unwrap().orig_msg_id.get(), 5001);
+
+        // One-way wakeup must NOT clobber active human trace.
+        inner.trace_configs.insert(
+            "ops:5002".to_owned(),
+            TraceConfig {
+                api: Arc::clone(&api),
+                transcript_path: None,
+                workspace_root: None,
+                header_note: Some("ow".to_owned()),
+            },
+        );
+        assert!(hub.start_trace_locked(&mut inner, &one_way).is_none());
+        assert_eq!(inner.trace_meta.get("ops").unwrap().orig_msg_id.get(), 5001);
+        assert!(inner.trace_configs.is_empty());
+
+        // New human turn displaces previous human trace and returns it for cleanup.
+        inner.trace_configs.insert(
+            "ops:5003".to_owned(),
+            TraceConfig {
+                api,
+                transcript_path: None,
+                workspace_root: None,
+                header_note: Some("h2".to_owned()),
+            },
+        );
+        let displaced = hub.start_trace_locked(&mut inner, &human2);
+        assert!(displaced.is_some());
+        assert_eq!(inner.trace_meta.get("ops").unwrap().orig_msg_id.get(), 5003);
+        drop(inner);
+        finish_displaced_trace(displaced);
+        let _ = hub.finish_active_trace("ops", true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_trace_session_drop_unregisters_abandoned_card() {
+        let dir = temp_dir("trace-drop");
+        let reg = Arc::new(crate::daemon::trace_observer::ActiveTraceRegistry::open(&dir).unwrap());
+        crate::daemon::trace_observer::install_global_registry(Arc::clone(&reg));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&log));
+        let sess = DesktopTraceSession::start_with_actor_and_resolver(
+            api,
+            Id::new(200).unwrap(),
+            Id::new(6001).unwrap(),
+            None,
+            Some("-# drop test".to_owned()),
+            true,
+            Some(Id::new(6099).unwrap()),
+            None,
+            true,
+            "drop-actor".to_owned(),
+            None,
+        );
+        reg.register(crate::daemon::trace_observer::ActiveTraceEntry {
+            channel_id: 200,
+            card_msg_id: 6099,
+            actor_key: "drop-actor".to_owned(),
+            runtime_kind: crate::daemon::trace_observer::TraceRuntimeKind::Desktop,
+            started_epoch: crate::live_trace::now_epoch_secs(),
+            is_v2: true,
+            header_note: Some("-# drop test".to_owned()),
+        });
+        assert_eq!(reg.list().len(), 1);
+        drop(sess);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !reg.list().is_empty() {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            reg.list().is_empty(),
+            "dropping DesktopTraceSession must clean up and unregister its card"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

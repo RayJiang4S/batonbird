@@ -1033,11 +1033,10 @@ impl PassiveObserverState {
                 let _ = api.trace_collapse_by_id(self.channel, card_id, &summary);
             }
             super::telemetry::record_trace_stale_collapsed();
-            super::cockpit::record_recent_completion(
+            super::cockpit::record_soft_stale_completion(
                 &self.bot_key,
                 self.channel.get(),
                 Some(card_id.get()),
-                false,
                 false,
                 self.trace.as_ref().and_then(|t| t.header_note()),
             );
@@ -1133,6 +1132,7 @@ impl PassiveObserverState {
         self.first_meaningful_at = None;
         self.silent_outcome = SilentFinishOutcome::HandledSilently;
         self.reset_wait_state();
+        super::cockpit::clear_stale_failure_for_channel(self.channel.get());
     }
 
     #[cfg(test)]
@@ -1205,6 +1205,7 @@ impl PassiveObserverState {
                     self.first_meaningful_at = None;
                     self.silent_outcome = SilentFinishOutcome::HandledSilently;
                     self.reset_wait_state();
+                    super::cockpit::clear_stale_failure_for_channel(self.channel.get());
                 }
             }
         }
@@ -1421,6 +1422,9 @@ impl PassiveObserverState {
                             } else if self.active_card.is_some() {
                                 if self.suppress_new_cards_this_turn {
                                     self.delete_active(api, registry, now);
+                                    super::cockpit::clear_stale_failure_for_channel(
+                                        self.channel.get(),
+                                    );
                                 } else {
                                     self.finish_silent_active(api, registry, now);
                                 }
@@ -1429,6 +1433,7 @@ impl PassiveObserverState {
                                 self.first_meaningful_at = None;
                                 self.silent_outcome = SilentFinishOutcome::HandledSilently;
                                 self.reset_wait_state();
+                                super::cockpit::clear_stale_failure_for_channel(self.channel.get());
                             }
                         }
                     }
@@ -3796,6 +3801,198 @@ mod tests {
             0,
             "silent folded receipts must never pollute Live Cockpit unread completions"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collapse_stale_auto_heals_on_silent_completion_but_not_explicit_handoff_or_hard_error() {
+        let dir = temp_dir("trace-soft-stale-heal");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+        let ch_soft = 4981u64;
+        let ch_hard = 4982u64;
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch_soft);
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch_hard);
+
+        let mut obs = PassiveObserverState::new(
+            "worker".to_owned(),
+            Id::new(ch_soft).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_card_delay(Duration::ZERO);
+
+        // 1. Soft stale timeout records 1 entry; explicit_active handoff (delete_active) must NOT clear it.
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] from=lead"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/a.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(&api, &reg, false, (0, false), 0, None, t0);
+        assert!(obs.active_card.is_some());
+        obs.collapse_stale(&api, &reg, false, t0 + Duration::from_secs(901));
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_soft),
+            1
+        );
+
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] from=lead"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/b.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(905),
+        );
+        assert!(obs.active_card.is_some());
+        // Explicit active handoff calls delete_active, which must NOT auto-clear soft_stale.
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            true,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(906),
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_soft),
+            1
+        );
+
+        // 2. Subsequent healthy finish_silent_active auto-clears soft_stale.
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/c.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(910),
+        );
+        obs.finish_silent_active(&api, &reg, t0 + Duration::from_secs(912));
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_soft),
+            0
+        );
+
+        // 3. Second soft_stale auto-clears on a fast no-card ev.turn_finished silent turn.
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] from=lead"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"read_file","args":{"Path":"\"/tmp/d.rs\""}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(920),
+        );
+        obs.collapse_stale(&api, &reg, true, t0 + Duration::from_secs(1521));
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_soft),
+            1
+        );
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] from=lead"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(1525),
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_soft),
+            0
+        );
+
+        // 4. Hard error (ok=false, soft_stale=false) is NOT cleared by silent completion.
+        super::super::cockpit::record_recent_completion(
+            "worker",
+            ch_hard,
+            Some(12345),
+            false,
+            false,
+            Some("engine boom"),
+        );
+        let mut obs_hard = PassiveObserverState::new(
+            "worker".to_owned(),
+            Id::new(ch_hard).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_card_delay(Duration::ZERO);
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] from=cron"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs_hard.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(1530),
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_hard),
+            1
+        );
+
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch_soft);
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch_hard);
         let _ = fs::remove_dir_all(&dir);
     }
 }

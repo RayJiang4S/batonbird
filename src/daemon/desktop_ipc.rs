@@ -107,6 +107,17 @@ pub(crate) fn resolve_desktop_target_route<'a>(
         .ok_or("desktop_route_not_found")
 }
 
+fn clear_soft_stale_for_desktop_actor(ctx: &DesktopIpcContext, actor: &str) {
+    for route in &ctx.daemon.routes {
+        if route.spec.mode.is_live() && route.bot.actor_key == actor {
+            super::cockpit::clear_stale_failure_for_channel(route.spec.channel.get());
+        }
+    }
+    for rec in ctx.clones.find_active_by_desktop_actor(actor) {
+        super::cockpit::clear_stale_failure_for_channel(rec.thread_id);
+    }
+}
+
 pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRequest) -> Value {
     match req {
         DesktopIpcRequest::Drain {
@@ -200,7 +211,11 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             let Some(hub) = ctx.hub.as_ref() else {
                 return json!({"ok": false, "error": "desktop_hub_missing"});
             };
-            hub.sidecar_report_states(states)
+            let (resp, settled_actors) = hub.sidecar_report_states_with_settled(states);
+            for actor in settled_actors {
+                clear_soft_stale_for_desktop_actor(ctx, &actor);
+            }
+            resp
         }
         DesktopIpcRequest::Wait {
             bot,

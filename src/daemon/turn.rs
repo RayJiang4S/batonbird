@@ -827,6 +827,7 @@ pub(crate) fn execute_local_notify_agy(
         || trimmed.eq_ignore_ascii_case("NO_REPLY")
         || trimmed.eq_ignore_ascii_case("SILENT")
     {
+        super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok(());
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
@@ -1015,6 +1016,7 @@ pub(crate) fn execute_peer_bus_headless(
         || trimmed.eq_ignore_ascii_case("NO_REPLY")
         || trimmed.eq_ignore_ascii_case("SILENT")
     {
+        super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok((trimmed.to_owned(), None));
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);

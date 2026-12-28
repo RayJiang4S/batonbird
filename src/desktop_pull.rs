@@ -2166,6 +2166,9 @@ fn finish_trace_session(
     succeeded: bool,
     replied_in_channel: bool,
 ) -> Option<(Id, Id, String)> {
+    if succeeded {
+        crate::daemon::cockpit::clear_stale_failure_for_channel(item.trace_channel);
+    }
     let (card_id, summary, silent_receipt, failure_v2) = sess.finish_with_v2_receipt(succeeded)?;
     let api = api?;
     let (Some(ch), Some(orig)) = (Id::new(item.trace_channel), Id::new(item.msg_id)) else {
@@ -2601,8 +2604,16 @@ impl DesktopHub {
     }
 
     pub fn sidecar_report_states(&self, states: Vec<SidecarConvState>) -> Value {
+        self.sidecar_report_states_with_settled(states).0
+    }
+
+    pub fn sidecar_report_states_with_settled(
+        &self,
+        states: Vec<SidecarConvState>,
+    ) -> (Value, Vec<String>) {
         let now = Instant::now();
         let mut dirty = false;
+        let mut settled_actors: Vec<String> = Vec::new();
         let mut settled_traces: Vec<(
             DesktopQueueItem,
             DesktopTraceSession,
@@ -2621,6 +2632,9 @@ impl DesktopHub {
                 }
                 let finished_one_way = prev_run_state.as_deref() == Some("RUN_STATE_RUNNING")
                     && st.run_state == "RUN_STATE_IDLE";
+                if finished_one_way && st.reachable {
+                    settled_actors.push(actor.clone());
+                }
                 inner.sidecar_conv_states.insert(actor.clone(), (st, now));
                 if finished_one_way
                     && let Some(item) = inner
@@ -2646,7 +2660,7 @@ impl DesktopHub {
         if dirty {
             crate::daemon::cockpit::notify_cockpit_dirty();
         }
-        json!({"ok": true})
+        (json!({"ok": true}), settled_actors)
     }
 
     pub fn with_actor_resolver(mut self, resolver: ActorDisplayResolver) -> Self {
@@ -5794,6 +5808,75 @@ mod tests {
             silent_receipt.is_none(),
             "timer-only silent turn must delete progress card with zero receipt residue, got: {silent_receipt:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_report_states_with_settled_only_reports_reachable_running_to_idle() {
+        let dir = temp_dir("sidecar-settled");
+        let mut queues = BTreeMap::new();
+        for name in ["a", "b", "c"] {
+            queues.insert(
+                name.to_owned(),
+                DesktopQueue::open(&dir.join(name)).unwrap(),
+            );
+        }
+        let hub = DesktopHub::new(queues);
+
+        // Seed initial states.
+        let (_, settled0) = hub.sidecar_report_states_with_settled(vec![
+            SidecarConvState {
+                actor: "a".to_owned(),
+                conversation_id: "c1".to_owned(),
+                run_state: "RUN_STATE_RUNNING".to_owned(),
+                reachable: true,
+                update_time: None,
+            },
+            SidecarConvState {
+                actor: "b".to_owned(),
+                conversation_id: "c2".to_owned(),
+                run_state: "RUN_STATE_RUNNING".to_owned(),
+                reachable: true,
+                update_time: None,
+            },
+            SidecarConvState {
+                actor: "c".to_owned(),
+                conversation_id: "c3".to_owned(),
+                run_state: "RUN_STATE_IDLE".to_owned(),
+                reachable: true,
+                update_time: None,
+            },
+        ]);
+        assert!(settled0.is_empty());
+
+        // a: RUNNING->IDLE reachable (reported)
+        // b: RUNNING->IDLE unreachable (ignored)
+        // c: IDLE->IDLE reachable (ignored)
+        let (resp, settled1) = hub.sidecar_report_states_with_settled(vec![
+            SidecarConvState {
+                actor: "a".to_owned(),
+                conversation_id: "c1".to_owned(),
+                run_state: "RUN_STATE_IDLE".to_owned(),
+                reachable: true,
+                update_time: None,
+            },
+            SidecarConvState {
+                actor: "b".to_owned(),
+                conversation_id: "c2".to_owned(),
+                run_state: "RUN_STATE_IDLE".to_owned(),
+                reachable: false,
+                update_time: None,
+            },
+            SidecarConvState {
+                actor: "c".to_owned(),
+                conversation_id: "c3".to_owned(),
+                run_state: "RUN_STATE_IDLE".to_owned(),
+                reachable: true,
+                update_time: None,
+            },
+        ]);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(settled1, vec!["a".to_owned()]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,14 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.11.6`
+
+- Isolate transient passive-observation timeouts from real engine/delivery failures with a backwards-compatible `soft_stale` flag on `RecentCompletionRecord` (defaulting to `false` when omitted in existing `cockpit.json` state):
+  - Only `PassiveObserverState::collapse_stale` marks `soft_stale: true`; all four hard-error sites remain `soft_stale: false`.
+  - Add `clear_stale_failure_for_channel` removing strictly `!ok && soft_stale` entries while preserving unread `ok == true` replies and unacknowledged hard errors.
+  - Auto-heal `soft_stale` entries on healthy completion signals across `PassiveObserverState` (`finish_silent_active`, silent `fold_gen` close, and fast no-card `ev.turn_finished` without clearing on `explicit_active` handoff), reachable Sidecar `RUN_STATE_RUNNING -> RUN_STATE_IDLE` transitions mapped to live routes and active desktop clones, `finish_trace_session(succeeded == true)`, and headless `NO_REPLY`/`SILENT` exits.
+- Upgrade Live Cockpit `Unread Completions` rendering to three-state status icons and fallbacks: completed, quiet observation timeout (warning icon), and hard error.
+
 ## `v0.11.5`
 
 - Remove internal watchdog-timer gray receipts (`DeferredTimer`) on silent turns: timer-only silent turns now delete their transient progress card with zero channel residue instead of collapsing into auto-check timer notices.

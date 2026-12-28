@@ -80,6 +80,8 @@ struct RecentCompletionRecord {
     is_clone: bool,
     #[serde(default = "default_recent_ok")]
     ok: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    soft_stale: bool,
     ended_epoch: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     summary: Option<String>,
@@ -87,6 +89,10 @@ struct RecentCompletionRecord {
 
 fn default_recent_ok() -> bool {
     true
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 static RECENT_COMPLETIONS: OnceLock<Mutex<VecDeque<RecentCompletionRecord>>> = OnceLock::new();
@@ -299,13 +305,14 @@ fn join_lines_within_char_budget(lines: &[String], budget: usize, locale: Locale
 }
 
 #[allow(clippy::too_many_arguments)]
-fn push_recent_completion_at(
+fn push_recent_completion_ex_at(
     ring: &mut VecDeque<RecentCompletionRecord>,
     owner_bot: &str,
     channel_id: u64,
     message_id: Option<u64>,
     is_clone: bool,
     ok: bool,
+    soft_stale: bool,
     summary: Option<&str>,
     now_epoch: i64,
 ) {
@@ -326,12 +333,43 @@ fn push_recent_completion_at(
         message_id,
         is_clone,
         ok,
+        soft_stale,
         ended_epoch: now_epoch,
         summary: clean_summary,
     });
     while ring.len() > MAX_RECENT_COMPLETIONS {
         ring.pop_back();
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn push_recent_completion_at(
+    ring: &mut VecDeque<RecentCompletionRecord>,
+    owner_bot: &str,
+    channel_id: u64,
+    message_id: Option<u64>,
+    is_clone: bool,
+    ok: bool,
+    summary: Option<&str>,
+    now_epoch: i64,
+) {
+    push_recent_completion_ex_at(
+        ring, owner_bot, channel_id, message_id, is_clone, ok, false, summary, now_epoch,
+    );
+}
+
+fn clear_stale_failure_in(
+    ring: &mut VecDeque<RecentCompletionRecord>,
+    channel_id: u64,
+    now_epoch: i64,
+) -> bool {
+    let cutoff = now_epoch.saturating_sub(RECENT_COMPLETION_TTL_SECS);
+    let before = ring.len();
+    ring.retain(|r| {
+        r.ended_epoch > cutoff && !(r.channel_id == channel_id && !r.ok && r.soft_stale)
+    });
+    ring.len() != before
 }
 
 fn mark_channel_seen_in(
@@ -353,27 +391,27 @@ fn clear_recent_in(ring: &mut VecDeque<RecentCompletionRecord>) -> bool {
     true
 }
 
-/// Record a persistent 24h unread-completion entry for the Live Cockpit
-/// `📬 Unread Completions` inbox (deduped per channel/thread, capped at 12).
-pub(crate) fn record_recent_completion(
+fn record_recent_completion_inner(
     owner_bot: &str,
     channel_id: u64,
     message_id: Option<u64>,
     is_clone: bool,
     ok: bool,
+    soft_stale: bool,
     summary: Option<&str>,
 ) {
     if channel_id == 0 {
         return;
     }
     let snapshot = if let Ok(mut ring) = recent_completions_ring().lock() {
-        push_recent_completion_at(
+        push_recent_completion_ex_at(
             &mut ring,
             owner_bot,
             channel_id,
             message_id,
             is_clone,
             ok,
+            soft_stale,
             summary,
             now_epoch_secs(),
         );
@@ -385,6 +423,59 @@ pub(crate) fn record_recent_completion(
         persist_global_recent(&items);
     }
     notify_cockpit_dirty();
+}
+
+/// Record a persistent 24h unread-completion entry for the Live Cockpit
+/// `📬 Unread Completions` inbox (deduped per channel/thread, capped at 12).
+pub(crate) fn record_recent_completion(
+    owner_bot: &str,
+    channel_id: u64,
+    message_id: Option<u64>,
+    is_clone: bool,
+    ok: bool,
+    summary: Option<&str>,
+) {
+    record_recent_completion_inner(
+        owner_bot, channel_id, message_id, is_clone, ok, false, summary,
+    );
+}
+
+/// Record a transient passive-observation timeout (`soft_stale: true`) that
+/// auto-clears once the channel subsequently finishes a healthy turn.
+pub(crate) fn record_soft_stale_completion(
+    owner_bot: &str,
+    channel_id: u64,
+    message_id: Option<u64>,
+    is_clone: bool,
+    summary: Option<&str>,
+) {
+    record_recent_completion_inner(
+        owner_bot, channel_id, message_id, is_clone, false, true, summary,
+    );
+}
+
+/// Remove only `soft_stale` observation-timeout entries (`!ok && soft_stale`)
+/// for `channel_id`, preserving unread `ok == true` replies and hard errors.
+pub(crate) fn clear_stale_failure_for_channel(channel_id: u64) -> bool {
+    if channel_id == 0 {
+        return false;
+    }
+    let changed = if let Ok(mut ring) = recent_completions_ring().lock() {
+        if clear_stale_failure_in(&mut ring, channel_id, now_epoch_secs()) {
+            Some(ring.iter().cloned().collect::<Vec<_>>())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(items) = changed {
+        persist_global_recent(&items);
+        notify_cockpit_dirty();
+        true
+    } else {
+        false
+    }
 }
 
 /// Strict 3-checkmark whitelist (`✅`, `☑️`/`☑`, `✔️`/`✔`); excludes `👍`/`👌`.
@@ -512,6 +603,7 @@ fn collect_recent_items_from_ring(
             message_id: r.message_id,
             is_clone,
             ok: r.ok,
+            soft_stale: r.soft_stale,
             ended_epoch: r.ended_epoch,
             summary: r.summary.clone(),
         });
@@ -753,6 +845,7 @@ pub(crate) struct CockpitRecentItem {
     pub(crate) message_id: Option<u64>,
     pub(crate) is_clone: bool,
     pub(crate) ok: bool,
+    pub(crate) soft_stale: bool,
     pub(crate) ended_epoch: i64,
     pub(crate) summary: Option<String>,
 }
@@ -1778,7 +1871,13 @@ pub(crate) fn render_cockpit_v2(
             .iter()
             .take(MAX_RECENT_COMPLETIONS)
             .map(|it| {
-                let icon = if it.ok { "✅" } else { "❌" };
+                let icon = if it.ok {
+                    "✅"
+                } else if it.soft_stale {
+                    "⚠️"
+                } else {
+                    "❌"
+                };
                 let clean_summary = it
                     .summary
                     .as_deref()
@@ -1797,6 +1896,8 @@ pub(crate) fn render_cockpit_v2(
                         None => {
                             let fallback = if it.ok {
                                 locale.pick("View reply", "查看回复")
+                            } else if it.soft_stale {
+                                locale.pick("View status", "查看状态")
                             } else {
                                 locale.pick("View error", "查看异常")
                             };
@@ -1807,6 +1908,8 @@ pub(crate) fn render_cockpit_v2(
                     clean_summary.unwrap_or_else(|| {
                         if it.ok {
                             locale.pick("Done", "已完成").to_owned()
+                        } else if it.soft_stale {
+                            locale.pick("Timed out quietly", "观察超时").to_owned()
                         } else {
                             locale.pick("Failed", "执行异常").to_owned()
                         }
@@ -2893,6 +2996,7 @@ mod tests {
                 message_id: Some(8000 + ri as u64),
                 is_clone: true,
                 ok: ri % 4 != 0,
+                soft_stale: false,
                 ended_epoch: 1_700_000_400 + ri as i64,
                 summary: Some("Completed automated check step".to_owned()),
             })
@@ -3193,6 +3297,7 @@ mod tests {
                 message_id: Some(909),
                 is_clone: true,
                 ok: true,
+                soft_stale: false,
                 ended_epoch: t0 + 29,
                 summary: Some("Patched".to_owned()),
             }],
@@ -3231,6 +3336,7 @@ mod tests {
                     message_id: Some(910),
                     is_clone: true,
                     ok: true,
+                    soft_stale: false,
                     ended_epoch: t0 + 30,
                     summary: Some("第三项已确认 ✅ 历史记录不追溯。；第四项...".to_owned()),
                 },
@@ -3241,6 +3347,7 @@ mod tests {
                     message_id: Some(911),
                     is_clone: false,
                     ok: true,
+                    soft_stale: false,
                     ended_epoch: t0 + 31,
                     summary: None,
                 },
@@ -3328,6 +3435,7 @@ mod tests {
                 message_id: Some(909),
                 is_clone: true,
                 ok: true,
+                soft_stale: false,
                 ended_epoch: t0 + 29,
                 summary: Some("Patched".to_owned()),
             }])
@@ -4368,6 +4476,7 @@ mod tests {
                 message_id: Some(200),
                 is_clone: false,
                 ok: true,
+                soft_stale: false,
                 summary: Some("Task finished".to_owned()),
                 ended_epoch: now_ep,
             });
@@ -4448,5 +4557,142 @@ mod tests {
             ring.clear();
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_stale_failure_only_removes_soft_stale_and_preserves_hard_errors_and_ok() {
+        let mut ring = VecDeque::new();
+        let t0 = 1_700_000_000i64;
+        push_recent_completion_ex_at(
+            &mut ring,
+            "ops",
+            1001,
+            Some(1),
+            false,
+            false,
+            true,
+            Some("quiet"),
+            t0,
+        );
+        push_recent_completion_ex_at(
+            &mut ring,
+            "ops",
+            1002,
+            Some(2),
+            false,
+            false,
+            false,
+            Some("hard boom"),
+            t0,
+        );
+        push_recent_completion_ex_at(
+            &mut ring,
+            "ops",
+            1003,
+            Some(3),
+            false,
+            true,
+            false,
+            Some("ok reply"),
+            t0,
+        );
+
+        assert!(!clear_stale_failure_in(&mut ring, 1002, t0 + 60));
+        assert!(!clear_stale_failure_in(&mut ring, 1003, t0 + 60));
+        assert!(clear_stale_failure_in(&mut ring, 1001, t0 + 60));
+        assert!(!clear_stale_failure_in(&mut ring, 1001, t0 + 61));
+        assert_eq!(ring.len(), 2);
+        assert!(ring.iter().any(|r| r.channel_id == 1002 && !r.ok));
+        assert!(ring.iter().any(|r| r.channel_id == 1003 && r.ok));
+
+        // Backwards-compatible serde: missing defaults false; false omitted; true serialized.
+        let legacy: RecentCompletionRecord = serde_json::from_value(json!({
+            "owner_bot": "ops",
+            "channel_id": 1002,
+            "ok": false,
+            "ended_epoch": t0
+        }))
+        .unwrap();
+        assert!(!legacy.soft_stale);
+        assert!(
+            !serde_json::to_value(&legacy)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("soft_stale")
+        );
+        let soft = RecentCompletionRecord {
+            soft_stale: true,
+            ..legacy
+        };
+        assert_eq!(serde_json::to_value(&soft).unwrap()["soft_stale"], true);
+    }
+
+    #[test]
+    fn render_cockpit_v2_renders_three_state_icons_and_soft_stale_fallbacks() {
+        let t0 = 1_700_000_000i64;
+        let snap = CockpitSnapshot {
+            guild_id: 3,
+            bots_online: 1,
+            bots_total: 1,
+            recent_completions: vec![
+                CockpitRecentItem {
+                    owner_bot: "ops".to_owned(),
+                    owner_display: "Ops".to_owned(),
+                    channel_id: 301,
+                    message_id: Some(901),
+                    is_clone: false,
+                    ok: true,
+                    soft_stale: false,
+                    ended_epoch: t0,
+                    summary: None,
+                },
+                CockpitRecentItem {
+                    owner_bot: "ops".to_owned(),
+                    owner_display: "Ops".to_owned(),
+                    channel_id: 302,
+                    message_id: Some(902),
+                    is_clone: false,
+                    ok: false,
+                    soft_stale: true,
+                    ended_epoch: t0 + 1,
+                    summary: None,
+                },
+                CockpitRecentItem {
+                    owner_bot: "ops".to_owned(),
+                    owner_display: "Ops".to_owned(),
+                    channel_id: 303,
+                    message_id: None,
+                    is_clone: false,
+                    ok: false,
+                    soft_stale: true,
+                    ended_epoch: t0 + 2,
+                    summary: None,
+                },
+                CockpitRecentItem {
+                    owner_bot: "ops".to_owned(),
+                    owner_display: "Ops".to_owned(),
+                    channel_id: 304,
+                    message_id: Some(904),
+                    is_clone: false,
+                    ok: false,
+                    soft_stale: false,
+                    ended_epoch: t0 + 3,
+                    summary: None,
+                },
+            ],
+            ..CockpitSnapshot::default()
+        };
+        let zh = render_cockpit_v2(&snap, Locale::ZhCn, None).to_string();
+        assert!(zh.contains("✅ <#301> · [查看回复]("));
+        assert!(zh.contains("⚠️ <#302> · [查看状态]("));
+        assert!(zh.contains("⚠️ <#303> · 观察超时 ·"));
+        assert!(zh.contains("❌ <#304> · [查看异常]("));
+
+        let en = render_cockpit_v2(&snap, Locale::En, None).to_string();
+        assert!(en.contains("✅ <#301> · [View reply]("));
+        assert!(en.contains("⚠️ <#302> · [View status]("));
+        assert!(en.contains("⚠️ <#303> · Timed out quietly ·"));
+        assert!(en.contains("❌ <#304> · [View error]("));
     }
 }

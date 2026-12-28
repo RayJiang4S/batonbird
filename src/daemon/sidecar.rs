@@ -1367,12 +1367,37 @@ mod tests {
             let mut seen = Vec::new();
             for _ in 0..3 {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let (head, body_in) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+                let mut raw_bytes = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let (head_end, content_len) = loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break (raw_bytes.len(), 0usize);
+                    }
+                    raw_bytes.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head_s = String::from_utf8_lossy(&raw_bytes[..pos]);
+                        let cl = head_s
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        if raw_bytes.len() >= pos + 4 + cl {
+                            break (pos, cl);
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&raw_bytes[..head_end]).into_owned();
+                let body_start = (head_end + 4).min(raw_bytes.len());
+                let body_end = body_start.saturating_add(content_len).min(raw_bytes.len());
+                let body_in =
+                    String::from_utf8_lossy(&raw_bytes[body_start..body_end]).into_owned();
                 let path = head.lines().next().unwrap_or("").to_owned();
-                seen.push((path.clone(), body_in.to_owned()));
+                seen.push((path.clone(), body_in));
                 let resp_body = if path.contains("CreateConversation") {
                     r#"{"conversation":{"id":"11111111-2222-3333-4444-555555555555","metadata":{"projectId":"proj-1","environmentId":"env-1"},"annotations":{"title":"New"},"state":{"runState":"RUN_STATE_RUNNING"}}}"#
                 } else {

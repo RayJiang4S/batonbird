@@ -453,6 +453,30 @@ window between checking `status --json` (`idle == true`) and running
   notify at most once per turn, and stay suppressed without consuming while the
   current turn (trailing 64 KiB of `transcriptPath`) shows pending async work
   (subagent, timer, peer send, or non-`wait` background command).
+- **Antigravity App Sidecar push bridge (`v0.11.0`, optional)**: Replace
+  per-conversation `batonbird wait` loops with one host-level Antigravity
+  Sidecar that pushes queued messages via official `agentapi send-message`
+  (never `--as-user`, so `transcript.jsonl` stays `SYSTEM_MESSAGE`) and
+  reports authoritative `ConversationService/GetConversation` `runState` back
+  to the daemon every 5 seconds:
+  - Set `"delivery": "push"` (default `"pull"`) on any `desktop_pull` route in
+    `daemon.json`, pass `--desktop-delivery push` to `clone adopt`, or switch
+    an active desktop clone live with `batonbird clone delivery <clone_id> push`.
+  - Install and enable the Sidecar:
+    `batonbird sidecar install --enable` (writes
+    `~/.gemini/config/sidecars/batonbird-bridge/sidecar.json` with
+    `restart_policy: "always"` and sets `sidecars.batonbird-bridge.enabled: true`
+    in `~/.gemini/config/config.json` preserving mode `0600`).
+  - Inspect health: `batonbird sidecar status [--json]` (also included under
+    `"sidecar"` in `batonbird status --json`, with `desktop_push_routes` in
+    `--offline-check` / `--check`).
+  - Security & anti-echo: enforces loopback-only `ANTIGRAVITY_LS_ADDRESS`
+    (`localhost`, `127.0.0.1`, `[::1]`), never logs `ANTIGRAVITY_CSRF_TOKEN`,
+    marks human Discord pushes with `[BATONBIRD_DISCORD_INBOUND | ...]` so
+    `desktop_mirror` never echoes them, and keeps `agy-stop-guard` active for
+    unreplied human turns while setting `requires_waiter: false` when Sidecar
+    push is healthy. On daemon upgrades, the Sidecar exits cleanly on version
+    mismatch so Antigravity App restarts it on the new binary automatically.
 - **Persistent runtime overrides (`<state_dir>/runtime-overrides.json`, `0600`)**:
   - Headless switches never mutate `daemon.json`. Shared-conversation sibling lanes (e.g. `solo` + `collab`) update together atomically.
   - AGY allowlist covers Gemini (orchestrators + direct models, `--effort`) and Claude 5.5 (`claude-opus-5-5-*`, `claude-sonnet-5-5-*`), always enforcing `useG1Credits: false` (`fast` is honestly reported as `N/A` and ignored).

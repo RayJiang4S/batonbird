@@ -268,6 +268,30 @@ impl DesktopQueue {
         self.persist()
     }
 
+    /// Claim the oldest pending item for `desktop_push` delivery without
+    /// blocking on a prior unreplied `in_flight` item. One-way wakeups leave
+    /// existing `in_flight` untouched; human/replyable turns displace it and
+    /// return the displaced item so explicit `--reply-to` remains reachable.
+    pub fn claim_next_push(
+        &mut self,
+        bot: &str,
+    ) -> Result<Option<(DesktopQueueItem, Option<DesktopQueueItem>)>> {
+        let pos = self.state.pending.iter().position(|q| q.bot == bot);
+        let Some(idx) = pos else {
+            return Ok(None);
+        };
+        let Some(item) = self.state.pending.remove(idx) else {
+            return Ok(None);
+        };
+        let displaced = if item.one_way_wakeup {
+            None
+        } else {
+            self.state.in_flight.insert(bot.to_owned(), item.clone())
+        };
+        self.persist()?;
+        Ok(Some((item, displaced)))
+    }
+
     pub fn in_flight(&self, bot: &str) -> Option<DesktopQueueItem> {
         self.state.in_flight.get(bot).cloned()
     }
@@ -1742,6 +1766,7 @@ impl DesktopTraceSession {
 }
 
 /// Tagged JSON request sent over the local `desktop.sock` Unix domain socket.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum DesktopIpcRequest {
@@ -1875,12 +1900,34 @@ pub enum DesktopIpcRequest {
         mirror_desktop_turns: bool,
         #[serde(default)]
         mirror_scope: Option<String>,
+        #[serde(default)]
+        desktop_delivery: Option<String>,
     },
     CloneMirror {
         clone_id: String,
         enabled: bool,
         #[serde(default)]
         scope: Option<String>,
+    },
+    CloneDesktopDelivery {
+        clone_id: String,
+        delivery: String,
+    },
+    SidecarPoll {
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        version: Option<String>,
+    },
+    SidecarAck {
+        actor: String,
+        msg_id: u64,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    SidecarStateReport {
+        states: Vec<SidecarConvState>,
     },
     CloneSwitch {
         clone_id: String,
@@ -2134,6 +2181,46 @@ struct TraceConfig {
 
 const RECENT_DISPATCHED_CAP: usize = 16;
 const UNREPLIED_GUARD_TTL_SECS: i64 = 15 * 60;
+const SIDECAR_HEARTBEAT_TTL: Duration = Duration::from_secs(45);
+const SIDECAR_CONV_STATE_TTL: Duration = Duration::from_secs(30);
+const SIDECAR_PUSH_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+const SIDECAR_POLL_MAX_BATCH: usize = 8;
+const PUSH_BACKOFF_STEPS_SECS: [u64; 4] = [2, 5, 15, 30];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarWatchTarget {
+    pub actor: String,
+    pub conversation_id: String,
+    pub delivery: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarConvState {
+    pub actor: String,
+    pub conversation_id: String,
+    pub run_state: String,
+    pub reachable: bool,
+    #[serde(default)]
+    pub update_time: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarDeliveryItem {
+    pub actor: String,
+    pub conversation_id: String,
+    pub msg_id: u64,
+    pub channel: u64,
+    pub one_way_wakeup: bool,
+    pub sender_label: String,
+    pub title: String,
+    pub content: String,
+}
+
+struct PendingSidecarPush {
+    item: DesktopQueueItem,
+    conversation_id: String,
+    claimed_at: Instant,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct UnrepliedHumanTurn {
@@ -2164,6 +2251,12 @@ struct HubInner {
     passive_fold_state: BTreeMap<String, (u64, bool)>,
     channel_reply_gen: BTreeMap<u64, u64>,
     passive_progress: BTreeMap<String, (u64, String)>,
+    push_actors: std::collections::BTreeSet<String>,
+    sidecar_last_seen: Option<Instant>,
+    sidecar_version: Option<String>,
+    sidecar_conv_states: BTreeMap<String, (SidecarConvState, Instant)>,
+    sidecar_inflight_pushes: BTreeMap<(String, u64), PendingSidecarPush>,
+    push_backoff: BTreeMap<String, (u32, Instant)>,
     next_gen: u64,
 }
 
@@ -2195,6 +2288,7 @@ fn record_recent_item_locked(inner: &mut HubInner, item: &DesktopQueueItem) {
 pub struct DesktopHub {
     inner: Mutex<HubInner>,
     draining: AtomicBool,
+    sidecar_signal: Arc<(Mutex<u64>, Condvar)>,
     actor_resolver: Option<ActorDisplayResolver>,
 }
 
@@ -2212,11 +2306,327 @@ impl DesktopHub {
                 passive_fold_state: BTreeMap::new(),
                 channel_reply_gen: BTreeMap::new(),
                 passive_progress: BTreeMap::new(),
+                push_actors: std::collections::BTreeSet::new(),
+                sidecar_last_seen: None,
+                sidecar_version: None,
+                sidecar_conv_states: BTreeMap::new(),
+                sidecar_inflight_pushes: BTreeMap::new(),
+                push_backoff: BTreeMap::new(),
                 next_gen: 1,
             }),
             draining: AtomicBool::new(false),
+            sidecar_signal: Arc::new((Mutex::new(0), Condvar::new())),
             actor_resolver: None,
         }
+    }
+
+    pub fn notify_sidecar(&self) {
+        let (lock, cvar) = &*self.sidecar_signal;
+        if let Ok(mut generation) = lock.lock() {
+            *generation = generation.saturating_add(1);
+            cvar.notify_all();
+        }
+    }
+
+    pub fn set_push_actor(&self, bot: &str, is_push: bool) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if is_push {
+                inner.push_actors.insert(bot.to_owned());
+            } else {
+                inner.push_actors.remove(bot);
+            }
+        }
+        self.notify_sidecar();
+    }
+
+    pub fn is_push_actor(&self, bot: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.push_actors.contains(bot))
+    }
+
+    pub fn is_sidecar_healthy(&self) -> bool {
+        self.inner.lock().ok().is_some_and(|inner| {
+            inner
+                .sidecar_last_seen
+                .is_some_and(|ts| ts.elapsed() <= SIDECAR_HEARTBEAT_TTL)
+        })
+    }
+
+    pub fn sidecar_status_json(&self) -> Value {
+        let Ok(inner) = self.inner.lock() else {
+            return json!({"connected": false, "push_actors": []});
+        };
+        let last_seen_secs = inner.sidecar_last_seen.map(|ts| ts.elapsed().as_secs());
+        let connected = last_seen_secs.is_some_and(|s| s <= SIDECAR_HEARTBEAT_TTL.as_secs());
+        let push_actors: Vec<String> = inner.push_actors.iter().cloned().collect();
+        let tracked = inner
+            .sidecar_conv_states
+            .values()
+            .filter(|(_, ts)| ts.elapsed() <= SIDECAR_CONV_STATE_TTL)
+            .count();
+        json!({
+            "connected": connected,
+            "last_seen_secs": last_seen_secs,
+            "version": inner.sidecar_version,
+            "push_actors": push_actors,
+            "inflight_pushes": inner.sidecar_inflight_pushes.len(),
+            "tracked_conversations": tracked,
+        })
+    }
+
+    fn sweep_stale_sidecar_pushes_locked(inner: &mut HubInner, now: Instant) {
+        let expired: Vec<(String, u64)> = inner
+            .sidecar_inflight_pushes
+            .iter()
+            .filter(|(_, p)| now.duration_since(p.claimed_at) >= SIDECAR_PUSH_ACK_TIMEOUT)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in expired {
+            if let Some(pending) = inner.sidecar_inflight_pushes.remove(&key) {
+                let actor = key.0.clone();
+                if let Some(q) = inner.queues.get_mut(&actor) {
+                    let _ = q.requeue_front(&actor, pending.item);
+                }
+                let prev_fails = inner.push_backoff.get(&actor).map_or(0, |(f, _)| *f);
+                let step = PUSH_BACKOFF_STEPS_SECS
+                    [(prev_fails as usize).min(PUSH_BACKOFF_STEPS_SECS.len() - 1)];
+                inner.push_backoff.insert(
+                    actor,
+                    (
+                        prev_fails.saturating_add(1),
+                        now + Duration::from_secs(step),
+                    ),
+                );
+            }
+        }
+    }
+
+    fn drain_sidecar_batch_locked(
+        &self,
+        inner: &mut HubInner,
+        targets: &[SidecarWatchTarget],
+        locale: crate::i18n::Locale,
+        now: Instant,
+    ) -> Vec<SidecarDeliveryItem> {
+        let mut batch = Vec::new();
+        if self.is_draining() {
+            return batch;
+        }
+        for target in targets {
+            if batch.len() >= SIDECAR_POLL_MAX_BATCH {
+                break;
+            }
+            if target.delivery != "push" {
+                continue;
+            }
+            let actor = target.actor.as_str();
+            if inner
+                .sidecar_inflight_pushes
+                .keys()
+                .any(|(a, _)| a == actor)
+            {
+                continue;
+            }
+            if inner
+                .push_backoff
+                .get(actor)
+                .is_some_and(|(_, retry_at)| now < *retry_at)
+            {
+                continue;
+            }
+            let has_pending = inner
+                .queues
+                .get(actor)
+                .is_some_and(|q| q.pending_count(actor) > 0);
+            if !has_pending {
+                continue;
+            }
+            let claimed = inner
+                .queues
+                .get_mut(actor)
+                .and_then(|q| q.claim_next_push(actor).ok().flatten());
+            if let Some((item, displaced)) = claimed {
+                if let Some(prev) = displaced {
+                    record_recent_item_locked(inner, &prev);
+                }
+                let (title, content) = crate::daemon::sidecar::format_push_payload(&item, locale);
+                let msg_id = item.msg_id;
+                let channel = item.channel;
+                let one_way_wakeup = item.one_way_wakeup;
+                let sender_label = item.sender_label.clone();
+                inner.sidecar_inflight_pushes.insert(
+                    (actor.to_owned(), msg_id),
+                    PendingSidecarPush {
+                        item,
+                        conversation_id: target.conversation_id.clone(),
+                        claimed_at: now,
+                    },
+                );
+                batch.push(SidecarDeliveryItem {
+                    actor: actor.to_owned(),
+                    conversation_id: target.conversation_id.clone(),
+                    msg_id,
+                    channel,
+                    one_way_wakeup,
+                    sender_label,
+                    title,
+                    content,
+                });
+            }
+        }
+        batch
+    }
+
+    pub fn sidecar_poll(
+        &self,
+        targets: &[SidecarWatchTarget],
+        locale: crate::i18n::Locale,
+        timeout: Duration,
+        sidecar_version: Option<&str>,
+        stopping: &AtomicBool,
+    ) -> Value {
+        let now = Instant::now();
+        let start_gen = self.sidecar_signal.0.lock().map(|g| *g).unwrap_or(0);
+        let initial = if let Ok(mut inner) = self.inner.lock() {
+            inner.sidecar_last_seen = Some(now);
+            if let Some(ver) = sidecar_version.map(str::trim).filter(|s| !s.is_empty()) {
+                inner.sidecar_version = Some(ver.to_owned());
+            }
+            Self::sweep_stale_sidecar_pushes_locked(&mut inner, now);
+            self.drain_sidecar_batch_locked(&mut inner, targets, locale, now)
+        } else {
+            Vec::new()
+        };
+        let items = if !initial.is_empty() || timeout.is_zero() || stopping.load(Ordering::Acquire)
+        {
+            initial
+        } else {
+            let (lock, cvar) = &*self.sidecar_signal;
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout_while(guard, timeout, |g| {
+                    *g == start_gen && !stopping.load(Ordering::Acquire)
+                });
+            }
+            let wake_now = Instant::now();
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.sidecar_last_seen = Some(wake_now);
+                Self::sweep_stale_sidecar_pushes_locked(&mut inner, wake_now);
+                self.drain_sidecar_batch_locked(&mut inner, targets, locale, wake_now)
+            } else {
+                Vec::new()
+            }
+        };
+        json!({
+            "ok": true,
+            "daemon_version": crate::daemon::VERSION,
+            "items": items,
+            "watch_targets": targets,
+        })
+    }
+
+    pub fn sidecar_ack(&self, actor: &str, msg_id: u64, ok: bool, error: Option<&str>) -> Value {
+        let now = Instant::now();
+        let (resp, emit_payload) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return json!({"ok": false, "error": "desktop_hub_lock"});
+            };
+            inner.sidecar_last_seen = Some(now);
+            let Some(pending) = inner
+                .sidecar_inflight_pushes
+                .remove(&(actor.to_owned(), msg_id))
+            else {
+                return json!({"ok": true, "stale": true});
+            };
+            if ok {
+                inner.push_backoff.remove(actor);
+                record_recent_item_locked(&mut inner, &pending.item);
+                self.start_trace_locked(&mut inner, &pending.item);
+                (
+                    json!({"ok": true}),
+                    json!({
+                        "desktop_pushed": msg_id,
+                        "bot": actor,
+                        "conversation": pending.conversation_id,
+                        "one_way_wakeup": pending.item.one_way_wakeup,
+                    }),
+                )
+            } else {
+                if let Some(q) = inner.queues.get_mut(actor) {
+                    let _ = q.requeue_front(actor, pending.item);
+                }
+                let prev_fails = inner.push_backoff.get(actor).map_or(0, |(f, _)| *f);
+                let step = PUSH_BACKOFF_STEPS_SECS
+                    [(prev_fails as usize).min(PUSH_BACKOFF_STEPS_SECS.len() - 1)];
+                inner.push_backoff.insert(
+                    actor.to_owned(),
+                    (
+                        prev_fails.saturating_add(1),
+                        now + Duration::from_secs(step),
+                    ),
+                );
+                (
+                    json!({"ok": true, "requeued": true}),
+                    json!({
+                        "desktop_push_failed": msg_id,
+                        "bot": actor,
+                        "error": error.unwrap_or("unknown"),
+                    }),
+                )
+            }
+        };
+        let _ = crate::daemon::emit(emit_payload);
+        crate::daemon::cockpit::notify_cockpit_dirty();
+        resp
+    }
+
+    pub fn sidecar_report_states(&self, states: Vec<SidecarConvState>) -> Value {
+        let now = Instant::now();
+        let mut dirty = false;
+        let mut settled_traces: Vec<(
+            DesktopQueueItem,
+            DesktopTraceSession,
+            Option<Arc<DiscordPreview>>,
+        )> = Vec::new();
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.sidecar_last_seen = Some(now);
+            for st in states {
+                let actor = st.actor.clone();
+                let prev_run_state = inner
+                    .sidecar_conv_states
+                    .get(&actor)
+                    .map(|(old, _)| old.run_state.clone());
+                if prev_run_state.as_deref() != Some(st.run_state.as_str()) {
+                    dirty = true;
+                }
+                let finished_one_way = prev_run_state.as_deref() == Some("RUN_STATE_RUNNING")
+                    && st.run_state == "RUN_STATE_IDLE";
+                inner.sidecar_conv_states.insert(actor.clone(), (st, now));
+                if finished_one_way
+                    && let Some(item) = inner
+                        .queues
+                        .get(&actor)
+                        .and_then(|q| q.in_flight(&actor))
+                        .filter(|i| i.one_way_wakeup)
+                    && let Some(sess) = inner.traces.remove(&actor)
+                {
+                    inner.trace_meta.remove(&actor);
+                    let api = inner
+                        .trace_configs
+                        .remove(&format!("{actor}:{}", item.msg_id))
+                        .map(|c| c.api);
+                    settled_traces.push((item, sess, api));
+                }
+            }
+        }
+        for (item, sess, api) in settled_traces {
+            let _ = finish_trace_session(&item, sess, api, true, false);
+        }
+        if dirty {
+            crate::daemon::cockpit::notify_cockpit_dirty();
+        }
+        json!({"ok": true})
     }
 
     pub fn with_actor_resolver(mut self, resolver: ActorDisplayResolver) -> Self {
@@ -2278,6 +2688,7 @@ impl DesktopHub {
                 inner.waiters.insert(bot_key, waiter);
             }
         }
+        self.notify_sidecar();
     }
 
     pub fn bump_passive_fold(&self, bot: &str) {
@@ -2416,6 +2827,16 @@ impl DesktopHub {
         };
 
         if !delivered_now {
+            let skip_offline_notice = self.inner.lock().ok().is_some_and(|inner| {
+                inner.push_actors.contains(&bot_key)
+                    && inner
+                        .sidecar_last_seen
+                        .is_some_and(|ts| ts.elapsed() <= SIDECAR_HEARTBEAT_TTL)
+            });
+            if skip_offline_notice {
+                self.notify_sidecar();
+                return Ok(true);
+            }
             let hub = Arc::clone(self);
             let bot_bg = bot_key.clone();
             let transcript_bg = transcript_path.clone();
@@ -2441,7 +2862,11 @@ impl DesktopHub {
                             .queues
                             .get(&bot_bg)
                             .is_some_and(|q| q.has_pending(&bot_bg, msg_id));
-                        let waiter_online = inner.waiters.contains_key(&bot_bg);
+                        let sidecar_ok = inner.push_actors.contains(&bot_bg)
+                            && inner
+                                .sidecar_last_seen
+                                .is_some_and(|ts| ts.elapsed() <= SIDECAR_HEARTBEAT_TTL);
+                        let waiter_online = inner.waiters.contains_key(&bot_bg) || sidecar_ok;
                         let in_flight_busy = inner
                             .queues
                             .get(&bot_bg)
@@ -2550,6 +2975,8 @@ impl DesktopHub {
                 inner.waiters.insert(bot_key, waiter);
             }
         }
+        drop(inner);
+        self.notify_sidecar();
         Ok(false)
     }
 
@@ -2794,13 +3221,32 @@ impl DesktopHub {
         let Ok(inner) = self.inner.lock() else {
             return Vec::new();
         };
+        let sidecar_healthy = inner
+            .sidecar_last_seen
+            .is_some_and(|ts| ts.elapsed() <= SIDECAR_HEARTBEAT_TTL);
         inner
             .queues
             .iter()
             .map(|(bot, queue)| {
+                let is_push = inner.push_actors.contains(bot);
+                let fresh_state = inner
+                    .sidecar_conv_states
+                    .get(bot)
+                    .filter(|(_, ts)| ts.elapsed() <= SIDECAR_CONV_STATE_TTL)
+                    .map(|(st, _)| st);
+                let run_state = fresh_state.map(|s| s.run_state.as_str());
+                let conv_reachable = fresh_state.map(|s| s.reachable);
+                let waiter_online = if is_push {
+                    sidecar_healthy && conv_reachable.unwrap_or(true)
+                } else {
+                    inner.waiters.contains_key(bot)
+                };
                 json!({
                     "bot": bot,
-                    "waiter_online": inner.waiters.contains_key(bot),
+                    "desktop_delivery": if is_push { "push" } else { "pull" },
+                    "waiter_online": waiter_online,
+                    "run_state": run_state,
+                    "conv_reachable": conv_reachable,
                     "pending": queue.pending_count(bot),
                     "in_flight": queue.in_flight(bot).map(|i| i.msg_id),
                     "active_trace": inner.traces.contains_key(bot),
@@ -2964,6 +3410,7 @@ impl DesktopHub {
                 let _ = notify_waiter(&w.signal, WaitOutcome::Stopping);
             }
         }
+        self.notify_sidecar();
     }
 }
 
@@ -3430,6 +3877,12 @@ mod tests {
                 DesktopIpcRequest::SessionRotate { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Drain { .. } => json!({"ok": true}),
                 DesktopIpcRequest::DesktopGuard { .. } => json!({"ok": true, "managed": false}),
+                DesktopIpcRequest::CloneDesktopDelivery { .. } => json!({"ok": true}),
+                DesktopIpcRequest::SidecarPoll { .. } => {
+                    json!({"ok": true, "items": [], "watch_targets": []})
+                }
+                DesktopIpcRequest::SidecarAck { .. } => json!({"ok": true}),
+                DesktopIpcRequest::SidecarStateReport { .. } => json!({"ok": true}),
             }),
         )
         .unwrap();
@@ -3594,6 +4047,115 @@ mod tests {
         assert_eq!(res["item"]["msg_id"], 200);
         assert!(hub.in_flight("lead-main").is_none());
         assert!(hub.bot_statuses()[0]["in_flight"].is_null());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sidecar_poll_ack_requeue_backoff_and_state_report() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-sidecar-hub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "ops".to_owned(),
+            DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        hub.set_push_actor("ops", true);
+        let target = SidecarWatchTarget {
+            actor: "ops".to_owned(),
+            conversation_id: "conv-1".to_owned(),
+            delivery: "push".to_owned(),
+        };
+        let item = DesktopQueueItem {
+            seq: 1,
+            bot: "ops".to_owned(),
+            lane_key: "ops-solo".to_owned(),
+            guild: 3,
+            channel: 200,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 701,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "hi".to_owned(),
+            prompt: "hi".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 701,
+            hop: 0,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: 100,
+            trace_channel: 200,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_local_notify(item).unwrap();
+        let stop = AtomicBool::new(false);
+
+        let p1 = hub.sidecar_poll(
+            std::slice::from_ref(&target),
+            crate::i18n::Locale::En,
+            Duration::from_millis(50),
+            Some("0.11.0"),
+            &stop,
+        );
+        assert_eq!(p1["items"].as_array().unwrap().len(), 1);
+        assert_eq!(p1["items"][0]["msg_id"], 701);
+        assert_eq!(p1["items"][0]["title"], "BatonBird Discord");
+        assert!(hub.is_sidecar_healthy());
+
+        // Failed ACK requeues item and triggers backoff so immediate poll yields 0 items.
+        let ack_fail = hub.sidecar_ack("ops", 701, false, Some("exit_1"));
+        assert_eq!(ack_fail["requeued"], true);
+        let p_backoff = hub.sidecar_poll(
+            std::slice::from_ref(&target),
+            crate::i18n::Locale::En,
+            Duration::from_millis(10),
+            Some("0.11.0"),
+            &stop,
+        );
+        assert_eq!(p_backoff["items"].as_array().unwrap().len(), 0);
+
+        // Reset backoff and verify successful ACK records unreplied human turn.
+        if let Ok(mut inner) = hub.inner.lock() {
+            inner.push_backoff.clear();
+        }
+        let p2 = hub.sidecar_poll(
+            std::slice::from_ref(&target),
+            crate::i18n::Locale::En,
+            Duration::from_millis(10),
+            Some("0.11.0"),
+            &stop,
+        );
+        assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+        assert_eq!(hub.sidecar_ack("ops", 701, true, None)["ok"], true);
+        let guard = hub.inspect_desktop_guard("ops", false, crate::live_trace::now_epoch_secs());
+        assert_eq!(guard.unreplied_human_turn, Some((701, 200)));
+
+        // State report surfaces run_state & reachable in bot_statuses.
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "ops".to_owned(),
+            conversation_id: "conv-1".to_owned(),
+            run_state: "RUN_STATE_RUNNING".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        let st = hub.bot_statuses();
+        assert_eq!(st[0]["desktop_delivery"], "push");
+        assert_eq!(st[0]["run_state"], "RUN_STATE_RUNNING");
+        assert_eq!(st[0]["conv_reachable"], true);
+        assert_eq!(st[0]["waiter_online"], true);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

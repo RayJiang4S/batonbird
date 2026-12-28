@@ -84,8 +84,9 @@ pub(crate) fn collect_operational_health_with_work(
             };
             let has_in_flight = !st["in_flight"].is_null();
             let active_trace = st["active_trace"].as_bool().unwrap_or(false);
+            let run_running = st["run_state"].as_str() == Some("RUN_STATE_RUNNING");
             if !daemon.bots.contains_key(bot) {
-                if (has_in_flight || active_trace)
+                if (has_in_flight || active_trace || run_running)
                     && let Some(clones) = clones
                 {
                     for rec in clones.find_active_by_desktop_actor(bot) {
@@ -96,13 +97,13 @@ pub(crate) fn collect_operational_health_with_work(
             }
             out.desktop_waiters_total = out.desktop_waiters_total.saturating_add(1);
             let online = st["waiter_online"].as_bool().unwrap_or(false);
-            if has_in_flight || active_trace {
+            if has_in_flight || active_trace || run_running {
                 active_route_set.insert(bot.to_owned());
             }
             let transcript = resolve_bot_transcript_path(daemon, bot);
             if is_desktop_bot_effectively_active(
                 online,
-                has_in_flight,
+                has_in_flight || run_running,
                 active_trace,
                 transcript,
                 DESKTOP_TRANSCRIPT_ACTIVE_WINDOW,
@@ -1212,6 +1213,7 @@ mod tests {
                 transport: None,
                 mirror_desktop_turns: false,
                 mirror_scope: crate::daemon_config::MirrorScope::All,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             })
             .unwrap();
         clones
@@ -1246,6 +1248,7 @@ mod tests {
                 transport: None,
                 mirror_desktop_turns: false,
                 mirror_scope: crate::daemon_config::MirrorScope::All,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             })
             .unwrap();
         clones

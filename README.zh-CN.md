@@ -209,6 +209,9 @@ batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--
 
 # 桌面拉取与纯本机节点
 batonbird wait <actor> [--replace] [--timeout <secs>]
+batonbird sidecar install [--name <id>] [--socket <path>] [--enable] [--json]
+batonbird sidecar run [--socket <path>] [--poll-secs <secs>] [--state-interval <secs>]
+batonbird sidecar status [--socket <path>] [--json]
 batonbird hook agy-stop-guard [--socket <path>]
 batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] [--plain] [--stdin|--text <str>]
 batonbird reply <actor> [--channel <id|alias>] [--reply-to <id>] [--badge-only] [--silent] [--plain] [--stdin|--text <str>]

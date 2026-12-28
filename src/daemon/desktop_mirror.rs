@@ -560,7 +560,9 @@ fn extract_clean_mirror_subject(
                 || t.starts_with("[LOCAL_NOTIFY")
                 || t.starts_with("[FEDERATION")
                 || t.starts_with("（提示：此消息来自")
-                || t.starts_with("（投递说明："))
+                || t.starts_with("（投递说明：")
+                || t.starts_with(super::sidecar::PUSH_NOTE_PREFIX_ZH)
+                || t.starts_with(super::sidecar::PUSH_NOTE_PREFIX_EN))
         })
         .collect();
     let joined = filtered.join("\n");
@@ -630,6 +632,12 @@ enum WaitSystemKind {
 }
 
 fn classify_wait_system_message(content: &str) -> Option<WaitSystemKind> {
+    if content
+        .trim_start()
+        .starts_with(super::sidecar::DISCORD_INBOUND_MARKER)
+    {
+        return Some(WaitSystemKind::DiscordHumanInbound);
+    }
     let looks_like_wait_output = content.contains("Command output:")
         || content.trim_start().starts_with('{')
         || content.contains("batonbird wait")
@@ -645,6 +653,9 @@ fn classify_wait_system_message(content: &str) -> Option<WaitSystemKind> {
         .into_iter::<Value>()
         .next()?
         .ok()?;
+    if val["ok"].as_bool() == Some(true) && val["mode"].as_str() == Some("desktop_push") {
+        return Some(WaitSystemKind::ListenerChurn);
+    }
     if val["ok"].as_bool() == Some(false) {
         let err = val["error"].as_str().unwrap_or("");
         if matches!(err, "replaced" | "timeout" | "stopping") {
@@ -2569,5 +2580,26 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             "-# 💻 桌面端回复\n[SILENT] suppresses wakeup mirrors only."
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_push_inbound_marker_prevents_echo_and_strips_push_note_from_subject() {
+        assert_eq!(
+            classify_wait_system_message(
+                "[BATONBIRD_DISCORD_INBOUND | actor=ops | channel=1 | msg_id=9 | from=Owner]\n(Push note: ...)\n\nhello"
+            ),
+            Some(WaitSystemKind::DiscordHumanInbound)
+        );
+        assert_eq!(
+            classify_wait_system_message(r#"{"ok":true,"mode":"desktop_push","note":"no wait"}"#),
+            Some(WaitSystemKind::ListenerChurn)
+        );
+        let subj = extract_clean_mirror_subject(
+            "[PEER_BUS | from=aiaa | intent=dispatch]\nDeploy status check\n\n(Push note: desktop_push mode is active; finish your turn directly without running batonbird wait.)",
+            None,
+            None,
+            72,
+        );
+        assert_eq!(subj.as_deref(), Some("Deploy status check"));
     }
 }

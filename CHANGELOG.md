@@ -2,6 +2,15 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.11.0`
+
+- Add optional Antigravity App Sidecar push bridge (`batonbird sidecar install|run|status`) eliminating per-conversation `batonbird wait` processes for `desktop_pull` routes opted into `"delivery": "push"` (or clones switched live via `batonbird clone delivery <clone_id> <pull|push>` or `clone adopt --desktop-delivery push`):
+  - Pushes inbound messages through official `agentapi send-message` (never `--as-user`, so Discord/peer payloads stay `SYSTEM_MESSAGE` instead of spoofing `USER_EXPLICIT`), with persistent `claim_next_push`, ACK/requeue exponential backoff (`2s -> 5s -> 15s -> 30s`), stale-push sweeps, and clean exit on daemon version mismatch so Antigravity App restarts the sidecar automatically.
+  - Strictly validates loopback-only `ANTIGRAVITY_LS_ADDRESS` (`localhost`, `127.0.0.1`, `[::1]`) and never logs `ANTIGRAVITY_CSRF_TOKEN`.
+  - Reports authoritative `ConversationService/GetConversation` `runState` and reachability every 5s into `DesktopHub`, Live Cockpit, and watchdog health checks (`RUN_STATE_RUNNING` prevents false idle/offline alerts).
+  - Tags pushed human Discord turns with `[BATONBIRD_DISCORD_INBOUND | ...]` to prevent `desktop_mirror` echoes, suppresses legacy `batonbird wait` cleanly when `desktop_push` is active, turns off `requires_waiter` in `agy-stop-guard` while keeping unreplied-turn checks active, and surfaces `desktop_push_routes` in `--offline-check`/`--check` plus `"sidecar"` status in `status --json`.
+- Update `README.md`, `README.zh-CN.md`, `docs/daemon.md`, and `skills/batonbird/SKILL.md` for `desktop_push` and Sidecar setup.
+
 ## `v0.10.15`
 
 - Add deterministic, fail-open Antigravity `Stop` hook guard (`batonbird hook agy-stop-guard [--socket <path>]`) backed by a lightweight `DesktopGuard` IPC query on `desktop.sock`:

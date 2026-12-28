@@ -986,8 +986,9 @@ pub(crate) fn collect_cockpit_snapshot(
             let Some(bot) = st["bot"].as_str() else {
                 continue;
             };
-            let is_busy =
-                !st["in_flight"].is_null() || st["active_trace"].as_bool().unwrap_or(false);
+            let is_busy = !st["in_flight"].is_null()
+                || st["active_trace"].as_bool().unwrap_or(false)
+                || st["run_state"].as_str() == Some("RUN_STATE_RUNNING");
             if !is_busy {
                 continue;
             }
@@ -1296,8 +1297,9 @@ pub(crate) fn render_idle_clones_ephemeral(
             let Some(bot) = st["bot"].as_str() else {
                 continue;
             };
-            let is_busy =
-                !st["in_flight"].is_null() || st["active_trace"].as_bool().unwrap_or(false);
+            let is_busy = !st["in_flight"].is_null()
+                || st["active_trace"].as_bool().unwrap_or(false)
+                || st["run_state"].as_str() == Some("RUN_STATE_RUNNING");
             if !is_busy {
                 continue;
             }
@@ -3334,6 +3336,7 @@ mod tests {
                 transport: None,
                 mirror_desktop_turns: false,
                 mirror_scope: crate::daemon_config::MirrorScope::All,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             };
         clones
             .insert(make_clone("ops-hl", "ops", 100, 501, None))
@@ -3858,6 +3861,7 @@ mod tests {
             transport: None,
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::All,
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
         };
 
         // Real Discord snowflake for 2024-01-01T00:00:00Z (~1704067200).

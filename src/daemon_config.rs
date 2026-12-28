@@ -218,7 +218,34 @@ pub enum DaemonRuntimeSpec {
         mirror_desktop_turns: bool,
         #[serde(default)]
         mirror_scope: MirrorScope,
+        #[serde(default)]
+        delivery: DesktopDeliveryMode,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopDeliveryMode {
+    #[default]
+    Pull,
+    Push,
+}
+
+impl DesktopDeliveryMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pull" | "desktop_pull" => Some(Self::Pull),
+            "push" | "desktop_push" => Some(Self::Push),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pull => "pull",
+            Self::Push => "push",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2716,6 +2743,22 @@ mod tests {
             DaemonRuntimeSpec::DesktopPull {
                 mirror_desktop_turns: true,
                 mirror_scope: MirrorScope::UserOnly,
+                delivery: DesktopDeliveryMode::Pull,
+                ..
+            }
+        ));
+
+        // Explicit delivery: "push" deserializes cleanly while omitted delivery defaults to Pull.
+        let mut push_doc = make(json!({"kind": "private_solo"}), "personal", Some(true));
+        push_doc["routes"][0]["runtime"]["delivery"] = json!("push");
+        let compiled_push = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&push_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            compiled_push.routes[0].spec.runtime,
+            DaemonRuntimeSpec::DesktopPull {
+                delivery: DesktopDeliveryMode::Push,
                 ..
             }
         ));

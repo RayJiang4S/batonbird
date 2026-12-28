@@ -29,6 +29,7 @@ pub mod permissions;
 pub mod persistent_watchdog;
 pub mod quota;
 pub mod reaction_hooks;
+pub mod sidecar;
 pub mod slash;
 pub mod slash_exec;
 pub mod slash_model;
@@ -324,6 +325,13 @@ fn start() -> Result<()> {
                         .map_err(|_| "operator")
                 }
             }
+        }
+        "sidecar" => {
+            let cmd = sidecar::parse_cli_sidecar_args(&args)?;
+            if matches!(cmd, sidecar::SidecarCommand::Run { .. }) {
+                install_signal_handlers();
+            }
+            sidecar::run_sidecar_command(cmd, &STOPPING)
         }
         "send" | "reply" | "progress" | "notify" | "peer" | "ask" => {
             let (socket, req) = cli::parse_cli_ipc_command(&args)?;

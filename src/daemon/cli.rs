@@ -729,6 +729,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut transport = None;
             let mut mirror_desktop_turns = false;
             let mut mirror_scope = None;
+            let mut desktop_delivery = None;
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -788,6 +789,13 @@ pub(crate) fn parse_cli_clone_command(
                         let sc = crate::daemon_config::MirrorScope::parse(raw)
                             .ok_or("bad_mirror_scope")?;
                         mirror_scope = Some(sc.as_str().to_owned());
+                    }
+                    "--desktop-delivery" => {
+                        i += 1;
+                        let raw = args.get(i).ok_or("bad_arg")?;
+                        let dm = crate::daemon_config::DesktopDeliveryMode::parse(raw)
+                            .ok_or("bad_desktop_delivery")?;
+                        desktop_delivery = Some(dm.as_str().to_owned());
                     }
                     "--desktop-actor" => {
                         i += 1;
@@ -854,6 +862,9 @@ pub(crate) fn parse_cli_clone_command(
             if desktop_actor.is_none() && engine.is_none() {
                 return Err("missing_adopt_mode");
             }
+            if desktop_actor.is_none() && desktop_delivery.is_some() {
+                return Err("clone_delivery_requires_desktop_actor");
+            }
             if desktop_actor.is_none() {
                 let eng = engine.as_deref().unwrap_or("");
                 if !matches!(eng.to_ascii_lowercase().as_str(), "agy" | "codex" | "grok") {
@@ -893,6 +904,7 @@ pub(crate) fn parse_cli_clone_command(
                     transport,
                     mirror_desktop_turns,
                     mirror_scope,
+                    desktop_delivery,
                 },
                 true,
             ))
@@ -930,6 +942,31 @@ pub(crate) fn parse_cli_clone_command(
                     clone_id,
                     enabled,
                     scope,
+                },
+                true,
+            ))
+        }
+        "delivery" => {
+            let clone_id = args.get(2).ok_or("missing_clone_id")?.clone();
+            let raw_mode = args.get(3).ok_or("bad_desktop_delivery")?;
+            let mode = crate::daemon_config::DesktopDeliveryMode::parse(raw_mode)
+                .ok_or("bad_desktop_delivery")?;
+            let mut i = 4usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--socket" => {
+                        i += 1;
+                        socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+                    }
+                    _ => return Err("unknown_flag"),
+                }
+                i += 1;
+            }
+            Ok((
+                socket,
+                DesktopIpcRequest::CloneDesktopDelivery {
+                    clone_id,
+                    delivery: mode.as_str().to_owned(),
                 },
                 true,
             ))
@@ -2286,6 +2323,8 @@ mod tests {
             "--mirror-desktop",
             "--mirror-scope",
             "all",
+            "--desktop-delivery",
+            "push",
         ]))
         .unwrap();
         assert!(matches!(
@@ -2296,12 +2335,28 @@ mod tests {
                 ref desktop_transcript_path,
                 mirror_desktop_turns: true,
                 ref mirror_scope,
+                ref desktop_delivery,
                 ..
             } if desktop_actor.as_deref() == Some("dyn-worker")
                 && desktop_conversation.as_deref() == Some("11111111-2222-3333-4444-555555555555")
                 && desktop_transcript_path.as_deref() == Some(std::path::Path::new("/tmp/transcript.jsonl"))
                 && mirror_scope.as_deref() == Some("all")
+                && desktop_delivery.as_deref() == Some("push")
         ));
+        let (_, req_deliv, _) =
+            parse_cli_clone_command(&args(&["clone", "delivery", "dyn-worker", "push"])).unwrap();
+        assert!(matches!(
+            req_deliv,
+            DesktopIpcRequest::CloneDesktopDelivery {
+                ref clone_id,
+                ref delivery,
+            } if clone_id == "dyn-worker" && delivery == "push"
+        ));
+        assert_eq!(
+            parse_cli_clone_command(&args(&["clone", "delivery", "dyn-worker", "invalid"]))
+                .unwrap_err(),
+            "bad_desktop_delivery"
+        );
         assert_eq!(
             parse_cli_clone_command(&args(&[
                 "clone",

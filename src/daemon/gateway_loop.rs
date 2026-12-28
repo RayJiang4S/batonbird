@@ -267,9 +267,28 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         }
     }
     let actor_resolver = super::trace_observer::build_actor_display_resolver(&daemon, &clones);
-    let desktop_hub = Some(Arc::new(
-        DesktopHub::new(desktop_queues).with_actor_resolver(actor_resolver),
-    ));
+    let hub_arc = Arc::new(DesktopHub::new(desktop_queues).with_actor_resolver(actor_resolver));
+    for route in &daemon.routes {
+        if route.spec.mode == LaneMode::Active
+            && matches!(
+                route.spec.runtime,
+                DaemonRuntimeSpec::DesktopPull {
+                    delivery: crate::daemon_config::DesktopDeliveryMode::Push,
+                    ..
+                }
+            )
+        {
+            hub_arc.set_push_actor(&route.bot.actor_key, true);
+        }
+    }
+    for rec in clones.list(None, false) {
+        if rec.desktop_delivery == crate::daemon_config::DesktopDeliveryMode::Push
+            && let Some(ref actor) = rec.desktop_actor
+        {
+            hub_arc.set_push_actor(actor, true);
+        }
+    }
+    let desktop_hub = Some(hub_arc);
 
     let conv_locks = Arc::new(super::turn::ConversationLocks::default());
     let session_pool = Arc::new(super::codex_app_server::EngineSessionPool::new());

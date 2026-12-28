@@ -200,6 +200,8 @@ pub struct CloneRecord {
     pub mirror_desktop_turns: bool,
     #[serde(default)]
     pub mirror_scope: crate::daemon_config::MirrorScope,
+    #[serde(default)]
+    pub desktop_delivery: crate::daemon_config::DesktopDeliveryMode,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1118,6 +1120,7 @@ pub fn synthesize_compiled_route(
             offline_notice_delay_secs: None,
             mirror_desktop_turns: rec.mirror_desktop_turns,
             mirror_scope: rec.mirror_scope,
+            delivery: rec.desktop_delivery,
         }
     } else {
         let (profile, worker, models) = fallback_agy_ids(daemon, bot.bot);
@@ -2156,6 +2159,7 @@ pub(crate) fn handle_clone_spawn(
             transport,
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
         };
         ctx.clones.insert(rec.clone())?;
         let _ = ctx.overrides.set_for_lanes(
@@ -2697,6 +2701,7 @@ pub(crate) fn handle_clone_adopt(
     transport_opt: Option<&str>,
     mirror_desktop_turns: bool,
     mirror_scope_opt: Option<&str>,
+    desktop_delivery_opt: Option<&str>,
 ) -> Value {
     let res: Result<Value> = (|| {
         let owner = owner.trim();
@@ -2759,6 +2764,16 @@ pub(crate) fn handle_clone_adopt(
                 crate::daemon_config::MirrorScope::parse(raw).ok_or("bad_mirror_scope")?
             }
             None => crate::daemon_config::MirrorScope::default(),
+        };
+        let desktop_delivery = match desktop_delivery_opt {
+            Some(raw) => {
+                if desktop_actor.is_none() {
+                    return Err("clone_delivery_requires_desktop_actor");
+                }
+                crate::daemon_config::DesktopDeliveryMode::parse(raw)
+                    .ok_or("bad_desktop_delivery")?
+            }
+            None => crate::daemon_config::DesktopDeliveryMode::default(),
         };
         let desktop_conversation = match desktop_conversation_opt
             .map(str::trim)
@@ -2969,8 +2984,17 @@ pub(crate) fn handle_clone_adopt(
             transport: effective_transport,
             mirror_desktop_turns,
             mirror_scope,
+            desktop_delivery,
         };
         ctx.clones.insert(rec.clone())?;
+        if let Some(ref actor) = desktop_actor
+            && let Some(ref hub) = ctx.hub
+        {
+            hub.set_push_actor(
+                actor,
+                desktop_delivery == crate::daemon_config::DesktopDeliveryMode::Push,
+            );
+        }
         if desktop_actor.is_none() {
             let _ = ctx.overrides.set_for_lanes(
                 std::slice::from_ref(&clone_id),
@@ -2995,6 +3019,55 @@ pub(crate) fn handle_clone_adopt(
             "created_thread": created_thread,
             "clone": rec,
             "thread_url": crate::lane_runtime::discord_jump_url(ctx.daemon.config.guild, thread_id, thread_id),
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
+/// Toggle `desktop_delivery` (`pull` | `push`) for an active `desktop_actor` Clone Thread
+/// with zero daemon restart.
+pub(crate) fn handle_clone_desktop_delivery(
+    ctx: &DesktopIpcContext,
+    clone_id: &str,
+    delivery_raw: &str,
+) -> Value {
+    let res: Result<Value> = (|| {
+        let mode = crate::daemon_config::DesktopDeliveryMode::parse(delivery_raw)
+            .ok_or("bad_desktop_delivery")?;
+        let (updated, actor) = {
+            let mut state = ctx.clones.state.lock().map_err(|_| "clone_lock")?;
+            let rec = state.clones.get_mut(clone_id).ok_or("clone_not_found")?;
+            if rec.status != CloneStatus::Active {
+                return Err("clone_archived");
+            }
+            let actor = rec
+                .desktop_actor
+                .clone()
+                .ok_or("clone_delivery_requires_desktop_actor")?;
+            if mode == crate::daemon_config::DesktopDeliveryMode::Push
+                && rec
+                    .desktop_conversation
+                    .as_deref()
+                    .is_none_or(|c| c.trim().is_empty())
+            {
+                return Err("clone_missing_desktop_conversation");
+            }
+            rec.desktop_delivery = mode;
+            let updated = rec.clone();
+            ctx.clones.persist_locked(&state)?;
+            (updated, actor)
+        };
+        if let Some(ref hub) = ctx.hub {
+            hub.set_push_actor(
+                &actor,
+                mode == crate::daemon_config::DesktopDeliveryMode::Push,
+            );
+        }
+        Ok(json!({
+            "ok": true,
+            "clone_id": updated.clone_id,
+            "desktop_actor": actor,
+            "desktop_delivery": updated.desktop_delivery.as_str(),
         }))
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
@@ -3315,6 +3388,7 @@ mod tests {
             transport: None,
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
         };
         reg.insert(make_rec(&id_a, "lead-main", 1001, "personal"))
             .unwrap();
@@ -3405,6 +3479,7 @@ mod tests {
             transport: None,
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
         })
         .unwrap();
 
@@ -3681,6 +3756,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
         assert_eq!(mode_a["ok"], true);
         assert_eq!(mode_a["mode"], "headless");
@@ -3719,6 +3795,7 @@ mod tests {
             None,
             None,
             true,
+            None,
             None,
         );
         assert_eq!(mode_b["ok"], true);
@@ -3776,6 +3853,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
         assert_eq!(missing_dyn["ok"], false);
         assert_eq!(missing_dyn["error"], "clone_desktop_actor_unknown");
@@ -3802,6 +3880,7 @@ mod tests {
             None,
             true,
             Some("all"),
+            None,
         );
         assert_eq!(dyn_ok["ok"], true, "{dyn_ok}");
         assert_eq!(dyn_ok["clone"]["mirror_scope"], "all");
@@ -3948,6 +4027,7 @@ mod tests {
             Some("one_shot"),
             false,
             None,
+            None,
         );
         assert_eq!(agy_fork["ok"], false);
         assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
@@ -3973,6 +4053,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
         );
         assert_eq!(agy_fork_acp["ok"], true);
@@ -4496,6 +4577,7 @@ mod tests {
             archived_epoch: None,
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
         };
         let en = build_clone_identity_prompt(&rec, "Owner", crate::i18n::Locale::En);
         assert!(en.contains("independent Clone Thread"));
@@ -4707,6 +4789,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
         assert_eq!(ok_403_adopt["ok"], true);
 
@@ -4815,6 +4898,7 @@ mod tests {
                 transport: None,
                 mirror_desktop_turns: false,
                 mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             })
             .unwrap();
         let ctx = Arc::new(DesktopIpcContext {

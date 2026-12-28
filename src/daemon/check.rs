@@ -84,6 +84,20 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         .iter()
         .filter(|r| matches!(r.spec.surface, RouteSurfaceSpec::SharedLocked { .. }))
         .count();
+    let desktop_push_routes = daemon
+        .routes
+        .iter()
+        .filter(|r| {
+            r.spec.mode == LaneMode::Active
+                && matches!(
+                    r.spec.runtime,
+                    DaemonRuntimeSpec::DesktopPull {
+                        delivery: crate::daemon_config::DesktopDeliveryMode::Push,
+                        ..
+                    }
+                )
+        })
+        .count();
     let federation_enabled = daemon.config.federation.as_ref().is_some_and(|f| f.enabled);
     let federation_nodes = daemon
         .config
@@ -102,6 +116,7 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "disabled_routes": disabled_routes,
         "collab_routes": collab_routes,
         "shared_locked_routes": shared_locked_routes,
+        "desktop_push_routes": desktop_push_routes,
         "federation_enabled": federation_enabled,
         "federation_nodes": federation_nodes,
         "cockpit_enabled": cockpit_enabled,

@@ -146,6 +146,9 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 if let Some(fed) = ctx.federation.as_ref() {
                     obj.insert("federation".to_owned(), fed.listener_status_json());
                 }
+                if let Some(hub) = ctx.hub.as_ref() {
+                    obj.insert("sidecar".to_owned(), hub.sidecar_status_json());
+                }
             }
             snap
         }
@@ -156,6 +159,40 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             conversation_id,
             has_pending_async,
         } => handle_desktop_guard(ctx, &conversation_id, has_pending_async),
+        DesktopIpcRequest::SidecarPoll {
+            timeout_secs,
+            version,
+        } => {
+            let Some(hub) = ctx.hub.as_ref() else {
+                return json!({"ok": false, "error": "desktop_hub_missing"});
+            };
+            let targets = collect_sidecar_watch_targets(ctx);
+            let dur = Duration::from_secs(timeout_secs.unwrap_or(20).clamp(1, 60));
+            hub.sidecar_poll(
+                &targets,
+                ctx.daemon.default_locale,
+                dur,
+                version.as_deref(),
+                &ctx.stopping,
+            )
+        }
+        DesktopIpcRequest::SidecarAck {
+            actor,
+            msg_id,
+            ok,
+            error,
+        } => {
+            let Some(hub) = ctx.hub.as_ref() else {
+                return json!({"ok": false, "error": "desktop_hub_missing"});
+            };
+            hub.sidecar_ack(&actor, msg_id, ok, error.as_deref())
+        }
+        DesktopIpcRequest::SidecarStateReport { states } => {
+            let Some(hub) = ctx.hub.as_ref() else {
+                return json!({"ok": false, "error": "desktop_hub_missing"});
+            };
+            hub.sidecar_report_states(states)
+        }
         DesktopIpcRequest::Wait {
             bot,
             replace,
@@ -164,6 +201,13 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             let Some(hub) = ctx.hub.as_ref() else {
                 return json!({"ok": false, "error": "desktop_hub_missing"});
             };
+            if hub.is_push_actor(&bot) && hub.is_sidecar_healthy() {
+                return json!({
+                    "ok": true,
+                    "mode": "desktop_push",
+                    "note": "Actor uses desktop_push via Sidecar; no batonbird wait process needed."
+                });
+            }
             match hub.wait_for_next(
                 &bot,
                 replace,
@@ -271,6 +315,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             transport,
             mirror_desktop_turns,
             mirror_scope,
+            desktop_delivery,
         } => super::clone::handle_clone_adopt(
             ctx,
             &owner,
@@ -291,7 +336,11 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             transport.as_deref(),
             mirror_desktop_turns,
             mirror_scope.as_deref(),
+            desktop_delivery.as_deref(),
         ),
+        DesktopIpcRequest::CloneDesktopDelivery { clone_id, delivery } => {
+            super::clone::handle_clone_desktop_delivery(ctx, &clone_id, &delivery)
+        }
         DesktopIpcRequest::CloneMirror {
             clone_id,
             enabled,
@@ -1128,6 +1177,50 @@ pub(crate) fn handle_desktop_send_ex(
     }
 }
 
+fn collect_sidecar_watch_targets(
+    ctx: &DesktopIpcContext,
+) -> Vec<crate::desktop_pull::SidecarWatchTarget> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for route in &ctx.daemon.routes {
+        if !route.spec.mode.is_live() {
+            continue;
+        }
+        if let DaemonRuntimeSpec::DesktopPull {
+            conversation,
+            delivery,
+            ..
+        } = &route.spec.runtime
+            && !conversation.trim().is_empty()
+            && seen.insert((route.bot.actor_key.clone(), conversation.clone()))
+        {
+            out.push(crate::desktop_pull::SidecarWatchTarget {
+                actor: route.bot.actor_key.clone(),
+                conversation_id: conversation.clone(),
+                delivery: delivery.as_str().to_owned(),
+            });
+        }
+    }
+    for rec in ctx.clones.list(None, false) {
+        if rec.status != super::clone::CloneStatus::Active {
+            continue;
+        }
+        if let (Some(actor), Some(conv)) = (
+            rec.desktop_actor.as_deref(),
+            rec.desktop_conversation.as_deref(),
+        ) && !conv.trim().is_empty()
+            && seen.insert((actor.to_owned(), conv.to_owned()))
+        {
+            out.push(crate::desktop_pull::SidecarWatchTarget {
+                actor: actor.to_owned(),
+                conversation_id: conv.to_owned(),
+                delivery: rec.desktop_delivery.as_str().to_owned(),
+            });
+        }
+    }
+    out
+}
+
 fn handle_desktop_guard(
     ctx: &DesktopIpcContext,
     conversation_id: &str,
@@ -1149,10 +1242,12 @@ fn handle_desktop_guard(
                 return None;
             }
             match &r.spec.runtime {
-                DaemonRuntimeSpec::DesktopPull { conversation, .. }
-                    if conversation.eq_ignore_ascii_case(cid) =>
-                {
-                    Some((r.bot.actor_key.clone(), false))
+                DaemonRuntimeSpec::DesktopPull {
+                    conversation,
+                    delivery,
+                    ..
+                } if conversation.eq_ignore_ascii_case(cid) => {
+                    Some((r.bot.actor_key.clone(), false, *delivery))
                 }
                 _ => None,
             }
@@ -1165,10 +1260,10 @@ fn handle_desktop_guard(
                 let actor = c.desktop_actor.as_ref()?;
                 let conv = c.desktop_conversation.as_deref()?;
                 conv.eq_ignore_ascii_case(cid)
-                    .then(|| (actor.clone(), true))
+                    .then(|| (actor.clone(), true, c.desktop_delivery))
             })
         });
-    let Some((actor, is_clone)) = target else {
+    let Some((actor, is_clone, delivery)) = target else {
         return json!({"ok": true, "managed": false});
     };
     let st = hub.inspect_desktop_guard(
@@ -1176,14 +1271,17 @@ fn handle_desktop_guard(
         has_pending_async,
         crate::live_trace::now_epoch_secs(),
     );
+    let requires_waiter = delivery == crate::daemon_config::DesktopDeliveryMode::Pull
+        && !(hub.is_push_actor(&actor) && hub.is_sidecar_healthy());
     json!({
         "ok": true,
         "managed": true,
         "draining": st.draining,
         "actor": actor,
         "is_clone": is_clone,
+        "delivery": delivery.as_str(),
         "locale": ctx.daemon.default_locale.code(),
-        "requires_waiter": true,
+        "requires_waiter": requires_waiter,
         "has_waiter": st.has_waiter,
         "pending_count": st.pending_count,
         "unreplied_human_turn": st.unreplied_human_turn.map(|(msg_id, channel)| json!({
@@ -1732,6 +1830,7 @@ mod tests {
                 transport: None,
                 mirror_desktop_turns: false,
                 mirror_scope: crate::daemon_config::MirrorScope::default(),
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             })
             .unwrap();
         let ok_clone = handle_session_rotate(&ctx, "c-1", None);
@@ -3013,6 +3112,7 @@ mod tests {
                     transport: None,
                     mirror_desktop_turns: false,
                     mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+                    desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 })
                 .unwrap();
         }
@@ -3154,6 +3254,43 @@ mod tests {
         let st_after =
             hub.inspect_desktop_guard("bot-d", false, crate::live_trace::now_epoch_secs());
         assert!(st_after.unreplied_human_turn.is_none());
+
+        // 7. Switching clone to Push turns off requires_waiter & exits legacy wait cleanly.
+        let sw = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::CloneDesktopDelivery {
+                clone_id: "clone-dyn".to_owned(),
+                delivery: "push".to_owned(),
+            },
+        );
+        assert_eq!(sw["ok"], true);
+        assert_eq!(sw["desktop_delivery"], "push");
+        let _ = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::SidecarPoll {
+                timeout_secs: Some(1),
+                version: Some("0.11.0".to_owned()),
+            },
+        );
+        let w_push = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::Wait {
+                bot: "dyn-clone".to_owned(),
+                replace: true,
+                timeout_secs: Some(1),
+            },
+        );
+        assert_eq!(w_push["ok"], true);
+        assert_eq!(w_push["mode"], "desktop_push");
+        let r_push_guard = handle_desktop_ipc(
+            &ctx_val,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "cccccccc-dddd-eeee-ffff-000000000001".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(r_push_guard["requires_waiter"], false);
+        assert_eq!(r_push_guard["delivery"], "push");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

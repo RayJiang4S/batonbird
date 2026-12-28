@@ -41,8 +41,9 @@ When the user asks to set up or initialize BatonBird (e.g., "Help me initialize 
   - `Codex one_shot`, `Grok headless`, `desktop_pull`: `/compact` and `/cmd` fail closed (Grok headless treats `/compact` as ordinary chat; desktop users should run them inside the desktop client).
 - **macOS permissions**: `batonbird permissions check [--config <path>] [--shim <path>] [--json]`, `batonbird permissions warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`
 - **Desktop / local-peer consumer**:
-  - `batonbird wait <actor> --replace` (auto-reconnects cleanly across repeated daemon restarts; `60s` window resets after `5s` healthy hold)
-  - `batonbird hook agy-stop-guard [--socket <path>]` (fail-open Antigravity `Stop` hook enforcing active `batonbird wait` and one-shot unreplied-owner-message checks with `continuationActive` anti-loop protection)
+  - `batonbird wait <actor> --replace` (auto-reconnects cleanly across repeated daemon restarts; `60s` window resets after `5s` healthy hold; exits cleanly with `mode: "desktop_push"` once Sidecar push is enabled for the actor)
+  - `batonbird sidecar install [--name <id>] [--enable] [--json]` / `status [--json]` (optional Antigravity App Sidecar replacing `batonbird wait` via `agentapi send-message` — never `--as-user` — and reporting authoritative `GetConversation.runState`; opt in per route with `"delivery": "push"` or per clone with `batonbird clone delivery <clone_id> <pull|push>`)
+  - `batonbird hook agy-stop-guard [--socket <path>]` (fail-open Antigravity `Stop` hook enforcing active `batonbird wait` on `pull` actors and one-shot unreplied-owner-message checks with `continuationActive` anti-loop protection)
   - `batonbird send <actor> [--channel <id|alias>] [--reply-to <id>] [--mention <owner|uid>] [--badge-only] [--silent] --stdin`
   - `batonbird reply <actor> [--reply-to <id>] [--badge-only] [--silent] --stdin`
   - `batonbird progress <actor> [--for <msg_id>] --text "<step>"` (updates explicit or passive live trace card's ephemeral status line)

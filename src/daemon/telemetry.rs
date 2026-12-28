@@ -453,7 +453,7 @@ impl DaemonTelemetry {
         let idle = total_queued == 0 && !any_in_flight && !desktop_busy;
         let healthy = legacy_guard_ok && all_live_bots_online;
         let trusted_admin_bots = daemon.config.trusted_admin_bot_strings();
-        json!({
+        let mut out = json!({
             "ok": true,
             "pid": std::process::id(),
             "started_epoch": self.started_epoch,
@@ -472,7 +472,13 @@ impl DaemonTelemetry {
             "lanes": lanes_json,
             "desktop": desktop,
             "runtime_stats": runtime_counters_snapshot(),
-        })
+        });
+        if let Some(h) = hub
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("sidecar".to_owned(), h.sidecar_status_json());
+        }
+        out
     }
 }
 

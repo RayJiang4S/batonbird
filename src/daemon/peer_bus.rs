@@ -1743,6 +1743,7 @@ mod tests {
             transport: None,
             mirror_desktop_turns: false,
             mirror_scope: crate::daemon_config::MirrorScope::default(),
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
         };
         clones
             .insert(mk("c-a1", "lead-main", 1001, "personal"))
@@ -1962,6 +1963,7 @@ mod tests {
                     desktop_transcript_path: None,
                     mirror_desktop_turns: false,
                     mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+                    desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 };
             clones
                 .insert(mk("c-a1", "lead-main", 2001, "personal"))

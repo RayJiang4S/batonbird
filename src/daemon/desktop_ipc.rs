@@ -119,6 +119,37 @@ fn clear_soft_stale_for_desktop_actor(ctx: &DesktopIpcContext, actor: &str) {
     }
 }
 
+fn handle_cockpit_seen(ctx: &DesktopIpcContext, target: Option<&str>, all: bool) -> Value {
+    if all {
+        let cleared = super::cockpit::clear_recent_completions();
+        return json!({
+            "ok": true,
+            "all": true,
+            "cleared": cleared,
+        });
+    }
+    let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return json!({"ok": false, "error": "bad_arg"});
+    };
+    let channel_id = raw
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .or_else(|| ctx.clones.get(raw).map(|r| r.thread_id))
+        .or_else(|| ctx.daemon.actor_solo_channel(raw).map(Id::get));
+    let Some(ch) = channel_id else {
+        return json!({"ok": false, "error": "cockpit_target_not_found"});
+    };
+    let cleared = super::cockpit::mark_channel_seen(ch);
+    json!({
+        "ok": true,
+        "all": false,
+        "target": raw,
+        "channel_id": ch,
+        "cleared": cleared,
+    })
+}
+
 pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRequest) -> Value {
     match req {
         DesktopIpcRequest::Drain {
@@ -129,6 +160,9 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
         DesktopIpcRequest::Reload => handle_reload(ctx),
         DesktopIpcRequest::DeliverySet { target, delivery } => {
             handle_delivery_set(ctx, &target, &delivery)
+        }
+        DesktopIpcRequest::CockpitSeen { target, all } => {
+            handle_cockpit_seen(ctx, target.as_deref(), all)
         }
         DesktopIpcRequest::FederationStatus => match ctx.federation.as_ref() {
             Some(fed) => fed.status_snapshot(),
@@ -5195,6 +5229,79 @@ mod tests {
         assert_eq!(wi_ok["drained"], true);
         assert_eq!(wi_ok["draining"], true);
         assert!(ctx.telemetry.is_draining());
+
+        // 5. CockpitSeen resolves actor key, numeric channel ID, --all, and rejects unknown targets.
+        let solo_ch = ctx.daemon.actor_solo_channel("bot-d").unwrap().get();
+        let other_ch = 9_800_000_000_000_000u64 + (std::process::id() as u64) * 10 + 1;
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(solo_ch);
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(other_ch);
+        super::super::cockpit::record_recent_completion(
+            "bot-d",
+            solo_ch,
+            Some(101),
+            false,
+            true,
+            Some("bot-d reply"),
+        );
+        super::super::cockpit::record_recent_completion(
+            "bot-d",
+            other_ch,
+            Some(102),
+            false,
+            true,
+            Some("other reply"),
+        );
+        let r_actor = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::CockpitSeen {
+                target: Some("bot-d".to_owned()),
+                all: false,
+            },
+        );
+        assert_eq!(r_actor["ok"], true);
+        assert_eq!(r_actor["channel_id"], solo_ch);
+        assert_eq!(r_actor["cleared"], true);
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(solo_ch),
+            0
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(other_ch),
+            1
+        );
+        let r_miss = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::CockpitSeen {
+                target: Some("no-such-actor".to_owned()),
+                all: false,
+            },
+        );
+        assert_eq!(r_miss["ok"], false);
+        assert_eq!(r_miss["error"], "cockpit_target_not_found");
+        let r_num = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::CockpitSeen {
+                target: Some(other_ch.to_string()),
+                all: false,
+            },
+        );
+        assert_eq!(r_num["ok"], true);
+        assert_eq!(r_num["cleared"], true);
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(other_ch),
+            0
+        );
+        let r_all = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::CockpitSeen {
+                target: None,
+                all: true,
+            },
+        );
+        assert_eq!(r_all["ok"], true);
+        assert_eq!(r_all["all"], true);
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(solo_ch);
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(other_ch);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

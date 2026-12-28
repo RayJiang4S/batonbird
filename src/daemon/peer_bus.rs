@@ -293,6 +293,29 @@ fn format_foreground_header(
     crate::live_trace::compose_header_note(&base, subject)
 }
 
+fn record_sender_peer_outcome(
+    ctx: &DesktopIpcContext,
+    from: &str,
+    to: &str,
+    intent: PeerIntent,
+    silent: bool,
+) {
+    let Some(ref hub) = ctx.hub else {
+        return;
+    };
+    let actor_key = ctx
+        .clones
+        .get(from)
+        .and_then(|c| c.desktop_actor.clone())
+        .unwrap_or_else(|| from.to_owned());
+    let target_key = ctx
+        .clones
+        .get(to)
+        .map(|c| format!("🧬 {}", c.name))
+        .unwrap_or_else(|| to.to_owned());
+    hub.record_peer_send_outcome(&actor_key, &target_key, intent.as_str(), silent);
+}
+
 fn notify_sender_dispatched(
     ctx: &DesktopIpcContext,
     from: &str,
@@ -599,7 +622,7 @@ pub(crate) fn dispatch_peer_send_inner(
     if to.contains(':') {
         let (remote_node, remote_actor) = super::federation::parse_federated_target(to)?;
         let fed = ctx.federation.as_ref().ok_or("federation_disabled")?;
-        return fed.handle_outbound_peer_send(
+        let resp = fed.handle_outbound_peer_send(
             ctx,
             from,
             remote_node,
@@ -608,7 +631,11 @@ pub(crate) fn dispatch_peer_send_inner(
             thread_opt,
             text,
             silent,
-        );
+        )?;
+        if !is_auto_handback {
+            record_sender_peer_outcome(ctx, from, to, intent, silent);
+        }
+        return Ok(resp);
     }
     let src_dom = authorize_peer_bus_edge(ctx, from, to, is_auto_handback)?;
 
@@ -839,6 +866,9 @@ pub(crate) fn dispatch_peer_send_inner(
                 ws_opt.or_else(|| Some(target_clone.cwd.clone())),
                 Some(header_note),
             )?;
+            if !is_auto_handback {
+                record_sender_peer_outcome(ctx, from, to, intent, silent);
+            }
             notify_sender_dispatched(ctx, from, to, intent, silent);
             emit_peer_bus_sent(
                 msg_id,
@@ -1000,6 +1030,9 @@ pub(crate) fn dispatch_peer_send_inner(
                 }
             })
             .map_err(|_| "peer_bus_spawn_failed")?;
+        if !is_auto_handback {
+            record_sender_peer_outcome(ctx, from, to, intent, silent);
+        }
         notify_sender_dispatched(ctx, from, to, intent, silent);
         emit_peer_bus_sent(
             msg_id,
@@ -1059,6 +1092,9 @@ pub(crate) fn dispatch_peer_send_inner(
             offline_notified: true,
         };
         let delivered_now = hub.enqueue_local_notify(item)?;
+        if !is_auto_handback {
+            record_sender_peer_outcome(ctx, from, to, intent, silent);
+        }
         notify_sender_dispatched(ctx, from, to, intent, silent);
         emit_peer_bus_sent(
             msg_id,
@@ -1144,6 +1180,9 @@ pub(crate) fn dispatch_peer_send_inner(
                 workspace_root.clone(),
                 Some(header_note),
             )?;
+            if !is_auto_handback {
+                record_sender_peer_outcome(ctx, from, to, intent, silent);
+            }
             notify_sender_dispatched(ctx, from, to, intent, silent);
             emit_peer_bus_sent(
                 msg_id,
@@ -1331,6 +1370,9 @@ pub(crate) fn dispatch_peer_send_inner(
                     }
                 })
                 .map_err(|_| "peer_bus_spawn_failed")?;
+            if !is_auto_handback {
+                record_sender_peer_outcome(ctx, from, to, intent, silent);
+            }
             notify_sender_dispatched(ctx, from, to, intent, silent);
             emit_peer_bus_sent(
                 msg_id,

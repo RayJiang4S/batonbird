@@ -354,6 +354,23 @@ fn start() -> Result<()> {
                 Err("delivery_set_failed")
             }
         }
+        "cockpit" => {
+            let (socket, target, all, as_json) = cli::parse_cli_cockpit_args(&args)?;
+            let resp = ipc_call(&socket, &DesktopIpcRequest::CockpitSeen { target, all })?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_cockpit_seen_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("cockpit_seen_failed")
+            }
+        }
         "federation" => {
             let (socket, as_json) = cli::parse_cli_federation_args(&args)?;
             let resp = ipc_call(&socket, &DesktopIpcRequest::FederationStatus)?;

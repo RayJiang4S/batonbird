@@ -127,6 +127,58 @@ pub(crate) fn format_reload_human(resp: &Value) -> String {
     msg
 }
 
+pub(crate) fn parse_cli_cockpit_args(
+    args: &[String],
+) -> Result<(PathBuf, Option<String>, bool, bool)> {
+    if args.get(1).map(String::as_str) != Some("seen") {
+        return Err("usage");
+    }
+    let mut socket = default_desktop_socket_path();
+    let mut target: Option<String> = None;
+    let mut all = false;
+    let mut as_json = false;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => all = true,
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            s if s.starts_with('-') => return Err("unknown_flag"),
+            s => {
+                let clean = s.trim();
+                if clean.is_empty() || target.is_some() {
+                    return Err("bad_arg");
+                }
+                target = Some(clean.to_owned());
+            }
+        }
+        i += 1;
+    }
+    if all == target.is_some() {
+        return Err("bad_arg");
+    }
+    Ok((socket, target, all, as_json))
+}
+
+pub(crate) fn format_cockpit_seen_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "cockpit seen: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let cleared = resp["cleared"].as_bool().unwrap_or(false);
+    if resp["all"] == true {
+        return format!("cockpit seen: all (cleared={cleared})");
+    }
+    let target = resp["target"].as_str().unwrap_or("-");
+    let ch = resp["channel_id"].as_u64().unwrap_or(0);
+    format!("cockpit seen: target={target} channel_id={ch} cleared={cleared}")
+}
+
 pub(crate) fn parse_cli_delivery_args(args: &[String]) -> Result<(PathBuf, String, String, bool)> {
     if args.get(1).map(String::as_str) != Some("set") {
         return Err("usage");
@@ -3323,6 +3375,46 @@ mod tests {
         assert_eq!(
             parse_cli_delivery_args(&args(&["delivery", "bad", "all", "pull"])).unwrap_err(),
             "usage"
+        );
+
+        let (csock, ctgt, call, cjson) = parse_cli_cockpit_args(&args(&[
+            "cockpit",
+            "seen",
+            "bot-a",
+            "--json",
+            "--socket",
+            "/tmp/c.sock",
+        ]))
+        .unwrap();
+        assert_eq!(csock, PathBuf::from("/tmp/c.sock"));
+        assert_eq!(ctgt.as_deref(), Some("bot-a"));
+        assert!(!call);
+        assert!(cjson);
+        let (_, ctgt_all, call_all, _) =
+            parse_cli_cockpit_args(&args(&["cockpit", "seen", "--all"])).unwrap();
+        assert_eq!(ctgt_all, None);
+        assert!(call_all);
+        assert_eq!(
+            parse_cli_cockpit_args(&args(&["cockpit", "other", "bot-a"])).unwrap_err(),
+            "usage"
+        );
+        assert_eq!(
+            parse_cli_cockpit_args(&args(&["cockpit", "seen"])).unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_cockpit_args(&args(&["cockpit", "seen", "bot-a", "--all"])).unwrap_err(),
+            "bad_arg"
+        );
+        assert!(
+            format_cockpit_seen_human(&json!({
+                "ok": true,
+                "all": false,
+                "target": "bot-a",
+                "channel_id": 42,
+                "cleared": true
+            }))
+            .contains("target=bot-a channel_id=42 cleared=true")
         );
         assert_eq!(
             parse_cli_delivery_args(&args(&["delivery", "set", "all", "nope"])).unwrap_err(),

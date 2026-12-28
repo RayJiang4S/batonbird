@@ -507,9 +507,9 @@ pub(crate) fn parse_owner_seen_checkmark_reaction(
 
 /// Smart Auto-Read: remove any unread completion for `channel_id` once the
 /// Owner posts a new message, resolves an `ask` card, or reacts with a checkmark.
-pub(crate) fn mark_channel_seen(channel_id: u64) {
+pub(crate) fn mark_channel_seen(channel_id: u64) -> bool {
     if channel_id == 0 {
-        return;
+        return false;
     }
     let changed = if let Ok(mut ring) = recent_completions_ring().lock() {
         if mark_channel_seen_in(&mut ring, channel_id, now_epoch_secs()) {
@@ -523,6 +523,9 @@ pub(crate) fn mark_channel_seen(channel_id: u64) {
     if let Some(items) = changed {
         persist_global_recent(&items);
         notify_cockpit_dirty();
+        true
+    } else {
+        false
     }
 }
 

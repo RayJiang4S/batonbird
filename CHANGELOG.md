@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.13.4`
+
+- Preserve silent `peer_bus` completion receipts on desktop passive trace cards even when compact transcripts truncate long shell commands:
+  - Record authoritative sender-side `peer_bus` outcomes (local and federated, excluding auto-handbacks) directly in `DesktopHub` (`record_peer_send_outcome` / `take_passive_peer_outcomes`, 5-minute TTL, capped at `16` per actor) and merge them into `PassiveObserverState` before collapsing silent cards.
+  - Decode truncated JSON-quoted strings (`\n<truncated <N> bytes>`) in `unquote_json_string` (including surrogate-pair `\uXXXX` escapes) without altering normal shell commands starting with a quoted path, so `extract_peer_send_meta` still recovers `batonbird peer send` metadata.
+- Add `batonbird cockpit seen <channel_id|actor_key|clone_id|--all> [--json]` (`DesktopIpcRequest::CockpitSeen`) to dismiss a single unread completion entry or clear all unread entries at 0 tokens, updating `mark_channel_seen` to return whether an entry was removed.
+
 ## `v0.13.3`
 
 - Flatten the `/quota` Components V2 overview card so all visible quota pools (Gemini, Claude & GPT, Codex, Grok) render directly with progress bars, percentages, reset timestamps, countdowns, and 5h sub-windows separated by thin dividers (removing `type: 24` collapsible drawers and the redundant top badge row while keeping low-pool switch hints, status accent color, footer, and refresh button within the 40-component budget).

@@ -378,6 +378,84 @@ impl DesktopQueue {
 }
 
 /// Unwrap up to two layers of JSON string quoting (e.g. `"\"Run tests\""` -> `Run tests`).
+fn unquote_truncated_json_string(raw: &str) -> Option<String> {
+    if !raw.starts_with('"') || !raw.ends_with(" bytes>") {
+        return None;
+    }
+    let marker = raw.rfind("\n<truncated ")?;
+    let digits = &raw[marker + "\n<truncated ".len()..raw.len() - " bytes>".len()];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let body = &raw[1..marker];
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('b') => out.push('\u{0008}'),
+                Some('f') => out.push('\u{000C}'),
+                Some('u') => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        match chars.next() {
+                            Some(h) if h.is_ascii_hexdigit() => hex.push(h),
+                            _ => return Some(out),
+                        }
+                    }
+                    let Ok(code) = u16::from_str_radix(&hex, 16) else {
+                        break;
+                    };
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        let mut look = chars.clone();
+                        if look.next() == Some('\\') && look.next() == Some('u') {
+                            let mut low_hex = String::with_capacity(4);
+                            let mut ok = true;
+                            for _ in 0..4 {
+                                match look.next() {
+                                    Some(h) if h.is_ascii_hexdigit() => low_hex.push(h),
+                                    _ => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if ok
+                                && let Ok(low) = u16::from_str_radix(&low_hex, 16)
+                                && (0xDC00..=0xDFFF).contains(&low)
+                            {
+                                let scalar = 0x10000
+                                    + (((u32::from(code) - 0xD800) << 10)
+                                        | (u32::from(low) - 0xDC00));
+                                if let Some(c) = char::from_u32(scalar) {
+                                    out.push(c);
+                                    chars = look;
+                                }
+                            }
+                        }
+                    } else if let Some(c) = char::from_u32(u32::from(code)) {
+                        out.push(c);
+                    }
+                }
+                None => break,
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            },
+            c => out.push(c),
+        }
+    }
+    Some(out.trim().to_owned())
+}
+
 pub fn unquote_json_string(raw: &str) -> String {
     let mut cur = raw.trim().to_owned();
     for _ in 0..2 {
@@ -386,6 +464,9 @@ pub fn unquote_json_string(raw: &str) -> String {
                 Ok(unquoted) => cur = unquoted.trim().to_owned(),
                 Err(_) => break,
             }
+        } else if let Some(unquoted) = unquote_truncated_json_string(&cur) {
+            cur = unquoted;
+            break;
         } else {
             break;
         }
@@ -2449,6 +2530,12 @@ pub enum DesktopIpcRequest {
     WakeCancel {
         id: String,
     },
+    CockpitSeen {
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        all: bool,
+    },
 }
 
 pub const WAIT_RECONNECT_INITIAL: Duration = Duration::from_millis(500);
@@ -2851,6 +2938,7 @@ struct HubInner {
     recent_items: BTreeMap<String, VecDeque<DesktopQueueItem>>,
     unreplied_human_turns: BTreeMap<String, UnrepliedHumanTurn>,
     passive_fold_state: BTreeMap<String, (u64, bool)>,
+    passive_peer_outcomes: BTreeMap<String, Vec<(Instant, SilentFinishOutcome)>>,
     passive_observed_actors: std::collections::BTreeSet<String>,
     channel_reply_gen: BTreeMap<u64, u64>,
     passive_progress: BTreeMap<String, (u64, String)>,
@@ -2911,6 +2999,7 @@ impl DesktopHub {
                 recent_items: BTreeMap::new(),
                 unreplied_human_turns: BTreeMap::new(),
                 passive_fold_state: BTreeMap::new(),
+                passive_peer_outcomes: BTreeMap::new(),
                 passive_observed_actors: std::collections::BTreeSet::new(),
                 channel_reply_gen: BTreeMap::new(),
                 passive_progress: BTreeMap::new(),
@@ -3572,6 +3661,7 @@ impl DesktopHub {
         inner.trace_configs.remove(bot);
         inner.unreplied_human_turns.remove(bot);
         inner.passive_fold_state.remove(bot);
+        inner.passive_peer_outcomes.remove(bot);
         inner.passive_progress.remove(bot);
         inner.recent_items.remove(bot);
         true
@@ -3663,6 +3753,55 @@ impl DesktopHub {
             .lock()
             .ok()
             .and_then(|inner| inner.passive_progress.get(bot).cloned())
+    }
+
+    pub fn record_peer_send_outcome(&self, actor: &str, to: &str, intent: &str, is_silent: bool) {
+        let outcome = match intent {
+            "dispatch" | "followup" => {
+                if is_silent {
+                    SilentFinishOutcome::RelayedTo {
+                        target: to.to_owned(),
+                    }
+                } else {
+                    SilentFinishOutcome::DispatchedWithReceipt
+                }
+            }
+            "handback" | "notify" | "escalate" => SilentFinishOutcome::RepliedSilentlyTo {
+                target: to.to_owned(),
+            },
+            _ => return,
+        };
+        const TTL: Duration = Duration::from_secs(300);
+        const MAX_PER_ACTOR: usize = 16;
+        let now = Instant::now();
+        if let Ok(mut inner) = self.inner.lock() {
+            let buf = inner
+                .passive_peer_outcomes
+                .entry(actor.to_owned())
+                .or_default();
+            buf.retain(|(ts, _)| now.saturating_duration_since(*ts) <= TTL);
+            buf.push((now, outcome));
+            if buf.len() > MAX_PER_ACTOR {
+                let drop_n = buf.len() - MAX_PER_ACTOR;
+                buf.drain(..drop_n);
+            }
+        }
+    }
+
+    pub fn take_passive_peer_outcomes(&self, actor: &str) -> Vec<SilentFinishOutcome> {
+        const TTL: Duration = Duration::from_secs(300);
+        let now = Instant::now();
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.passive_peer_outcomes.remove(actor))
+            .map(|buf| {
+                buf.into_iter()
+                    .filter(|(ts, _)| now.saturating_duration_since(*ts) <= TTL)
+                    .map(|(_, o)| o)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn enqueue_inbound(
@@ -4858,6 +4997,7 @@ mod tests {
                 DesktopIpcRequest::WakeAdd { .. } => json!({"ok": true}),
                 DesktopIpcRequest::WakeList { .. } => json!({"ok": true, "wakes": []}),
                 DesktopIpcRequest::WakeCancel { .. } => json!({"ok": true}),
+                DesktopIpcRequest::CockpitSeen { .. } => json!({"ok": true, "cleared": false}),
                 DesktopIpcRequest::Drain { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Reload => json!({"ok": true}),
                 DesktopIpcRequest::DeliverySet { .. } => json!({"ok": true}),
@@ -6905,6 +7045,45 @@ mod tests {
             peer_multiline,
             vec![("ops".to_owned(), "notify".to_owned(), true)]
         );
+
+        // Antigravity compact transcript truncated CommandLine (leading quote, no closing quote).
+        let truncated_cmd = "\"git -C \\\"/path with space\\\" add -- a && batonbird peer send --from lead --to worker --intent handback --thread t-1 --stdin <<'EOF'\\nbody line\n<truncated 509 bytes>";
+        let parsed_trunc = parse_transcript_record(&format!(
+            r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"run_command","args":{{"CommandLine":{}}}}}]}}"#,
+            serde_json::to_string(truncated_cmd).unwrap()
+        ));
+        assert_eq!(
+            parsed_trunc.peer_sends,
+            vec![("worker".to_owned(), "handback".to_owned(), false)]
+        );
+
+        // Normal shell command starting with a quoted binary path must remain untouched.
+        let normal_quoted = r#""/usr/local/bin/batonbird" peer send --to worker --intent notify"#;
+        assert_eq!(unquote_json_string(normal_quoted), normal_quoted);
+        assert_eq!(
+            extract_peer_send_meta(&unquote_json_string(normal_quoted)),
+            vec![("worker".to_owned(), "notify".to_owned(), false)]
+        );
+
+        // Authoritative DesktopHub peer outcome roundtrip & drain-on-take.
+        let hub = DesktopHub::new(BTreeMap::new());
+        hub.record_peer_send_outcome("lead", "worker", "handback", false);
+        hub.record_peer_send_outcome("lead", "ops", "dispatch", true);
+        hub.record_peer_send_outcome("lead", "other", "dispatch", false);
+        let taken = hub.take_passive_peer_outcomes("lead");
+        assert_eq!(
+            taken,
+            vec![
+                SilentFinishOutcome::RepliedSilentlyTo {
+                    target: "worker".to_owned()
+                },
+                SilentFinishOutcome::RelayedTo {
+                    target: "ops".to_owned()
+                },
+                SilentFinishOutcome::DispatchedWithReceipt,
+            ]
+        );
+        assert!(hub.take_passive_peer_outcomes("lead").is_empty());
     }
 
     #[test]

@@ -1235,6 +1235,7 @@ impl PassiveObserverState {
         );
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tick_with_signals(
         &mut self,
@@ -1246,6 +1247,40 @@ impl PassiveObserverState {
         passive_progress: Option<(u64, String)>,
         now: Instant,
     ) {
+        self.tick_with_signals_and_peer_outcomes(
+            api,
+            registry,
+            explicit_active,
+            fold_state,
+            channel_reply_gen,
+            passive_progress,
+            &[],
+            now,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick_with_signals_and_peer_outcomes(
+        &mut self,
+        api: &DiscordPreview,
+        registry: &ActiveTraceRegistry,
+        explicit_active: bool,
+        fold_state: (u64, bool),
+        channel_reply_gen: u64,
+        passive_progress: Option<(u64, String)>,
+        peer_outcomes: &[SilentFinishOutcome],
+        now: Instant,
+    ) {
+        let mut peer_outcomes_consumed = false;
+        let merge_outcomes = |target: &mut SilentFinishOutcome, consumed: &mut bool| {
+            if !*consumed && !peer_outcomes.is_empty() {
+                for o in peer_outcomes {
+                    target.merge(o.clone());
+                }
+                *consumed = true;
+            }
+        };
+
         if channel_reply_gen != self.last_channel_reply_gen {
             self.last_channel_reply_gen = channel_reply_gen;
             self.suppress_new_cards_this_turn = true;
@@ -1266,6 +1301,9 @@ impl PassiveObserverState {
                 self.recent_wait_fold_at = Some(now);
                 if self.active_card.is_some() {
                     self.peek_unread_outcome_for_current_turn();
+                    if self.last_origin == TurnOrigin::SystemMessage && !explicit_active {
+                        merge_outcomes(&mut self.silent_outcome, &mut peer_outcomes_consumed);
+                    }
                     self.finish_silent_active(api, registry, now);
                 } else {
                     self.trace = None;
@@ -1348,6 +1386,10 @@ impl PassiveObserverState {
                                 if self.suppress_new_cards_this_turn {
                                     self.delete_active(api, registry, now);
                                 } else {
+                                    merge_outcomes(
+                                        &mut self.silent_outcome,
+                                        &mut peer_outcomes_consumed,
+                                    );
                                     self.finish_silent_active(api, registry, now);
                                 }
                             } else {
@@ -1497,6 +1539,10 @@ impl PassiveObserverState {
                                         self.channel.get(),
                                     );
                                 } else {
+                                    merge_outcomes(
+                                        &mut self.silent_outcome,
+                                        &mut peer_outcomes_consumed,
+                                    );
                                     self.finish_silent_active(api, registry, now);
                                 }
                             } else {
@@ -1510,6 +1556,10 @@ impl PassiveObserverState {
                     }
                 }
             }
+        }
+
+        if !explicit_active && self.last_origin == TurnOrigin::SystemMessage {
+            merge_outcomes(&mut self.silent_outcome, &mut peer_outcomes_consumed);
         }
 
         if let ObserverTaskState::Waiting { since } = self.task_state
@@ -1781,13 +1831,18 @@ pub(crate) fn spawn_passive_observers(
                         }
                     }
                     if let Some(ref mut obs) = state {
-                        obs.tick_with_signals(
+                        let peer_outcomes = hub_bg
+                            .as_deref()
+                            .map(|h| h.take_passive_peer_outcomes(&bot_key))
+                            .unwrap_or_default();
+                        obs.tick_with_signals_and_peer_outcomes(
                             &api,
                             &reg,
                             explicit_active,
                             fold_state,
                             reply_gen,
                             passive_prog,
+                            &peer_outcomes,
                             Instant::now(),
                         );
                     }
@@ -3983,6 +4038,57 @@ mod tests {
             assert!(
                 txt.contains("📨") && txt.contains("👑 Lead"),
                 "expected silent reply receipt, got: {txt}"
+            );
+        }
+
+        // Case 3b: generic-header silent turn whose transcript command had no parseable peer_sends
+        // (e.g. truncated past `batonbird peer send`) still collapses to `📨` via authoritative peer_outcomes.
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"The following is a <SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T12:40:00Z sender=conv-1/task-99 priority=MESSAGE_PRIORITY_HIGH content=done\n</SYSTEM_MESSAGE>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"git push origin main\n<truncated 509 bytes>"}}]}"#,
+        );
+        obs.tick_with_signals_and_peer_outcomes(
+            &api,
+            &reg,
+            false,
+            (1, false),
+            0,
+            None,
+            &[],
+            t0 + Duration::from_secs(26),
+        );
+        assert!(obs.active_card.is_some());
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick_with_signals_and_peer_outcomes(
+            &api,
+            &reg,
+            false,
+            (1, false),
+            0,
+            None,
+            &[SilentFinishOutcome::RepliedSilentlyTo {
+                target: "lead".to_owned(),
+            }],
+            t0 + Duration::from_secs(30),
+        );
+        {
+            let recorded = calls.lock().unwrap();
+            let last = recorded.last().unwrap();
+            assert_eq!(
+                last.0, "PATCH",
+                "authoritative peer outcome must collapse instead of deleting generic card"
+            );
+            let txt = last.2["components"][0]["content"].as_str().unwrap();
+            assert!(
+                txt.contains("📨") && txt.contains("👑 Lead"),
+                "expected silent reply receipt from authoritative peer outcome, got: {txt}"
             );
         }
 

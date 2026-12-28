@@ -266,7 +266,10 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             desktop_queues.insert(actor.clone(), DesktopQueue::open(&q_dir)?);
         }
     }
-    let desktop_hub = Some(Arc::new(DesktopHub::new(desktop_queues)));
+    let actor_resolver = super::trace_observer::build_actor_display_resolver(&daemon, &clones);
+    let desktop_hub = Some(Arc::new(
+        DesktopHub::new(desktop_queues).with_actor_resolver(actor_resolver),
+    ));
 
     let conv_locks = Arc::new(super::turn::ConversationLocks::default());
     let session_pool = Arc::new(super::codex_app_server::EngineSessionPool::new());

@@ -32,6 +32,86 @@ const MAX_SUMMARY_CONTEXT_COLS: usize = 120;
 const MAX_FAILURE_LAST_STEP_COLS: usize = 64;
 const MAX_EPHEMERAL_STATUS_COLS: usize = 100;
 
+/// Normalized silent-turn outcome rendered as an honest 1-line gray receipt
+/// (never claims `✅ Completed` on non-reply background/relay turns).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SilentFinishOutcome {
+    RelayedTo {
+        target: String,
+    },
+    DeferredTimer {
+        secs: u64,
+    },
+    RepliedSilentlyTo {
+        target: String,
+    },
+    #[default]
+    HandledSilently,
+}
+
+impl SilentFinishOutcome {
+    pub fn rank(&self) -> u8 {
+        match self {
+            Self::RelayedTo { .. } => 3,
+            Self::DeferredTimer { .. } => 2,
+            Self::RepliedSilentlyTo { .. } => 1,
+            Self::HandledSilently => 0,
+        }
+    }
+
+    pub fn merge(&mut self, candidate: Self) {
+        if candidate.rank() > self.rank()
+            || (candidate.rank() == self.rank() && candidate.rank() > 0)
+        {
+            *self = candidate;
+        }
+    }
+}
+
+pub fn format_timer_delay(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    if secs < 3600 {
+        let m = secs / 60;
+        let s = secs % 60;
+        return if s == 0 {
+            format!("{m}m")
+        } else {
+            format!("{m}m{s}s")
+        };
+    }
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if m == 0 && s == 0 {
+        format!("{h}h")
+    } else if s == 0 {
+        format!("{h}h{m}m")
+    } else {
+        format!("{h}h{m}m{s}s")
+    }
+}
+
+fn sanitize_outcome_target(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\r' | '\n' | '`') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let clipped = clip_by_display_width(&collapsed, 28);
+    (!clipped.trim().is_empty()).then_some(clipped)
+}
+
 /// Normalized task-list item across AGY (`update_steps`), Codex (`todo_list`),
 /// and Grok Build (`TodoWrite`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1258,15 +1338,83 @@ impl LiveTraceCard {
     }
 
     /// Render a concise 1-line gray subtext receipt for clean silent turns
-    /// ONLY when a concrete readable subject exists (no step/model noise).
-    pub fn render_silent_completed_summary(&self, now: Instant) -> Option<String> {
-        let subj = self.concrete_subject()?;
+    /// using honest 4-state semantics (no step/model noise, never `✅ Completed`).
+    pub fn render_silent_outcome_summary(
+        &self,
+        now: Instant,
+        outcome: &SilentFinishOutcome,
+    ) -> Option<String> {
+        let subj = self.concrete_subject();
         let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
-        let line = match self.locale {
-            Locale::En => format!("✅ Completed · {subj} · {dur}"),
-            Locale::ZhCn => format!("✅ 已完成 · {subj} · 耗时 {dur}"),
+        let line = match outcome {
+            SilentFinishOutcome::RelayedTo { target } => {
+                if let Some(t) = sanitize_outcome_target(target) {
+                    match (self.locale, subj.as_deref()) {
+                        (Locale::En, Some(s)) => format!("📤 Relayed to {t} · {s} · {dur}"),
+                        (Locale::En, None) => format!("📤 Relayed to {t} · {dur}"),
+                        (Locale::ZhCn, Some(s)) => {
+                            format!("📤 已转交 {t} 跟进 · {s} · 耗时 {dur}")
+                        }
+                        (Locale::ZhCn, None) => format!("📤 已转交 {t} 跟进 · 耗时 {dur}"),
+                    }
+                } else {
+                    let s = subj?;
+                    match self.locale {
+                        Locale::En => format!("☑️ Handled silently · {s} · {dur}"),
+                        Locale::ZhCn => format!("☑️ 已静默处理 · {s} · 耗时 {dur}"),
+                    }
+                }
+            }
+            SilentFinishOutcome::DeferredTimer { secs } if *secs > 0 => {
+                let delay = format_timer_delay(*secs);
+                match (self.locale, subj.as_deref()) {
+                    (Locale::En, Some(s)) => {
+                        format!("⏳ Deferred (auto-check in {delay}) · {s} · {dur}")
+                    }
+                    (Locale::En, None) => format!("⏳ Deferred (auto-check in {delay}) · {dur}"),
+                    (Locale::ZhCn, Some(s)) => {
+                        format!("⏳ 已挂 {delay} 定时复查（待继续） · {s} · 耗时 {dur}")
+                    }
+                    (Locale::ZhCn, None) => {
+                        format!("⏳ 已挂 {delay} 定时复查（待继续） · 耗时 {dur}")
+                    }
+                }
+            }
+            SilentFinishOutcome::RepliedSilentlyTo { target } => {
+                if let Some(t) = sanitize_outcome_target(target) {
+                    match (self.locale, subj.as_deref()) {
+                        (Locale::En, Some(s)) => {
+                            format!("📨 Replied silently to {t} · {s} · {dur}")
+                        }
+                        (Locale::En, None) => format!("📨 Replied silently to {t} · {dur}"),
+                        (Locale::ZhCn, Some(s)) => {
+                            format!("📨 已静默回传 {t} · {s} · 耗时 {dur}")
+                        }
+                        (Locale::ZhCn, None) => format!("📨 已静默回传 {t} · 耗时 {dur}"),
+                    }
+                } else {
+                    let s = subj?;
+                    match self.locale {
+                        Locale::En => format!("☑️ Handled silently · {s} · {dur}"),
+                        Locale::ZhCn => format!("☑️ 已静默处理 · {s} · 耗时 {dur}"),
+                    }
+                }
+            }
+            SilentFinishOutcome::DeferredTimer { .. } | SilentFinishOutcome::HandledSilently => {
+                let s = subj?;
+                match self.locale {
+                    Locale::En => format!("☑️ Handled silently · {s} · {dur}"),
+                    Locale::ZhCn => format!("☑️ 已静默处理 · {s} · 耗时 {dur}"),
+                }
+            }
         };
         Some(clip_utf16(to_subtext(&line), MAX_RENDER_UTF16))
+    }
+
+    /// Render a concise 1-line gray subtext receipt for clean silent turns
+    /// ONLY when a concrete readable subject exists (no step/model noise).
+    pub fn render_silent_completed_summary(&self, now: Instant) -> Option<String> {
+        self.render_silent_outcome_summary(now, &SilentFinishOutcome::HandledSilently)
     }
 
     pub fn with_adopted(mut self, adopted: bool) -> Self {
@@ -3045,7 +3193,7 @@ second line";
         let zh_s = zh
             .render_silent_completed_summary(t0 + Duration::from_secs(12))
             .unwrap();
-        assert_eq!(zh_s, "-# ✅ 已完成 · 来自 Alpha 派单 · 耗时 12s");
+        assert_eq!(zh_s, "-# ☑️ 已静默处理 · 来自 Alpha 派单 · 耗时 12s");
         assert!(!zh_s.contains("同步文档"));
         assert!(!zh_s.contains("5 步"));
 
@@ -3057,7 +3205,7 @@ second line";
         let zh_long_s = zh_long
             .render_silent_completed_summary(t0 + Duration::from_secs(33))
             .unwrap();
-        assert_eq!(zh_long_s, "-# ✅ 已完成 · 来自 🐦 Bot 回执 · 耗时 33s");
+        assert_eq!(zh_long_s, "-# ☑️ 已静默处理 · 来自 🐦 Bot 回执 · 耗时 33s");
         assert!(!zh_long_s.contains('…'));
         assert!(!zh_long_s.contains("..."));
 
@@ -3070,7 +3218,10 @@ second line";
             let s = card
                 .render_silent_completed_summary(t0 + Duration::from_secs(9))
                 .unwrap();
-            assert_eq!(s, format!("-# ✅ Completed · From Alpha · {intent} · 9s"));
+            assert_eq!(
+                s,
+                format!("-# ☑️ Handled silently · From Alpha · {intent} · 9s")
+            );
             assert!(!s.contains("Very long"));
             assert!(!s.contains('…'));
             assert!(!s.contains("..."));
@@ -3084,7 +3235,7 @@ second line";
             zh_dot
                 .render_silent_completed_summary(t0 + Duration::from_secs(5))
                 .unwrap(),
-            "-# ✅ 已完成 · 来自 👑 · Lead 派单 · 耗时 5s"
+            "-# ☑️ 已静默处理 · 来自 👑 · Lead 派单 · 耗时 5s"
         );
         let en_dot = LiveTraceCard::with_start(None, 100, t0)
             .with_locale(Locale::En)
@@ -3095,7 +3246,7 @@ second line";
             en_dot
                 .render_silent_completed_summary(t0 + Duration::from_secs(5))
                 .unwrap(),
-            "-# ✅ Completed · From 👑 · Lead · handback · 5s"
+            "-# ☑️ Handled silently · From 👑 · Lead · handback · 5s"
         );
 
         // Federated and local_notify / `/jobs` headers keep provenance only.
@@ -3103,32 +3254,32 @@ second line";
             (
                 Locale::ZhCn,
                 "-# 🌐 来自 node-a:ops 回传 · 长摘要内容…",
-                "-# ✅ 已完成 · 🌐 来自 node-a:ops 回传 · 耗时 7s",
+                "-# ☑️ 已静默处理 · 🌐 来自 node-a:ops 回传 · 耗时 7s",
             ),
             (
                 Locale::En,
                 "-# 🌐 From node-a:ops · reply · Long remote summary…",
-                "-# ✅ Completed · 🌐 From node-a:ops · reply · 7s",
+                "-# ☑️ Handled silently · 🌐 From node-a:ops · reply · 7s",
             ),
             (
                 Locale::ZhCn,
                 "-# 🔔 来自 watch 唤醒 · 检查队列滞留告警…",
-                "-# ✅ 已完成 · 🔔 来自 watch 唤醒 · 耗时 7s",
+                "-# ☑️ 已静默处理 · 🔔 来自 watch 唤醒 · 耗时 7s",
             ),
             (
                 Locale::En,
                 "-# 🔔 Wakeup from watch · Check stalled queue…",
-                "-# ✅ Completed · 🔔 Wakeup from watch · 7s",
+                "-# ☑️ Handled silently · 🔔 Wakeup from watch · 7s",
             ),
             (
                 Locale::ZhCn,
                 "-# 🔧 来自 `/jobs` 一键排查派发 · 巡检异常任务…",
-                "-# ✅ 已完成 · 🔧 来自 `/jobs` 一键排查派发 · 耗时 7s",
+                "-# ☑️ 已静默处理 · 🔧 来自 `/jobs` 一键排查派发 · 耗时 7s",
             ),
             (
                 Locale::En,
                 "-# 🔧 Dispatched from `/jobs` troubleshooting panel · Inspect failing job…",
-                "-# ✅ Completed · 🔧 Dispatched from `/jobs` troubleshooting panel · 7s",
+                "-# ☑️ Handled silently · 🔧 Dispatched from `/jobs` troubleshooting panel · 7s",
             ),
         ] {
             let card = LiveTraceCard::with_start(None, 100, t0)
@@ -3166,7 +3317,10 @@ second line";
         let en_focus = en
             .render_silent_completed_summary(t0 + Duration::from_secs(4))
             .unwrap();
-        assert_eq!(en_focus, "-# ✅ Completed · Verify release checksum · 4s");
+        assert_eq!(
+            en_focus,
+            "-# ☑️ Handled silently · Verify release checksum · 4s"
+        );
         assert!(!en_focus.contains("test-model"));
 
         let mut plan_only = LiveTraceCard::with_start(None, 100, t0)
@@ -3185,7 +3339,173 @@ second line";
         let plan_s = plan_only
             .render_silent_completed_summary(t0 + Duration::from_secs(8))
             .unwrap();
-        assert_eq!(plan_s, "-# ✅ 已完成 · 巡检队列健康 · 耗时 8s");
+        assert_eq!(plan_s, "-# ☑️ 已静默处理 · 巡检队列健康 · 耗时 8s");
+    }
+
+    #[test]
+    fn silent_outcome_summary_renders_all_four_states_and_priority() {
+        assert_eq!(format_timer_delay(45), "45s");
+        assert_eq!(format_timer_delay(180), "3m");
+        assert_eq!(format_timer_delay(900), "15m");
+        assert_eq!(format_timer_delay(90), "1m30s");
+        assert_eq!(format_timer_delay(3600), "1h");
+        assert_eq!(format_timer_delay(5400), "1h30m");
+
+        let mut outcome = SilentFinishOutcome::HandledSilently;
+        outcome.merge(SilentFinishOutcome::RepliedSilentlyTo {
+            target: "Alpha".to_owned(),
+        });
+        assert_eq!(
+            outcome,
+            SilentFinishOutcome::RepliedSilentlyTo {
+                target: "Alpha".to_owned()
+            }
+        );
+        outcome.merge(SilentFinishOutcome::DeferredTimer { secs: 900 });
+        assert_eq!(outcome, SilentFinishOutcome::DeferredTimer { secs: 900 });
+        outcome.merge(SilentFinishOutcome::RelayedTo {
+            target: "Beta".to_owned(),
+        });
+        assert_eq!(
+            outcome,
+            SilentFinishOutcome::RelayedTo {
+                target: "Beta".to_owned()
+            }
+        );
+        // Lower rank never overwrites higher rank.
+        outcome.merge(SilentFinishOutcome::DeferredTimer { secs: 60 });
+        assert_eq!(
+            outcome,
+            SilentFinishOutcome::RelayedTo {
+                target: "Beta".to_owned()
+            }
+        );
+        // Same rank updates to latest target.
+        outcome.merge(SilentFinishOutcome::RelayedTo {
+            target: "Gamma".to_owned(),
+        });
+        assert_eq!(
+            outcome,
+            SilentFinishOutcome::RelayedTo {
+                target: "Gamma".to_owned()
+            }
+        );
+
+        let t0 = Instant::now();
+        let zh_with = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::ZhCn)
+            .with_header_note(Some("-# 来自 🐦 Bot 回执 · 忽略长文".to_owned()));
+        let zh_bare = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::ZhCn)
+            .with_header_note(Some("-# ⚙️ 后台任务".to_owned()))
+            .with_generic_header(true);
+        let en_with = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::En)
+            .with_header_note(Some("-# From Alpha · handback · long body".to_owned()));
+        let en_bare = LiveTraceCard::with_start(None, 100, t0)
+            .with_locale(Locale::En)
+            .with_header_note(Some("-# ⚙️ Background task".to_owned()))
+            .with_generic_header(true);
+
+        let relayed = SilentFinishOutcome::RelayedTo {
+            target: "Ops`bot\n!".to_owned(),
+        };
+        assert_eq!(
+            zh_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(12), &relayed)
+                .unwrap(),
+            "-# 📤 已转交 Ops bot ! 跟进 · 来自 🐦 Bot 回执 · 耗时 12s"
+        );
+        assert_eq!(
+            zh_bare
+                .render_silent_outcome_summary(t0 + Duration::from_secs(12), &relayed)
+                .unwrap(),
+            "-# 📤 已转交 Ops bot ! 跟进 · 耗时 12s"
+        );
+        assert_eq!(
+            en_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(12), &relayed)
+                .unwrap(),
+            "-# 📤 Relayed to Ops bot ! · From Alpha · handback · 12s"
+        );
+        assert_eq!(
+            en_bare
+                .render_silent_outcome_summary(t0 + Duration::from_secs(12), &relayed)
+                .unwrap(),
+            "-# 📤 Relayed to Ops bot ! · 12s"
+        );
+
+        let deferred = SilentFinishOutcome::DeferredTimer { secs: 900 };
+        assert_eq!(
+            zh_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(27), &deferred)
+                .unwrap(),
+            "-# ⏳ 已挂 15m 定时复查（待继续） · 来自 🐦 Bot 回执 · 耗时 27s"
+        );
+        assert_eq!(
+            zh_bare
+                .render_silent_outcome_summary(t0 + Duration::from_secs(27), &deferred)
+                .unwrap(),
+            "-# ⏳ 已挂 15m 定时复查（待继续） · 耗时 27s"
+        );
+        assert_eq!(
+            en_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(27), &deferred)
+                .unwrap(),
+            "-# ⏳ Deferred (auto-check in 15m) · From Alpha · handback · 27s"
+        );
+        assert_eq!(
+            en_bare
+                .render_silent_outcome_summary(t0 + Duration::from_secs(27), &deferred)
+                .unwrap(),
+            "-# ⏳ Deferred (auto-check in 15m) · 27s"
+        );
+
+        let replied = SilentFinishOutcome::RepliedSilentlyTo {
+            target: "Lead".to_owned(),
+        };
+        assert_eq!(
+            zh_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(8), &replied)
+                .unwrap(),
+            "-# 📨 已静默回传 Lead · 来自 🐦 Bot 回执 · 耗时 8s"
+        );
+        assert_eq!(
+            zh_bare
+                .render_silent_outcome_summary(t0 + Duration::from_secs(8), &replied)
+                .unwrap(),
+            "-# 📨 已静默回传 Lead · 耗时 8s"
+        );
+        assert_eq!(
+            en_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(8), &replied)
+                .unwrap(),
+            "-# 📨 Replied silently to Lead · From Alpha · handback · 8s"
+        );
+        assert_eq!(
+            en_bare
+                .render_silent_outcome_summary(t0 + Duration::from_secs(8), &replied)
+                .unwrap(),
+            "-# 📨 Replied silently to Lead · 8s"
+        );
+
+        let handled = SilentFinishOutcome::HandledSilently;
+        assert_eq!(
+            zh_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(5), &handled)
+                .unwrap(),
+            "-# ☑️ 已静默处理 · 来自 🐦 Bot 回执 · 耗时 5s"
+        );
+        assert!(
+            zh_bare
+                .render_silent_outcome_summary(t0 + Duration::from_secs(5), &handled)
+                .is_none()
+        );
+        assert!(
+            en_bare
+                .render_silent_outcome_summary(t0 + Duration::from_secs(5), &handled)
+                .is_none()
+        );
     }
 
     #[test]

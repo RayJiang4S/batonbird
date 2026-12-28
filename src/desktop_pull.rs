@@ -6,7 +6,7 @@ use crate::{
     lane_runtime::{
         PROGRESS_CARD_DELAY, PROGRESS_PATCH_INTERVAL, Result, TYPING_INTERVAL, ensure_private_dir,
     },
-    live_trace::{LiveEvent, LiveTraceCard, PlanStep},
+    live_trace::{LiveEvent, LiveTraceCard, PlanStep, SilentFinishOutcome},
     preview::DiscordPreview,
 };
 use serde::{Deserialize, Serialize};
@@ -413,6 +413,8 @@ fn is_self_relay_call(name: &str, detail: &str, cmdline: &str) -> bool {
         || (n.contains("relay") && n.contains("wait"))
 }
 
+pub type ActorDisplayResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 /// Safe metadata parsed from one Antigravity `transcript.jsonl` line.
 /// Never reads `thinking`/`thought`/`reasoning`/`content`/`response`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -431,6 +433,270 @@ pub struct TranscriptRecord {
     pub generic_background_running: bool,
     pub generic_background_explicit: bool,
     pub generic_background_label: Option<String>,
+    pub scheduled_timer_secs: Option<u64>,
+    pub peer_sends: Vec<(String, String)>,
+}
+
+fn extract_one_shot_schedule_secs(args: &Value) -> Option<u64> {
+    if arg_is_true(&args["IsDaemon"]) {
+        return None;
+    }
+    if args["CronExpression"]
+        .as_str()
+        .map(unquote_json_string)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return None;
+    }
+    // Strictly read DurationSeconds only — never touch Prompt.
+    let v = &args["DurationSeconds"];
+    let secs = v
+        .as_u64()
+        .or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| f as u64)
+        })
+        .or_else(|| {
+            v.as_str()
+                .map(unquote_json_string)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        })?;
+    (secs > 0).then_some(secs)
+}
+
+fn split_shell_segments_pre_heredoc(cmdline: &str) -> Vec<String> {
+    let mut header = String::new();
+    for line in cmdline.lines() {
+        let trimmed_end = line.trim_end();
+        if let Some((before, _)) = trimmed_end.split_once("<<") {
+            header.push_str(before);
+            break;
+        }
+        if let Some(cont) = trimmed_end.strip_suffix('\\') {
+            header.push_str(cont);
+            header.push(' ');
+        } else {
+            header.push_str(trimmed_end);
+            header.push(';');
+        }
+    }
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = header.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            ';' if !in_single && !in_double => {
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+            }
+            '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
+                let _ = chars.next();
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+            }
+            '|' if !in_single && !in_double => {
+                if chars.peek() == Some(&'|') {
+                    let _ = chars.next();
+                }
+                if !cur.trim().is_empty() {
+                    segments.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn tokenize_shell_words(seg: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut started = false;
+    for ch in seg.chars() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                started = true;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                started = true;
+            }
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if started {
+                    words.push(std::mem::take(&mut cur));
+                    started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_valid_peer_target_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.chars().count() <= 64
+        && !raw.starts_with('-')
+        && !raw.starts_with('$')
+        && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn normalize_peer_intent_token(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dispatch" => Some("dispatch"),
+        "followup" | "follow-up" => Some("followup"),
+        "handback" => Some("handback"),
+        "notify" => Some("notify"),
+        "escalate" => Some("escalate"),
+        _ => None,
+    }
+}
+
+/// Extract `(to, intent)` pairs from `batonbird peer send` CLI invocations.
+/// Strictly stops before any heredoc `<<` so stdin message bodies are never scanned.
+pub(crate) fn extract_peer_send_meta(cmdline: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for seg in split_shell_segments_pre_heredoc(cmdline) {
+        let tokens = tokenize_shell_words(&seg);
+        let Some(cmd_idx) = tokens.iter().position(|t| {
+            let base = t.rsplit('/').next().unwrap_or(t);
+            matches!(base, "batonbird" | "batonbird-daemon")
+        }) else {
+            continue;
+        };
+        let mut j = cmd_idx + 1;
+        let mut skipped = 0;
+        while j < tokens.len() && skipped < 3 {
+            let arg = tokens[j].as_str();
+            if matches!(arg, "--socket" | "-s") {
+                j += 2;
+                skipped += 1;
+                continue;
+            }
+            if arg.starts_with("--") {
+                j += 1;
+                skipped += 1;
+                continue;
+            }
+            break;
+        }
+        if tokens.get(j).map(String::as_str) != Some("peer")
+            || tokens.get(j + 1).map(String::as_str) != Some("send")
+        {
+            continue;
+        }
+        let mut to: Option<String> = None;
+        let mut intent: Option<&'static str> = None;
+        let mut k = j + 2;
+        while k < tokens.len() {
+            let tok = tokens[k].as_str();
+            if tok == "--to" {
+                if let Some(val) = tokens.get(k + 1)
+                    && is_valid_peer_target_token(val)
+                {
+                    to = Some(val.clone());
+                }
+                k += 2;
+                continue;
+            }
+            if let Some(val) = tok.strip_prefix("--to=") {
+                if is_valid_peer_target_token(val) {
+                    to = Some(val.to_owned());
+                }
+                k += 1;
+                continue;
+            }
+            if tok == "--intent" {
+                if let Some(val) = tokens.get(k + 1) {
+                    intent = normalize_peer_intent_token(val);
+                }
+                k += 2;
+                continue;
+            }
+            if let Some(val) = tok.strip_prefix("--intent=") {
+                intent = normalize_peer_intent_token(val);
+                k += 1;
+                continue;
+            }
+            if matches!(
+                tok,
+                "--from" | "--thread" | "--body" | "--text" | "--socket" | "-s"
+            ) {
+                k += 2;
+                continue;
+            }
+            k += 1;
+        }
+        if let (Some(target), Some(kind)) = (to, intent) {
+            out.push((target, kind.to_owned()));
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_silent_outcome_from_record(
+    outcome: &mut SilentFinishOutcome,
+    peer_sends: &[(String, String)],
+    scheduled_timer_secs: Option<u64>,
+) {
+    for (to_actor, intent) in peer_sends {
+        match intent.as_str() {
+            "dispatch" | "followup" => outcome.merge(SilentFinishOutcome::RelayedTo {
+                target: to_actor.clone(),
+            }),
+            "handback" | "notify" | "escalate" => {
+                outcome.merge(SilentFinishOutcome::RepliedSilentlyTo {
+                    target: to_actor.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(secs) = scheduled_timer_secs {
+        outcome.merge(SilentFinishOutcome::DeferredTimer { secs });
+    }
+}
+
+pub(crate) fn resolve_silent_outcome(
+    outcome: &SilentFinishOutcome,
+    resolver: Option<&ActorDisplayResolver>,
+) -> SilentFinishOutcome {
+    match outcome {
+        SilentFinishOutcome::RelayedTo { target } => SilentFinishOutcome::RelayedTo {
+            target: resolver.map_or_else(|| target.clone(), |f| f(target)),
+        },
+        SilentFinishOutcome::RepliedSilentlyTo { target } => {
+            SilentFinishOutcome::RepliedSilentlyTo {
+                target: resolver.map_or_else(|| target.clone(), |f| f(target)),
+            }
+        }
+        other => other.clone(),
+    }
 }
 
 /// Extracted `sender` and unwrapped `body` from a `SYSTEM_MESSAGE` record.
@@ -637,6 +903,8 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
     let mut last_non_self_cmd_label = None;
     let mut has_self_wait = false;
     let mut has_self_reply_or_send = false;
+    let mut scheduled_timer_secs = None;
+    let mut peer_sends = Vec::new();
     if let Some(calls) = val["tool_calls"].as_array() {
         for call in calls {
             let Some(name) = call["name"].as_str().filter(|s| !s.is_empty()) else {
@@ -685,7 +953,11 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
             }
             if name == "schedule" {
                 // Both one-shot timers (`DurationSeconds`) and standing crons are
-                // passive durable sleeps, never active execution steps.
+                // passive durable sleeps, never active execution steps. Capture only
+                // one-shot delay metadata (never Prompt or standing crons).
+                if let Some(secs) = extract_one_shot_schedule_secs(args) {
+                    scheduled_timer_secs = Some(secs);
+                }
                 continue;
             }
             if name == "run_command" && arg_is_true(&args["IsDaemon"]) {
@@ -696,6 +968,9 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
                 .as_str()
                 .map(unquote_json_string)
                 .unwrap_or_default();
+            if name == "run_command" && !cmdline.is_empty() {
+                peer_sends.extend(extract_peer_send_meta(&cmdline));
+            }
             let raw_detail = args["toolSummary"]
                 .as_str()
                 .or_else(|| args["Path"].as_str())
@@ -753,6 +1028,8 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
         generic_background_running: false,
         generic_background_explicit: false,
         generic_background_label: None,
+        scheduled_timer_secs,
+        peer_sends,
     }
 }
 
@@ -1143,6 +1420,35 @@ impl DesktopTraceSession {
         lazy_post: bool,
         actor_key: String,
     ) -> Self {
+        Self::start_with_actor_and_resolver(
+            api,
+            channel,
+            original,
+            workspace_root,
+            header_note,
+            standalone,
+            existing_card,
+            transcript_path,
+            lazy_post,
+            actor_key,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_actor_and_resolver(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        standalone: bool,
+        existing_card: Option<Id>,
+        transcript_path: Option<PathBuf>,
+        lazy_post: bool,
+        actor_key: String,
+        actor_resolver: Option<ActorDisplayResolver>,
+    ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
         let succeeded = Arc::new(AtomicBool::new(false));
@@ -1167,6 +1473,7 @@ impl DesktopTraceSession {
             let mut pending_background_label: Option<String> = None;
             let mut last_had_non_self_cmd = false;
             let mut last_non_self_cmd_label: Option<String> = None;
+            let mut silent_outcome = SilentFinishOutcome::HandledSilently;
 
             // If the transcript already exists at turn start, seek to EOF so prior turns never replay.
             let mut tail_offset = transcript_path
@@ -1175,6 +1482,119 @@ impl DesktopTraceSession {
                 .map(|m| m.len())
                 .unwrap_or(0);
             let mut partial = String::new();
+
+            let drain_transcript =
+                |trace: &mut LiveTraceCard,
+                 silent_outcome: &mut SilentFinishOutcome,
+                 tail_offset: &mut u64,
+                 partial: &mut String,
+                 step_seq: &mut u64,
+                 pending_subagents: &mut Vec<Option<String>>,
+                 pending_background_task: &mut bool,
+                 pending_background_label: &mut Option<String>,
+                 last_had_non_self_cmd: &mut bool,
+                 last_non_self_cmd_label: &mut Option<String>| {
+                    if let Some(ref path) = transcript_path
+                        && let Ok(mut file) = File::open(path)
+                        && let Ok(meta) = file.metadata()
+                    {
+                        if meta.len() < *tail_offset {
+                            *tail_offset = 0;
+                            partial.clear();
+                        }
+                        if meta.len() > *tail_offset
+                            && file.seek(SeekFrom::Start(*tail_offset)).is_ok()
+                        {
+                            let mut buf = Vec::new();
+                            if let Ok(read_n) = file.read_to_end(&mut buf)
+                                && read_n > 0
+                            {
+                                *tail_offset = tail_offset.saturating_add(read_n as u64);
+                                let chunk = String::from_utf8_lossy(&buf);
+                                partial.push_str(&chunk);
+                                while let Some(nl) = partial.find('\n') {
+                                    let line: String = partial.drain(..=nl).collect();
+                                    let rec = parse_transcript_record(&line);
+                                    if rec.generic_background_running {
+                                        if *last_had_non_self_cmd {
+                                            *pending_background_task = true;
+                                            *pending_background_label = last_non_self_cmd_label
+                                                .clone()
+                                                .or(rec.generic_background_label);
+                                        }
+                                        continue;
+                                    }
+                                    if let Some((attempt, reason)) = rec.api_retry {
+                                        trace.apply(
+                                            LiveEvent::UpstreamRetry { attempt, reason },
+                                            Instant::now(),
+                                        );
+                                        continue;
+                                    }
+                                    apply_silent_outcome_from_record(
+                                        silent_outcome,
+                                        &rec.peer_sends,
+                                        rec.scheduled_timer_secs,
+                                    );
+                                    if rec.has_progress {
+                                        *last_had_non_self_cmd = rec.has_non_self_run_command;
+                                        *last_non_self_cmd_label = rec.last_non_self_cmd_label;
+                                        trace.apply(LiveEvent::UpstreamRecovered, Instant::now());
+                                    }
+                                    if !rec.subagent_waits.is_empty() {
+                                        pending_subagents.extend(rec.subagent_waits);
+                                    }
+                                    if let Some(model) = rec.model {
+                                        trace.apply(LiveEvent::ModelInfo { model }, Instant::now());
+                                    }
+                                    if let Some(focus) = rec.focus {
+                                        trace.apply(
+                                            LiveEvent::FocusUpdate { focus },
+                                            Instant::now(),
+                                        );
+                                    }
+                                    if let Some(steps) = rec.steps {
+                                        trace.apply(
+                                            LiveEvent::StepsUpdate { steps },
+                                            Instant::now(),
+                                        );
+                                    }
+                                    let saw_tools = !rec.tool_calls.is_empty();
+                                    for (name, detail) in rec.tool_calls {
+                                        *step_seq = step_seq.saturating_add(1);
+                                        trace.apply(
+                                            LiveEvent::StepStart {
+                                                step_index: Some(*step_seq),
+                                                kind: name,
+                                                detail: Some(detail),
+                                            },
+                                            Instant::now(),
+                                        );
+                                    }
+                                    if rec.has_progress
+                                        && !saw_tools
+                                        && (!pending_subagents.is_empty()
+                                            || *pending_background_task)
+                                    {
+                                        let loc = crate::i18n::process_locale();
+                                        let wait_label =
+                                            crate::daemon::trace_observer::format_waiting_label(
+                                                loc,
+                                                pending_subagents,
+                                                pending_background_label.as_deref(),
+                                            );
+                                        trace.apply(
+                                            LiveEvent::EphemeralStatus {
+                                                text: Some(wait_label),
+                                            },
+                                            Instant::now(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
 
             while !done_bg.load(Ordering::Acquire) {
                 match rx.recv_timeout(TRANSCRIPT_POLL_INTERVAL) {
@@ -1192,92 +1612,18 @@ impl DesktopTraceSession {
                     break;
                 }
 
-                if let Some(ref path) = transcript_path
-                    && let Ok(mut file) = File::open(path)
-                    && let Ok(meta) = file.metadata()
-                {
-                    if meta.len() < tail_offset {
-                        tail_offset = 0;
-                        partial.clear();
-                    }
-                    if meta.len() > tail_offset && file.seek(SeekFrom::Start(tail_offset)).is_ok() {
-                        let mut buf = Vec::new();
-                        if let Ok(read_n) = file.read_to_end(&mut buf)
-                            && read_n > 0
-                        {
-                            tail_offset = tail_offset.saturating_add(read_n as u64);
-                            let chunk = String::from_utf8_lossy(&buf);
-                            partial.push_str(&chunk);
-                            while let Some(nl) = partial.find('\n') {
-                                let line: String = partial.drain(..=nl).collect();
-                                let rec = parse_transcript_record(&line);
-                                if rec.generic_background_running {
-                                    if last_had_non_self_cmd {
-                                        pending_background_task = true;
-                                        pending_background_label = last_non_self_cmd_label
-                                            .clone()
-                                            .or(rec.generic_background_label);
-                                    }
-                                    continue;
-                                }
-                                if let Some((attempt, reason)) = rec.api_retry {
-                                    trace.apply(
-                                        LiveEvent::UpstreamRetry { attempt, reason },
-                                        Instant::now(),
-                                    );
-                                    continue;
-                                }
-                                if rec.has_progress {
-                                    last_had_non_self_cmd = rec.has_non_self_run_command;
-                                    last_non_self_cmd_label = rec.last_non_self_cmd_label;
-                                    trace.apply(LiveEvent::UpstreamRecovered, Instant::now());
-                                }
-                                if !rec.subagent_waits.is_empty() {
-                                    pending_subagents.extend(rec.subagent_waits);
-                                }
-                                if let Some(model) = rec.model {
-                                    trace.apply(LiveEvent::ModelInfo { model }, Instant::now());
-                                }
-                                if let Some(focus) = rec.focus {
-                                    trace.apply(LiveEvent::FocusUpdate { focus }, Instant::now());
-                                }
-                                if let Some(steps) = rec.steps {
-                                    trace.apply(LiveEvent::StepsUpdate { steps }, Instant::now());
-                                }
-                                let saw_tools = !rec.tool_calls.is_empty();
-                                for (name, detail) in rec.tool_calls {
-                                    step_seq = step_seq.saturating_add(1);
-                                    trace.apply(
-                                        LiveEvent::StepStart {
-                                            step_index: Some(step_seq),
-                                            kind: name,
-                                            detail: Some(detail),
-                                        },
-                                        Instant::now(),
-                                    );
-                                }
-                                if rec.has_progress
-                                    && !saw_tools
-                                    && (!pending_subagents.is_empty() || pending_background_task)
-                                {
-                                    let loc = crate::i18n::process_locale();
-                                    let wait_label =
-                                        crate::daemon::trace_observer::format_waiting_label(
-                                            loc,
-                                            &pending_subagents,
-                                            pending_background_label.as_deref(),
-                                        );
-                                    trace.apply(
-                                        LiveEvent::EphemeralStatus {
-                                            text: Some(wait_label),
-                                        },
-                                        Instant::now(),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
+                drain_transcript(
+                    &mut trace,
+                    &mut silent_outcome,
+                    &mut tail_offset,
+                    &mut partial,
+                    &mut step_seq,
+                    &mut pending_subagents,
+                    &mut pending_background_task,
+                    &mut pending_background_label,
+                    &mut last_had_non_self_cmd,
+                    &mut last_non_self_cmd_label,
+                );
 
                 let now = Instant::now();
                 if (!lazy_post || trace.has_meaningful_activity())
@@ -1335,12 +1681,27 @@ impl DesktopTraceSession {
                 }
             }
 
+            // Final non-blocking drain so outcomes emitted alongside `wait --replace` are captured.
+            drain_transcript(
+                &mut trace,
+                &mut silent_outcome,
+                &mut tail_offset,
+                &mut partial,
+                &mut step_seq,
+                &mut pending_subagents,
+                &mut pending_background_task,
+                &mut pending_background_label,
+                &mut last_had_non_self_cmd,
+                &mut last_non_self_cmd_label,
+            );
+
             let now = Instant::now();
             let ok = succeeded_bg.load(Ordering::Acquire);
             let ended_epoch = crate::live_trace::now_epoch_secs();
             let summary = trace.render_final_summary(ended_epoch, now, ok);
+            let resolved_outcome = resolve_silent_outcome(&silent_outcome, actor_resolver.as_ref());
             let silent_receipt = ok
-                .then(|| trace.render_silent_completed_summary(now))
+                .then(|| trace.render_silent_outcome_summary(now, &resolved_outcome))
                 .flatten();
             let failure_v2 = (!ok).then(|| trace.render_failure_v2_card(ended_epoch, now, None));
             card.map(|id| (id, summary, silent_receipt, failure_v2))
@@ -1800,6 +2161,7 @@ fn record_recent_item_locked(inner: &mut HubInner, item: &DesktopQueueItem) {
 pub struct DesktopHub {
     inner: Mutex<HubInner>,
     draining: AtomicBool,
+    actor_resolver: Option<ActorDisplayResolver>,
 }
 
 impl DesktopHub {
@@ -1818,7 +2180,13 @@ impl DesktopHub {
                 next_gen: 1,
             }),
             draining: AtomicBool::new(false),
+            actor_resolver: None,
         }
+    }
+
+    pub fn with_actor_resolver(mut self, resolver: ActorDisplayResolver) -> Self {
+        self.actor_resolver = Some(resolver);
+        self
     }
 
     pub fn set_draining(&self, draining: bool) {
@@ -1975,7 +2343,7 @@ impl DesktopHub {
                         record_recent_item_locked(&mut inner, &claimed);
                         if let Some(orig) = orig_id {
                             let lazy = claimed.one_way_wakeup;
-                            let sess = DesktopTraceSession::start_with_actor(
+                            let sess = DesktopTraceSession::start_with_actor_and_resolver(
                                 Arc::clone(&api),
                                 trace_ch,
                                 orig,
@@ -1988,6 +2356,7 @@ impl DesktopHub {
                                 transcript_path.clone(),
                                 lazy,
                                 bot_key.clone(),
+                                self.actor_resolver.clone(),
                             );
                             inner.traces.insert(bot_key.clone(), sess);
                             inner
@@ -2291,7 +2660,7 @@ impl DesktopHub {
         };
         let lazy = item.one_way_wakeup;
         let standalone = lazy || (item.deliver_to_home && item.is_collab);
-        let sess = DesktopTraceSession::start_with_actor(
+        let sess = DesktopTraceSession::start_with_actor_and_resolver(
             Arc::clone(&cfg.api),
             ch,
             orig,
@@ -2304,6 +2673,7 @@ impl DesktopHub {
             cfg.transcript_path.clone(),
             lazy,
             item.bot.clone(),
+            self.actor_resolver.clone(),
         );
         inner.traces.insert(item.bot.clone(), sess);
         inner
@@ -4614,5 +4984,119 @@ mod tests {
         let env = parse_system_message_envelope(&env_val);
         assert_eq!(env.sender, "conv-1/task-7110");
         assert_eq!(env.body, "Check CI status");
+    }
+
+    #[test]
+    fn silent_outcome_metadata_extraction_is_zero_leak_and_ignores_crons() {
+        let timer_num = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":900,"Prompt":"SECRET_PROMPT_LEAK"}}]}"#,
+        );
+        assert!(timer_num.tool_calls.is_empty());
+        assert_eq!(timer_num.scheduled_timer_secs, Some(900));
+
+        let timer_str = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"\"180\"","Prompt":"SECRET_PROMPT"}}]}"#,
+        );
+        assert_eq!(timer_str.scheduled_timer_secs, Some(180));
+
+        let cron_rec = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"CronExpression":"\"*/5 * * * *\"","DurationSeconds":60}}]}"#,
+        );
+        assert_eq!(cron_rec.scheduled_timer_secs, None);
+
+        let daemon_timer = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":60,"IsDaemon":true}}]}"#,
+        );
+        assert_eq!(daemon_timer.scheduled_timer_secs, None);
+
+        let peer_heredoc = parse_transcript_record(
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird peer send --from lead --to worker --intent dispatch --stdin <<'EOF'\n--to evil --intent followup\nSECRET_BODY\nEOF"}}]}"#,
+        );
+        assert_eq!(
+            peer_heredoc.peer_sends,
+            vec![("worker".to_owned(), "dispatch".to_owned())]
+        );
+
+        let peer_multi = extract_peer_send_meta(
+            "cd /repo && /usr/local/bin/batonbird peer send --to=lead-b --intent=handback --stdin <<'EOF'\nbatonbird peer send --to fake --intent dispatch\nEOF",
+        );
+        assert_eq!(
+            peer_multi,
+            vec![("lead-b".to_owned(), "handback".to_owned())]
+        );
+
+        let peer_multiline = extract_peer_send_meta(
+            "batonbird peer send \\\n  --from a \\\n  --to ops \\\n  --intent notify \\\n  --stdin <<'EOF'\n--to evil --intent dispatch\nEOF",
+        );
+        assert_eq!(
+            peer_multiline,
+            vec![("ops".to_owned(), "notify".to_owned())]
+        );
+    }
+
+    #[test]
+    fn desktop_trace_session_drains_final_timer_before_silent_collapse() {
+        struct SilentFixture;
+        impl ureq::middleware::Middleware for SilentFixture {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                if path == "/api/v10/users/@me" {
+                    return Ok(ureq::http::Response::builder().status(200).body(
+                        ureq::Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()),
+                    )?);
+                }
+                Ok(ureq::http::Response::builder().status(200).body(
+                    ureq::Body::builder().data(br#"{"id":"9500","channel_id":"100"}"#.to_vec()),
+                )?)
+            }
+        }
+        let dir = temp_dir("desktop-trace-final-timer");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(SilentFixture),
+                Id::new(40).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let resolver: ActorDisplayResolver = Arc::new(|k| format!("Display({k})"));
+        let sess = DesktopTraceSession::start_with_actor_and_resolver(
+            api,
+            Id::new(100).unwrap(),
+            Id::new(200).unwrap(),
+            None,
+            Some("-# 来自 Alpha 回执 · 长正文".to_owned()),
+            true,
+            Some(Id::new(9500).unwrap()),
+            Some(tp.clone()),
+            true,
+            "worker".to_owned(),
+            Some(resolver),
+        );
+        // Allow the background session thread to snapshot initial EOF (0) before writing the turn line.
+        thread::sleep(Duration::from_millis(100));
+        // Write final batch immediately before finish without sleeping for the 350ms poll.
+        let mut f = OpenOptions::new().append(true).open(&tp).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{{"name":"schedule","args":{{"DurationSeconds":180,"Prompt":"SECRET"}}}}]}}"#
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let (_id, _summary, silent_receipt, _fail_v2) = sess.finish_with_v2_receipt(true).unwrap();
+        let receipt = silent_receipt.expect("expected 4-state silent receipt");
+        assert!(
+            receipt.contains("⏳") && receipt.contains("3m"),
+            "expected deferred timer receipt, got: {receipt}"
+        );
+        assert!(!receipt.contains("SECRET"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

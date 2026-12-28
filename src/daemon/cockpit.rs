@@ -422,6 +422,15 @@ pub(crate) fn clear_recent_completions() -> bool {
     cleared
 }
 
+#[cfg(test)]
+pub(crate) fn recent_completions_count_for_channel(channel_id: u64) -> usize {
+    recent_completions_ring()
+        .lock()
+        .ok()
+        .map(|ring| ring.iter().filter(|r| r.channel_id == channel_id).count())
+        .unwrap_or(0)
+}
+
 fn collect_recent_items_from_ring(
     ring: &mut VecDeque<RecentCompletionRecord>,
     daemon: &ValidatedDaemon,

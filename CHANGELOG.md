@@ -2,6 +2,12 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.13`
+
+- Replace misleading `✅ Completed` receipts on silent non-reply turns with honest 4-state single-line gray footprints (`SilentFinishOutcome` in `live_trace.rs`, `desktop_pull.rs`, and `daemon/trace_observer.rs`): `📤 Relayed to <target>`, `⏳ Deferred (auto-check in <delay>)`, `📨 Replied silently to <target>`, and `☑️ Handled silently` (omitting generic empty silent turns).
+- Extract one-shot `schedule(DurationSeconds)` delays (ignoring standing `CronExpression`/`IsDaemon` entries and never reading `Prompt`) and `batonbird peer send` `--to`/`--intent` flags (strictly stopping before heredoc `<<` so message bodies are never scanned) with zero token cost, plus a non-mutating unread transcript peek on early `wait --replace` folds and a final non-blocking drain in `DesktopTraceSession`.
+- Remove `record_recent_completion` from `PassiveObserverState::finish_silent_active` so folded silent receipts never pollute Live Cockpit's `Unread Completions` inbox.
+
 ## `v0.10.12`
 
 - Make Live Cockpit's `✓ Mark all read` (`bb:cockpit_clear_recent`) button update the card instantly via Discord native `type: 7` (`UPDATE_MESSAGE`) using a pure in-memory `CockpitController::clear_recent_and_render_v2` fast path (zero network probes). Atomically clears `recent_completions`, updates `last_change_epoch` in `cockpit.json`, advances the sync fingerprint (`inline_gen`) to prevent duplicate background `PATCH`es, dismisses stale buttons idempotently even when already empty, and falls back to `DEFERRED_UPDATE_MESSAGE` + `invalidate_sync_cache_and_request_sync` if the inline callback fails.

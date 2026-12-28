@@ -108,6 +108,7 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "clone_to_root_policy": daemon.config.peer_bus.clone_to_root_policy.as_str(),
         "trusted_admin_bot_count": trusted_admin_bots.len(),
         "trusted_admin_bots": trusted_admin_bots,
+        "lifecycle_hooks_count": daemon.config.lifecycle_hooks.len(),
         "legacy_guard": true,
         "external_volumes_checked": probes_checked,
         "external_volumes_ok": true,
@@ -538,6 +539,7 @@ mod tests {
         assert_eq!(out["shadow_routes"], 1);
         assert_eq!(out["trusted_admin_bot_count"], 0);
         assert_eq!(out["trusted_admin_bots"], json!([]));
+        assert_eq!(out["lifecycle_hooks_count"], 0);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -666,5 +668,6 @@ mod tests {
         let summary = summarize_counts(&pinned, 0);
         assert_eq!(summary["trusted_admin_bot_count"], 1);
         assert_eq!(summary["trusted_admin_bots"], json!(["88"]));
+        assert_eq!(summary["lifecycle_hooks_count"], 0);
     }
 }

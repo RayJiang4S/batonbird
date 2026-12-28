@@ -19,6 +19,7 @@ pub mod gateway_loop;
 pub mod grok_pty;
 pub mod init;
 pub mod jobs;
+pub mod lifecycle_hooks;
 pub mod model_catalog;
 pub mod overrides;
 pub mod pagination;

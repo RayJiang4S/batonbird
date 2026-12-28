@@ -19,7 +19,8 @@ use super::{
 use crate::{
     collab::is_restricted_shared_domain,
     daemon_config::{
-        CompiledRoute, DaemonRuntimeSpec, LaneMode, RouteSpec, RouteSurfaceSpec, ValidatedDaemon,
+        CompiledRoute, DaemonRuntimeSpec, LaneMode, LifecycleHookEvent, RouteSpec,
+        RouteSurfaceSpec, ValidatedDaemon,
     },
     discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
     lane_runtime::{
@@ -2326,6 +2327,16 @@ fn apply_native_lock_sync(
         false,
         true,
     );
+    ctx.lifecycle_runner.spawn_hooks(
+        &ctx.daemon.config.lifecycle_hooks,
+        LifecycleHookEvent::CloneArchive,
+        super::lifecycle_hooks::LifecycleHookTrigger::ThreadLock,
+        archived_rec.clone(),
+        None,
+        ctx.daemon.config.state_dir.clone(),
+        ctx.clients.get(&archived_rec.owner_bot).cloned(),
+        None,
+    );
 }
 
 fn apply_native_unlock_sync(
@@ -2344,15 +2355,40 @@ fn apply_native_unlock_sync(
             &revived_rec.name,
             &revived_rec.clone_id,
         );
-        if let Some(mid) =
-            api.send_standalone_segment(tid, &notice, FLAG_SUPPRESS_NOTIFICATIONS, None, &[])
-        {
-            ctx.clones
-                .update_watermark(&revived_rec.clone_id, mid.get());
-        }
+        let receipt = api
+            .send_standalone_segment(tid, &notice, FLAG_SUPPRESS_NOTIFICATIONS, None, &[])
+            .map(|mid| {
+                ctx.clones
+                    .update_watermark(&revived_rec.clone_id, mid.get());
+                super::lifecycle_hooks::LifecycleReceiptTarget::PlainText {
+                    channel: tid,
+                    message_id: mid,
+                    base_content: notice,
+                }
+            });
+        ctx.lifecycle_runner.spawn_hooks(
+            &ctx.daemon.config.lifecycle_hooks,
+            LifecycleHookEvent::CloneRevive,
+            super::lifecycle_hooks::LifecycleHookTrigger::ThreadUnlock,
+            revived_rec.clone(),
+            None,
+            ctx.daemon.config.state_dir.clone(),
+            Some(Arc::clone(api)),
+            receipt,
+        );
     } else {
         ctx.clones
             .finish_thread_sync(revived_rec.thread_id, false, false, Instant::now());
+        ctx.lifecycle_runner.spawn_hooks(
+            &ctx.daemon.config.lifecycle_hooks,
+            LifecycleHookEvent::CloneRevive,
+            super::lifecycle_hooks::LifecycleHookTrigger::ThreadUnlock,
+            revived_rec.clone(),
+            None,
+            ctx.daemon.config.state_dir.clone(),
+            None,
+            None,
+        );
     }
 }
 
@@ -2427,11 +2463,13 @@ pub(crate) fn handle_thread_update_sync(
     }
 }
 
-pub(crate) fn handle_clone_archive(
+pub(crate) fn handle_clone_archive_core(
     ctx: &Arc<DesktopIpcContext>,
     clone_id: &str,
     summary_opt: Option<&str>,
-) -> Value {
+    fire_cli_hook: bool,
+) -> (Value, Option<CloneRecord>) {
+    let mut transitioned: Option<CloneRecord> = None;
     let res: Result<Value> = (|| {
         let prev_status = ctx.clones.get(clone_id.trim()).map(|r| r.status);
         let rec = ctx.clones.archive(clone_id.trim())?;
@@ -2473,6 +2511,21 @@ pub(crate) fn handle_clone_archive(
             );
             handback_ok = hb.is_ok_and(|v| v["ok"] == true);
         }
+        if prev_status == Some(CloneStatus::Active) {
+            if fire_cli_hook {
+                ctx.lifecycle_runner.spawn_hooks(
+                    &ctx.daemon.config.lifecycle_hooks,
+                    LifecycleHookEvent::CloneArchive,
+                    super::lifecycle_hooks::LifecycleHookTrigger::Cli,
+                    rec.clone(),
+                    summary_opt.map(str::to_owned),
+                    ctx.daemon.config.state_dir.clone(),
+                    ctx.clients.get(&rec.owner_bot).cloned(),
+                    None,
+                );
+            }
+            transitioned = Some(rec.clone());
+        }
         Ok(json!({
             "ok": true,
             "clone_id": rec.clone_id,
@@ -2484,7 +2537,18 @@ pub(crate) fn handle_clone_archive(
             "handback_sent": handback_ok,
         }))
     })();
-    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+    (
+        res.unwrap_or_else(|e| json!({"ok": false, "error": e})),
+        transitioned,
+    )
+}
+
+pub(crate) fn handle_clone_archive(
+    ctx: &Arc<DesktopIpcContext>,
+    clone_id: &str,
+    summary_opt: Option<&str>,
+) -> Value {
+    handle_clone_archive_core(ctx, clone_id, summary_opt, true).0
 }
 
 pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Value {
@@ -2507,6 +2571,18 @@ pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Va
             thread_revived = revive_and_restore_thread_title(api, tid, &rec.name, assumed_title);
             ctx.clones
                 .finish_thread_sync(rec.thread_id, false, false, Instant::now());
+        }
+        if prev_status == Some(CloneStatus::Archived) {
+            ctx.lifecycle_runner.spawn_hooks(
+                &ctx.daemon.config.lifecycle_hooks,
+                LifecycleHookEvent::CloneRevive,
+                super::lifecycle_hooks::LifecycleHookTrigger::Cli,
+                rec.clone(),
+                None,
+                ctx.daemon.config.state_dir.clone(),
+                ctx.clients.get(&rec.owner_bot).cloned(),
+                None,
+            );
         }
         Ok(json!({
             "ok": true,
@@ -3538,6 +3614,7 @@ mod tests {
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -3947,6 +4024,7 @@ mod tests {
             explicit_handbacks: Arc::clone(&ctx.explicit_handbacks),
             ask_store: Arc::clone(&ctx.ask_store),
             session_pool: Arc::clone(&ctx.session_pool),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             federation: None,
             live: Arc::clone(&ctx.live),
             stopping: Arc::clone(&ctx.stopping),
@@ -4534,6 +4612,7 @@ mod tests {
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
             session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             federation: None,
             live: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -4607,6 +4686,201 @@ mod tests {
                 .iter()
                 .any(|(m, p)| m == "PUT" && p == "/api/v10/channels/9200/thread-members/42")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_cold_sleep_skips_lifecycle_hook_while_lock_and_unlock_fire() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("thread-lifecycle-hooks");
+        let archive_json = dir.join("archive.json");
+        let revive_json = dir.join("revive.json");
+        let archive_script = dir.join("archive.sh");
+        let revive_script = dir.join("revive.sh");
+        fs::write(
+            &archive_script,
+            format!("#!/bin/sh\ncat > '{}'\n", archive_json.display()),
+        )
+        .unwrap();
+        fs::write(
+            &revive_script,
+            format!("#!/bin/sh\ncat > '{}'\n", revive_json.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&archive_script, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&revive_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "lifecycle_hooks": [
+                {"event": "clone_archive", "command": [archive_script]},
+                {"event": "clone_revive", "command": [revive_script]}
+            ],
+            "bots": [
+                {"actor_key": "lead", "bot": 2, "keychain_service": "s", "keychain_account": "a"}
+            ],
+            "routes": [{
+                "lane_key": "lead-work",
+                "channel": 100,
+                "bot_actor": "lead",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            }]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let clones = Arc::new(CloneRegistry::open(&daemon.config.state_dir).unwrap());
+        clones
+            .insert(CloneRecord {
+                clone_id: "hook-clone".to_owned(),
+                owner_bot: "lead".to_owned(),
+                parent_channel: 100,
+                thread_id: 7777,
+                name: "Hook Clone".to_owned(),
+                engine: ActiveEngine::Codex,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: BTreeSet::new(),
+                linked_roots: BTreeSet::new(),
+                created_epoch: 1,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: None,
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                transport: None,
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+            })
+            .unwrap();
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: None,
+            telemetry: Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("desktop.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&clones),
+            conv_locks: Arc::new(ConversationLocks::default()),
+            overrides: Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir)),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+                &daemon,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(
+                super::super::ask::AskStore::open(&daemon.config.state_dir).unwrap(),
+            ),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        let now = Instant::now();
+        assert_eq!(
+            handle_thread_update_sync(
+                &ctx,
+                "lead",
+                &ThreadUpdateEvent {
+                    guild_id: 3,
+                    thread_id: 7777,
+                    name: Some("Hook Clone".to_owned()),
+                    archived: true,
+                    locked: false,
+                },
+                now,
+            ),
+            ThreadSyncDecision::IgnoredColdSleep
+        );
+        thread::sleep(Duration::from_millis(120));
+        assert!(!archive_json.exists());
+        assert!(!revive_json.exists());
+
+        assert_eq!(
+            handle_thread_update_sync(
+                &ctx,
+                "lead",
+                &ThreadUpdateEvent {
+                    guild_id: 3,
+                    thread_id: 7777,
+                    name: Some("Hook Clone".to_owned()),
+                    archived: true,
+                    locked: true,
+                },
+                now + Duration::from_secs(1),
+            ),
+            ThreadSyncDecision::SyncedArchive
+        );
+        let mut archived_ev: Option<Value> = None;
+        for _ in 0..60 {
+            if let Ok(raw) = fs::read_to_string(&archive_json)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                archived_ev = Some(val);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let archived_ev = archived_ev.expect("archive hook payload should be written");
+        assert_eq!(archived_ev["event"], "clone_archive");
+        assert_eq!(archived_ev["trigger"], "thread_lock");
+        assert!(!revive_json.exists());
+
+        assert_eq!(
+            handle_thread_update_sync(
+                &ctx,
+                "lead",
+                &ThreadUpdateEvent {
+                    guild_id: 3,
+                    thread_id: 7777,
+                    name: Some("✅ Hook Clone".to_owned()),
+                    archived: false,
+                    locked: false,
+                },
+                now + Duration::from_secs(20),
+            ),
+            ThreadSyncDecision::SyncedRevive
+        );
+        let mut revived_ev: Option<Value> = None;
+        for _ in 0..60 {
+            if let Ok(raw) = fs::read_to_string(&revive_json)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            {
+                revived_ev = Some(val);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let revived_ev = revived_ev.expect("revive hook payload should be written");
+        assert_eq!(revived_ev["event"], "clone_revive");
+        assert_eq!(revived_ev["trigger"], "thread_unlock");
         let _ = fs::remove_dir_all(&dir);
     }
 }

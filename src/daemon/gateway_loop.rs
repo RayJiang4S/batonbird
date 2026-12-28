@@ -369,6 +369,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         explicit_handbacks: Arc::new(super::peer_bus::ExplicitHandbackTracker::default()),
         ask_store,
         session_pool: Arc::clone(&session_pool),
+        lifecycle_runner: Arc::new(super::lifecycle_hooks::LifecycleHookRunner::new()),
         federation,
         live: Arc::clone(&live),
         stopping: Arc::clone(&ipc_stopping),
@@ -1315,8 +1316,12 @@ fn run_bot_gateway(
                         }));
                     }
                     ButtonAction::CloneArchive { clone_id } => {
-                        let res =
-                            super::clone::handle_clone_archive(&spec.ipc_ctx, &clone_id, None);
+                        let (res, archived_rec) = super::clone::handle_clone_archive_core(
+                            &spec.ipc_ctx,
+                            &clone_id,
+                            None,
+                            false,
+                        );
                         if res["ok"] == true {
                             let label = match locale {
                                 crate::i18n::Locale::En => {
@@ -1333,6 +1338,29 @@ fn run_bot_gateway(
                                 crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
                                 &card,
                             );
+                            if let Some(rec) = archived_rec {
+                                let receipt = std::num::NonZeroU64::new(parsed.channel_id)
+                                    .zip(std::num::NonZeroU64::new(parsed.message_id))
+                                    .map(|(channel, message_id)| {
+                                        super::lifecycle_hooks::LifecycleReceiptTarget::ArchiveV2Card {
+                                            channel,
+                                            message_id,
+                                            clone_id,
+                                            base_label: label,
+                                            locale,
+                                        }
+                                    });
+                                spec.ipc_ctx.lifecycle_runner.spawn_hooks(
+                                    &spec.ipc_ctx.daemon.config.lifecycle_hooks,
+                                    crate::daemon_config::LifecycleHookEvent::CloneArchive,
+                                    super::lifecycle_hooks::LifecycleHookTrigger::Button,
+                                    rec,
+                                    None,
+                                    spec.ipc_ctx.daemon.config.state_dir.clone(),
+                                    Some(Arc::clone(&spec.api)),
+                                    receipt,
+                                );
+                            }
                         } else {
                             let err = res["error"].as_str().unwrap_or("unknown");
                             let card = crate::components_v2::status_notice_card(

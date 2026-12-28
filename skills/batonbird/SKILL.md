@@ -72,6 +72,7 @@ When the user asks to set up or initialize BatonBird (e.g., "Help me initialize 
   - List / Link / Unlink: `batonbird clone list [--owner <bot>] [--all]`, `link <a> <b>`, `unlink <a> <b>`
   - Archive (sends summary auto-handback, locks Thread, preserves disk sessions): `batonbird clone archive <clone_id> --stdin`
   - Revive losslessly: `batonbird clone revive <clone_id>`
+  - Optional `lifecycle_hooks` (`v0.10.11`): configure `clone_archive` / `clone_revive` hooks (`timeout_sec` in `1..=60`, default `15`) to pipe lifecycle JSON (`event`, `trigger`: `cli` | `button` | `thread_lock` | `thread_unlock`, `clone_id`, `clone_name`, `owner_bot`, `thread_id`, `parent_channel`, `trust_domain`, `summary`) to local scripts asynchronously; non-empty stdout `{"note": "..."}` (or first line, `<= 80` chars) patches the archive/unlock receipt in place. `Close Thread` cold sleep never triggers `clone_archive`.
 
 ## 3. Safety & Authority Rules
 

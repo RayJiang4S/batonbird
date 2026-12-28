@@ -925,6 +925,31 @@ impl DiscordPreview {
         ok
     }
 
+    /// Edit an existing plain-text message without emitting live-trace telemetry.
+    pub fn patch_plain_text_message(
+        &self,
+        channel: NonZeroU64,
+        msg_id: NonZeroU64,
+        content: &str,
+    ) -> bool {
+        if msg_id <= channel
+            || content.trim().is_empty()
+            || content.contains('\0')
+            || content.encode_utf16().count() > 1950
+        {
+            return false;
+        }
+        let path = format!("/channels/{channel}/messages/{msg_id}");
+        let body = json!({
+            "content": content,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return false;
+        };
+        self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200
+    }
+
     /// Post an unanchored standalone silent Embed trace card (used by the passive
     /// desktop transcript observer when no explicit Discord message ID triggered the turn).
     pub fn trace_post_standalone_embed_unanchored(

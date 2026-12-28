@@ -508,6 +508,35 @@ pub struct ReactionHookSpec {
     pub timeout_sec: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LifecycleHookEvent {
+    CloneArchive,
+    CloneRevive,
+}
+
+impl LifecycleHookEvent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CloneArchive => "clone_archive",
+            Self::CloneRevive => "clone_revive",
+        }
+    }
+}
+
+fn default_lifecycle_hook_timeout_secs() -> u64 {
+    15
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleHookSpec {
+    pub event: LifecycleHookEvent,
+    pub command: Vec<String>,
+    #[serde(default = "default_lifecycle_hook_timeout_secs")]
+    pub timeout_sec: u64,
+}
+
 fn default_cockpit_debounce_secs() -> u64 {
     5
 }
@@ -588,6 +617,8 @@ pub struct DaemonConfig {
     pub local_peers: Vec<LocalPeerSpec>,
     #[serde(default)]
     pub reaction_hooks: Vec<ReactionHookSpec>,
+    #[serde(default)]
+    pub lifecycle_hooks: Vec<LifecycleHookSpec>,
     #[serde(default)]
     pub federation: Option<FederationConfig>,
     pub bots: Vec<BotSpec>,
@@ -815,6 +846,22 @@ impl ValidatedDaemon {
             }
             if !(1..=120).contains(&hook.timeout_sec) {
                 return Err("daemon_reaction_hook_config");
+            }
+        }
+        let mut seen_lifecycle_hooks = BTreeSet::new();
+        for hook in &cfg.lifecycle_hooks {
+            let Some(exe) = hook.command.first() else {
+                return Err("daemon_lifecycle_hook_config");
+            };
+            if !valid_abs_no_parent(Path::new(exe))
+                || hook
+                    .command
+                    .iter()
+                    .any(|a| a.contains('\0') || a.chars().any(char::is_control))
+                || !(1..=60).contains(&hook.timeout_sec)
+                || !seen_lifecycle_hooks.insert((hook.event, hook.command.clone()))
+            {
+                return Err("daemon_lifecycle_hook_config");
             }
         }
         let mut seen_lanes = BTreeSet::new();
@@ -2319,6 +2366,64 @@ mod tests {
             .unwrap_err(),
             "daemon_reaction_hook_config"
         );
+    }
+
+    #[test]
+    fn daemon_config_validates_lifecycle_hooks_fail_closed() {
+        let base = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": "/private/tmp/bb-state",
+            "bots": [{"actor_key": "bot-a", "bot": 2, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "bot-a-solo",
+                "channel": 100,
+                "bot_actor": "bot-a",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": "/private/tmp/bb-q",
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            }]
+        });
+
+        let mut ok_doc = base.clone();
+        ok_doc["lifecycle_hooks"] = json!([
+            {"event": "clone_archive", "command": ["/usr/bin/true"]},
+            {"event": "clone_revive", "command": ["/usr/bin/true", "--revive"], "timeout_sec": 30}
+        ]);
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&ok_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(compiled.config.lifecycle_hooks.len(), 2);
+        assert_eq!(compiled.config.lifecycle_hooks[0].timeout_sec, 15);
+        assert_eq!(compiled.config.lifecycle_hooks[1].timeout_sec, 30);
+
+        for bad in [
+            json!([{"event": "clone_archive", "command": ["scripts/hook.sh"]}]),
+            json!([{"event": "clone_archive", "command": ["/tmp/../bin/hook.sh"]}]),
+            json!([{"event": "clone_archive", "command": ["/usr/bin/true", "bad\narg"]}]),
+            json!([{"event": "clone_archive", "command": []}]),
+            json!([{"event": "clone_archive", "command": ["/usr/bin/true"], "timeout_sec": 0}]),
+            json!([{"event": "clone_archive", "command": ["/usr/bin/true"], "timeout_sec": 61}]),
+            json!([
+                {"event": "clone_archive", "command": ["/usr/bin/true"]},
+                {"event": "clone_archive", "command": ["/usr/bin/true"]}
+            ]),
+        ] {
+            let mut bad_doc = base.clone();
+            bad_doc["lifecycle_hooks"] = bad;
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_doc).unwrap()).unwrap()
+                )
+                .unwrap_err(),
+                "daemon_lifecycle_hook_config"
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.11`
+
+- Add generic 0-token Clone Thread `lifecycle_hooks` (`clone_archive` and `clone_revive`) reusing the `env_clear()` sandboxed runner from `reaction_hooks`: fail-closed config validation (`command` absolute without `..`, no control chars, `timeout_sec` in `1..=60` default `15`, unique `(event, command)`), exact stdin JSON payload (`event`, `trigger`: `cli` | `button` | `thread_lock` | `thread_unlock`, `clone_id`, `clone_name`, `owner_bot`, `thread_id`, `parent_channel`, `trust_domain`, `summary`), async non-blocking execution that never blocks Gateway heartbeats or IPC, and optional in-place single-line receipt patching from stdout `{"note": "..."}` or first plain-text line (`<= 80` UTF-8 chars; zero Discord calls when empty). `Close Thread` cold sleep never fires `clone_archive`.
+- Surface `lifecycle_hooks_count` in `--offline-check` and `--check` JSON summaries.
+
 ## `v0.10.10`
 
 - Fix desktop Antigravity `Orchestrator (Neon / Carbon)` model detection in `read_latest_transcript_model_info`: recognize `gemini-flash-worker-agy` execution turns, parse `<USER_SETTINGS_CHANGE>` `Model Selection` strictly outside `<USER_REQUEST>` (injection-safe), stop misclassifying fixed `Gemini Neon`/`Helium` Plan-Execute turns as Orchestrator, and prevent `gemini-flash-worker-*` from overwriting active Orchestrator labels on live trace cards.

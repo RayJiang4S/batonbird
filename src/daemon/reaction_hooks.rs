@@ -20,8 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HOOK_DEDUPE_WINDOW: Duration = Duration::from_secs(10);
+pub(crate) const HOOK_DEDUPE_WINDOW: Duration = Duration::from_secs(10);
 const MAX_HOOK_STDERR_BYTES: u64 = 4096;
+const MAX_HOOK_STDOUT_BYTES: u64 = 4096;
 
 /// Match an owner-only `MESSAGE_REACTION_ADD` event against configured `reaction_hooks`.
 pub fn parse_owner_reaction_hook(
@@ -90,13 +91,16 @@ pub fn build_reaction_hook_payload(
 }
 
 /// Run a configured local hook command with `env_clear()`, JSON stdin, and a
-/// strict timeout. Returns bounded stderr snippet on failure.
-pub fn run_hook_command(
-    hook: &ReactionHookSpec,
+/// strict timeout. Captures bounded stdout when `capture_stdout` is true and
+/// returns bounded stderr snippet on failure.
+pub(crate) fn run_sandboxed_hook_command(
+    command: &[String],
+    timeout_sec: u64,
     payload_json: &[u8],
     state_dir: &Path,
-) -> std::result::Result<(), String> {
-    let exe = hook.command.first().ok_or("empty_command")?;
+    capture_stdout: bool,
+) -> std::result::Result<String, String> {
+    let exe = command.first().ok_or("empty_command")?;
     let mut cmd = Command::new(exe);
     cmd.env_clear();
     for key in ["HOME", "PATH", "LANG", "LC_ALL", "USER"] {
@@ -105,21 +109,31 @@ pub fn run_hook_command(
         }
     }
     cmd.env("TMPDIR", resolve_tmpdir(Some(state_dir)));
-    cmd.args(&hook.command[1..])
+    cmd.args(&command[1..])
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(if capture_stdout {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("spawn_failed: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(payload_json);
     }
-    let deadline = Instant::now() + Duration::from_secs(hook.timeout_sec.max(1));
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
-                    return Ok(());
+                    let mut out_buf = String::new();
+                    if capture_stdout && let Some(stdout) = child.stdout.take() {
+                        let _ = stdout
+                            .take(MAX_HOOK_STDOUT_BYTES)
+                            .read_to_string(&mut out_buf);
+                    }
+                    return Ok(out_buf);
                 }
                 let mut err_buf = String::new();
                 if let Some(stderr) = child.stderr.take() {
@@ -148,6 +162,23 @@ pub fn run_hook_command(
             }
         }
     }
+}
+
+/// Run a configured local hook command with `env_clear()`, JSON stdin, and a
+/// strict timeout. Returns bounded stderr snippet on failure.
+pub fn run_hook_command(
+    hook: &ReactionHookSpec,
+    payload_json: &[u8],
+    state_dir: &Path,
+) -> std::result::Result<(), String> {
+    run_sandboxed_hook_command(
+        &hook.command,
+        hook.timeout_sec,
+        payload_json,
+        state_dir,
+        false,
+    )
+    .map(|_| ())
 }
 
 /// Deduplicates concurrent or rapid duplicate reaction hook executions.

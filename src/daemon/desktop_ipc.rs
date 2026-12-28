@@ -180,16 +180,39 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 &in_flight_clones,
                 &ctx.socket_path,
             );
-            let open_peer_chains = ctx
+            let open_peer_chains: Vec<crate::collab::OpenChainSummary> = ctx
                 .collab_ledger
                 .as_ref()
                 .and_then(|m| m.lock().ok())
                 .map(|ledger| {
-                    ledger.open_chains(
-                        super::peer_bus::LOCAL_BUS_SURFACE_ID,
-                        crate::live_trace::now_epoch_secs(),
-                        24 * 3600,
-                    )
+                    let archived_ids: std::collections::BTreeSet<String> = ctx
+                        .clones
+                        .list(None, true)
+                        .into_iter()
+                        .filter(|c| c.status == super::clone::CloneStatus::Archived)
+                        .flat_map(|c| {
+                            let mut ids = vec![c.clone_id];
+                            if let Some(actor) = c.desktop_actor {
+                                ids.push(actor);
+                            }
+                            ids
+                        })
+                        .collect();
+                    ledger
+                        .open_chains(
+                            super::peer_bus::LOCAL_BUS_SURFACE_ID,
+                            crate::live_trace::now_epoch_secs(),
+                            24 * 3600,
+                        )
+                        .into_iter()
+                        .filter(|ch| {
+                            let from_arch =
+                                ch.from.as_deref().is_some_and(|a| archived_ids.contains(a));
+                            let to_arch =
+                                ch.to.as_deref().is_some_and(|a| archived_ids.contains(a));
+                            !from_arch && !to_arch
+                        })
+                        .collect()
                 })
                 .unwrap_or_default();
             if let Some(obj) = snap.as_object_mut() {
@@ -3594,6 +3617,71 @@ mod tests {
         assert_eq!(chains[0]["thread"], "t-7777");
         assert_eq!(chains[0]["from"], "bot-a");
         assert_eq!(chains[0]["to"], "bot-b");
+
+        // Chains involving an archived clone are filtered out of Status output.
+        let archived_id = "clone-old-temp";
+        ctx_val
+            .clones
+            .insert(super::super::clone::CloneRecord {
+                clone_id: archived_id.to_owned(),
+                owner_bot: "bot-a".to_owned(),
+                thread_id: 9001,
+                name: "Old Temp".to_owned(),
+                engine: super::super::engines::ActiveEngine::Agy,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: super::super::clone::CloneStatus::Active,
+                engine_sessions: std::collections::BTreeMap::new(),
+                last_active_engine: Some(super::super::engines::ActiveEngine::Agy),
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: std::collections::BTreeSet::new(),
+                linked_roots: std::collections::BTreeSet::new(),
+                created_epoch: 100,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: None,
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                parent_channel: 100,
+                transport: None,
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::default(),
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            })
+            .unwrap();
+        let _ = ctx_val.clones.archive(archived_id).unwrap();
+        {
+            let mut ledger = ctx_val.collab_ledger.as_ref().unwrap().lock().unwrap();
+            let _ = ledger
+                .admit_peer_turn(crate::collab::PeerAdmitRequest {
+                    surface: &surf,
+                    msg_id: 7778,
+                    reply_to: None,
+                    is_notify: false,
+                    limits: crate::collab::CollabLimits {
+                        max_hops: 5,
+                        max_auto_turns: 5,
+                    },
+                    sender_actor: Some(archived_id),
+                    receiver_actor: Some("bot-a"),
+                    normalized_content_hash: None,
+                    now_epoch: crate::live_trace::now_epoch_secs(),
+                    per_chain_auto_turns: true,
+                })
+                .unwrap();
+        }
+        let snap2 = handle_desktop_ipc(&ctx_val, DesktopIpcRequest::Status);
+        let chains2 = snap2["open_peer_chains"].as_array().unwrap();
+        assert_eq!(chains2.len(), 1);
+        assert_eq!(chains2[0]["chain_root"], 7777);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

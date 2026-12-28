@@ -106,6 +106,7 @@ pub(super) const AUTO_REPLY_PUSH_TTL: Duration = Duration::from_secs(30 * 60);
 pub(super) const AUTO_REPLY_PUSH_CAP_PER_ACTOR: usize = 16;
 const AUTO_REPLY_PREFIX_FP_CHARS: usize = 256;
 pub(super) const ONE_WAY_IDLE_SETTLE_GRACE: Duration = Duration::from_secs(15);
+pub(super) const ORPHAN_IN_FLIGHT_IDLE_GRACE: Duration = Duration::from_secs(60);
 
 pub(super) fn fnv1a_normalized(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
@@ -234,14 +235,14 @@ struct PendingSidecarPush {
 }
 
 #[derive(Clone, Debug)]
-struct PendingAutoReply {
-    channel: u64,
-    msg_id: u64,
-    fingerprint: u64,
-    prefix_fingerprint: Option<(usize, u64)>,
-    pushed_at: Instant,
-    reply_gen_at_push: u64,
-    matched_step: Option<u64>,
+pub(super) struct PendingAutoReply {
+    pub(super) channel: u64,
+    pub(super) msg_id: u64,
+    pub(super) fingerprint: u64,
+    pub(super) prefix_fingerprint: Option<(usize, u64)>,
+    pub(super) pushed_at: Instant,
+    pub(super) reply_gen_at_push: u64,
+    pub(super) matched_step: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -296,8 +297,9 @@ pub(super) struct HubInner {
     sidecar_last_seen: Option<Instant>,
     sidecar_version: Option<String>,
     sidecar_conv_states: BTreeMap<String, (SidecarConvState, Instant)>,
+    pub(super) sidecar_idle_since: BTreeMap<String, Instant>,
     sidecar_inflight_pushes: BTreeMap<(String, u64), PendingSidecarPush>,
-    auto_reply_pushes: BTreeMap<String, VecDeque<PendingAutoReply>>,
+    pub(super) auto_reply_pushes: BTreeMap<String, VecDeque<PendingAutoReply>>,
     next_sidecar_cmd_id: u64,
     pending_sidecar_commands: VecDeque<SidecarCommandJob>,
     inflight_sidecar_commands: BTreeMap<u64, SidecarCommandWaiter>,
@@ -357,6 +359,7 @@ impl DesktopHub {
                 sidecar_last_seen: None,
                 sidecar_version: None,
                 sidecar_conv_states: BTreeMap::new(),
+                sidecar_idle_since: BTreeMap::new(),
                 sidecar_inflight_pushes: BTreeMap::new(),
                 auto_reply_pushes: BTreeMap::new(),
                 next_sidecar_cmd_id: 1,
@@ -536,6 +539,7 @@ impl DesktopHub {
                 let channel = item.channel;
                 let one_way_wakeup = item.one_way_wakeup;
                 let sender_label = item.sender_label.clone();
+                inner.sidecar_idle_since.remove(actor);
                 if as_user {
                     let reply_gen_at_push =
                         inner.channel_reply_gen.get(&channel).copied().unwrap_or(0);
@@ -778,6 +782,7 @@ impl DesktopHub {
             };
             if ok {
                 inner.push_backoff.remove(actor);
+                inner.sidecar_idle_since.remove(actor);
                 record_recent_item_locked(&mut inner, &pending.item);
                 let displaced = if pending.item.one_way_wakeup
                     && inner.passive_observed_actors.contains(actor)
@@ -887,6 +892,8 @@ impl DesktopHub {
         let mut should_wake_sidecar = false;
         let mut settled_actors: Vec<String> = Vec::new();
         let mut settled_traces: Vec<(DesktopTraceSession, ActiveTraceMeta)> = Vec::new();
+        let mut settled_orphans: Vec<(String, u64)> = Vec::new();
+        let now_epoch = crate::live_trace::now_epoch_secs();
         if let Ok(mut inner) = self.inner.lock() {
             inner.sidecar_last_seen = Some(now);
             for st in states {
@@ -905,6 +912,12 @@ impl DesktopHub {
                 if finished_one_way && st.reachable {
                     settled_actors.push(actor.clone());
                 }
+                let idle_since = if is_idle_reachable {
+                    Some(*inner.sidecar_idle_since.entry(actor.clone()).or_insert(now))
+                } else {
+                    inner.sidecar_idle_since.remove(&actor);
+                    None
+                };
                 if is_idle_reachable
                     && (state_changed || finished_one_way)
                     && inner
@@ -928,7 +941,59 @@ impl DesktopHub {
                 {
                     settled_traces.push((sess, meta));
                 }
+                if let Some(idle_at) = idle_since
+                    && inner.push_actors.contains(&actor)
+                    && now.saturating_duration_since(idle_at) >= ORPHAN_IN_FLIGHT_IDLE_GRACE
+                    && !inner.traces.contains_key(&actor)
+                    && !inner
+                        .sidecar_inflight_pushes
+                        .keys()
+                        .any(|(a, _)| a == &actor)
+                {
+                    if let Some(q) = inner.auto_reply_pushes.get_mut(&actor) {
+                        q.retain(|e| now.duration_since(e.pushed_at) <= AUTO_REPLY_PUSH_TTL);
+                    }
+                    let orphan_id = inner
+                        .queues
+                        .get(&actor)
+                        .and_then(|q| q.in_flight(&actor))
+                        .filter(|item| {
+                            item.received_epoch <= 0
+                                || now_epoch.saturating_sub(item.received_epoch)
+                                    >= ORPHAN_IN_FLIGHT_IDLE_GRACE.as_secs() as i64
+                        })
+                        .filter(|item| {
+                            !inner
+                                .auto_reply_pushes
+                                .get(&actor)
+                                .is_some_and(|q| q.iter().any(|e| e.msg_id == item.msg_id))
+                        })
+                        .map(|item| item.msg_id);
+                    if let Some(mid) = orphan_id
+                        && let Some(q) = inner.queues.get_mut(&actor)
+                        && q.complete_in_flight(&actor, Some(mid))
+                            .ok()
+                            .flatten()
+                            .is_some()
+                    {
+                        if inner
+                            .unreplied_human_turns
+                            .get(&actor)
+                            .is_some_and(|u| u.msg_id == mid)
+                        {
+                            inner.unreplied_human_turns.remove(&actor);
+                        }
+                        dirty = true;
+                        settled_orphans.push((actor, mid));
+                    }
+                }
             }
+        }
+        for (actor, mid) in settled_orphans {
+            let _ = crate::daemon::emit(json!({
+                "desktop_orphan_in_flight_settled": mid,
+                "actor": actor,
+            }));
         }
         for (sess, meta) in settled_traces {
             crate::daemon::cockpit::clear_stale_failure_for_channel(meta.channel.get());

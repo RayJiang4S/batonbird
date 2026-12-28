@@ -1563,6 +1563,43 @@ impl CollabLedger {
         items
     }
 
+    /// Close all active chains on `surface_id` whose last sender or recipient
+    /// matches `actor`, persisting only when at least one chain transitioned.
+    pub fn close_chains_for_actor(
+        &mut self,
+        surface_id: u64,
+        actor: &str,
+        now_epoch: i64,
+    ) -> io::Result<usize> {
+        let target = actor.trim();
+        if surface_id == 0 || target.is_empty() {
+            return Ok(0);
+        }
+        let Some(state) = self.data.surfaces.get_mut(&surface_id) else {
+            return Ok(0);
+        };
+        let mut closed_count = 0usize;
+        for chain in state.chains.values_mut() {
+            if chain.effective_status() != ChainStatus::Active {
+                continue;
+            }
+            if chain.last_from.as_deref() == Some(target)
+                || chain.last_to.as_deref() == Some(target)
+            {
+                chain.closed = true;
+                chain.status = ChainStatus::Closed;
+                if now_epoch > chain.last_activity_epoch {
+                    chain.last_activity_epoch = now_epoch;
+                }
+                closed_count += 1;
+            }
+        }
+        if closed_count > 0 {
+            self.persist()?;
+        }
+        Ok(closed_count)
+    }
+
     /// Record an outbound execution outcome (error or normalized output hash)
     /// and pairwise handoff timestamp. Returns `Some(EscalationReason)` if the
     /// chain just tripped a loop/error guardrail and became `EscalatedToHuman`.
@@ -2659,6 +2696,65 @@ mod tests {
             })
             .unwrap();
         assert!(ledger.open_chains(500, 5_130, 3_600).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_chains_for_actor_closes_only_matching_active_chains() {
+        let dir = temp_dir("close-chains-actor");
+        let mut ledger = CollabLedger::open(&dir).unwrap();
+        let surf = CollabSurface::PrivateCollab {
+            guild: 3,
+            channel: 500,
+            owner: 1,
+            allowed_bots: BTreeSet::from([10, 20]),
+            trust_domain: "personal".to_owned(),
+        };
+        let limits = CollabLimits {
+            max_hops: 5,
+            max_auto_turns: 5,
+        };
+        for (mid, from, to) in [
+            (2001, "clone-arch", "lead"),
+            (2002, "lead", "clone-arch"),
+            (2003, "lead", "other-active"),
+        ] {
+            let _ = ledger
+                .admit_peer_turn(PeerAdmitRequest {
+                    surface: &surf,
+                    msg_id: mid,
+                    reply_to: None,
+                    is_notify: false,
+                    limits,
+                    sender_actor: Some(from),
+                    receiver_actor: Some(to),
+                    normalized_content_hash: None,
+                    now_epoch: 6_000,
+                    per_chain_auto_turns: true,
+                })
+                .unwrap();
+        }
+        assert_eq!(ledger.open_chains(500, 6_010, 3_600).len(), 3);
+        assert_eq!(
+            ledger
+                .close_chains_for_actor(500, "clone-arch", 6_020)
+                .unwrap(),
+            2
+        );
+        let remaining = ledger.open_chains(500, 6_025, 3_600);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].chain_root, 2003);
+        // Re-running is idempotent (0 changes).
+        assert_eq!(
+            ledger
+                .close_chains_for_actor(500, "clone-arch", 6_030)
+                .unwrap(),
+            0
+        );
+        // Persisted across reopen.
+        drop(ledger);
+        let reloaded = CollabLedger::open(&dir).unwrap();
+        assert_eq!(reloaded.open_chains(500, 6_035, 3_600).len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }

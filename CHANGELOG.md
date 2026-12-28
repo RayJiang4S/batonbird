@@ -2,6 +2,12 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.15.1`
+
+- Exclude live Components V2 progress cards (`FLAG_IS_COMPONENTS_V2` or `nonce == "bb:p:<original>"`) inside `ReservedReply::reconcile_mode` and `readback_mode` (`src/gateway/wire/discord.rs`) so transient POST readback checks never misclassify a bot's own empty-content progress card as `receipt_content` or hide a missing reply behind a false `has_pair` match.
+- Auto-heal orphaned desktop `in_flight` queue records left across daemon restarts (`src/desktop_pull/hub.rs`): when a `desktop_push` actor continuously reports authoritative `reachable && RUN_STATE_IDLE` for `>= 60s` with no active trace, no pending Sidecar push, an `in_flight` age `>= 60s`, and no unexpired matching `auto_reply_pushes` claim, clear the stale `in_flight`, prune matching `unreplied_human_turns`, emit `desktop_orphan_in_flight_settled`, and refresh Live Cockpit.
+- Close open `peer_bus` chains involving archived clones on both CLI `clone archive` and native Discord `ThreadLock` (`CollabLedger::close_chains_for_actor`), and filter archived clone chains out of `DesktopIpcRequest::Status` `open_peer_chains`.
+
 ## `v0.15.0`
 
 - Split `src/daemon/engines.rs` into pluggable submodules under `src/daemon/engines/` (`adapter.rs`, `handoff.rs`, `codex.rs`, `grok.rs`, `mod.rs`) backed by an object-safe `EngineAdapter` trait and static registry, routing control-plane metadata, badges, default models/efforts, quota pool mapping, model validation, transport lookup, and session extraction through `adapter_for(...)` with zero cross-engine imports between sibling adapters.

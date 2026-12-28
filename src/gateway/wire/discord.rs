@@ -139,6 +139,16 @@ pub struct ReservedReply<'a> {
     pub answer: &'a str,
 }
 
+fn is_trace_card_row(row: &Value, original: &str) -> bool {
+    let flags = row["flags"].as_u64().unwrap_or(0);
+    if (flags & crate::components_v2::FLAG_IS_COMPONENTS_V2) != 0 {
+        return true;
+    }
+    row["nonce"]
+        .as_str()
+        .is_some_and(|n| n == format!("bb:p:{original}"))
+}
+
 impl ReservedReply<'_> {
     /// Validate the router's complete outbound frame and the current input,
     /// then ask the lease holder to recheck membership immediately before POST.
@@ -509,7 +519,9 @@ impl ReservedReply<'_> {
                 return Err("receipt_page_full");
             }
             let has_pair = rows.iter().any(|row| {
-                row["author"]["id"] == bot && row["message_reference"]["message_id"] == original
+                row["author"]["id"] == bot
+                    && row["message_reference"]["message_id"] == original
+                    && !is_trace_card_row(row, &original)
             });
             if !has_pair && known.is_none() && pass == 0 {
                 continue;
@@ -531,6 +543,7 @@ impl ReservedReply<'_> {
                     if rows.iter().any(|r| {
                         r["author"]["id"] == bot
                             && r["message_reference"]["message_id"] == original
+                            && !is_trace_card_row(r, &original)
                             && r["content"] != self.answer
                     }) {
                         "receipt_content"
@@ -564,9 +577,11 @@ impl ReservedReply<'_> {
             return None;
         }
         let mut found = None;
+        let orig_str = self.original.to_string();
         for row in rows {
             if row["author"]["id"] != self.bot.to_string()
-                || row["message_reference"]["message_id"] != self.original.to_string()
+                || row["message_reference"]["message_id"] != orig_str
+                || is_trace_card_row(row, &orig_str)
             {
                 continue;
             }
@@ -1457,6 +1472,67 @@ mod receipts {
             *bad.pointer_mut(k).unwrap() = json!("bad");
             assert!(target().readback_id(&json!([bad])).is_none());
         }
+    }
+    #[test]
+    fn reconcile_skips_live_v2_trace_cards() {
+        struct PageFixture(Value);
+        impl Middleware for PageFixture {
+            fn handle(
+                &self,
+                request: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                let path = request.uri().path().to_string();
+                let body = match path.as_str() {
+                    "/api/v10/users/@me" => json!({"id":"7","bot":true}),
+                    "/api/v10/channels/11/messages/21" => input(),
+                    "/api/v10/channels/11/messages" => self.0.clone(),
+                    _ => json!({}),
+                };
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(serde_json::to_vec(&body).unwrap()))?)
+            }
+        }
+        let v2_card = json!({
+            "channel_id": "11",
+            "id": "22",
+            "author": {"id": "7", "bot": true},
+            "content": "",
+            "type": 19,
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "timestamp": "now",
+            "tts": false,
+            "mention_everyone": false,
+            "attachments": [],
+            "embeds": [],
+            "edited_timestamp": null,
+            "message_reference": {"channel_id": "11", "message_id": "21"},
+            "referenced_message": input(),
+            "nonce": "bb:p:21"
+        });
+        // (a) V2 trace card + matching real reply -> reconciles cleanly to Ok(ack).
+        let api_both = DiscordPreview::connect(
+            PreviewHttp::fixture(PageFixture(json!([v2_card, receipt()]))),
+            target().bot,
+            |_| false,
+        )
+        .unwrap();
+        let ack = target().reconcile(&api_both, None, || true).unwrap();
+        assert_eq!(ack["receipt"]["id"], "23");
+        assert_eq!(ack["method"], "page");
+
+        // (b) V2 trace card alone (reply never landed) -> receipt_no_pair, never receipt_content.
+        let api_only_card = DiscordPreview::connect(
+            PreviewHttp::fixture(PageFixture(json!([v2_card]))),
+            target().bot,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(
+            target().reconcile(&api_only_card, None, || true),
+            Err("receipt_no_pair")
+        );
     }
     #[test]
     fn rest_reply_profile_fields_do_not_change_authority() {

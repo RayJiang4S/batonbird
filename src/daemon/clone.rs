@@ -3037,6 +3037,23 @@ pub(crate) fn handle_thread_update_sync(
             ctx.session_pool.evict_scope(&archived_rec.clone_id);
             ctx.wakes
                 .cancel_wakes_for_target(&archived_rec.clone_id, "clone_archived");
+            if let Some(ref ledger_arc) = ctx.collab_ledger
+                && let Ok(mut ledger) = ledger_arc.lock()
+            {
+                let now_epoch = crate::live_trace::now_epoch_secs();
+                let _ = ledger.close_chains_for_actor(
+                    super::peer_bus::LOCAL_BUS_SURFACE_ID,
+                    &archived_rec.clone_id,
+                    now_epoch,
+                );
+                if let Some(ref actor) = archived_rec.desktop_actor {
+                    let _ = ledger.close_chains_for_actor(
+                        super::peer_bus::LOCAL_BUS_SURFACE_ID,
+                        actor,
+                        now_epoch,
+                    );
+                }
+            }
             if let Some(ref actor) = archived_rec.desktop_actor {
                 sync_push_actor_state(ctx, actor);
                 cleanup_archived_clone_desktop_queue(ctx, actor);
@@ -3108,6 +3125,23 @@ pub(crate) fn handle_clone_archive_core(
         ctx.session_pool.evict_scope(&rec.clone_id);
         ctx.wakes
             .cancel_wakes_for_target(&rec.clone_id, "clone_archived");
+        if let Some(ref ledger_arc) = ctx.collab_ledger
+            && let Ok(mut ledger) = ledger_arc.lock()
+        {
+            let now_epoch = crate::live_trace::now_epoch_secs();
+            let _ = ledger.close_chains_for_actor(
+                super::peer_bus::LOCAL_BUS_SURFACE_ID,
+                &rec.clone_id,
+                now_epoch,
+            );
+            if let Some(ref actor) = rec.desktop_actor {
+                let _ = ledger.close_chains_for_actor(
+                    super::peer_bus::LOCAL_BUS_SURFACE_ID,
+                    actor,
+                    now_epoch,
+                );
+            }
+        }
         if let Some(ref actor) = rec.desktop_actor {
             sync_push_actor_state(ctx, actor);
             cleanup_archived_clone_desktop_queue(ctx, actor);

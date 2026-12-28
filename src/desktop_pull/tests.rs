@@ -3023,3 +3023,76 @@ fn incremental_transcript_reader_handles_partial_lines_and_truncation() {
     assert!(b3.lines[0].contains("\"step_index\":9"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sidecar_idle_grace_auto_heals_orphan_in_flight_without_clearing_live_claims() {
+    let dir = temp_dir("orphan-in-flight");
+    let q = DesktopQueue::open(&dir.join("q")).unwrap();
+    let mut queues = BTreeMap::new();
+    queues.insert("perf".to_owned(), q);
+    let hub = DesktopHub::new(queues);
+    hub.set_push_actor("perf", true);
+
+    let mut item = sample_item("perf", 9001);
+    item.received_epoch = crate::live_trace::now_epoch_secs() - 180;
+    {
+        let mut inner = hub.inner.lock().unwrap();
+        let q = inner.queues.get_mut("perf").unwrap();
+        q.enqueue(item.clone()).unwrap();
+        let _ = q.claim_next_push_with_policy("perf", true).unwrap();
+    }
+    assert_eq!(hub.in_flight("perf").map(|i| i.msg_id), Some(9001));
+
+    let idle_state = SidecarConvState {
+        actor: "perf".to_owned(),
+        conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+        reachable: true,
+        run_state: "RUN_STATE_IDLE".to_owned(),
+        update_time: None,
+    };
+
+    // 1. Before grace period elapses -> must keep in_flight.
+    let _ = hub.sidecar_report_states(vec![idle_state.clone()]);
+    assert_eq!(hub.in_flight("perf").map(|i| i.msg_id), Some(9001));
+
+    // 2. Even past idle grace, an active auto_reply_pushes claim protects in_flight.
+    {
+        let mut inner = hub.inner.lock().unwrap();
+        inner.sidecar_idle_since.insert(
+            "perf".to_owned(),
+            Instant::now() - ORPHAN_IN_FLIGHT_IDLE_GRACE - Duration::from_secs(5),
+        );
+        inner
+            .auto_reply_pushes
+            .entry("perf".to_owned())
+            .or_default()
+            .push_back(PendingAutoReply {
+                channel: 100,
+                msg_id: 9001,
+                fingerprint: 1,
+                prefix_fingerprint: None,
+                pushed_at: Instant::now(),
+                reply_gen_at_push: 0,
+                matched_step: None,
+            });
+    }
+    let _ = hub.sidecar_report_states(vec![idle_state.clone()]);
+    assert_eq!(hub.in_flight("perf").map(|i| i.msg_id), Some(9001));
+
+    // 3. Once active claim is gone (e.g., daemon restarted) and idle >= grace -> auto-heals!
+    {
+        let mut inner = hub.inner.lock().unwrap();
+        inner.auto_reply_pushes.clear();
+        inner.sidecar_idle_since.insert(
+            "perf".to_owned(),
+            Instant::now() - ORPHAN_IN_FLIGHT_IDLE_GRACE - Duration::from_secs(5),
+        );
+    }
+    let _ = hub.sidecar_report_states(vec![idle_state]);
+    assert!(hub.in_flight("perf").is_none());
+
+    // Persisted cleanly on disk as well.
+    let reopened = DesktopQueue::open(&dir.join("q")).unwrap();
+    assert!(reopened.in_flight("perf").is_none());
+    let _ = fs::remove_dir_all(&dir);
+}

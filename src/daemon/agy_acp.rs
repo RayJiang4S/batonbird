@@ -95,6 +95,10 @@ use std::{
 };
 
 const STEER_ACK_WINDOW: Duration = Duration::from_millis(250);
+#[cfg(not(test))]
+const HANDSHAKE_RETRY_BACKOFF: Duration = Duration::from_millis(1500);
+#[cfg(test)]
+const HANDSHAKE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgySessionFingerprint {
@@ -549,6 +553,16 @@ impl AgyAcpHandle {
             return Err("stream");
         }
         if resp.get("error").is_some_and(|e| !e.is_null()) {
+            let code = resp.pointer("/error/code").cloned().unwrap_or(Value::Null);
+            let raw_msg = resp
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let _ = super::emit(json!({
+                "agy_rpc_error": method,
+                "code": code,
+                "message": redact_and_clip(raw_msg, None, 160),
+            }));
             return Err("rpc_error");
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
@@ -892,9 +906,8 @@ pub(crate) fn run_agy_turn_on_pool(
     if !running() {
         return Err("inactive");
     }
-    let handle = pool.acquire_or_spawn_agy(scope_id, spec, restricted)?;
-    struct AgyInFlightReset<'a>(&'a AgyAcpHandle);
-    impl Drop for AgyInFlightReset<'_> {
+    struct AgyInFlightReset(Arc<AgyAcpHandle>);
+    impl Drop for AgyInFlightReset {
         fn drop(&mut self) {
             if let Ok(mut active) = self.0.active_turn.lock()
                 && let Some(mut turn) = active.take()
@@ -911,113 +924,147 @@ pub(crate) fn run_agy_turn_on_pool(
             self.0.touch();
         }
     }
-    let _inflight = AgyInFlightReset(&handle);
 
     let trimmed_sid = existing_sid.map(str::trim).filter(|s| !s.is_empty());
-    let loaded = handle.loaded_session_id.lock().ok().and_then(|g| g.clone());
     let cwd_str = spec.cwd.to_string_lossy();
-
-    let (session_id, initial_model) = if fork_session && let Some(sid) = trimmed_sid {
-        let res = match handle.rpc_call(
-            "session/fork",
-            json!({"sessionId": sid, "cwd": cwd_str, "mcpServers": []}),
-            RPC_HANDSHAKE_TIMEOUT,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                drop(_inflight);
-                pool.evict_scope(scope_id);
-                return Err(e);
-            }
-        };
-        let new_sid = res["sessionId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
-                pool.evict_scope(scope_id);
-                "agy_session_id_missing"
-            })?;
-        let cur_model = res
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        (new_sid, cur_model)
-    } else if let Some(sid) = trimmed_sid {
-        if loaded.as_deref() == Some(sid) {
-            let cur_model = handle.current_model_id.lock().ok().and_then(|g| g.clone());
-            (sid.to_owned(), cur_model)
-        } else {
-            let res = match handle.rpc_call(
-                "session/resume",
-                json!({"sessionId": sid, "cwd": cwd_str, "mcpServers": []}),
-                RPC_HANDSHAKE_TIMEOUT,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    drop(_inflight);
-                    pool.evict_scope(scope_id);
-                    return Err(e);
+    let mut handshaked: Option<(Arc<AgyAcpHandle>, AgyInFlightReset, String)> = None;
+    for attempt in 0..=1u8 {
+        let handle = match pool.acquire_or_spawn_agy(scope_id, spec, restricted) {
+            Ok(h) => h,
+            Err(err) => {
+                if attempt == 0
+                    && running()
+                    && matches!(err, "rpc_error" | "rpc_timeout" | "stream")
+                {
+                    let _ = super::emit(json!({
+                        "agy_handshake_retry": true,
+                        "scope": scope_id,
+                        "reason": err,
+                        "attempt": 1,
+                    }));
+                    let deadline = Instant::now() + HANDSHAKE_RETRY_BACKOFF;
+                    while Instant::now() < deadline {
+                        if !running() {
+                            return Err("inactive");
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    continue;
                 }
-            };
-            let resumed_sid = res["sessionId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| sid.to_owned());
-            let cur_model = res
-                .pointer("/models/currentModelId")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            (resumed_sid, cur_model)
-        }
-    } else {
-        let mut params = json!({"cwd": cwd_str, "mcpServers": []});
-        if let Some(append) = system_prompt_append
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": append}}});
-        }
-        let res = match handle.rpc_call("session/new", params, RPC_HANDSHAKE_TIMEOUT) {
-            Ok(v) => v,
-            Err(e) => {
-                drop(_inflight);
-                pool.evict_scope(scope_id);
-                return Err(e);
+                return Err(err);
             }
         };
-        let new_sid = res["sessionId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| {
+        let inflight = AgyInFlightReset(Arc::clone(&handle));
+        let loaded = handle.loaded_session_id.lock().ok().and_then(|g| g.clone());
+        let handshake_res: Result<String> = (|| {
+            let (session_id, initial_model) = if fork_session && let Some(sid) = trimmed_sid {
+                let res = handle.rpc_call(
+                    "session/fork",
+                    json!({"sessionId": sid, "cwd": cwd_str, "mcpServers": []}),
+                    RPC_HANDSHAKE_TIMEOUT,
+                )?;
+                let new_sid = res["sessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or("agy_session_id_missing")?;
+                let cur_model = res
+                    .pointer("/models/currentModelId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                (new_sid, cur_model)
+            } else if let Some(sid) = trimmed_sid {
+                if loaded.as_deref() == Some(sid) {
+                    let cur_model = handle.current_model_id.lock().ok().and_then(|g| g.clone());
+                    (sid.to_owned(), cur_model)
+                } else {
+                    let res = handle.rpc_call(
+                        "session/resume",
+                        json!({"sessionId": sid, "cwd": cwd_str, "mcpServers": []}),
+                        RPC_HANDSHAKE_TIMEOUT,
+                    )?;
+                    let resumed_sid = res["sessionId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| sid.to_owned());
+                    let cur_model = res
+                        .pointer("/models/currentModelId")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    (resumed_sid, cur_model)
+                }
+            } else {
+                let mut params = json!({"cwd": cwd_str, "mcpServers": []});
+                if let Some(append) = system_prompt_append
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": append}}});
+                }
+                let res = handle.rpc_call("session/new", params, RPC_HANDSHAKE_TIMEOUT)?;
+                let new_sid = res["sessionId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .ok_or("agy_session_id_missing")?;
+                let cur_model = res
+                    .pointer("/models/currentModelId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                (new_sid, cur_model)
+            };
+
+            if let Ok(mut g) = handle.loaded_session_id.lock() {
+                *g = Some(session_id.clone());
+            }
+            if loaded.as_deref() != Some(session_id.as_str())
+                && let Ok(mut g) = handle.current_model_id.lock()
+            {
+                *g = initial_model;
+            }
+            handle.sync_model_and_effort(
+                &session_id,
+                &resolved.model,
+                resolved.effort.as_deref(),
+            )?;
+            Ok(session_id)
+        })();
+
+        match handshake_res {
+            Ok(session_id) => {
+                handshaked = Some((handle, inflight, session_id));
+                break;
+            }
+            Err(err) => {
+                drop(inflight);
                 pool.evict_scope(scope_id);
-                "agy_session_id_missing"
-            })?;
-        let cur_model = res
-            .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        (new_sid, cur_model)
+                if attempt == 0
+                    && running()
+                    && matches!(err, "rpc_error" | "rpc_timeout" | "stream")
+                {
+                    let _ = super::emit(json!({
+                        "agy_handshake_retry": true,
+                        "scope": scope_id,
+                        "reason": err,
+                        "attempt": 1,
+                    }));
+                    let deadline = Instant::now() + HANDSHAKE_RETRY_BACKOFF;
+                    while Instant::now() < deadline {
+                        if !running() {
+                            return Err("inactive");
+                        }
+                        thread::sleep(Duration::from_millis(50));
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    let Some((handle, _inflight, session_id)) = handshaked else {
+        return Err("stream");
     };
-
-    if let Ok(mut g) = handle.loaded_session_id.lock() {
-        *g = Some(session_id.clone());
-    }
-    if loaded.as_deref() != Some(session_id.as_str())
-        && let Ok(mut g) = handle.current_model_id.lock()
-    {
-        *g = initial_model;
-    }
-
-    if let Err(e) =
-        handle.sync_model_and_effort(&session_id, &resolved.model, resolved.effort.as_deref())
-    {
-        drop(_inflight);
-        pool.evict_scope(scope_id);
-        return Err(e);
-    }
 
     if let Some(ref tx) = progress_tx {
         let _ = tx.try_send(LiveEvent::ModelInfo {
@@ -1425,7 +1472,16 @@ def finish_prompt_chain(sid, req_id, base_text):
 if sys.argv[1:3] != ["acp", "--stdio"]:
     sys.exit(2)
 
-log({{"event": "boot", "argv": sys.argv[1:]}})
+BOOT_FILE = LOG + ".boots"
+try:
+    with open(BOOT_FILE, "r") as bf:
+        boot_num = int(bf.read().strip()) + 1
+except Exception:
+    boot_num = 1
+with open(BOOT_FILE, "w") as bf:
+    bf.write(str(boot_num))
+
+log({{"event": "boot", "argv": sys.argv[1:], "boot_num": boot_num}})
 model_id = "gemini-4-neon-high"
 in_prompt = False
 
@@ -1447,10 +1503,15 @@ for raw in sys.stdin:
         active_session = "agy-forked-uuid-1"
         send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": active_session, "models": {{"currentModelId": model_id}}}}}})
     elif m == "session/set_model":
-        model_id = p["modelId"]
-        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+        if (MODE == "handshake_flaky_once" and boot_num == 1) or MODE == "handshake_always_fail":
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32001, "message": "failed to get model config: loadCodeAssist: EOF"}}}})
+        else:
+            model_id = p["modelId"]
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
     elif m == "session/set_config_option":
-        if p.get("configId") == "thought_level" and "orchestrator" in model_id:
+        if p.get("configId") == "model" and ((MODE == "handshake_flaky_once" and boot_num == 1) or MODE == "handshake_always_fail"):
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32001, "message": "failed to get model config: loadCodeAssist: EOF"}}}})
+        elif p.get("configId") == "thought_level" and "orchestrator" in model_id:
             send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32602, "message": "not offered"}}}})
         else:
             send({{"jsonrpc": "2.0", "id": rid, "result": {{"configOptions": []}}}})
@@ -1458,6 +1519,9 @@ for raw in sys.stdin:
         with state_lock:
             cancelled = True
     elif m == "session/prompt":
+        if MODE == "post_prompt_fail":
+            send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32002, "message": "turn failed after prompt"}}}})
+            continue
         txt = p["prompt"][0]["text"]
         sid = p["sessionId"]
         with state_lock:
@@ -2054,6 +2118,118 @@ for raw in sys.stdin:
         assert_eq!(discover_agy_acp_log_path(&dir, 42), Some(p));
         assert_eq!(discover_agy_acp_log_path(&dir, 99), None);
         assert_eq!(discover_agy_acp_log_path(&dir, 0), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handshake_retries_once_pre_prompt_and_never_retries_post_prompt() {
+        let dir = base_dir("handshake-retry");
+        let models = test_models();
+        let pool = EngineSessionPool::new();
+
+        // 1. Transient EOF on boot 1 succeeds transparently on retry boot 2.
+        let exe_flaky = write_mock_agy(&dir, "handshake_flaky_once");
+        let spec_flaky = AgyTurnSpec {
+            guild: Id::new(1).unwrap(),
+            owner: Id::new(2).unwrap(),
+            bot: Id::new(3).unwrap(),
+            channel: Id::new(4).unwrap(),
+            profile: Id::new(5).unwrap(),
+            worker: Id::new(6).unwrap(),
+            conversation: "11111111-2222-3333-4444-555555555555",
+            models: &models,
+            executable: &exe_flaky,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            system_prompt_file: None,
+            sandbox: false,
+            model_override: Some(MODEL),
+            planner_override: Some(PLANNER),
+            effort_override: None,
+            dynamic_models: &[],
+        };
+        let out = pool
+            .run_agy_turn(
+                "flaky",
+                &spec_flaky,
+                false,
+                "hello",
+                Some("sid-1"),
+                false,
+                None,
+                None,
+                &|| true,
+                || {},
+            )
+            .unwrap();
+        assert!(out.text.contains("base:hello"));
+        let flaky_boots: u32 =
+            fs::read_to_string(dir.join("mock-agy-handshake_flaky_once.log.boots"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert_eq!(flaky_boots, 2);
+
+        // 2. Persistent rpc_error stops after exactly 2 handshake attempts.
+        let exe_always = write_mock_agy(&dir, "handshake_always_fail");
+        let spec_always = AgyTurnSpec {
+            executable: &exe_always,
+            ..spec_flaky
+        };
+        let err = pool
+            .run_agy_turn(
+                "always-fail",
+                &spec_always,
+                false,
+                "hello",
+                Some("sid-2"),
+                false,
+                None,
+                None,
+                &|| true,
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(err, "rpc_error");
+        let always_boots: u32 =
+            fs::read_to_string(dir.join("mock-agy-handshake_always_fail.log.boots"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert_eq!(always_boots, 2);
+
+        // 3. Failure AFTER session/prompt is sent must NEVER retry (boots == 1).
+        let exe_post = write_mock_agy(&dir, "post_prompt_fail");
+        let spec_post = AgyTurnSpec {
+            executable: &exe_post,
+            ..spec_flaky
+        };
+        let err_post = pool
+            .run_agy_turn(
+                "post-fail",
+                &spec_post,
+                false,
+                "hello",
+                Some("sid-3"),
+                false,
+                None,
+                None,
+                &|| true,
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(err_post, "agy_turn_failed");
+        let post_boots: u32 = fs::read_to_string(dir.join("mock-agy-post_prompt_fail.log.boots"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(post_boots, 1);
+
+        pool.shutdown_all();
         let _ = fs::remove_dir_all(&dir);
     }
 

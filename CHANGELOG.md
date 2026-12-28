@@ -2,6 +2,16 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.12.3`
+
+- Add pre-prompt idempotent handshake retry and `rpc_error` diagnostics for headless `agy acp`:
+  - Retries once with a short backoff (`1.5s`) after evicting a dead session strictly before `session/prompt` is written (`acquire_or_spawn_agy`, `session/fork`, `session/resume`, `session/new`, `sync_model_and_effort`), transparently recovering from transient cold-start `loadCodeAssist: EOF` failures without ever retrying post-prompt errors.
+  - Emits sanitized JSON-RPC `error.code` / `error.message` (`agy_rpc_error`) logs and adds bilingual `rpc_error` labels and notices in `live_trace.rs` and `lane_runtime.rs`.
+- Reuse `reaction_hooks`'s 0-token rich message extractor inside `format_quote_block_named` so quoting Components V2, Embed, or forwarded snapshot cards exposes readable body text (skipping interactive chrome and pure mention noise) while preserving plain text quotes verbatim.
+- Fix desktop `Orchestrator` model detection and `>768 KiB` transcript truncation in `read_latest_transcript_model_info`:
+  - Adds a reverse chunked scan (`512 KiB` chunks carrying straddling partial lines) with a bounded `(path, len, mtime, head_64)` cache (`64` entries) when `<USER_SETTINGS_CHANGE>` ages past the `768 KiB` tail window.
+  - Detects Antigravity desktop Plan/Execute Orchestrator sessions via engine-injected `SYSTEM_MESSAGE` (`source: "SYSTEM"`, `"Plan mode is off/on"` markers) appearing chronologically after the latest `<USER_SETTINGS_CHANGE>`, upgrading `Gemini Neon` / `Gemini Carbon` to `Orchestrator (Neon)` / `Orchestrator (Carbon)` while preserving exact single-model labels when no switch occurred.
+
 ## `v0.12.2`
 
 - Enrich `reaction_hooks` stdin JSON payload with deterministic, 0-token rich text extraction while keeping all existing fields (including raw `content`) backwards compatible:

@@ -90,6 +90,11 @@ batonbird-daemon progress <bot> --for <msg_id> --text <str> [--socket <path>]
 batonbird-daemon status [--json] [--socket <path>]
 ```
 
+- **`v0.12.3` runtime resilience & desktop model accuracy**:
+  - Desktop `transcript.jsonl` model detection falls back to a cached reverse chunked scan (`512 KiB` chunks carrying straddling partial lines) past `768 KiB` and upgrades `Gemini Neon` / `Gemini Carbon` to `Orchestrator` when native `Plan mode is off/on` `SYSTEM_MESSAGE` transitions appear after the latest `<USER_SETTINGS_CHANGE>`.
+  - Headless `agy acp` performs `1` pre-prompt idempotent handshake retry (`1.5s` backoff) on transient `rpc_error`/`rpc_timeout`/`stream` failures and logs sanitized `agy_rpc_error` details; post-prompt failures are never retried.
+  - Quoted Components V2, Embed, and forwarded snapshot cards reuse `reaction_hooks`'s 0-token rich message extractor automatically inside `format_quote_block_named` (plain text quotes remain verbatim).
+
 ## Phase 2.2 — `desktop_pull` Runtime & 0-Token Transcript `LiveTraceCard`
 
 - **Persistent queue + `0600` Unix socket IPC** (`src/desktop_pull.rs`):

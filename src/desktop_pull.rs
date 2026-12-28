@@ -23,12 +23,12 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const DEFAULT_OFFLINE_NOTICE_DELAY: Duration = Duration::from_secs(3);
@@ -1269,35 +1269,143 @@ fn parse_user_settings_model_selection(content: &str) -> Option<TranscriptModelI
     last_parsed
 }
 
+const MODEL_TAIL_WINDOW_BYTES: u64 = 768 * 1024;
+const MODEL_BACKSCAN_CHUNK_BYTES: u64 = 512 * 1024;
+const MAX_MODEL_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, Debug)]
+struct LargeTranscriptModelCacheEntry {
+    len: u64,
+    modified: Option<SystemTime>,
+    head_64: [u8; 64],
+    result: Option<TranscriptModelInfo>,
+}
+
+static LARGE_TRANSCRIPT_MODEL_CACHE: OnceLock<
+    Mutex<BTreeMap<PathBuf, LargeTranscriptModelCacheEntry>>,
+> = OnceLock::new();
+
+fn read_file_head_64(file: &mut File) -> Option<[u8; 64]> {
+    let mut head = [0u8; 64];
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let n = file.read(&mut head).ok()?;
+    if n == 0 {
+        return None;
+    }
+    Some(head)
+}
+
+fn is_desktop_plan_execute_system_message(val: &Value) -> bool {
+    if val["type"].as_str() != Some("SYSTEM_MESSAGE") {
+        return false;
+    }
+    if !val["source"].as_str().is_none_or(|s| s == "SYSTEM") {
+        return false;
+    }
+    let Some(content) = val["content"].as_str() else {
+        return false;
+    };
+    content.contains("Plan mode is off: this turn runs on the execution model")
+        || content.contains("Plan mode is on: this turn runs on the planning model")
+}
+
+fn is_desktop_planner_candidate(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("gemini-4-neon")
+        || lower.starts_with("gemini-neon")
+        || lower.starts_with("gemini-4-carbon")
+        || lower.starts_with("gemini-carbon")
+}
+
+fn upgrade_desktop_orchestrator(
+    info: TranscriptModelInfo,
+    saw_plan_exec: bool,
+) -> TranscriptModelInfo {
+    if !saw_plan_exec || crate::neon::is_agy_orchestrator(&info.model) {
+        return info;
+    }
+    let lower = info.model.to_ascii_lowercase();
+    let eff = info.effort.or_else(|| extract_model_effort_suffix(&lower));
+    if lower.starts_with("gemini-4-neon") || lower.starts_with("gemini-neon") {
+        TranscriptModelInfo {
+            model: crate::neon::MODEL.to_owned(),
+            effort: eff,
+        }
+    } else if lower.starts_with("gemini-4-carbon") || lower.starts_with("gemini-carbon") {
+        TranscriptModelInfo {
+            model: crate::neon::CARBON_ORCHESTRATOR.to_owned(),
+            effort: eff,
+        }
+    } else {
+        TranscriptModelInfo {
+            model: info.model,
+            effort: eff,
+        }
+    }
+}
+
 /// Read the latest effective model and effort from an Antigravity
-/// `transcript.jsonl` using a bounded 768 KiB tail scan. Recognizes real
-/// `Orchestrator (Neon / Carbon)` planner and `gemini-flash-worker-*` execution
-/// turns directly, parses `<USER_SETTINGS_CHANGE>` `Model Selection` strictly
-/// outside `<USER_REQUEST>`, and avoids misclassifying fixed `Gemini Neon` /
-/// `Gemini Helium` Plan-Execute turns as Orchestrator.
+/// `transcript.jsonl` using a bounded 768 KiB tail scan plus reverse chunked
+/// fallback for large files when `<USER_SETTINGS_CHANGE>` ages past the tail.
+/// Recognizes both CLI `Orchestrator (Neon / Carbon)` / `gemini-flash-worker-*`
+/// turns and desktop Plan/Execute Orchestrator sessions signaled by native
+/// `SYSTEM_MESSAGE` (`Plan mode is off/on`) transitions after the latest
+/// `<USER_SETTINGS_CHANGE>`, while preserving exact single-model labels when
+/// no transition occurred.
 pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelInfo> {
-    const WINDOW_BYTES: u64 = 768 * 1024;
     let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
-    let start = len.saturating_sub(WINDOW_BYTES);
+    let meta = file.metadata().ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+    let is_large = len > MODEL_TAIL_WINDOW_BYTES;
+    let head_64 = if is_large {
+        let h = read_file_head_64(&mut file)?;
+        let cache = LARGE_TRANSCRIPT_MODEL_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(entry) = guard.get(path)
+            && entry.len == len
+            && entry.modified == modified
+            && entry.head_64 == h
+        {
+            return entry.result.clone();
+        }
+        Some(h)
+    } else {
+        None
+    };
+
+    let start = len.saturating_sub(MODEL_TAIL_WINDOW_BYTES);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
-    file.take(WINDOW_BYTES).read_to_end(&mut buf).ok()?;
-    let mut text = String::from_utf8_lossy(&buf).into_owned();
-    if start > 0
-        && let Some(idx) = text.find('\n')
-    {
-        text = text[idx + 1..].to_owned();
-    }
+    Read::by_ref(&mut file)
+        .take(MODEL_TAIL_WINDOW_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let (mut carry, text) = if start > 0 {
+        if let Some(idx) = buf.iter().position(|&b| b == b'\n') {
+            (
+                buf[..idx].to_vec(),
+                String::from_utf8_lossy(&buf[idx + 1..]).into_owned(),
+            )
+        } else {
+            (buf, String::new())
+        }
+    } else {
+        (Vec::new(), String::from_utf8_lossy(&buf).into_owned())
+    };
 
     let mut latest_planner_model: Option<String> = None;
     let mut nearest_orchestrator: Option<String> = None;
+    let mut nearest_desktop_planner: Option<String> = None;
     let mut latest_settings: Option<(TranscriptModelInfo, bool /*after_latest_planner*/)> = None;
+    let mut saw_plan_exec_after_settings = false;
 
     for line in text.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty()
-            || (!trimmed.contains("PLANNER_RESPONSE") && !trimmed.contains("USER_SETTINGS_CHANGE"))
+            || (!trimmed.contains("PLANNER_RESPONSE")
+                && !trimmed.contains("USER_SETTINGS_CHANGE")
+                && !trimmed.contains("Plan mode is "))
         {
             continue;
         }
@@ -1317,7 +1425,15 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
                     latest_planner_model = Some(m.clone());
                 }
                 if nearest_orchestrator.is_none() && crate::neon::is_agy_orchestrator(&m) {
-                    nearest_orchestrator = Some(m);
+                    nearest_orchestrator = Some(m.clone());
+                }
+                if nearest_desktop_planner.is_none() && is_desktop_planner_candidate(&m) {
+                    nearest_desktop_planner = Some(m);
+                }
+            }
+            Some("SYSTEM_MESSAGE") if latest_settings.is_none() => {
+                if !saw_plan_exec_after_settings && is_desktop_plan_execute_system_message(&val) {
+                    saw_plan_exec_after_settings = true;
                 }
             }
             Some("USER_INPUT") if latest_settings.is_none() => {
@@ -1337,41 +1453,144 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
         }
     }
 
-    if let Some((sel, true)) = latest_settings {
-        return Some(sel);
-    }
-    let latest = latest_planner_model?;
-    if crate::neon::is_agy_orchestrator(&latest) {
-        return Some(TranscriptModelInfo {
-            model: latest,
-            effort: None,
-        });
-    }
-    if is_orchestrator_worker_model(&latest) {
-        let resolved = nearest_orchestrator
-            .or_else(|| {
-                latest_settings.as_ref().and_then(|(s, _)| {
-                    crate::neon::is_agy_orchestrator(&s.model).then(|| s.model.clone())
-                })
-            })
-            .unwrap_or_else(|| crate::neon::MODEL.to_owned());
-        return Some(TranscriptModelInfo {
-            model: resolved,
-            effort: None,
-        });
-    }
-    if let Some((sel, false)) = latest_settings
-        && ((is_gemini_plan_exec_family(&latest)
-            && (is_gemini_plan_exec_family(&sel.model)
-                || crate::neon::is_agy_orchestrator(&sel.model)))
-            || same_model_family(&sel.model, &latest))
+    // Reverse chunked fallback when `<USER_SETTINGS_CHANGE>` aged out of the 768 KiB tail.
+    if start > 0
+        && latest_settings.is_none()
+        && let Some(ref latest) = latest_planner_model
+        && !crate::neon::is_agy_orchestrator(latest)
+        && (is_gemini_plan_exec_family(latest) || is_orchestrator_worker_model(latest))
     {
-        return Some(sel);
+        let mut cursor = start;
+        while cursor > 0 && latest_settings.is_none() {
+            let chunk_start = cursor.saturating_sub(MODEL_BACKSCAN_CHUNK_BYTES);
+            let chunk_len = cursor - chunk_start;
+            if file.seek(SeekFrom::Start(chunk_start)).is_err() {
+                break;
+            }
+            let mut chunk = Vec::with_capacity(chunk_len as usize + carry.len());
+            if Read::by_ref(&mut file)
+                .take(chunk_len)
+                .read_to_end(&mut chunk)
+                .is_err()
+            {
+                break;
+            }
+            if !carry.is_empty() {
+                chunk.extend_from_slice(&carry);
+                carry.clear();
+            }
+            let inspect_slice: &[u8] = if chunk_start > 0 {
+                if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                    carry = chunk[..pos].to_vec();
+                    &chunk[pos + 1..]
+                } else {
+                    carry = chunk;
+                    cursor = chunk_start;
+                    continue;
+                }
+            } else {
+                &chunk[..]
+            };
+            for raw_line in inspect_slice.split(|&b| b == b'\n').rev() {
+                let line_str = String::from_utf8_lossy(raw_line);
+                let trimmed = line_str.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let has_settings = trimmed.contains("USER_SETTINGS_CHANGE");
+                let has_plan_mode =
+                    !saw_plan_exec_after_settings && trimmed.contains("Plan mode is ");
+                if !has_settings && !has_plan_mode {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+                if has_plan_mode && is_desktop_plan_execute_system_message(&val) {
+                    saw_plan_exec_after_settings = true;
+                }
+                if has_settings
+                    && val["type"].as_str() == Some("USER_INPUT")
+                    && let Some(content) = val["content"].as_str()
+                    && let Some(info) = parse_user_settings_model_selection(content)
+                {
+                    latest_settings = Some((info, false));
+                    break;
+                }
+            }
+            cursor = chunk_start;
+        }
     }
-    Some(TranscriptModelInfo {
-        effort: extract_model_effort_suffix(&latest.to_ascii_lowercase()),
-        model: latest,
-    })
+
+    let result = if let Some((sel, true)) = latest_settings {
+        Some(sel)
+    } else if let Some(latest) = latest_planner_model {
+        if crate::neon::is_agy_orchestrator(&latest) {
+            Some(TranscriptModelInfo {
+                model: latest,
+                effort: None,
+            })
+        } else if is_orchestrator_worker_model(&latest) {
+            let resolved = nearest_orchestrator
+                .or_else(|| {
+                    latest_settings.as_ref().and_then(|(s, _)| {
+                        crate::neon::is_agy_orchestrator(&s.model).then(|| s.model.clone())
+                    })
+                })
+                .unwrap_or_else(|| crate::neon::MODEL.to_owned());
+            Some(TranscriptModelInfo {
+                model: resolved,
+                effort: None,
+            })
+        } else if let Some((sel, false)) = latest_settings
+            && ((is_gemini_plan_exec_family(&latest)
+                && (is_gemini_plan_exec_family(&sel.model)
+                    || crate::neon::is_agy_orchestrator(&sel.model)))
+                || same_model_family(&sel.model, &latest))
+        {
+            Some(upgrade_desktop_orchestrator(
+                sel,
+                saw_plan_exec_after_settings,
+            ))
+        } else if saw_plan_exec_after_settings && is_gemini_plan_exec_family(&latest) {
+            let base = nearest_desktop_planner.unwrap_or(latest);
+            let eff = extract_model_effort_suffix(&base.to_ascii_lowercase());
+            Some(upgrade_desktop_orchestrator(
+                TranscriptModelInfo {
+                    model: base,
+                    effort: eff,
+                },
+                true,
+            ))
+        } else {
+            Some(TranscriptModelInfo {
+                effort: extract_model_effort_suffix(&latest.to_ascii_lowercase()),
+                model: latest,
+            })
+        }
+    } else {
+        None
+    };
+
+    if let Some(h) = head_64 {
+        let cache = LARGE_TRANSCRIPT_MODEL_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= MAX_MODEL_CACHE_ENTRIES && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(
+                path.to_path_buf(),
+                LargeTranscriptModelCacheEntry {
+                    len,
+                    modified,
+                    head_64: h,
+                    result: result.clone(),
+                },
+            );
+        }
+    }
+
+    result
 }
 
 /// Read the latest `model` recorded in an Antigravity `transcript.jsonl` using
@@ -4922,6 +5141,138 @@ mod tests {
             Some(TranscriptModelInfo {
                 model: "claude-opus-5-5".to_owned(),
                 effort: None,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_transcript_backscans_settings_detects_desktop_orchestrator_and_handles_boundary() {
+        let dir = temp_dir("large-transcript-orch");
+        let path = dir.join("transcript.jsonl");
+        let pad_line = format!(
+            "{}\n",
+            json!({"type": "GENERIC", "content": "x".repeat(4000)})
+        );
+        let padding = pad_line.repeat(230); // ~920 KiB > 768 KiB tail window
+        let neon_setting = r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini Neon (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#;
+        let carbon_setting = r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini Carbon (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#;
+        let plan_exec_sys = r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"Plan mode is off: this turn runs on the execution model. Carry out the plan."}"#;
+        let tail_helium =
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-helium-high","tool_calls":[]}"#;
+
+        // 1. Large single-model Gemini Neon (High) without Plan mode SYSTEM_MESSAGE stays fixed.
+        let single_neon = format!("{neon_setting}\n{padding}{tail_helium}\n");
+        fs::write(&path, &single_neon).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: "gemini-4-neon-high".to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+
+        // 2. Large desktop Orchestrator (Neon) with Plan mode SYSTEM_MESSAGE upgrades cleanly.
+        let orch_neon = format!("{neon_setting}\n{plan_exec_sys}\n{padding}{tail_helium}\n");
+        fs::write(&path, &orch_neon).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: crate::neon::MODEL.to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+
+        // 3. Large desktop Orchestrator (Carbon) upgrades cleanly.
+        let orch_carbon = format!("{carbon_setting}\n{plan_exec_sys}\n{padding}{tail_helium}\n");
+        fs::write(&path, &orch_carbon).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: crate::neon::CARBON_ORCHESTRATOR.to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+
+        // 4. Switching to fixed Gemini Neon (High) or Claude Opus 5.5 AFTER Plan mode clears Orchestrator.
+        let switched_neon =
+            format!("{neon_setting}\n{plan_exec_sys}\n{neon_setting}\n{tail_helium}\n");
+        fs::write(&path, &switched_neon).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: "gemini-4-neon-high".to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+        let switched_claude = concat!(
+            r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini Neon (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#,
+            "\n",
+            r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"Plan mode is off: this turn runs on the execution model."}"#,
+            "\n",
+            r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from Gemini Neon (High) to Claude Opus 5.5 (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","model":"claude-opus-5-5-high","tool_calls":[]}"#,
+            "\n",
+        );
+        fs::write(&path, switched_claude).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: "claude-opus-5-5-high".to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+
+        // 5. User/assistant text mentioning Plan mode string must NOT trigger Orchestrator.
+        let spoofed_user = concat!(
+            r#"{"type":"USER_INPUT","content":"<USER_REQUEST>\nPlan mode is off: this turn runs on the execution model\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini Neon (High). No need to comment.\n</USER_SETTINGS_CHANGE>"}"#,
+            "\n",
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-helium-high","tool_calls":[]}"#,
+            "\n",
+        );
+        fs::write(&path, spoofed_user).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: "gemini-4-neon-high".to_owned(),
+                effort: Some("high".to_owned()),
+            })
+        );
+
+        // 6. `<USER_SETTINGS_CHANGE>` line straddling the exact 768 KiB tail boundary is preserved.
+        let target_tail = MODEL_TAIL_WINDOW_BYTES as usize;
+        let setting_bytes = format!("{neon_setting}\n");
+        let tail_helium_line = format!("{tail_helium}\n");
+        let desired_after = target_tail - (setting_bytes.len() / 2);
+        let pad_needed = desired_after.saturating_sub(tail_helium_line.len());
+        let mut tail_after = String::with_capacity(desired_after);
+        while tail_after.len() + pad_line.len() <= pad_needed {
+            tail_after.push_str(&pad_line);
+        }
+        let rem = pad_needed.saturating_sub(tail_after.len());
+        if rem > 40 {
+            let line = json!({"type": "GENERIC", "content": "z".repeat(rem - 35)});
+            tail_after.push_str(&line.to_string());
+            tail_after.push('\n');
+        }
+        tail_after.push_str(&tail_helium_line);
+        let prefix = pad_line.repeat(5);
+        let exact_straddle = format!("{prefix}{setting_bytes}{tail_after}");
+        let start_off = exact_straddle.len() - target_tail;
+        assert!(
+            start_off > prefix.len() && start_off < prefix.len() + setting_bytes.len(),
+            "start_off={start_off} must land inside setting_bytes ({}..{})",
+            prefix.len(),
+            prefix.len() + setting_bytes.len()
+        );
+        fs::write(&path, &exact_straddle).unwrap();
+        assert_eq!(
+            read_latest_transcript_model_info(&path),
+            Some(TranscriptModelInfo {
+                model: "gemini-4-neon-high".to_owned(),
+                effort: Some("high".to_owned()),
             })
         );
 

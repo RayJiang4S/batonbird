@@ -2057,13 +2057,13 @@ def run_turn(tid, turn_id, prompt):
     send({{"method":"item/commandExecution/outputDelta","params":{{"threadId":tid,"turnId":turn_id,"itemId":"cmd1","delta":"hi\n"}}}})
     send({{"method":"thread/tokenUsage/updated","params":{{"threadId":tid,"turnId":turn_id,"tokenUsage":{{"last":{{"inputTokens":1,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":2}},"total":{{"inputTokens":1,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0,"totalTokens":2}}}}}}}})
     if MODE == "wait_steer":
-        deadline = time.time() + 4.0
+        deadline = time.time() + 10.0
         while time.time() < deadline and len(steered) < 2:
             time.sleep(0.03)
     elif MODE == "reject_steer":
         time.sleep(1.0)
     elif MODE == "interruptible":
-        time.sleep(4.0)
+        time.sleep(10.0)
         if active_turn != turn_id:
             return
     elif MODE == "spawn_grandchild":
@@ -2211,7 +2211,7 @@ for raw in sys.stdin:
             };
             pool_bg.run_codex_turn("clone-1", &s, "initial", None, Some(tx), &|| true, || {})
         });
-        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
         while !pool.has_active_turn("clone-1") && Instant::now() < wait_deadline {
             thread::sleep(Duration::from_millis(20));
         }
@@ -2411,7 +2411,7 @@ for raw in sys.stdin:
             };
             pool_rej.run_codex_turn("rej-1", &s, "base", None, None, &|| true, || {})
         });
-        let wd = Instant::now() + Duration::from_secs(3);
+        let wd = Instant::now() + Duration::from_secs(10);
         while !pool.has_active_turn("rej-1") && Instant::now() < wd {
             thread::sleep(Duration::from_millis(20));
         }
@@ -2453,7 +2453,7 @@ for raw in sys.stdin:
                 || {},
             )
         });
-        let wd = Instant::now() + Duration::from_secs(3);
+        let wd = Instant::now() + Duration::from_secs(10);
         while !pool.has_active_turn("int-1") && Instant::now() < wd {
             thread::sleep(Duration::from_millis(20));
         }

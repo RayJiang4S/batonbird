@@ -576,6 +576,28 @@ fn extract_rich_message_fields(
     }
 }
 
+/// Check whether non-empty `content` consists solely of Discord mention/subtext
+/// noise lines (e.g. `"-# <@123456>"` or `"<@!123456>"`).
+pub(crate) fn is_mention_only_content(content: &str) -> bool {
+    let mut saw_non_empty = false;
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        saw_non_empty = true;
+        if !is_pure_mention_noise_line(line) {
+            return false;
+        }
+    }
+    saw_non_empty
+}
+
+/// Extract deterministic 0-token readable text from any Discord message JSON
+/// (plain text, Embeds, Components V2, forwarded snapshots, and attachments).
+pub(crate) fn extract_discord_message_display_text(msg: &Value, max_bytes: usize) -> String {
+    extract_rich_message_fields(msg, max_bytes, true).extracted_text
+}
+
 /// Extract a same-channel referenced message ID for 1-hop fallback fetching when
 /// Discord omits inline `referenced_message`. Fails closed on cross-channel refs.
 pub(crate) fn extract_same_channel_ref_id(msg_obj: &Value, channel: Id) -> Option<Id> {

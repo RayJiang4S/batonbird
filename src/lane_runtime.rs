@@ -1496,7 +1496,24 @@ pub fn format_quote_block_named(
     } else {
         "其他".to_owned()
     };
-    let text = quote["content"].as_str().unwrap_or("");
+    let raw_content = quote["content"].as_str().unwrap_or("");
+    let has_rich = quote["embeds"].as_array().is_some_and(|a| !a.is_empty())
+        || quote["components"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        || quote["message_snapshots"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+    let extracted_rich = if raw_content.trim().is_empty()
+        || (has_rich && crate::daemon::reaction_hooks::is_mention_only_content(raw_content))
+    {
+        let extracted =
+            crate::daemon::reaction_hooks::extract_discord_message_display_text(quote, 4096);
+        (!extracted.is_empty()).then_some(extracted)
+    } else {
+        None
+    };
+    let text = extracted_rich.as_deref().unwrap_or(raw_content);
     let truncated = truncate_chars(text, 2000);
     let att_count = quote["attachments"].as_array().map(Vec::len).unwrap_or(0);
     let att_note = if att_count > 0 {
@@ -1657,6 +1674,10 @@ pub fn failure_notice_in(reason: &str, locale: crate::i18n::Locale) -> &'static 
         "idle_timeout_schedule" => locale.pick(
             "Stopped after idle timeout: headless `agy acp` invoked native `schedule`, which keeps the turn open until the timer fires and blocks reply delivery. For delayed or overnight follow-ups, use `batonbird wake add` instead of native `schedule`.",
             "无头会话超时已停止：当前回合调用了原生 `schedule` 定时器，导致 `agy acp` 挂起未结束回合、回复无法发出。跨分钟或隔夜延迟唤醒请改用 `batonbird wake add`（守护进程持久化定时唤醒）。",
+        ),
+        "rpc_error" => locale.pick(
+            "The AI engine returned an RPC error during session initialization or execution (often a transient upstream/network EOF). Stopped safely without replaying side effects; please retry shortly.",
+            "AI 引擎在会话握手或调用阶段返回了 RPC 错误（常见于上游接口或代理瞬时 EOF 抖动），已安全停止且未重放有副作用的操作，请稍后重试。",
         ),
         "kernel_io_hang" => locale.pick(
             "The worker entered an uninterruptible kernel wait (possibly an external volume or driver hang); stopped this turn without auto-retry. Check mount/permissions first.",
@@ -3937,5 +3958,61 @@ let ignored = 1;
         let zh = failure_notice_in("idle_timeout_schedule", crate::i18n::Locale::ZhCn);
         assert!(zh.contains("schedule"));
         assert!(zh.contains("batonbird wake add"));
+        assert!(failure_notice_in("rpc_error", crate::i18n::Locale::En).contains("RPC error"));
+        assert!(failure_notice_in("rpc_error", crate::i18n::Locale::ZhCn).contains("RPC 错误"));
+    }
+
+    #[test]
+    fn quote_block_extracts_v2_embed_and_snapshot_cards_without_changing_plain_text() {
+        let owner = Id::new(1).unwrap();
+        let bot = Id::new(2).unwrap();
+
+        let v2_card = json!({
+            "id": "901",
+            "author": {"id": "2", "bot": true, "username": "Helper"},
+            "content": "",
+            "flags": 32768,
+            "components": [{
+                "type": 17,
+                "components": [
+                    {"type": 10, "content": "### Engine Failure\nrpc_error during handshake"},
+                    {"type": 1, "components": [{"type": 2, "label": "IGNORE_BTN"}]}
+                ]
+            }]
+        });
+        let q_v2 = format_quote_block_named(&v2_card, owner, bot, Some("Helper"));
+        assert!(q_v2.contains("Engine Failure"));
+        assert!(q_v2.contains("rpc_error during handshake"));
+        assert!(!q_v2.contains("IGNORE_BTN"));
+
+        let embed_card = json!({
+            "id": "902",
+            "author": {"id": "2", "bot": true},
+            "content": "-# <@1>",
+            "embeds": [{"title": "Alert Card", "description": "Check pipeline"}]
+        });
+        let q_emb = format_quote_block_named(&embed_card, owner, bot, Some("Helper"));
+        assert!(q_emb.contains("Alert Card"));
+        assert!(q_emb.contains("Check pipeline"));
+        assert!(!q_emb.contains("-# <@1>"));
+
+        let snap = json!({
+            "id": "903",
+            "author": {"id": "1", "bot": false},
+            "content": "",
+            "message_snapshots": [{
+                "message": {"content": "Forwarded body"}
+            }]
+        });
+        let q_snap = format_quote_block_named(&snap, owner, bot, None);
+        assert!(q_snap.contains("Forwarded body"));
+
+        let plain = json!({
+            "id": "904",
+            "author": {"id": "1", "bot": false},
+            "content": "Plain text quote"
+        });
+        let q_plain = format_quote_block_named(&plain, owner, bot, None);
+        assert!(q_plain.ends_with("Plain text quote"));
     }
 }

@@ -2,6 +2,14 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.10.14`
+
+- Close all 7 outbound Discord push-banner leaks on small private servers (default `All Messages`), ensuring internal machine-to-machine choreography suppresses notifications (`flags: 4096`) on segment 0 as well as continuations:
+  - Decouple `peer send --silent` (sender-channel subtext receipt visibility only) from target-channel push suppression via `PeerReplyNotify` (`SuppressPush` for `dispatch`/`followup`/`handback`/`notify` and federation replies; `AllowPush` exclusively for non-reply `escalate`).
+  - Replace `execute_clone_turn`'s ambiguous `silent: bool` with typed `CloneTurnNotifyMode`: `OwnerDirect` (L1 reply + L1 failure), `OwnerInteractive` (non-silent standalone for `ask` resolutions and `escalate`), and `BackgroundSilent` (`4096` all segments; `alert_owner_on_failure: true` on `clone spawn` initial brief, `false` on `peer_bus`). Switch native thread lock and `clone archive` auto-handbacks to `silent = true`.
+  - Suppress push notifications on bot-initiated collab replies (`deliver_collab_to_home` both `#home` and `#collab` bridge, `deliver_inline_turn`, and `desktop_ipc` bot/collab replies), bot-targeting `notify_collab_held_failure`, and `batonbird send --mention-bot <uid>` (when neither `--mention owner` nor `--badge-only` is set; bare `batonbird send` stays `flags: 0`).
+- Document the L1 / L2 / L3 zero-noise notification matrix and clarified `peer send --silent` contract across `README.md`, `README.zh-CN.md`, `docs/daemon.md`, and `skills/batonbird/SKILL.md`.
+
 ## `v0.10.13`
 
 - Replace misleading `✅ Completed` receipts on silent non-reply turns with honest 4-state single-line gray footprints (`SilentFinishOutcome` in `live_trace.rs`, `desktop_pull.rs`, and `daemon/trace_observer.rs`): `📤 Relayed to <target>`, `⏳ Deferred (auto-check in <delay>)`, `📨 Replied silently to <target>`, and `☑️ Handled silently` (omitting generic empty silent turns).

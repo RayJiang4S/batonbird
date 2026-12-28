@@ -1221,7 +1221,7 @@ fn deliver_inbound_message(
     intent: PeerIntent,
     thread_id: &str,
     text: &str,
-    silent: bool,
+    _silent: bool,
     is_reply: bool,
 ) -> Result<&'static str> {
     let msg_id = next_local_msg_id();
@@ -1391,7 +1391,7 @@ fn deliver_inbound_message(
                         &thread_bg,
                         Some((1, 1)),
                         &headless_env,
-                        silent,
+                        super::turn::peer_reply_notify_for_intent(intent, is_reply),
                     );
                     ctx_bg.telemetry.record_turn_result(&lane_key, res.is_ok());
                     if !is_reply {
@@ -3204,5 +3204,32 @@ mod tests {
         );
         drop(blocker);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn federated_inbound_intents_default_to_suppress_push_except_escalate() {
+        for intent in [
+            PeerIntent::Dispatch,
+            PeerIntent::Followup,
+            PeerIntent::Handback,
+            PeerIntent::Notify,
+        ] {
+            assert_eq!(
+                super::super::turn::peer_reply_notify_for_intent(intent, false),
+                super::super::turn::PeerReplyNotify::SuppressPush
+            );
+            assert_eq!(
+                super::super::turn::peer_reply_notify_for_intent(intent, true),
+                super::super::turn::PeerReplyNotify::SuppressPush
+            );
+        }
+        assert_eq!(
+            super::super::turn::peer_reply_notify_for_intent(PeerIntent::Escalate, false),
+            super::super::turn::PeerReplyNotify::AllowPush
+        );
+        assert_eq!(
+            super::super::turn::peer_reply_notify_for_intent(PeerIntent::Escalate, true),
+            super::super::turn::PeerReplyNotify::SuppressPush
+        );
     }
 }

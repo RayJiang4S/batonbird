@@ -843,8 +843,7 @@ fn wake_actor_with_ask_decision(
                         msg_id,
                         &text,
                         None,
-                        false,
-                        None,
+                        super::clone::CloneTurnNotifyMode::OwnerInteractive,
                     );
                 });
         }

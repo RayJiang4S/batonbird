@@ -448,6 +448,12 @@ fn collect_recent_items_from_ring(
         })
         .map(|r| r.spec.channel.get())
         .collect();
+    let known_bots: BTreeSet<&str> = daemon
+        .config
+        .bots
+        .iter()
+        .map(|b| b.actor_key.as_str())
+        .collect();
     let mut out = Vec::new();
     for r in ring.iter() {
         if restricted_channels.contains(&r.channel_id) {
@@ -461,6 +467,9 @@ fn collect_recent_items_from_ring(
         } else {
             (r.owner_bot.clone(), r.is_clone)
         };
+        if !known_bots.contains(owner_bot.as_str()) {
+            continue;
+        }
         out.push(CockpitRecentItem {
             owner_display: daemon.actor_display_name(&owner_bot),
             owner_bot,

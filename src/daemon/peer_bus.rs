@@ -880,6 +880,13 @@ pub(crate) fn dispatch_peer_send_inner(
         let _ = thread::Builder::new()
             .name(format!("peer-bus-clone-{to}"))
             .spawn(move || {
+                let clone_notify = if intent == PeerIntent::Escalate {
+                    super::clone::CloneTurnNotifyMode::OwnerInteractive
+                } else {
+                    super::clone::CloneTurnNotifyMode::BackgroundSilent {
+                        alert_owner_on_failure: false,
+                    }
+                };
                 let res = super::clone::execute_clone_turn(
                     &ctx_bg.daemon,
                     &ctx_bg.clones,
@@ -893,8 +900,7 @@ pub(crate) fn dispatch_peer_send_inner(
                     msg_id,
                     &text_owned,
                     Some(header_note),
-                    silent,
-                    None,
+                    clone_notify,
                 );
                 match res {
                     Ok((reply_text, first_sent_id)) => {
@@ -1192,7 +1198,7 @@ pub(crate) fn dispatch_peer_send_inner(
                         &thread_bg,
                         Some((hop, effective_max_hops)),
                         &text_owned,
-                        silent,
+                        super::turn::peer_reply_notify_for_intent(intent, false),
                     );
                     ctx_bg.telemetry.record_turn_result(&lane_key, res.is_ok());
 
@@ -2350,6 +2356,22 @@ mod tests {
                 crate::i18n::Locale::ZhCn
             ),
             "-# 来自 Alpha 派单 · Sync v0.8.1"
+        );
+        // Non-escalate intents always map to SuppressPush regardless of sender receipt `silent`.
+        for intent in [
+            PeerIntent::Dispatch,
+            PeerIntent::Followup,
+            PeerIntent::Handback,
+            PeerIntent::Notify,
+        ] {
+            assert_eq!(
+                super::super::turn::peer_reply_notify_for_intent(intent, false),
+                super::super::turn::PeerReplyNotify::SuppressPush
+            );
+        }
+        assert_eq!(
+            super::super::turn::peer_reply_notify_for_intent(PeerIntent::Escalate, false),
+            super::super::turn::PeerReplyNotify::AllowPush
         );
     }
 }

@@ -121,7 +121,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 配套手机端减噪与交互细节：
 - **四格智能 Components V2 进度卡（`0x3498DB`）**：内置显式 `Idle → Active → Waiting → Completed / Stale` 状态机，被动观察自带 3s 防闪烁延迟；发正文回复时自动删卡清场，无正文但有事由的静默任务折叠为 1 行带事由灰小字，无事由回调直接静默收起，异常或 10 分钟超时则保留警示卡。
-- **Discord 三级小红点分级通知**：L1 人工回复仅在首段启用原生 `replied_user: true`（多段续段自动叠加 `flags: 4096`，确保一轮只响一次）；L2 `send --badge-only` 静默留痕红标；L3 进度卡、内部通知与 `--silent` 零横幅零红标。
+- **三级零打扰 Discord 通知矩阵（`v0.10.14`）**：人机直聊回复、`batonbird ask` 审批、`escalate` 升级与主人向故障正常提醒（L1）；`send --badge-only` 静默留痕小红点（L2）；一切内部机机协作（`peer_bus`、联邦、分身孵化首轮与归档回传、机器人触发的 collab 收尾、裸 `send --mention-bot`、进度卡、续段与 `--silent`）开箱即全段强制 `flags: 4096`，彻底消除私有服 iOS 推送横幅噪音。`peer send --silent` 仅控制发件方频道的 `-# 📤 已交由…` 灰字回执显隐。
 - **零打字互动与生命周期钩子（`batonbird ask`、`reaction_hooks`、`lifecycle_hooks`）**：支持仅主人可点的单选按钮/下拉与防重放高风险审批卡；可选 0-Token Emoji 钩子与分身归档/复活钩子将上下文以 stdin JSON 投递至本地脚本（可接 Reminders、Todoist、Webhook），支持原地灰字附注结果且无新消息打扰。
 - **流式附件护栏（`v0.8.3`）**：单轮最多 20 个附件 / 单文件 25 MiB / 总量 100 MiB，64 KiB 分块流式落盘并在超限时立即删除半成品，单车道 256 MiB 滚动清理，纯附件失败返回 0-Token 双语提示，不再静默吞消息。
 

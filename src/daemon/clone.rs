@@ -1311,6 +1311,55 @@ pub(crate) fn clone_state_dir(daemon: &ValidatedDaemon, clone_id: &str) -> PathB
     daemon.config.state_dir.join("clones").join(clone_id)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloneTurnNotifyMode {
+    /// Owner posted directly in the Clone Thread: L1 reply (`flags = 0`, `replied_user`)
+    /// and L1 failure (`<@owner>`).
+    OwnerDirect { reply_to: Id },
+    /// Owner resolved an interactive `ask` prompt or a peer `escalate` woke the clone:
+    /// non-silent standalone reply (`flags = 0`, no reply anchor) and L1 failure (`<@owner>`).
+    OwnerInteractive,
+    /// Background internal choreography (`peer_bus` non-escalate, `clone spawn` initial brief):
+    /// L3 silent reply (`flags = 4096` all segments, zero owner mention).
+    /// `alert_owner_on_failure = true` for `clone spawn`, `false` for `peer_bus` (which auto-escalates to initiator).
+    BackgroundSilent { alert_owner_on_failure: bool },
+}
+
+impl CloneTurnNotifyMode {
+    pub(crate) fn reply_base_flags(self) -> u64 {
+        match self {
+            Self::BackgroundSilent { .. } => FLAG_SUPPRESS_NOTIFICATIONS,
+            Self::OwnerDirect { .. } | Self::OwnerInteractive => 0,
+        }
+    }
+
+    pub(crate) fn reply_anchor(self, notify_replied_user: bool) -> Option<(Id, bool)> {
+        match self {
+            Self::OwnerDirect { reply_to } => Some((reply_to, notify_replied_user)),
+            Self::OwnerInteractive | Self::BackgroundSilent { .. } => None,
+        }
+    }
+
+    pub(crate) fn failure_alert_owner(self) -> bool {
+        matches!(
+            self,
+            Self::OwnerDirect { .. }
+                | Self::OwnerInteractive
+                | Self::BackgroundSilent {
+                    alert_owner_on_failure: true
+                }
+        )
+    }
+
+    pub(crate) fn failure_flags(self) -> u64 {
+        if self.failure_alert_owner() {
+            0
+        } else {
+            FLAG_SUPPRESS_NOTIFICATIONS
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_clone_turn(
     daemon: &Arc<ValidatedDaemon>,
@@ -1325,8 +1374,7 @@ pub(crate) fn execute_clone_turn(
     msg_id: u64,
     prompt: &str,
     header_note: Option<String>,
-    silent: bool,
-    reply_to_owner: Option<Id>,
+    notify_mode: CloneTurnNotifyMode,
 ) -> Result<(String, Option<Id>)> {
     let rec = clones.get(clone_id).ok_or("clone_not_found")?;
     if rec.status != CloneStatus::Active {
@@ -1653,7 +1701,9 @@ pub(crate) fn execute_clone_turn(
                     Some(reason),
                 );
             }
-            let owner_uid = (!silent).then_some(daemon.config.owner.get());
+            let owner_uid = notify_mode
+                .failure_alert_owner()
+                .then_some(daemon.config.owner.get());
             let notice = crate::lane_runtime::append_owner_subtext_mention(
                 crate::lane_runtime::failure_notice_in(reason, daemon.default_locale),
                 owner_uid,
@@ -1661,11 +1711,7 @@ pub(crate) fn execute_clone_turn(
             let _ = api.send_standalone_segment(
                 thread_ch,
                 &notice,
-                if silent {
-                    FLAG_SUPPRESS_NOTIFICATIONS
-                } else {
-                    0
-                },
+                notify_mode.failure_flags(),
                 owner_uid,
                 &[],
             );
@@ -1725,14 +1771,8 @@ pub(crate) fn execute_clone_turn(
         daemon.default_locale,
         daemon.config.delivery.max_inline_chars,
     );
-    let base_flags = if silent {
-        FLAG_SUPPRESS_NOTIFICATIONS
-    } else {
-        0
-    };
-    let reply_anchor = reply_to_owner
-        .filter(|_| !silent)
-        .map(|id| (id, daemon.config.notify_replied_user));
+    let base_flags = notify_mode.reply_base_flags();
+    let reply_anchor = notify_mode.reply_anchor(daemon.config.notify_replied_user);
     let sent_ids = super::turn::send_standalone_with_options(
         api,
         thread_ch,
@@ -1874,8 +1914,7 @@ pub(crate) fn spawn_owner_clone_turn(
                 msg.id.get(),
                 &prompt,
                 None,
-                false,
-                Some(msg.id),
+                CloneTurnNotifyMode::OwnerDirect { reply_to: msg.id },
             );
         });
 }
@@ -2182,8 +2221,9 @@ pub(crate) fn handle_clone_spawn(
                     trigger_id,
                     &brief_bg,
                     Some(hdr_bg),
-                    false,
-                    None,
+                    CloneTurnNotifyMode::BackgroundSilent {
+                        alert_owner_on_failure: true,
+                    },
                 );
             });
 
@@ -2324,7 +2364,7 @@ fn apply_native_lock_sync(
         "handback",
         Some(&archived_rec.clone_id),
         &body,
-        false,
+        true,
         true,
     );
     ctx.lifecycle_runner.spawn_hooks(
@@ -2506,7 +2546,7 @@ pub(crate) fn handle_clone_archive_core(
                 "handback",
                 Some(&rec.clone_id),
                 &body,
-                false,
+                true,
                 true,
             );
             handback_ok = hb.is_ok_and(|v| v["ok"] == true);
@@ -4882,5 +4922,38 @@ mod tests {
         assert_eq!(revived_ev["event"], "clone_revive");
         assert_eq!(revived_ev["trigger"], "thread_unlock");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clone_turn_notify_mode_locks_all_four_cells() {
+        let mid = Id::new(42).unwrap();
+        let owner_direct = CloneTurnNotifyMode::OwnerDirect { reply_to: mid };
+        assert_eq!(owner_direct.reply_base_flags(), 0);
+        assert_eq!(owner_direct.reply_anchor(true), Some((mid, true)));
+        assert_eq!(owner_direct.reply_anchor(false), Some((mid, false)));
+        assert!(owner_direct.failure_alert_owner());
+        assert_eq!(owner_direct.failure_flags(), 0);
+
+        let interactive = CloneTurnNotifyMode::OwnerInteractive;
+        assert_eq!(interactive.reply_base_flags(), 0);
+        assert_eq!(interactive.reply_anchor(true), None);
+        assert!(interactive.failure_alert_owner());
+        assert_eq!(interactive.failure_flags(), 0);
+
+        let bg_peer = CloneTurnNotifyMode::BackgroundSilent {
+            alert_owner_on_failure: false,
+        };
+        assert_eq!(bg_peer.reply_base_flags(), FLAG_SUPPRESS_NOTIFICATIONS);
+        assert_eq!(bg_peer.reply_anchor(true), None);
+        assert!(!bg_peer.failure_alert_owner());
+        assert_eq!(bg_peer.failure_flags(), FLAG_SUPPRESS_NOTIFICATIONS);
+
+        let bg_spawn = CloneTurnNotifyMode::BackgroundSilent {
+            alert_owner_on_failure: true,
+        };
+        assert_eq!(bg_spawn.reply_base_flags(), FLAG_SUPPRESS_NOTIFICATIONS);
+        assert_eq!(bg_spawn.reply_anchor(true), None);
+        assert!(bg_spawn.failure_alert_owner());
+        assert_eq!(bg_spawn.failure_flags(), 0);
     }
 }

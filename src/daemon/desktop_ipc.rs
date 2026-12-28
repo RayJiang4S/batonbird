@@ -582,6 +582,23 @@ pub(crate) fn handle_desktop_send_ex(
         && let Some(orig) = Id::new(item.msg_id)
         && let Some(sender_id) = Id::new(item.sender_id)
     {
+        let (parsed_target, _) = parse_collab_handoff(&formatted, cr);
+        let target_peer = parsed_target.or_else(|| {
+            allowed_mention.and_then(|uid| cr.peers.values().find(|p| p.transport_bot_id == uid))
+        });
+        let initiator_bot = item.sender_is_bot.then_some(item.sender_id);
+        let out_mention = if terminal_prefix == Some("[完结]") {
+            initiator_bot
+        } else {
+            allowed_mention.or_else(|| target_peer.map(|p| p.transport_bot_id))
+        };
+        let home_base_flags = if !want_owner_badge
+            && (item.sender_is_bot || (!is_terminal && out_mention.is_some()))
+        {
+            base_flags | FLAG_SUPPRESS_NOTIFICATIONS
+        } else {
+            base_flags
+        };
         let bridge_url = discord_jump_url(ctx.daemon.config.guild, ch, orig);
         let hop_badge = (item.hop >= 1).then_some((item.hop, item.effective_max_hops));
         let home_header = format_home_collab_header(&item.sender_label, &bridge_url, hop_badge);
@@ -590,7 +607,7 @@ pub(crate) fn handle_desktop_send_ex(
         let parts = split_reply_owned(wire_text(&full_home)).map_err(|_| "oversize")?;
         let mut prev_home = orig;
         for (idx, part) in parts.iter().enumerate() {
-            let seg_flags = super::turn::segment_flags(base_flags, idx, part);
+            let seg_flags = super::turn::segment_flags(home_base_flags, idx, part);
             let seg_att: &[CodeAttachment] = if idx == 0 { &attachments } else { &[] };
             let req = post_followup_with_flags(home_ch.get(), part, seg_flags);
             let receipt = ReservedHomeSegment {
@@ -625,19 +642,9 @@ pub(crate) fn handle_desktop_send_ex(
         super::turn::bump_watermark(home_wm, home_dir_state, prev_home);
         let jump_url =
             home_first_id.map(|hid| discord_jump_url(ctx.daemon.config.guild, *home_ch, hid));
-        let (parsed_target, _) = parse_collab_handoff(&formatted, cr);
-        let target_peer = parsed_target.or_else(|| {
-            allowed_mention.and_then(|uid| cr.peers.values().find(|p| p.transport_bot_id == uid))
-        });
-        let initiator_bot = item.sender_is_bot.then_some(item.sender_id);
-        let out_mention = if terminal_prefix == Some("[完结]") {
-            initiator_bot
-        } else {
-            allowed_mention.or_else(|| target_peer.map(|p| p.transport_bot_id))
-        };
         let directive = OutboundDirective {
             mention_bot: if is_terminal { None } else { out_mention },
-            silent: silent_opt,
+            silent: home_base_flags & FLAG_SUPPRESS_NOTIFICATIONS != 0,
             cap_reached: false,
             append_notice: None,
         };
@@ -653,7 +660,7 @@ pub(crate) fn handle_desktop_send_ex(
             None,
             initiator_bot,
         );
-        let bridge_flags = base_flags
+        let bridge_flags = home_base_flags
             | if suppress_embeds_for_text(&bridge_text) {
                 FLAG_SUPPRESS_EMBEDS
             } else {
@@ -788,9 +795,16 @@ pub(crate) fn handle_desktop_send_ex(
             (segs, attachments.clone())
         };
 
+        let reply_base_flags = if (item.sender_is_bot && !mention_owner_opt)
+            || (!want_owner_badge && !is_terminal && is_collab && allowed_mention.is_some())
+        {
+            base_flags | FLAG_SUPPRESS_NOTIFICATIONS
+        } else {
+            base_flags
+        };
         let mut prev: Option<Id> = None;
         for (idx, part) in parts.iter().enumerate() {
-            let seg_flags = super::turn::segment_flags(base_flags, idx, part);
+            let seg_flags = super::turn::segment_flags(reply_base_flags, idx, part);
             let seg_ping =
                 idx == 0 && use_l1_replied_user && (seg_flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
             let receipt_res = if idx == 0 {
@@ -882,7 +896,8 @@ pub(crate) fn handle_desktop_send_ex(
                             raw_fb
                         };
                         for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
-                            let fb_flags = super::turn::segment_flags(base_flags, fb_idx, fb_part);
+                            let fb_flags =
+                                super::turn::segment_flags(reply_base_flags, fb_idx, fb_part);
                             let fb_mention = if fb_idx == 0 { reply_bot_mention } else { None };
                             let mid = api
                                 .send_standalone_segment(ch, fb_part, fb_flags, fb_mention, &[])
@@ -982,11 +997,21 @@ pub(crate) fn handle_desktop_send_ex(
                 attachments,
             },
         };
+        let reply_base_flags = if (sender_is_bot && !mention_owner_opt)
+            || (!want_owner_badge
+                && !use_l1_replied_user
+                && !use_l2_owner_reply
+                && reply_bot_mention.is_some())
+        {
+            base_flags | FLAG_SUPPRESS_NOTIFICATIONS
+        } else {
+            base_flags
+        };
         sent_ids.extend(super::turn::send_standalone_with_options(
             api,
             ch,
             &reply_plan,
-            base_flags,
+            reply_base_flags,
             reply_bot_mention,
             reply_owner_mention,
             Some((orig, use_l1_replied_user)),
@@ -1012,11 +1037,16 @@ pub(crate) fn handle_desktop_send_ex(
                 attachments,
             },
         };
+        let proactive_base_flags = if proactive_bot_mention.is_some() {
+            base_flags | FLAG_SUPPRESS_NOTIFICATIONS
+        } else {
+            base_flags
+        };
         sent_ids.extend(super::turn::send_standalone_with_options(
             api,
             ch,
             &proactive_plan,
-            base_flags,
+            proactive_base_flags,
             proactive_bot_mention,
             proactive_owner_mention,
             None,
@@ -1822,6 +1852,68 @@ mod tests {
         }
         posts.lock().unwrap().clear();
 
+        // 2b. Bare proactive `send` stays flags=0; `--mention-bot` auto-adds 4096; `--mention owner` stays 0.
+        let r_bare = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            None,
+            Some("bare notice"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_bare["ok"], true);
+        let r_peer_ping = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            None,
+            Some("check this"),
+            None,
+            Some(77),
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_peer_ping["ok"], true);
+        let r_owner_ping = handle_desktop_send_ex(
+            &base,
+            &hub,
+            "bot-d",
+            Some("solo"),
+            None,
+            Some("heads up"),
+            None,
+            None,
+            true,
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_owner_ping["ok"], true);
+        {
+            let p = posts.lock().unwrap();
+            assert_eq!(p[0]["flags"], 0);
+            assert_eq!(p[1]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert_eq!(p[1]["allowed_mentions"]["users"], json!(["77"]));
+            assert_eq!(p[2]["flags"], 0);
+            assert_eq!(p[2]["allowed_mentions"]["users"], json!(["1"]));
+        }
+        posts.lock().unwrap().clear();
+
         // 3. Proactive `send` closes an active explicit trace card on the same channel!
         let item = DesktopQueueItem {
             seq: 1,
@@ -2340,6 +2432,454 @@ mod tests {
         assert_eq!(r_to["in_flight_lanes"], json!(["bot-a-solo"]));
         assert!(!ctx.telemetry.is_draining());
         assert!(ctx.telemetry.resume_catchup_gen() > g1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_collab_bot_replies_suppress_push_on_home_bridge_and_inline() {
+        fn mock_discord_msg(ch_id: &str, msg_id: usize, req_body: &Value) -> Value {
+            let mut m = json!({
+                "id": msg_id.to_string(),
+                "channel_id": ch_id,
+                "author": {"id": "20", "bot": true},
+                "content": req_body.get("content").cloned().unwrap_or(json!("")),
+                "flags": req_body.get("flags").cloned().unwrap_or(json!(0)),
+                "timestamp": "now",
+                "tts": false,
+                "mention_everyone": false,
+                "attachments": [],
+                "embeds": [],
+                "edited_timestamp": Value::Null,
+            });
+            if let Some(nonce) = req_body.get("nonce") {
+                m["nonce"] = nonce.clone();
+            }
+            if let Some(r) = req_body
+                .get("message_reference")
+                .and_then(|v| v.as_object())
+            {
+                m["type"] = json!(19);
+                m["message_reference"] = json!({
+                    "channel_id": r.get("channel_id").cloned().unwrap_or(json!(ch_id)),
+                    "message_id": r.get("message_id").cloned().unwrap_or(json!("0")),
+                });
+            } else {
+                m["type"] = json!(0);
+            }
+            m
+        }
+        struct CollabFixture(Arc<Mutex<Vec<(String, Value)>>>);
+        impl ureq::middleware::Middleware for CollabFixture {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                let mut buf = Vec::new();
+                use std::io::Read;
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                if path == "/api/v10/users/@me" {
+                    return Ok(ureq::http::Response::builder().status(200).body(
+                        ureq::Body::builder().data(br#"{"id":"20","bot":true}"#.to_vec()),
+                    )?);
+                }
+                if method == "GET" {
+                    if path == "/api/v10/guilds/3" {
+                        return Ok(ureq::http::Response::builder().status(200).body(
+                            ureq::Body::builder().data(
+                                br#"{"id":"3","owner_id":"1","roles":[{"id":"3","permissions":"0"}]}"#
+                                    .to_vec(),
+                            ),
+                        )?);
+                    }
+                    if path == "/api/v10/guilds/3/roles" {
+                        return Ok(ureq::http::Response::builder().status(200).body(
+                            ureq::Body::builder()
+                                .data(br#"[{"id":"3","permissions":"0"}]"#.to_vec()),
+                        )?);
+                    }
+                    if path == "/api/v10/channels/200" {
+                        return Ok(ureq::http::Response::builder().status(200).body(
+                            ureq::Body::builder().data(
+                                br#"{"id":"200","guild_id":"3","type":0,"permission_overwrites":[{"id":"3","type":0,"deny":"1024","allow":"0"},{"id":"1","type":1,"allow":"1024","deny":"0"},{"id":"20","type":1,"allow":"68608","deny":"0"}]}"#
+                                    .to_vec(),
+                            ),
+                        )?);
+                    }
+                    if path == "/api/v10/channels/300" {
+                        return Ok(ureq::http::Response::builder().status(200).body(
+                            ureq::Body::builder().data(
+                                br#"{"id":"300","guild_id":"3","type":0,"permission_overwrites":[{"id":"3","type":0,"deny":"1024","allow":"0"},{"id":"1","type":1,"allow":"1024","deny":"0"},{"id":"20","type":1,"allow":"68608","deny":"0"},{"id":"10","type":1,"allow":"68608","deny":"0"}]}"#
+                                    .to_vec(),
+                            ),
+                        )?);
+                    }
+                    if path == "/api/v10/channels/301" {
+                        return Ok(ureq::http::Response::builder().status(200).body(
+                            ureq::Body::builder().data(
+                                br#"{"id":"301","guild_id":"3","type":0,"permission_overwrites":[{"id":"3","type":0,"deny":"1024","allow":"0"},{"id":"1","type":1,"allow":"1024","deny":"0"},{"id":"20","type":1,"allow":"68608","deny":"0"},{"id":"10","type":1,"allow":"68608","deny":"0"}]}"#
+                                    .to_vec(),
+                            ),
+                        )?);
+                    }
+                    if path == "/api/v10/channels/300/messages/900" {
+                        return Ok(ureq::http::Response::builder().status(200).body(
+                            ureq::Body::builder().data(
+                                br#"{"channel_id":"300","id":"900","content":"handoff","author":{"id":"10","bot":true},"type":0,"timestamp":"now","tts":false,"mention_everyone":false,"attachments":[],"embeds":[],"edited_timestamp":null,"flags":0}"#
+                                    .to_vec(),
+                            ),
+                        )?);
+                    }
+                    if path == "/api/v10/channels/301/messages/950" {
+                        return Ok(ureq::http::Response::builder().status(200).body(
+                            ureq::Body::builder().data(
+                                br#"{"channel_id":"301","id":"950","content":"ping","author":{"id":"10","bot":true},"type":0,"timestamp":"now","tts":false,"mention_everyone":false,"attachments":[],"embeds":[],"edited_timestamp":null,"flags":0}"#
+                                    .to_vec(),
+                            ),
+                        )?);
+                    }
+                    if path.contains("/messages/")
+                        && let Some(id_str) = path.rsplit('/').next()
+                        && let Ok(msg_num) = id_str.parse::<usize>()
+                        && msg_num >= 1200
+                    {
+                        let rows = self.0.lock().unwrap();
+                        if let Some((p, body)) = rows.get(msg_num - 1200) {
+                            let ch_id = p
+                                .strip_prefix("/api/v10/channels/")
+                                .and_then(|s| s.split('/').next())
+                                .unwrap_or("300");
+                            let m = mock_discord_msg(ch_id, msg_num, body);
+                            let data = serde_json::to_vec(&m).unwrap_or_else(|_| b"{}".to_vec());
+                            return Ok(ureq::http::Response::builder()
+                                .status(200)
+                                .body(ureq::Body::builder().data(data))?);
+                        }
+                    }
+                    if path.contains("/messages") {
+                        let rows = self.0.lock().unwrap();
+                        let ch_prefix = path.split("/messages").next().unwrap_or("");
+                        let ch_id = ch_prefix
+                            .strip_prefix("/api/v10/channels/")
+                            .unwrap_or("300");
+                        let mut msgs = Vec::new();
+                        for (idx, (p, body)) in rows.iter().enumerate() {
+                            if p == &format!("{ch_prefix}/messages") {
+                                msgs.push(mock_discord_msg(ch_id, 1200 + idx, body));
+                            }
+                        }
+                        let data = serde_json::to_vec(&msgs).unwrap_or_else(|_| b"[]".to_vec());
+                        return Ok(ureq::http::Response::builder()
+                            .status(200)
+                            .body(ureq::Body::builder().data(data))?);
+                    }
+                    if path.contains("/members/") {
+                        let uid = path.rsplit('/').next().unwrap_or("1");
+                        let is_bot = uid == "20" || uid == "10";
+                        return Ok(ureq::http::Response::builder().status(200).body(
+                            ureq::Body::builder().data(
+                                format!(r#"{{"user":{{"id":"{uid}","bot":{is_bot}}},"roles":[]}}"#)
+                                    .into_bytes(),
+                            ),
+                        )?);
+                    }
+                }
+                let val: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                let mut rows = self.0.lock().unwrap();
+                let id = 1200 + rows.len();
+                let ch_id = path
+                    .strip_prefix("/api/v10/channels/")
+                    .and_then(|s| s.split('/').next())
+                    .unwrap_or("300");
+                let resp = mock_discord_msg(ch_id, id, &val);
+                rows.push((path.clone(), val));
+                let data = serde_json::to_vec(&resp).unwrap_or_else(|_| b"{}".to_vec());
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(data))?)
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-dipc-collab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "bot-a", "bot": 10, "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "bot-d", "bot": 20, "keychain_service": "s", "keychain_account": "d"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "bot-d-solo",
+                    "channel": 200,
+                    "bot_actor": "bot-d",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-d"),
+                        "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    }
+                },
+                {
+                    "lane_key": "bot-d-collab",
+                    "channel": 300,
+                    "bot_actor": "bot-d",
+                    "surface": {
+                        "kind": "private_collab",
+                        "peers": ["bot-a"],
+                        "deliver_to_home": true
+                    },
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-d"),
+                        "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    }
+                },
+                {
+                    "lane_key": "bot-d-collab-inline",
+                    "channel": 301,
+                    "bot_actor": "bot-d",
+                    "surface": {
+                        "kind": "private_collab",
+                        "peers": ["bot-a"],
+                        "deliver_to_home": false
+                    },
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-d"),
+                        "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+                    }
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+        let posts = Arc::new(Mutex::new(Vec::new()));
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(CollabFixture(Arc::clone(&posts))),
+                Id::new(20).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let mut clients = BTreeMap::new();
+        clients.insert("bot-d".to_owned(), Arc::clone(&api));
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "bot-d".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-d")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        let home_dir = state_dir.join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        let mut homes = BTreeMap::new();
+        homes.insert(
+            "bot-d".to_owned(),
+            (
+                Id::new(200).unwrap(),
+                home_dir,
+                Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            ),
+        );
+        let ctx = DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            socket_path: dir.join("test.sock"),
+            clients,
+            homes,
+            hub: Some(Arc::clone(&hub)),
+            lane_contexts: BTreeMap::new(),
+            telemetry: Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon)),
+            collab_ledger: None,
+            clones,
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &state_dir,
+            )),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 1. deliver_to_home reply to bot-initiated collab message: BOTH #home (200) and #collab (300) set 4096.
+        let bot_item = DesktopQueueItem {
+            seq: 1,
+            bot: "bot-d".to_owned(),
+            lane_key: "bot-d-collab".to_owned(),
+            guild: 3,
+            channel: 300,
+            channel_alias: Some("bot-d-collab".to_owned()),
+            msg_id: 900,
+            reference_id: None,
+            sender_id: 10,
+            sender_is_bot: true,
+            sender_actor: Some("bot-a".to_owned()),
+            sender_label: "BotA".to_owned(),
+            content: "handoff".to_owned(),
+            prompt: "handoff".to_owned(),
+            is_collab: true,
+            deliver_to_home: true,
+            chain_root: 900,
+            hop: 1,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: 100,
+            trace_channel: 300,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_local_notify(bot_item).unwrap();
+        let stop = AtomicBool::new(false);
+        let _ = hub
+            .wait_for_next("bot-d", true, Some(Duration::from_secs(1)), &stop)
+            .unwrap();
+        let r = handle_desktop_send_ex(
+            &ctx,
+            &hub,
+            "bot-d",
+            Some("300"),
+            Some(900),
+            Some("[完结] 搞定"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(r["ok"], true);
+        {
+            let rows = posts.lock().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].0, "/api/v10/channels/200/messages");
+            assert_ne!(
+                rows[0].1["flags"].as_u64().unwrap_or(0) & FLAG_SUPPRESS_NOTIFICATIONS,
+                0,
+                "#home body for bot-initiated collab must suppress push"
+            );
+            assert_eq!(rows[1].0, "/api/v10/channels/300/messages");
+            assert_ne!(
+                rows[1].1["flags"].as_u64().unwrap_or(0) & FLAG_SUPPRESS_NOTIFICATIONS,
+                0,
+                "#collab bridge receipt for bot-initiated collab must suppress push"
+            );
+        }
+        posts.lock().unwrap().clear();
+
+        // 2. Inline collab reply to bot-initiated message defaults to 4096.
+        let inline_bot_item = DesktopQueueItem {
+            seq: 2,
+            bot: "bot-d".to_owned(),
+            lane_key: "bot-d-collab-inline".to_owned(),
+            guild: 3,
+            channel: 301,
+            channel_alias: Some("bot-d-collab-inline".to_owned()),
+            msg_id: 950,
+            reference_id: None,
+            sender_id: 10,
+            sender_is_bot: true,
+            sender_actor: Some("bot-a".to_owned()),
+            sender_label: "BotA".to_owned(),
+            content: "ping".to_owned(),
+            prompt: "ping".to_owned(),
+            is_collab: true,
+            deliver_to_home: false,
+            chain_root: 950,
+            hop: 1,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: 101,
+            trace_channel: 301,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_local_notify(inline_bot_item).unwrap();
+        let _ = hub
+            .wait_for_next("bot-d", true, Some(Duration::from_secs(1)), &stop)
+            .unwrap();
+        let r2 = handle_desktop_send_ex(
+            &ctx,
+            &hub,
+            "bot-d",
+            Some("301"),
+            Some(950),
+            Some("pong"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(r2["ok"], true);
+        {
+            let rows = posts.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_ne!(
+                rows[0].1["flags"].as_u64().unwrap_or(0) & FLAG_SUPPRESS_NOTIFICATIONS,
+                0,
+                "inline collab reply to bot message must suppress push"
+            );
+        }
+        posts.lock().unwrap().clear();
+
+        // 3. Explicit --reply-to after complete_turn cleared in_flight still resolves sender_is_bot from cached_item.
+        let r3 = handle_desktop_send_ex(
+            &ctx,
+            &hub,
+            "bot-d",
+            Some("301"),
+            Some(950),
+            Some("pong follow-up"),
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(r3["ok"], true);
+        {
+            let rows = posts.lock().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_ne!(
+                rows[0].1["flags"].as_u64().unwrap_or(0) & FLAG_SUPPRESS_NOTIFICATIONS,
+                0,
+                "explicit --reply-to to cached bot message must suppress push"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

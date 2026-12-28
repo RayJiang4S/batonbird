@@ -361,11 +361,12 @@ pub(crate) fn notify_collab_held_failure(
     }
     let home_ch = ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel);
     let text = format_failure_wakeup_notice(Some(peer_bot), reason, home_ch, jump_url, false);
-    let flags = if suppress_embeds_for_text(&text) {
-        FLAG_SUPPRESS_EMBEDS
-    } else {
-        0
-    };
+    let flags = FLAG_SUPPRESS_NOTIFICATIONS
+        | if suppress_embeds_for_text(&text) {
+            FLAG_SUPPRESS_EMBEDS
+        } else {
+            0
+        };
     let Some(rid) = ctx.api.post_collab_interactive(
         msg.channel,
         msg.id,
@@ -880,6 +881,47 @@ pub(crate) fn select_collapse_summary_with_context(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PeerReplyNotify {
+    /// Standard internal peer choreography (`dispatch`/`followup`/`handback`/`notify`,
+    /// or federation replies): foreground-visible with `FLAG_SUPPRESS_NOTIFICATIONS`
+    /// (`4096`) on all segments.
+    SuppressPush,
+    /// Escalation (`PeerIntent::Escalate`, non-reply): breaks silence (`flags = 0` on segment 0).
+    AllowPush,
+}
+
+pub(crate) fn peer_reply_notify_for_intent(
+    intent: super::peer_bus::PeerIntent,
+    is_reply: bool,
+) -> PeerReplyNotify {
+    if !is_reply && intent == super::peer_bus::PeerIntent::Escalate {
+        PeerReplyNotify::AllowPush
+    } else {
+        PeerReplyNotify::SuppressPush
+    }
+}
+
+pub(crate) fn peer_reply_base_flags(notify: PeerReplyNotify) -> u64 {
+    match notify {
+        PeerReplyNotify::SuppressPush => FLAG_SUPPRESS_NOTIFICATIONS,
+        PeerReplyNotify::AllowPush => 0,
+    }
+}
+
+pub(crate) fn collab_turn_base_flags(
+    out_silent: bool,
+    is_collab: bool,
+    sender_is_bot: bool,
+    escalated: bool,
+) -> u64 {
+    if out_silent || (is_collab && sender_is_bot && !escalated) {
+        FLAG_SUPPRESS_NOTIFICATIONS
+    } else {
+        0
+    }
+}
+
 /// Execute a local structured peer-bus turn on a headless solo lane, keeping
 /// 100% foreground transparency (`LiveTraceCard` + `⏹ 停止` + full reply) and
 /// returning `(reply_text, first_sent_msg_id)` for automatic `handback`/`escalate`.
@@ -895,7 +937,7 @@ pub(crate) fn execute_peer_bus_headless(
     thread_id: &str,
     hop: Option<(u32, u32)>,
     prompt: &str,
-    silent: bool,
+    reply_notify: PeerReplyNotify,
 ) -> Result<(String, Option<Id>)> {
     let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
     let channel = ctx.route.spec.channel;
@@ -987,11 +1029,7 @@ pub(crate) fn execute_peer_bus_headless(
         ctx.daemon.default_locale,
         ctx.daemon.config.delivery.max_inline_chars,
     );
-    let base_flags = if silent {
-        FLAG_SUPPRESS_NOTIFICATIONS
-    } else {
-        0
-    };
+    let base_flags = peer_reply_base_flags(reply_notify);
     let sent_ids =
         send_standalone_with_overflow_fallback(&ctx.api, channel, &plan, base_flags, None)?;
     let first_sent_id = sent_ids.first().copied();
@@ -2134,11 +2172,7 @@ fn deliver_collab_to_home(
         Id::new(home.watermark.load(Ordering::Acquire).max(msg.id.get())).unwrap_or(msg.id);
     let mut any_readback = false;
     let home_parts_count = home_parts.len();
-    let base_flags = if out_silent {
-        FLAG_SUPPRESS_NOTIFICATIONS
-    } else {
-        0
-    };
+    let base_flags = collab_turn_base_flags(out_silent, true, sender_is_bot, escalation.is_some());
     for (idx, part_text) in home_parts.iter().enumerate() {
         if !active() || !mark(&format!("home-part-{idx}-posting"))? {
             if let Some((card, ref summary)) = progress_card {
@@ -2569,21 +2603,18 @@ fn deliver_inline_turn(
             }
         }
     };
-    let (out_silent, out_mention_bot, out_closed) = collab_directive
+    let (out_silent, out_mention_bot, out_closed, collab_escalated) = collab_directive
         .as_ref()
         .map(|(d, term)| {
             (
                 d.silent,
                 d.mention_bot,
                 *term || d.cap_reached || failure.is_some(),
+                d.cap_reached,
             )
         })
-        .unwrap_or((false, None, failure.is_some()));
-    let base_flags = if out_silent {
-        FLAG_SUPPRESS_NOTIFICATIONS
-    } else {
-        0
-    };
+        .unwrap_or((false, None, failure.is_some(), false));
+    let base_flags = collab_turn_base_flags(out_silent, is_collab, sender_is_bot, collab_escalated);
 
     let mut first_reply_id: Option<Id> = None;
     let mut prev_reply_id: Option<Id> = None;
@@ -3153,7 +3184,163 @@ mod tests {
         assert!(content.starts_with("<@40> [失败通知]"));
         assert!(content.contains("receipt_no_pair"));
         assert_eq!(sent[0].2["allowed_mentions"]["users"], json!(["40"]));
+        assert_ne!(
+            sent[0].2["flags"].as_u64().unwrap_or(0) & FLAG_SUPPRESS_NOTIFICATIONS,
+            0,
+            "bot-initiated held failure notice must suppress push notifications"
+        );
+
+        // Owner-initiated collab failure keeps flags without 4096 and mentions owner.
+        let owner_msg = InboundMessage {
+            channel: Id::new(500).unwrap(),
+            id: Id::new(701).unwrap(),
+            content: "<@2> owner test".to_owned(),
+            msg_type: 0,
+            reference_id: None,
+            attachments: Vec::new(),
+            origin: InboundOrigin::SoloOwner,
+        };
+        assert!(notify_collab_held_failure(
+            &ctx,
+            &owner_msg,
+            None,
+            "receipt_no_pair",
+            None,
+            701,
+        ));
+        let sent_after = posts.lock().unwrap().clone();
+        assert_eq!(sent_after.len(), 2);
+        assert_eq!(
+            sent_after[1].2["flags"].as_u64().unwrap_or(0) & FLAG_SUPPRESS_NOTIFICATIONS,
+            0,
+            "owner-initiated held failure notice must remain L1 non-silent"
+        );
+        assert_eq!(
+            sent_after[1].2["allowed_mentions"]["users"],
+            json!([ctx.daemon.config.owner.get().to_string()])
+        );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notification_hygiene_matrix_locks_peer_and_collab_base_flags() {
+        use super::super::peer_bus::PeerIntent;
+        for intent in [
+            PeerIntent::Dispatch,
+            PeerIntent::Followup,
+            PeerIntent::Handback,
+            PeerIntent::Notify,
+        ] {
+            assert_eq!(
+                peer_reply_notify_for_intent(intent, false),
+                PeerReplyNotify::SuppressPush
+            );
+            assert_eq!(
+                peer_reply_base_flags(peer_reply_notify_for_intent(intent, false)),
+                FLAG_SUPPRESS_NOTIFICATIONS
+            );
+        }
+        assert_eq!(
+            peer_reply_notify_for_intent(PeerIntent::Escalate, false),
+            PeerReplyNotify::AllowPush
+        );
+        assert_eq!(peer_reply_base_flags(PeerReplyNotify::AllowPush), 0);
+        assert_eq!(
+            peer_reply_notify_for_intent(PeerIntent::Escalate, true),
+            PeerReplyNotify::SuppressPush
+        );
+
+        // 6-cell collab_turn_base_flags matrix.
+        assert_eq!(collab_turn_base_flags(false, false, false, false), 0);
+        assert_eq!(collab_turn_base_flags(false, true, false, false), 0);
+        assert_eq!(
+            collab_turn_base_flags(true, true, false, false),
+            FLAG_SUPPRESS_NOTIFICATIONS
+        );
+        assert_eq!(
+            collab_turn_base_flags(true, true, true, false),
+            FLAG_SUPPRESS_NOTIFICATIONS
+        );
+        assert_eq!(
+            collab_turn_base_flags(false, true, true, false),
+            FLAG_SUPPRESS_NOTIFICATIONS
+        );
+        assert_eq!(collab_turn_base_flags(false, true, true, true), 0);
+
+        // Verify mock HTTP delivery sends 4096 on seg 0 & seg 1 for SuppressPush,
+        // and 0 on seg 0 + 4096 on seg 1 for AllowPush (with zero user mentions).
+        struct CaptureHttp(Arc<Mutex<Vec<Value>>>);
+        impl ureq::middleware::Middleware for CaptureHttp {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                let mut buf = Vec::new();
+                use std::io::Read;
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                if path == "/api/v10/users/@me" {
+                    return Ok(ureq::http::Response::builder().status(200).body(
+                        ureq::Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()),
+                    )?);
+                }
+                let val: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                let mut guard = self.0.lock().unwrap();
+                guard.push(val);
+                let id = 800 + guard.len();
+                Ok(ureq::http::Response::builder().status(200).body(
+                    ureq::Body::builder()
+                        .data(format!(r#"{{"id":"{id}","channel_id":"500"}}"#).into_bytes()),
+                )?)
+            }
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let api = crate::preview::DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(CaptureHttp(Arc::clone(&captured))),
+            Id::new(40).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let long_text = format!("{} {}", "a".repeat(1500), "b".repeat(1500));
+        let plan = crate::presentation::DeliveryPlan {
+            inline: crate::presentation::RenderedMessage {
+                text: long_text,
+                attachments: Vec::new(),
+            },
+            overflow: None,
+        };
+        send_standalone_with_overflow_fallback(
+            &api,
+            Id::new(500).unwrap(),
+            &plan,
+            peer_reply_base_flags(PeerReplyNotify::SuppressPush),
+            None,
+        )
+        .unwrap();
+        {
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert_eq!(sent[1]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+            assert_eq!(sent[0]["allowed_mentions"]["users"], Value::Null);
+            assert_eq!(sent[0]["allowed_mentions"]["replied_user"], false);
+        }
+        captured.lock().unwrap().clear();
+        send_standalone_with_overflow_fallback(
+            &api,
+            Id::new(500).unwrap(),
+            &plan,
+            peer_reply_base_flags(PeerReplyNotify::AllowPush),
+            None,
+        )
+        .unwrap();
+        {
+            let sent = captured.lock().unwrap();
+            assert_eq!(sent.len(), 2);
+            assert_eq!(sent[0]["flags"], 0);
+            assert_eq!(sent[1]["flags"], FLAG_SUPPRESS_NOTIFICATIONS);
+        }
     }
 
     #[test]
@@ -3182,7 +3369,6 @@ mod tests {
 
     #[test]
     fn overflow_attachment_failure_falls_back_to_segmented_plain_text() {
-        use std::io::Read;
         use ureq::{
             Body, SendBody,
             http::{Request, Response},
@@ -3211,6 +3397,7 @@ mod tests {
                     .is_some_and(|ct| ct.starts_with("multipart/form-data"));
                 self.calls.lock().unwrap().push(is_multipart);
                 let mut buf = Vec::new();
+                use std::io::Read;
                 let _ = req.into_body().into_reader().read_to_end(&mut buf);
                 if is_multipart {
                     return Ok(Response::builder()
@@ -3270,7 +3457,6 @@ mod tests {
 
     #[test]
     fn send_standalone_with_options_enforces_l1_l2_l3_and_reply_anchor() {
-        use std::io::Read as _;
         use ureq::{
             Body, SendBody,
             http::{Request, Response},
@@ -3292,6 +3478,7 @@ mod tests {
                         .body(Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()))?);
                 }
                 let mut buf = Vec::new();
+                use std::io::Read;
                 let _ = req.into_body().into_reader().read_to_end(&mut buf);
                 let body: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
                 self.0.lock().unwrap().push(body);
@@ -3775,7 +3962,7 @@ for raw in sys.stdin:
                 "t-1234",
                 Some((1, 10)),
                 "hello",
-                false,
+                PeerReplyNotify::SuppressPush,
             )
         });
 

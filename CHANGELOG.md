@@ -2,6 +2,16 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.11.2`
+
+- Add restart-free declarative config hot reload and ephemeral delivery kill switch (daemon never writes back to `daemon.json`):
+  - `batonbird reload [--socket <path>] [--json]` re-compiles `daemon.json` fail-closed in memory, atomically applies hot-safe fields (`routes.delivery`, `local_peers`, `lifecycle_hooks`, `reaction_hooks`, `peer_bus`), clears any ephemeral overrides, re-syncs `sidecar.push_actors`, wakes Sidecar immediately, and reports both `reloaded_fields` and structural `restart_required` changes without interrupting active turns.
+  - `batonbird delivery set <actor|all> <pull|push> [--socket <path>] [--json]` flips active desktop/local-peer/clone delivery mode strictly in memory (ephemeral override winning over declarative config until restart or next `reload`).
+- Upgrade `batonbird drain` and `status --json` for long-running Clone Threads:
+  - Add backwards-compatible `in_flight_details` (`id`, `kind`, `name`, `owner_bot`, `engine`, `elapsed_secs`, `current_step`) to `status --json` and `drain --json` responses, backed by a 0-CPU event-driven idle bell (`work_idle_bell`) on lane, clone, and desktop turn completion.
+  - Add two-phase `batonbird drain --wait-idle <1..=3600> [--timeout <secs>] [--json]`: keeps `draining: false` so idle bots stay fully responsive while waiting, then atomically latches `draining: true` under `drain_latch` the instant all in-flight counts reach zero (returning `drain_wait_idle_timeout` without freezing intake on wait-idle expiry).
+- Add a 10-second `DesktopGuard` startup grace (`uptime_secs < 10`) that softens `requires_waiter` to `false` (reporting `"startup_grace": true`) so `batonbird wait` reconnects immediately after restarts never emit false missing-waiter prompts, while keeping `unreplied_human_turn` enforcement active at all times.
+
 ## `v0.11.1`
 
 - Extend Sidecar `watch_targets`, `desktop_push` delivery, startup push registration, and `batonbird hook agy-stop-guard` to cover enabled `local_peers`:

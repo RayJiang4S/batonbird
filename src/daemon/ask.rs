@@ -850,7 +850,7 @@ fn wake_actor_with_ask_decision(
         return;
     }
 
-    if let Some(lp) = ctx.daemon.local_peers.get(&actor)
+    if let Some(lp) = ctx.daemon.hot_local_peer(&actor)
         && lp.enabled
         && let Some(hub) = ctx.hub.as_ref()
     {

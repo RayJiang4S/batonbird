@@ -1966,7 +1966,14 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         timeout_secs: Option<u64>,
         #[serde(default)]
+        wait_idle_secs: Option<u64>,
+        #[serde(default)]
         cancel: bool,
+    },
+    Reload,
+    DeliverySet {
+        target: String,
+        delivery: String,
     },
     Status,
     SessionRotate {
@@ -2623,6 +2630,7 @@ impl DesktopHub {
         for (item, sess, api) in settled_traces {
             let _ = finish_trace_session(&item, sess, api, true, false);
         }
+        crate::daemon::telemetry::notify_work_idle_changed();
         if dirty {
             crate::daemon::cockpit::notify_cockpit_dirty();
         }
@@ -3205,6 +3213,17 @@ impl DesktopHub {
         self.inner.lock().ok()?.queues.get(bot)?.in_flight(bot)
     }
 
+    pub fn in_flight_items(&self) -> Vec<DesktopQueueItem> {
+        let Ok(inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        inner
+            .queues
+            .iter()
+            .filter_map(|(bot, q)| q.in_flight(bot))
+            .collect()
+    }
+
     pub fn recent_item(&self, bot: &str, msg_id: u64) -> Option<DesktopQueueItem> {
         self.inner
             .lock()
@@ -3302,6 +3321,7 @@ impl DesktopHub {
             .trace_configs
             .remove(&format!("{bot}:{}", item.msg_id));
         crate::daemon::cockpit::notify_cockpit_dirty();
+        crate::daemon::telemetry::notify_work_idle_changed();
         Ok(Some((item, sess, cfg.map(|c| c.api))))
     }
 
@@ -3341,6 +3361,7 @@ impl DesktopHub {
             (item, sess, cfg.map(|c| c.api))
         };
         crate::daemon::cockpit::notify_cockpit_dirty();
+        crate::daemon::telemetry::notify_work_idle_changed();
         if let Some(sess) = trace_sess {
             return finish_trace_session(&item, sess, api, succeeded, replied_in_channel);
         }
@@ -3876,6 +3897,8 @@ mod tests {
                 }
                 DesktopIpcRequest::SessionRotate { .. } => json!({"ok": true}),
                 DesktopIpcRequest::Drain { .. } => json!({"ok": true}),
+                DesktopIpcRequest::Reload => json!({"ok": true}),
+                DesktopIpcRequest::DeliverySet { .. } => json!({"ok": true}),
                 DesktopIpcRequest::DesktopGuard { .. } => json!({"ok": true, "managed": false}),
                 DesktopIpcRequest::CloneDesktopDelivery { .. } => json!({"ok": true}),
                 DesktopIpcRequest::SidecarPoll { .. } => {
@@ -4345,6 +4368,7 @@ mod tests {
                 &sock,
                 &DesktopIpcRequest::Drain {
                     timeout_secs: Some(5),
+                    wait_idle_secs: None,
                     cancel: false
                 }
             )
@@ -4362,6 +4386,7 @@ mod tests {
                 &s_c2,
                 &DesktopIpcRequest::Drain {
                     timeout_secs: Some(5),
+                    wait_idle_secs: None,
                     cancel: false,
                 },
             )

@@ -904,7 +904,7 @@ impl FederationManager {
             .clones
             .get(from)
             .map(|c| c.trust_domain)
-            .or_else(|| ctx.daemon.actor_trust_domain(from).map(str::to_owned))
+            .or_else(|| ctx.daemon.actor_trust_domain_owned(from))
             .ok_or("peer_bus_actor_unknown")?;
         if is_restricted_shared_domain(&src_dom) {
             return Err("peer_bus_domain_restricted");
@@ -1262,7 +1262,7 @@ fn deliver_inbound_message(
     };
 
     // 1. Channel-less `local_peer`
-    if let Some(lp) = ctx.daemon.local_peers.get(to_actor) {
+    if let Some(lp) = ctx.daemon.hot_local_peer(to_actor) {
         if !lp.enabled {
             return Err("federation_target_disabled");
         }

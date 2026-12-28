@@ -482,14 +482,10 @@ fn clone_root_policy_allows(
     {
         return false;
     }
-    match daemon.config.peer_bus.clone_to_root_policy {
+    let pb = daemon.hot_peer_bus();
+    match pb.clone_to_root_policy {
         CloneToRootPolicy::OwnerOnly => false,
-        CloneToRootPolicy::Allowlist => daemon
-            .config
-            .peer_bus
-            .allow_clone_to_roots
-            .iter()
-            .any(|r| r == root_actor),
+        CloneToRootPolicy::Allowlist => pb.allow_clone_to_roots.iter().any(|r| r == root_actor),
         CloneToRootPolicy::SameDomain => true,
     }
 }
@@ -516,15 +512,15 @@ fn authorize_peer_bus_edge(
     }
     let src_dom = src_clone
         .as_ref()
-        .map(|c| c.trust_domain.as_str())
-        .or_else(|| ctx.daemon.actor_trust_domain(src))
+        .map(|c| c.trust_domain.clone())
+        .or_else(|| ctx.daemon.actor_trust_domain_owned(src))
         .ok_or("peer_bus_actor_unknown")?;
     let dst_dom = dst_clone
         .as_ref()
-        .map(|c| c.trust_domain.as_str())
-        .or_else(|| ctx.daemon.actor_trust_domain(dst))
+        .map(|c| c.trust_domain.clone())
+        .or_else(|| ctx.daemon.actor_trust_domain_owned(dst))
         .ok_or("peer_bus_actor_unknown")?;
-    if is_restricted_shared_domain(src_dom) || is_restricted_shared_domain(dst_dom) {
+    if is_restricted_shared_domain(&src_dom) || is_restricted_shared_domain(&dst_dom) {
         return Err("peer_bus_domain_restricted");
     }
     match (src_clone.as_ref(), dst_clone.as_ref()) {
@@ -537,10 +533,10 @@ fn authorize_peer_bus_edge(
             let promoted_ok = c.desktop_actor.as_deref() == Some(c.clone_id.as_str())
                 && ctx.daemon.peer_bus_allowed(src, dst);
             let linked_root_ok = c.trust_domain == dst_dom
-                && !is_restricted_shared_domain(dst_dom)
+                && !is_restricted_shared_domain(&dst_dom)
                 && ctx.daemon.actor_solo_channel(dst).is_some()
                 && c.linked_roots.contains(dst);
-            let policy_ok = clone_root_policy_allows(&ctx.daemon, &c.trust_domain, dst, dst_dom);
+            let policy_ok = clone_root_policy_allows(&ctx.daemon, &c.trust_domain, dst, &dst_dom);
             if c.owner_bot != dst
                 && !promoted_ok
                 && !linked_root_ok
@@ -554,10 +550,10 @@ fn authorize_peer_bus_edge(
             let promoted_ok = c.desktop_actor.as_deref() == Some(c.clone_id.as_str())
                 && ctx.daemon.peer_bus_allowed(src, dst);
             let linked_root_ok = c.trust_domain == src_dom
-                && !is_restricted_shared_domain(src_dom)
+                && !is_restricted_shared_domain(&src_dom)
                 && ctx.daemon.actor_solo_channel(src).is_some()
                 && c.linked_roots.contains(src);
-            let policy_ok = clone_root_policy_allows(&ctx.daemon, &c.trust_domain, src, src_dom);
+            let policy_ok = clone_root_policy_allows(&ctx.daemon, &c.trust_domain, src, &src_dom);
             if c.owner_bot != src
                 && !promoted_ok
                 && !linked_root_ok
@@ -623,9 +619,10 @@ pub(crate) fn dispatch_peer_send_inner(
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| format!("t-{chain_root}"));
+    let pb_limits = ctx.daemon.hot_peer_bus();
     let limits = CollabLimits {
-        max_hops: ctx.daemon.config.peer_bus.max_hops,
-        max_auto_turns: ctx.daemon.config.peer_bus.max_auto_turns,
+        max_hops: pb_limits.max_hops,
+        max_auto_turns: pb_limits.max_auto_turns,
     };
     let surface = local_bus_surface(ctx, &src_dom);
     let now_epoch = now_epoch_secs();
@@ -1022,7 +1019,7 @@ pub(crate) fn dispatch_peer_send_inner(
     }
 
     // Target class 1: channel-less `local_peer` (silent local queue, zero Discord calls).
-    if let Some(lp) = ctx.daemon.local_peers.get(to) {
+    if let Some(lp) = ctx.daemon.hot_local_peer(to) {
         if !lp.enabled {
             return Err("peer_bus_target_disabled");
         }

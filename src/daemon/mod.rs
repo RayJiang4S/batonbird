@@ -263,17 +263,23 @@ fn start() -> Result<()> {
             }
         }
         "drain" => {
-            let (socket, timeout_secs, cancel, as_json) = cli::parse_cli_drain_args(&args)?;
-            let ipc_timeout = Duration::from_secs(timeout_secs.unwrap_or(180).saturating_add(15));
+            let opts = cli::parse_cli_drain_args(&args)?;
+            let ipc_timeout = Duration::from_secs(
+                opts.wait_idle_secs
+                    .unwrap_or(0)
+                    .saturating_add(opts.timeout_secs.unwrap_or(180))
+                    .saturating_add(15),
+            );
             let resp = ipc_call_with_timeout(
-                &socket,
+                &opts.socket,
                 &DesktopIpcRequest::Drain {
-                    timeout_secs,
-                    cancel,
+                    timeout_secs: opts.timeout_secs,
+                    wait_idle_secs: opts.wait_idle_secs,
+                    cancel: opts.cancel,
                 },
                 ipc_timeout,
             )?;
-            if as_json {
+            if opts.as_json {
                 emit(resp.clone())?;
             } else {
                 let mut out = io::stdout().lock();
@@ -285,6 +291,43 @@ fn start() -> Result<()> {
                 Ok(())
             } else {
                 Err("drain_failed")
+            }
+        }
+        "reload" => {
+            let (socket, as_json) = cli::parse_cli_reload_args(&args)?;
+            let resp = ipc_call(&socket, &DesktopIpcRequest::Reload)?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_reload_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("reload_failed")
+            }
+        }
+        "delivery" => {
+            let (socket, target, delivery, as_json) = cli::parse_cli_delivery_args(&args)?;
+            let resp = ipc_call(
+                &socket,
+                &DesktopIpcRequest::DeliverySet { target, delivery },
+            )?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_delivery_set_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("delivery_set_failed")
             }
         }
         "federation" => {

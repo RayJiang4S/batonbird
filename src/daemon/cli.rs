@@ -9,9 +9,19 @@ use std::{
     path::PathBuf,
 };
 
-pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<(PathBuf, Option<u64>, bool, bool)> {
+#[derive(Debug)]
+pub(crate) struct DrainCliArgs {
+    pub(crate) socket: PathBuf,
+    pub(crate) timeout_secs: Option<u64>,
+    pub(crate) wait_idle_secs: Option<u64>,
+    pub(crate) cancel: bool,
+    pub(crate) as_json: bool,
+}
+
+pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<DrainCliArgs> {
     let mut socket = default_desktop_socket_path();
     let mut timeout_secs = None;
+    let mut wait_idle_secs = None;
     let mut cancel = false;
     let mut as_json = false;
     let mut i = 1usize;
@@ -29,6 +39,18 @@ pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<(PathBuf, Option<u
                 }
                 timeout_secs = Some(v);
             }
+            "--wait-idle" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("bad_arg")?
+                    .parse::<u64>()
+                    .map_err(|_| "bad_arg")?;
+                if v == 0 || v > 3600 {
+                    return Err("bad_arg");
+                }
+                wait_idle_secs = Some(v);
+            }
             "--cancel" => cancel = true,
             "--json" => as_json = true,
             "--socket" => {
@@ -39,7 +61,135 @@ pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<(PathBuf, Option<u
         }
         i += 1;
     }
-    Ok((socket, timeout_secs, cancel, as_json))
+    if cancel && wait_idle_secs.is_some() {
+        return Err("bad_arg");
+    }
+    Ok(DrainCliArgs {
+        socket,
+        timeout_secs,
+        wait_idle_secs,
+        cancel,
+        as_json,
+    })
+}
+
+pub(crate) fn parse_cli_reload_args(args: &[String]) -> Result<(PathBuf, bool)> {
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((socket, as_json))
+}
+
+pub(crate) fn format_reload_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "reload: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let fields = resp["reloaded_fields"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let restart = resp["restart_required"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let cleared = resp["cleared_ephemeral_count"].as_u64().unwrap_or(0);
+    let mut msg = format!(
+        "reload: ok (reloaded=[{}], cleared_overrides={cleared})",
+        if fields.is_empty() { "none" } else { &fields }
+    );
+    if !restart.is_empty() {
+        msg.push_str(&format!(" restart_required=[{restart}]"));
+    }
+    msg
+}
+
+pub(crate) fn parse_cli_delivery_args(args: &[String]) -> Result<(PathBuf, String, String, bool)> {
+    if args.get(1).map(String::as_str) != Some("set") {
+        return Err("usage");
+    }
+    let target = args
+        .get(2)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or("bad_arg")?
+        .to_owned();
+    let delivery = args.get(3).map(String::as_str).ok_or("bad_arg")?;
+    let parsed = crate::daemon_config::DesktopDeliveryMode::parse(delivery).ok_or("bad_arg")?;
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    let mut i = 4usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((socket, target, parsed.as_str().to_owned(), as_json))
+}
+
+pub(crate) fn format_delivery_set_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "delivery set: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let target = resp["target"].as_str().unwrap_or("-");
+    let mode = resp["delivery"].as_str().unwrap_or("-");
+    let updated = resp["updated_actors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let skipped = resp["skipped_actors"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let mut msg =
+        format!("delivery set: target={target} mode={mode} (ephemeral) updated=[{updated}]");
+    if !skipped.is_empty() {
+        msg.push_str(&format!(" skipped=[{skipped}]"));
+    }
+    msg
 }
 
 pub(crate) fn format_drain_human(resp: &Value) -> String {
@@ -78,7 +228,26 @@ pub(crate) fn format_drain_human(resp: &Value) -> String {
                 .join(",")
         })
         .unwrap_or_default();
-    format!("drain: {err} (lanes=[{lanes}] clones=[{clones}] desktop=[{desktop}])")
+    let mut msg = format!("drain: {err} (lanes=[{lanes}] clones=[{clones}] desktop=[{desktop}])");
+    if let Some(details) = resp["in_flight_details"].as_array()
+        && !details.is_empty()
+    {
+        let items: Vec<String> = details
+            .iter()
+            .map(|d| {
+                let id = d["id"].as_str().unwrap_or("-");
+                let kind = d["kind"].as_str().unwrap_or("-");
+                let eng = d["engine"].as_str().unwrap_or("-");
+                let elapsed = format_uptime(d["elapsed_secs"].as_u64().unwrap_or(0));
+                match d["current_step"].as_str().filter(|s| !s.is_empty()) {
+                    Some(step) => format!("{kind}:{id} ({eng}, {elapsed}, {step})"),
+                    None => format!("{kind}:{id} ({eng}, {elapsed})"),
+                }
+            })
+            .collect();
+        msg.push_str(&format!(" details=[{}]", items.join("; ")));
+    }
+    msg
 }
 
 pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, DesktopIpcRequest)> {
@@ -2662,22 +2831,37 @@ mod tests {
     #[test]
     fn drain_cli_parses_and_formats() {
         let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        let (sock, timeout, cancel, as_json) = parse_cli_drain_args(&args(&[
+        let parsed = parse_cli_drain_args(&args(&[
             "drain",
             "--timeout",
             "120",
+            "--wait-idle",
+            "900",
             "--json",
             "--socket",
             "/tmp/d.sock",
         ]))
         .unwrap();
-        assert_eq!(sock, PathBuf::from("/tmp/d.sock"));
-        assert_eq!(timeout, Some(120));
-        assert!(!cancel);
-        assert!(as_json);
+        assert_eq!(parsed.socket, PathBuf::from("/tmp/d.sock"));
+        assert_eq!(parsed.timeout_secs, Some(120));
+        assert_eq!(parsed.wait_idle_secs, Some(900));
+        assert!(!parsed.cancel);
+        assert!(parsed.as_json);
 
-        let (_, _, cancel2, _) = parse_cli_drain_args(&args(&["drain", "--cancel"])).unwrap();
-        assert!(cancel2);
+        let cancel2 = parse_cli_drain_args(&args(&["drain", "--cancel"])).unwrap();
+        assert!(cancel2.cancel);
+        assert_eq!(
+            parse_cli_drain_args(&args(&["drain", "--cancel", "--wait-idle", "60"])).unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_drain_args(&args(&["drain", "--wait-idle", "0"])).unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_drain_args(&args(&["drain", "--wait-idle", "3601"])).unwrap_err(),
+            "bad_arg"
+        );
         assert_eq!(
             parse_cli_drain_args(&args(&["drain", "--timeout", "0"])).unwrap_err(),
             "bad_arg"
@@ -2697,12 +2881,62 @@ mod tests {
         assert!(format_drain_human(&json!({"ok": true, "cancelled": true})).contains("cancelled"));
         let timeout_msg = format_drain_human(&json!({
             "ok": false,
-            "error": "drain_timeout",
+            "error": "drain_wait_idle_timeout",
             "in_flight_lanes": ["a-solo"],
-            "in_flight_clones": [],
-            "desktop_in_flight": ["lead"]
+            "in_flight_clones": ["c-1"],
+            "desktop_in_flight": ["lead"],
+            "in_flight_details": [
+                {"id": "c-1", "kind": "clone", "engine": "codex", "elapsed_secs": 125, "current_step": "mvn verify"}
+            ]
         }));
-        assert!(timeout_msg.contains("drain_timeout"));
+        assert!(timeout_msg.contains("drain_wait_idle_timeout"));
+        assert!(timeout_msg.contains("clone:c-1 (codex, 2m 5s, mvn verify)"));
+
+        let (rsock, rjson) =
+            parse_cli_reload_args(&args(&["reload", "--json", "--socket", "/tmp/r.sock"])).unwrap();
+        assert_eq!(rsock, PathBuf::from("/tmp/r.sock"));
+        assert!(rjson);
+        let rh = format_reload_human(&json!({
+            "ok": true,
+            "reloaded_fields": ["local_peers", "routes.delivery"],
+            "restart_required": ["bots"],
+            "cleared_ephemeral_count": 1
+        }));
+        assert!(rh.contains("local_peers,routes.delivery"));
+        assert!(rh.contains("restart_required=[bots]"));
+        assert!(rh.contains("cleared_overrides=1"));
+
+        let (dsock, dtgt, dmode, djson) = parse_cli_delivery_args(&args(&[
+            "delivery",
+            "set",
+            "all",
+            "desktop_pull",
+            "--json",
+            "--socket",
+            "/tmp/d.sock",
+        ]))
+        .unwrap();
+        assert_eq!(dsock, PathBuf::from("/tmp/d.sock"));
+        assert_eq!(dtgt, "all");
+        assert_eq!(dmode, "pull");
+        assert!(djson);
+        assert_eq!(
+            parse_cli_delivery_args(&args(&["delivery", "bad", "all", "pull"])).unwrap_err(),
+            "usage"
+        );
+        assert_eq!(
+            parse_cli_delivery_args(&args(&["delivery", "set", "all", "nope"])).unwrap_err(),
+            "bad_arg"
+        );
+        let dh = format_delivery_set_human(&json!({
+            "ok": true,
+            "target": "all",
+            "delivery": "pull",
+            "updated_actors": ["a", "b"],
+            "skipped_actors": ["c"]
+        }));
+        assert!(dh.contains("updated=[a,b]"));
+        assert!(dh.contains("skipped=[c]"));
         assert!(timeout_msg.contains("a-solo"));
         assert!(timeout_msg.contains("lead"));
     }

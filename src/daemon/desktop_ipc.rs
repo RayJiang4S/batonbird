@@ -111,8 +111,13 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
     match req {
         DesktopIpcRequest::Drain {
             timeout_secs,
+            wait_idle_secs,
             cancel,
-        } => handle_drain(ctx, timeout_secs, cancel),
+        } => handle_drain(ctx, timeout_secs, wait_idle_secs, cancel),
+        DesktopIpcRequest::Reload => handle_reload(ctx),
+        DesktopIpcRequest::DeliverySet { target, delivery } => {
+            handle_delivery_set(ctx, &target, &delivery)
+        }
         DesktopIpcRequest::FederationStatus => match ctx.federation.as_ref() {
             Some(fed) => fed.status_snapshot(),
             None => json!({
@@ -143,6 +148,10 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 .unwrap_or_default();
             if let Some(obj) = snap.as_object_mut() {
                 obj.insert("open_peer_chains".to_owned(), json!(open_peer_chains));
+                obj.insert(
+                    "in_flight_details".to_owned(),
+                    json!(collect_in_flight_details(ctx)),
+                );
                 if let Some(fed) = ctx.federation.as_ref() {
                     obj.insert("federation".to_owned(), fed.listener_status_json());
                 }
@@ -1203,12 +1212,20 @@ fn collect_sidecar_watch_targets(
             ..
         } = &route.spec.runtime
         {
-            record(route.bot.actor_key.clone(), conversation.clone(), *delivery);
+            let eff = ctx.daemon.effective_route_delivery(
+                &route.spec.lane_key,
+                &route.bot.actor_key,
+                *delivery,
+            );
+            record(route.bot.actor_key.clone(), conversation.clone(), eff);
         }
     }
-    for lp in ctx.daemon.enabled_local_peers() {
+    for lp in ctx.daemon.hot_enabled_local_peers() {
         if let Some(conv) = lp.effective_conversation() {
-            record(lp.actor_key.clone(), conv, lp.delivery);
+            let eff = ctx
+                .daemon
+                .effective_local_peer_delivery(&lp.actor_key, lp.delivery);
+            record(lp.actor_key, conv, eff);
         }
     }
     for rec in ctx.clones.list(None, false) {
@@ -1228,15 +1245,18 @@ fn collect_sidecar_watch_targets(
     }
     merged
         .into_iter()
-        .map(
-            |((actor, conversation_id), delivery)| crate::desktop_pull::SidecarWatchTarget {
+        .map(|((actor, conversation_id), delivery)| {
+            let final_delivery = ctx.daemon.ephemeral_delivery(&actor).unwrap_or(delivery);
+            crate::desktop_pull::SidecarWatchTarget {
                 actor,
                 conversation_id,
-                delivery: delivery.as_str().to_owned(),
-            },
-        )
+                delivery: final_delivery.as_str().to_owned(),
+            }
+        })
         .collect()
 }
+
+const DESKTOP_GUARD_STARTUP_GRACE_SECS: u64 = 10;
 
 fn handle_desktop_guard(
     ctx: &DesktopIpcContext,
@@ -1263,9 +1283,15 @@ fn handle_desktop_guard(
                     conversation,
                     delivery,
                     ..
-                } if conversation.eq_ignore_ascii_case(cid) => {
-                    Some((r.bot.actor_key.clone(), false, *delivery))
-                }
+                } if conversation.eq_ignore_ascii_case(cid) => Some((
+                    r.bot.actor_key.clone(),
+                    false,
+                    ctx.daemon.effective_route_delivery(
+                        &r.spec.lane_key,
+                        &r.bot.actor_key,
+                        *delivery,
+                    ),
+                )),
                 _ => None,
             }
         })
@@ -1286,11 +1312,17 @@ fn handle_desktop_guard(
             })
         })
         .or_else(|| {
-            ctx.daemon.enabled_local_peers().into_iter().find_map(|lp| {
-                let conv = lp.effective_conversation()?;
-                conv.eq_ignore_ascii_case(cid)
-                    .then(|| (lp.actor_key.clone(), false, lp.delivery))
-            })
+            ctx.daemon
+                .hot_enabled_local_peers()
+                .into_iter()
+                .find_map(|lp| {
+                    let conv = lp.effective_conversation()?;
+                    let eff = ctx
+                        .daemon
+                        .effective_local_peer_delivery(&lp.actor_key, lp.delivery);
+                    conv.eq_ignore_ascii_case(cid)
+                        .then_some((lp.actor_key, false, eff))
+                })
         });
     let Some((actor, is_clone, delivery)) = target else {
         return json!({"ok": true, "managed": false});
@@ -1300,12 +1332,15 @@ fn handle_desktop_guard(
         has_pending_async,
         crate::live_trace::now_epoch_secs(),
     );
-    let requires_waiter = delivery == crate::daemon_config::DesktopDeliveryMode::Pull
+    let startup_grace = ctx.telemetry.uptime_secs() < DESKTOP_GUARD_STARTUP_GRACE_SECS;
+    let requires_waiter = !startup_grace
+        && delivery == crate::daemon_config::DesktopDeliveryMode::Pull
         && !(hub.is_push_actor(&actor) && hub.is_sidecar_healthy());
     json!({
         "ok": true,
         "managed": true,
         "draining": st.draining,
+        "startup_grace": startup_grace,
         "actor": actor,
         "is_clone": is_clone,
         "delivery": delivery.as_str(),
@@ -1460,7 +1495,237 @@ fn handle_local_notify(
     }
 }
 
-fn handle_drain(ctx: &Arc<DesktopIpcContext>, timeout_secs: Option<u64>, cancel: bool) -> Value {
+fn handle_reload(ctx: &Arc<DesktopIpcContext>) -> Value {
+    let Some(path) = ctx.daemon.config_path().map(std::path::Path::to_path_buf) else {
+        return json!({"ok": false, "error": "reload_config_path_missing"});
+    };
+    let fresh = match super::check::load_and_compile(&path) {
+        Ok(d) => d,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let report = ctx.daemon.apply_hot_reload(&fresh);
+    if let Some(hub) = ctx.hub.as_ref() {
+        for lp in ctx.daemon.hot_enabled_local_peers() {
+            let _ = hub.ensure_queue(&lp.actor_key, &lp.queue_dir);
+        }
+        let mut sync_actors: std::collections::BTreeSet<String> =
+            report.touched_actors.iter().cloned().collect();
+        for rec in ctx.clones.list(None, false) {
+            if rec.status == super::clone::CloneStatus::Active
+                && let Some(actor) = rec.desktop_actor
+            {
+                sync_actors.insert(actor);
+            }
+        }
+        for actor in &sync_actors {
+            super::clone::sync_push_actor_state(ctx, actor);
+        }
+        hub.notify_sidecar();
+    }
+    let _ = super::emit(json!({
+        "config_reloaded": true,
+        "reloaded_fields": report.reloaded_fields,
+        "restart_required": report.restart_required,
+        "cleared_ephemeral_count": report.cleared_ephemeral_count,
+    }));
+    super::cockpit::notify_cockpit_dirty();
+    let push_actors = ctx
+        .hub
+        .as_ref()
+        .map(|h| h.sidecar_status_json()["push_actors"].clone())
+        .unwrap_or_else(|| json!([]));
+    json!({
+        "ok": true,
+        "reloaded": true,
+        "config_path": path,
+        "reloaded_fields": report.reloaded_fields,
+        "restart_required": report.restart_required,
+        "cleared_ephemeral_count": report.cleared_ephemeral_count,
+        "push_actors": push_actors,
+    })
+}
+
+fn handle_delivery_set(
+    ctx: &Arc<DesktopIpcContext>,
+    target_raw: &str,
+    delivery_raw: &str,
+) -> Value {
+    let target = target_raw.trim();
+    if target.is_empty() {
+        return json!({"ok": false, "error": "missing_target"});
+    }
+    let Some(mode) = crate::daemon_config::DesktopDeliveryMode::parse(delivery_raw) else {
+        return json!({"ok": false, "error": "bad_desktop_delivery"});
+    };
+    let mut candidates: BTreeMap<String, bool> = BTreeMap::new();
+    for route in &ctx.daemon.routes {
+        if route.spec.mode == crate::daemon_config::LaneMode::Active
+            && let DaemonRuntimeSpec::DesktopPull { conversation, .. } = &route.spec.runtime
+        {
+            let entry = candidates
+                .entry(route.bot.actor_key.clone())
+                .or_insert(false);
+            *entry |= !conversation.trim().is_empty();
+        }
+    }
+    for lp in ctx.daemon.hot_enabled_local_peers() {
+        let entry = candidates.entry(lp.actor_key.clone()).or_insert(false);
+        *entry |= lp.effective_conversation().is_some();
+    }
+    for rec in ctx.clones.list(None, false) {
+        if rec.status == super::clone::CloneStatus::Active
+            && let Some(ref actor) = rec.desktop_actor
+        {
+            let entry = candidates.entry(actor.clone()).or_insert(false);
+            *entry |=
+                super::clone::effective_clone_desktop_conversation(&ctx.daemon, &rec).is_some();
+        }
+    }
+
+    let mut updated_actors = Vec::new();
+    let mut skipped_actors = Vec::new();
+    if target == "all" {
+        for (actor, has_conv) in candidates {
+            if mode == crate::daemon_config::DesktopDeliveryMode::Push && !has_conv {
+                skipped_actors.push(actor);
+                continue;
+            }
+            ctx.daemon.set_ephemeral_delivery(&actor, mode);
+            updated_actors.push(actor);
+        }
+    } else {
+        let Some(&has_conv) = candidates.get(target) else {
+            return json!({"ok": false, "error": "delivery_actor_unknown"});
+        };
+        if mode == crate::daemon_config::DesktopDeliveryMode::Push && !has_conv {
+            return json!({"ok": false, "error": "missing_desktop_conversation"});
+        }
+        ctx.daemon.set_ephemeral_delivery(target, mode);
+        updated_actors.push(target.to_owned());
+    }
+    for actor in &updated_actors {
+        super::clone::sync_push_actor_state(ctx, actor);
+    }
+    if let Some(hub) = ctx.hub.as_ref() {
+        hub.notify_sidecar();
+    }
+    super::cockpit::notify_cockpit_dirty();
+    let push_actors = ctx
+        .hub
+        .as_ref()
+        .map(|h| h.sidecar_status_json()["push_actors"].clone())
+        .unwrap_or_else(|| json!([]));
+    json!({
+        "ok": true,
+        "ephemeral": true,
+        "target": target,
+        "delivery": mode.as_str(),
+        "updated_actors": updated_actors,
+        "skipped_actors": skipped_actors,
+        "push_actors": push_actors,
+    })
+}
+
+fn collect_in_flight_details(ctx: &DesktopIpcContext) -> Vec<Value> {
+    let now_epoch = crate::live_trace::now_epoch_secs();
+    let trace_entries = super::trace_observer::global_trace_registry()
+        .map(|r| r.list())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for route in &ctx.daemon.routes {
+        let Some(lt) = ctx.telemetry.lanes.get(&route.spec.lane_key) else {
+            continue;
+        };
+        if !lt.is_in_flight() {
+            continue;
+        }
+        let trace = trace_entries.iter().find(|e| {
+            e.channel_id == route.spec.channel.get()
+                || e.actor_key == route.spec.lane_key
+                || e.actor_key == route.bot.actor_key
+        });
+        let started_epoch = lt
+            .in_flight_started_epoch()
+            .or_else(|| trace.map(|e| e.started_epoch));
+        let elapsed_secs = started_epoch
+            .map(|s| now_epoch.saturating_sub(s).max(0) as u64)
+            .unwrap_or(0);
+        let engine = ctx
+            .overrides
+            .get(&route.spec.lane_key)
+            .and_then(|o| o.engine)
+            .map(|e| e.as_str())
+            .unwrap_or_else(|| match &route.spec.runtime {
+                DaemonRuntimeSpec::Agy { .. } => "agy",
+                DaemonRuntimeSpec::Codex { .. } => "codex",
+                DaemonRuntimeSpec::DesktopPull { .. } => "desktop_pull",
+            });
+        out.push(json!({
+            "id": route.spec.lane_key,
+            "kind": "lane",
+            "name": ctx.daemon.actor_display_name(&route.bot.actor_key),
+            "owner_bot": route.bot.actor_key,
+            "engine": engine,
+            "elapsed_secs": elapsed_secs,
+            "current_step": trace.and_then(|e| e.header_note.clone()),
+        }));
+    }
+    for clone_id in ctx.clones.in_flight_ids() {
+        let rec = ctx.clones.get(&clone_id);
+        let trace = trace_entries.iter().find(|e| {
+            rec.as_ref().is_some_and(|r| e.channel_id == r.thread_id) || e.actor_key == clone_id
+        });
+        let started_epoch = ctx
+            .clones
+            .in_flight_started_epoch(&clone_id)
+            .or_else(|| trace.map(|e| e.started_epoch));
+        let elapsed_secs = started_epoch
+            .map(|s| now_epoch.saturating_sub(s).max(0) as u64)
+            .unwrap_or(0);
+        let engine = ctx
+            .overrides
+            .get(&clone_id)
+            .and_then(|o| o.engine)
+            .or_else(|| rec.as_ref().map(|r| r.engine))
+            .map(|e| e.as_str())
+            .unwrap_or("unknown");
+        out.push(json!({
+            "id": clone_id,
+            "kind": "clone",
+            "name": rec.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| clone_id.clone()),
+            "owner_bot": rec.as_ref().map(|r| r.owner_bot.clone()).unwrap_or_default(),
+            "engine": engine,
+            "elapsed_secs": elapsed_secs,
+            "current_step": trace.and_then(|e| e.header_note.clone()),
+        }));
+    }
+    if let Some(hub) = ctx.hub.as_ref() {
+        for item in hub.in_flight_items() {
+            let trace = trace_entries.iter().find(|e| {
+                (item.trace_channel != 0 && e.channel_id == item.trace_channel)
+                    || e.actor_key == item.bot
+            });
+            let elapsed_secs = now_epoch.saturating_sub(item.received_epoch).max(0) as u64;
+            out.push(json!({
+                "id": item.bot,
+                "kind": "desktop",
+                "name": ctx.daemon.actor_display_name(&item.bot),
+                "owner_bot": item.bot,
+                "engine": "desktop_pull",
+                "elapsed_secs": elapsed_secs,
+                "current_step": trace.and_then(|e| e.header_note.clone()),
+            }));
+        }
+    }
+    out
+}
+
+fn handle_drain(
+    ctx: &Arc<DesktopIpcContext>,
+    timeout_secs: Option<u64>,
+    wait_idle_secs: Option<u64>,
+    cancel: bool,
+) -> Value {
     if cancel {
         ctx.telemetry.set_draining(false);
         ctx.telemetry.bump_resume_catchup();
@@ -1469,7 +1734,91 @@ fn handle_drain(ctx: &Arc<DesktopIpcContext>, timeout_secs: Option<u64>, cancel:
             hub.deliver_pending_on_undrain();
         }
         let _ = super::emit(json!({"draining": false, "reason": "cancelled"}));
-        return json!({"ok": true, "draining": false, "cancelled": true});
+        return json!({
+            "ok": true,
+            "draining": false,
+            "cancelled": true,
+            "in_flight_details": [],
+        });
+    }
+    let start = std::time::Instant::now();
+    // Phase A (zero-freeze): keep `draining = false` while waiting for active work to settle,
+    // then atomically latch `draining = true` under `drain_latch` the instant all counts hit 0.
+    if let Some(wait_secs) = wait_idle_secs {
+        let wait_limit = Duration::from_secs(wait_secs.clamp(1, 3600));
+        let mut latched = false;
+        while !latched {
+            let idle_gen = super::telemetry::work_idle_gen();
+            let snapshot = {
+                let _latch = ctx.telemetry.lock_drain_latch();
+                let (queued, lanes, clones_busy, desktop_busy) =
+                    ctx.telemetry
+                        .active_work_summary(&ctx.daemon, &ctx.clones, ctx.hub.as_deref());
+                if queued == 0
+                    && lanes.is_empty()
+                    && clones_busy.is_empty()
+                    && desktop_busy.is_empty()
+                {
+                    ctx.telemetry.set_draining(true);
+                    if let Some(hub) = ctx.hub.as_ref() {
+                        hub.set_draining(true);
+                    }
+                    latched = true;
+                    None
+                } else {
+                    Some((queued, lanes, clones_busy, desktop_busy))
+                }
+            };
+            if latched {
+                break;
+            }
+            if let Some((queued, lanes, clones_busy, desktop_busy)) = snapshot
+                && (start.elapsed() >= wait_limit
+                    || ctx.stopping.load(std::sync::atomic::Ordering::Acquire))
+            {
+                let waited_ms = start.elapsed().as_millis() as u64;
+                let details = collect_in_flight_details(ctx);
+                let _ = super::emit(json!({
+                    "drained": false,
+                    "reason": "wait_idle_timeout",
+                    "in_flight_lanes": lanes,
+                    "in_flight_clones": clones_busy,
+                    "desktop_in_flight": desktop_busy,
+                }));
+                return json!({
+                    "ok": false,
+                    "drained": false,
+                    "draining": ctx.telemetry.is_draining(),
+                    "error": "drain_wait_idle_timeout",
+                    "waited_ms": waited_ms,
+                    "queued": queued,
+                    "in_flight_lanes": lanes,
+                    "in_flight_clones": clones_busy,
+                    "desktop_in_flight": desktop_busy,
+                    "in_flight_details": details,
+                });
+            }
+            super::telemetry::wait_work_idle_signal(idle_gen, Duration::from_millis(250));
+        }
+        let (queued, lanes, clones_busy, desktop_busy) =
+            ctx.telemetry
+                .active_work_summary(&ctx.daemon, &ctx.clones, ctx.hub.as_deref());
+        if queued == 0 && lanes.is_empty() && clones_busy.is_empty() && desktop_busy.is_empty() {
+            let waited_ms = start.elapsed().as_millis() as u64;
+            let _ =
+                super::emit(json!({"drained": true, "waited_ms": waited_ms, "wait_idle": true}));
+            return json!({
+                "ok": true,
+                "drained": true,
+                "draining": true,
+                "waited_ms": waited_ms,
+                "queued": 0,
+                "in_flight_lanes": [],
+                "in_flight_clones": [],
+                "desktop_in_flight": [],
+                "in_flight_details": [],
+            });
+        }
     }
     let limit = Duration::from_secs(timeout_secs.unwrap_or(180).clamp(1, 600));
     ctx.telemetry.set_draining(true);
@@ -1477,8 +1826,9 @@ fn handle_drain(ctx: &Arc<DesktopIpcContext>, timeout_secs: Option<u64>, cancel:
         hub.set_draining(true);
     }
     let _ = super::emit(json!({"draining": true, "timeout_secs": limit.as_secs()}));
-    let start = std::time::Instant::now();
+    let phase_b_start = std::time::Instant::now();
     loop {
+        let idle_gen = super::telemetry::work_idle_gen();
         let (queued, lanes, clones_busy, desktop_busy) =
             ctx.telemetry
                 .active_work_summary(&ctx.daemon, &ctx.clones, ctx.hub.as_deref());
@@ -1494,10 +1844,14 @@ fn handle_drain(ctx: &Arc<DesktopIpcContext>, timeout_secs: Option<u64>, cancel:
                 "in_flight_lanes": [],
                 "in_flight_clones": [],
                 "desktop_in_flight": [],
+                "in_flight_details": [],
             });
         }
-        if start.elapsed() >= limit || ctx.stopping.load(std::sync::atomic::Ordering::Acquire) {
+        if phase_b_start.elapsed() >= limit
+            || ctx.stopping.load(std::sync::atomic::Ordering::Acquire)
+        {
             let waited_ms = start.elapsed().as_millis() as u64;
+            let details = collect_in_flight_details(ctx);
             if !ctx.stopping.load(std::sync::atomic::Ordering::Acquire) {
                 ctx.telemetry.set_draining(false);
                 ctx.telemetry.bump_resume_catchup();
@@ -1523,9 +1877,10 @@ fn handle_drain(ctx: &Arc<DesktopIpcContext>, timeout_secs: Option<u64>, cancel:
                 "in_flight_lanes": lanes,
                 "in_flight_clones": clones_busy,
                 "desktop_in_flight": desktop_busy,
+                "in_flight_details": details,
             });
         }
-        std::thread::sleep(Duration::from_millis(200));
+        super::telemetry::wait_work_idle_signal(idle_gen, Duration::from_millis(200));
     }
 }
 
@@ -1746,6 +2101,7 @@ mod tests {
             &state_dir,
         ));
         let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        telemetry.advance_uptime_for_test(DESKTOP_GUARD_STARTUP_GRACE_SECS);
         Arc::new(DesktopIpcContext {
             daemon,
             hub: None,
@@ -2563,6 +2919,7 @@ mod tests {
             &ctx,
             DesktopIpcRequest::Drain {
                 timeout_secs: Some(5),
+                wait_idle_secs: None,
                 cancel: false,
             },
         );
@@ -2575,6 +2932,7 @@ mod tests {
             &ctx,
             DesktopIpcRequest::Drain {
                 timeout_secs: None,
+                wait_idle_secs: None,
                 cancel: true,
             },
         );
@@ -2597,6 +2955,7 @@ mod tests {
             &ctx,
             DesktopIpcRequest::Drain {
                 timeout_secs: Some(5),
+                wait_idle_secs: None,
                 cancel: false,
             },
         );
@@ -2608,6 +2967,7 @@ mod tests {
             &ctx,
             DesktopIpcRequest::Drain {
                 timeout_secs: None,
+                wait_idle_secs: None,
                 cancel: true,
             },
         );
@@ -2623,6 +2983,7 @@ mod tests {
             &ctx,
             DesktopIpcRequest::Drain {
                 timeout_secs: Some(1),
+                wait_idle_secs: None,
                 cancel: false,
             },
         );
@@ -3423,15 +3784,17 @@ mod tests {
         hub.set_push_actor("lp-keep-push", true);
         hub.set_push_actor("dyn-push", true);
 
+        let lp_telemetry = Arc::new(DaemonTelemetry::new(
+            &ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        ));
+        lp_telemetry.advance_uptime_for_test(DESKTOP_GUARD_STARTUP_GRACE_SECS);
         let ctx = Arc::new(DesktopIpcContext {
             daemon,
             hub: Some(Arc::clone(&hub)),
-            telemetry: Arc::new(DaemonTelemetry::new(
-                &ValidatedDaemon::compile(
-                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
-                )
-                .unwrap(),
-            )),
+            telemetry: lp_telemetry,
             socket_path: dir.join("test.sock"),
             clients: BTreeMap::new(),
             homes: BTreeMap::new(),
@@ -3710,6 +4073,310 @@ mod tests {
         );
         assert_eq!(arch_keep["ok"], true);
         assert!(hub.is_push_actor("lp-keep-push"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_delivery_set_wait_idle_details_and_startup_grace() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-v0112-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg_path = dir.join("daemon.json");
+        let lp_uuid = "bbbbbbbb-0000-0000-0000-000000000001";
+        let mut doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "bot-d", "bot": 20, "keychain_service": "s", "keychain_account": "d"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "bot-d-solo",
+                    "channel": 200,
+                    "bot_actor": "bot-d",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-d"),
+                        "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                        "delivery": "pull"
+                    }
+                }
+            ],
+            "local_peers": [
+                {
+                    "actor_key": "lp-a",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-lp-a"),
+                    "transcript_path": dir.join(format!("brain/{lp_uuid}/.system_generated/logs/transcript.jsonl")),
+                    "delivery": "pull"
+                },
+                {
+                    "actor_key": "lp-no-uuid",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-lp-nouuid"),
+                    "delivery": "pull"
+                }
+            ]
+        });
+        let write_cfg = |val: &Value| {
+            let raw = serde_json::to_vec_pretty(val).unwrap();
+            std::fs::write(&cfg_path, &raw).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+        };
+        write_cfg(&doc);
+
+        let daemon = Arc::new(super::super::check::load_and_compile(&cfg_path).unwrap());
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+        let mut queues = BTreeMap::new();
+        for (k, p) in [
+            ("bot-d", "q-d"),
+            ("lp-a", "q-lp-a"),
+            ("lp-no-uuid", "q-lp-nouuid"),
+        ] {
+            queues.insert(
+                k.to_owned(),
+                crate::desktop_pull::DesktopQueue::open(&dir.join(p)).unwrap(),
+            );
+        }
+        let hub = Arc::new(DesktopHub::new(queues));
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon,
+            hub: Some(Arc::clone(&hub)),
+            telemetry,
+            socket_path: dir.join("test.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones,
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &state_dir,
+            )),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        // 1. Startup grace (<10s): requires_waiter is false with startup_grace=true,
+        //    yet unreplied_human_turn is still enforced.
+        let human_item = DesktopQueueItem {
+            seq: 1,
+            bot: "bot-d".to_owned(),
+            lane_key: "bot-d-solo".to_owned(),
+            guild: 3,
+            channel: 200,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 888,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "hi".to_owned(),
+            prompt: "hi".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 888,
+            hop: 0,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: crate::live_trace::now_epoch_secs(),
+            trace_channel: 200,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_local_notify(human_item).unwrap();
+        let stop_claim = AtomicBool::new(false);
+        let _ = hub
+            .wait_for_next("bot-d", true, Some(Duration::from_secs(1)), &stop_claim)
+            .unwrap();
+
+        let g_grace = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(g_grace["startup_grace"], true);
+        assert_eq!(g_grace["requires_waiter"], false);
+        assert_eq!(g_grace["unreplied_human_turn"]["msg_id"], 888);
+
+        ctx.telemetry
+            .advance_uptime_for_test(DESKTOP_GUARD_STARTUP_GRACE_SECS);
+        let g_strict = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::DesktopGuard {
+                conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned(),
+                has_pending_async: false,
+            },
+        );
+        assert_eq!(g_strict["startup_grace"], false);
+        assert_eq!(g_strict["requires_waiter"], true);
+        hub.complete_turn_ex("bot-d", Some(888), true, true);
+
+        // 2. Ephemeral delivery set (`all` push skips lp-no-uuid; single pull overrides).
+        let ds_all = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::DeliverySet {
+                target: "all".to_owned(),
+                delivery: "push".to_owned(),
+            },
+        );
+        assert_eq!(ds_all["ok"], true);
+        assert_eq!(ds_all["ephemeral"], true);
+        assert_eq!(ds_all["skipped_actors"], json!(["lp-no-uuid"]));
+        assert!(hub.is_push_actor("bot-d"));
+        assert!(hub.is_push_actor("lp-a"));
+        let wt_push = collect_sidecar_watch_targets(&ctx);
+        assert!(
+            wt_push
+                .iter()
+                .any(|t| t.actor == "bot-d" && t.delivery == "push")
+        );
+        assert!(
+            wt_push
+                .iter()
+                .any(|t| t.actor == "lp-a" && t.delivery == "push")
+        );
+
+        let ds_one = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::DeliverySet {
+                target: "bot-d".to_owned(),
+                delivery: "pull".to_owned(),
+            },
+        );
+        assert_eq!(ds_one["ok"], true);
+        assert!(!hub.is_push_actor("bot-d"));
+        assert!(hub.is_push_actor("lp-a"));
+        assert_eq!(
+            handle_desktop_ipc(
+                &ctx,
+                DesktopIpcRequest::DeliverySet {
+                    target: "lp-no-uuid".to_owned(),
+                    delivery: "push".to_owned(),
+                },
+            )["error"],
+            "missing_desktop_conversation"
+        );
+        assert_eq!(
+            handle_desktop_ipc(
+                &ctx,
+                DesktopIpcRequest::DeliverySet {
+                    target: "ghost".to_owned(),
+                    delivery: "pull".to_owned(),
+                },
+            )["error"],
+            "delivery_actor_unknown"
+        );
+
+        // 3. Reload: bad config fails closed without disturbing ephemeral state.
+        let mut bad = doc.clone();
+        bad["version"] = json!(99);
+        write_cfg(&bad);
+        assert_eq!(
+            handle_desktop_ipc(&ctx, DesktopIpcRequest::Reload)["ok"],
+            false
+        );
+        assert!(hub.is_push_actor("lp-a"));
+
+        // Good reload applies declarative routes.delivery + local_peers + detects restart_required
+        // and clears ephemeral overrides.
+        doc["routes"][0]["runtime"]["delivery"] = json!("push");
+        doc["local_peers"][0]["delivery"] = json!("push");
+        doc["locale"] = json!("zh-CN");
+        write_cfg(&doc);
+        let rel = handle_desktop_ipc(&ctx, DesktopIpcRequest::Reload);
+        assert_eq!(rel["ok"], true);
+        assert_eq!(rel["cleared_ephemeral_count"], 2);
+        let rf = rel["reloaded_fields"].as_array().unwrap();
+        assert!(rf.iter().any(|v| v == "routes.delivery"));
+        assert!(rf.iter().any(|v| v == "local_peers"));
+        assert_eq!(rel["restart_required"], json!(["locale"]));
+        assert!(hub.is_push_actor("bot-d"));
+        assert!(hub.is_push_actor("lp-a"));
+
+        // 4. Zero-freeze drain --wait-idle keeps draining=false on timeout and includes in_flight_details;
+        //    then latches draining=true atomically once work finishes.
+        let _lane_busy = ctx
+            .telemetry
+            .lanes
+            .get("bot-d-solo")
+            .map(super::super::telemetry::LaneTelemetry::enter_in_flight);
+        let st_snap = handle_desktop_ipc(&ctx, DesktopIpcRequest::Status);
+        let details = st_snap["in_flight_details"].as_array().unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0]["id"], "bot-d-solo");
+        assert_eq!(details[0]["kind"], "lane");
+        assert_eq!(details[0]["engine"], "desktop_pull");
+
+        let wi_to = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: Some(5),
+                wait_idle_secs: Some(1),
+                cancel: false,
+            },
+        );
+        assert_eq!(wi_to["ok"], false);
+        assert_eq!(wi_to["error"], "drain_wait_idle_timeout");
+        assert_eq!(wi_to["draining"], false);
+        assert!(!ctx.telemetry.is_draining());
+        assert_eq!(wi_to["in_flight_details"].as_array().unwrap().len(), 1);
+        drop(_lane_busy);
+
+        let tel_bg = Arc::clone(&ctx.telemetry);
+        let releaser = std::thread::spawn(move || {
+            let _g = tel_bg
+                .lanes
+                .get("bot-d-solo")
+                .map(super::super::telemetry::LaneTelemetry::enter_in_flight);
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        let wi_ok = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: Some(5),
+                wait_idle_secs: Some(5),
+                cancel: false,
+            },
+        );
+        releaser.join().unwrap();
+        assert_eq!(wi_ok["ok"], true);
+        assert_eq!(wi_ok["drained"], true);
+        assert_eq!(wi_ok["draining"], true);
+        assert!(ctx.telemetry.is_draining());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

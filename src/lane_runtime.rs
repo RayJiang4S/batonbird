@@ -77,7 +77,7 @@ pub fn default_deliver_to_home() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollabPeerConfig {
     pub actor_key: String,

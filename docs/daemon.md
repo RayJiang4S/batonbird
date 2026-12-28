@@ -477,6 +477,24 @@ window between checking `status --json` (`idle == true`) and running
     locking a dynamic `desktop_push` clone removes its actor from
     `sidecar.push_actors` immediately (without disturbing any active `push`
     route or `local_peer`), and reviving/unlocking restores it.
+  - **Restart-free reload & ephemeral delivery kill switch (`v0.11.2`)**: After
+    editing declarative `daemon.json`, run `batonbird reload [--json]` to
+    validate fail-closed and atomically apply hot-safe fields
+    (`routes.delivery`, `local_peers`, `lifecycle_hooks`, `reaction_hooks`,
+    `peer_bus`) with zero turn interruption; structural changes return in
+    `restart_required` without pretending to apply. The daemon never writes
+    back to `daemon.json`. For instant emergency rollback to `pull`, run
+    `batonbird delivery set <actor|all> <pull|push> [--json]` (pure in-memory
+    override, cleared on restart or next `reload`).
+  - **Zero-freeze drain & startup grace (`v0.11.2`)**: `status --json` and
+    `drain --json` include `in_flight_details` (`id`, `kind`, `name`,
+    `owner_bot`, `engine`, `elapsed_secs`, `current_step`). Use
+    `batonbird drain --wait-idle <secs> [--timeout <secs>] [--json]` to keep
+    idle bots accepting traffic until all active turns finish, then latch
+    `draining: true` atomically in `0ms`. During the first 10 seconds after
+    startup (`uptime_secs < 10`), `DesktopGuard` sets `requires_waiter: false`
+    (`"startup_grace": true`) so reconnecting `batonbird wait` clients do not
+    trigger false prompts while `unreplied_human_turn` stays strictly enforced.
   - Security & anti-echo: enforces loopback-only `ANTIGRAVITY_LS_ADDRESS`
     (`localhost`, `127.0.0.1`, `[::1]`), never logs `ANTIGRAVITY_CSRF_TOKEN`,
     marks human Discord pushes with `[BATONBIRD_DISCORD_INBOUND | ...]` so

@@ -9,11 +9,40 @@ use std::{
     collections::BTreeMap,
     path::Path,
     sync::{
-        Arc,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+fn work_idle_bell() -> &'static (Mutex<u64>, Condvar) {
+    static WORK_IDLE_BELL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+    WORK_IDLE_BELL.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+pub(crate) fn notify_work_idle_changed() {
+    let (lock, cvar) = work_idle_bell();
+    if let Ok(mut g) = lock.lock() {
+        *g = g.saturating_add(1);
+        cvar.notify_all();
+    }
+}
+
+pub(crate) fn work_idle_gen() -> u64 {
+    work_idle_bell().0.lock().map(|g| *g).unwrap_or(0)
+}
+
+pub(crate) fn wait_work_idle_signal(last_gen: u64, timeout: Duration) -> u64 {
+    let (lock, cvar) = work_idle_bell();
+    let Ok(guard) = lock.lock() else {
+        std::thread::sleep(timeout);
+        return last_gen;
+    };
+    let (g, _) = cvar
+        .wait_timeout_while(guard, timeout, |cur| *cur == last_gen)
+        .unwrap_or_else(|e| e.into_inner());
+    *g
+}
 
 struct RuntimeEventCounters {
     trace_post_ok: AtomicU64,
@@ -139,6 +168,7 @@ pub(crate) struct BotTelemetry {
 pub(crate) struct LaneTelemetry {
     queued: AtomicUsize,
     in_flight_count: AtomicUsize,
+    in_flight_started_epoch: AtomicI64,
     turns_ok: AtomicU64,
     turns_err: AtomicU64,
     consecutive_err: AtomicU64,
@@ -149,8 +179,16 @@ impl LaneTelemetry {
         self.in_flight_count.load(Ordering::Acquire) > 0
     }
 
+    pub(crate) fn in_flight_started_epoch(&self) -> Option<i64> {
+        let ep = self.in_flight_started_epoch.load(Ordering::Acquire);
+        (ep > 0).then_some(ep)
+    }
+
     pub(crate) fn enter_in_flight(&self) -> LaneInFlightGuard<'_> {
-        self.in_flight_count.fetch_add(1, Ordering::AcqRel);
+        if self.in_flight_count.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.in_flight_started_epoch
+                .store(now_epoch_secs(), Ordering::Release);
+        }
         super::cockpit::notify_cockpit_dirty();
         LaneInFlightGuard(self)
     }
@@ -163,6 +201,8 @@ impl LaneTelemetry {
 pub(crate) struct DaemonTelemetry {
     started_at: Instant,
     started_epoch: i64,
+    uptime_offset_secs: AtomicU64,
+    drain_latch: Mutex<()>,
     draining: AtomicBool,
     resume_catchup_gen: AtomicU64,
     bots: BTreeMap<String, BotTelemetry>,
@@ -189,6 +229,7 @@ impl DaemonTelemetry {
                 LaneTelemetry {
                     queued: AtomicUsize::new(0),
                     in_flight_count: AtomicUsize::new(0),
+                    in_flight_started_epoch: AtomicI64::new(0),
                     turns_ok: AtomicU64::new(0),
                     turns_err: AtomicU64::new(0),
                     consecutive_err: AtomicU64::new(0),
@@ -198,11 +239,29 @@ impl DaemonTelemetry {
         Self {
             started_at: Instant::now(),
             started_epoch: now_epoch_secs(),
+            uptime_offset_secs: AtomicU64::new(0),
+            drain_latch: Mutex::new(()),
             draining: AtomicBool::new(false),
             resume_catchup_gen: AtomicU64::new(0),
             bots,
             lanes,
         }
+    }
+
+    pub(crate) fn uptime_secs(&self) -> u64 {
+        self.started_at
+            .elapsed()
+            .as_secs()
+            .saturating_add(self.uptime_offset_secs.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn lock_drain_latch(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.drain_latch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn advance_uptime_for_test(&self, secs: u64) {
+        self.uptime_offset_secs.fetch_add(secs, Ordering::Relaxed);
     }
 
     pub(crate) fn is_draining(&self) -> bool {
@@ -457,7 +516,7 @@ impl DaemonTelemetry {
             "ok": true,
             "pid": std::process::id(),
             "started_epoch": self.started_epoch,
-            "uptime_secs": self.started_at.elapsed().as_secs(),
+            "uptime_secs": self.uptime_secs(),
             "healthy": healthy,
             "idle": idle,
             "draining": self.is_draining(),
@@ -490,18 +549,18 @@ pub(crate) struct LaneQueuedGuard {
 impl Drop for LaneQueuedGuard {
     fn drop(&mut self) {
         self.telemetry.dec_lane_queued(&self.lane_key);
+        notify_work_idle_changed();
     }
 }
 
-fn atomic_saturating_dec(atom: &AtomicUsize) {
+fn atomic_saturating_dec(atom: &AtomicUsize) -> usize {
     let mut cur = atom.load(Ordering::Acquire);
-    while let Err(next) = atom.compare_exchange_weak(
-        cur,
-        cur.saturating_sub(1),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        cur = next;
+    loop {
+        let target = cur.saturating_sub(1);
+        match atom.compare_exchange_weak(cur, target, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return target,
+            Err(next) => cur = next,
+        }
     }
 }
 
@@ -509,7 +568,10 @@ pub(crate) struct LaneInFlightGuard<'a>(pub(crate) &'a LaneTelemetry);
 
 impl Drop for LaneInFlightGuard<'_> {
     fn drop(&mut self) {
-        atomic_saturating_dec(&self.0.in_flight_count);
+        if atomic_saturating_dec(&self.0.in_flight_count) == 0 {
+            self.0.in_flight_started_epoch.store(0, Ordering::Release);
+            notify_work_idle_changed();
+        }
         super::cockpit::notify_cockpit_dirty();
     }
 }

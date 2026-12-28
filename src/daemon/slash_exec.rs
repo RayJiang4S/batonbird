@@ -4,7 +4,7 @@
 //! engine allowlists, and active turn concurrency (`ConversationLocks::try_lock`).
 use super::{
     clone::{
-        CloneRecord, CloneStatus, FlagGuard, PLACEHOLDER_AGY_CONV_ID, clone_state_dir,
+        CloneRecord, CloneStatus, PLACEHOLDER_AGY_CONV_ID, clone_state_dir,
         fallback_agy_executable, fallback_agy_ids, synthesize_compiled_route,
     },
     codex_app_server::{CodexReviewTarget, CodexTurnMode},
@@ -1187,9 +1187,7 @@ fn handle_compact_for_target(
                 None
             };
             let _clone_guard = if target.is_clone() {
-                let flag = clones.in_flight_flag(target.lane_key());
-                flag.store(true, Ordering::Release);
-                Some(FlagGuard(flag))
+                Some(clones.enter_in_flight(target.lane_key()))
             } else {
                 None
             };
@@ -1474,9 +1472,7 @@ pub(crate) fn handle_cmd_slash(
                 None
             };
             let _clone_guard = if target.is_clone() {
-                let flag = clones.in_flight_flag(target.lane_key());
-                flag.store(true, Ordering::Release);
-                Some(FlagGuard(flag))
+                Some(clones.enter_in_flight(target.lane_key()))
             } else {
                 None
             };

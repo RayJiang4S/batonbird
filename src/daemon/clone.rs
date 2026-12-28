@@ -216,6 +216,7 @@ pub struct CloneRegistry {
     state: Mutex<CloneRegistryState>,
     cancellers: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     in_flight: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    in_flight_started: Mutex<BTreeMap<String, Arc<std::sync::atomic::AtomicI64>>>,
     thread_sync_guards: Mutex<BTreeMap<u64, ThreadSyncGuard>>,
 }
 
@@ -225,6 +226,21 @@ impl Drop for FlagGuard {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
         super::cockpit::notify_cockpit_dirty();
+        super::telemetry::notify_work_idle_changed();
+    }
+}
+
+pub(crate) struct CloneInFlightGuard {
+    flag: Arc<AtomicBool>,
+    started: Arc<std::sync::atomic::AtomicI64>,
+}
+
+impl Drop for CloneInFlightGuard {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+        self.started.store(0, Ordering::Release);
+        super::cockpit::notify_cockpit_dirty();
+        super::telemetry::notify_work_idle_changed();
     }
 }
 
@@ -268,6 +284,7 @@ impl CloneRegistry {
             state: Mutex::new(state),
             cancellers: Mutex::new(BTreeMap::new()),
             in_flight: Mutex::new(BTreeMap::new()),
+            in_flight_started: Mutex::new(BTreeMap::new()),
             thread_sync_guards: Mutex::new(BTreeMap::new()),
         })
     }
@@ -327,7 +344,7 @@ impl CloneRegistry {
             }
             let collides = state.clones.contains_key(&candidate)
                 || daemon.bots.contains_key(&candidate)
-                || daemon.local_peers.contains_key(&candidate)
+                || daemon.hot_local_peer(&candidate).is_some()
                 || daemon.routes.iter().any(|r| r.spec.lane_key == candidate);
             if !collides {
                 return candidate;
@@ -522,7 +539,7 @@ impl CloneRegistry {
         {
             return Err("clone_slug_collision");
         }
-        if daemon.local_peers.contains_key(clean) && desktop_actor != Some(clean) {
+        if daemon.hot_local_peer(clean).is_some() && desktop_actor != Some(clean) {
             return Err("clone_slug_collision");
         }
         Ok(clean.to_owned())
@@ -862,6 +879,34 @@ impl CloneRegistry {
         )
     }
 
+    pub(crate) fn enter_in_flight(&self, clone_id: &str) -> CloneInFlightGuard {
+        let flag = self.in_flight_flag(clone_id);
+        let started = {
+            let mut map = self
+                .in_flight_started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Arc::clone(
+                map.entry(clone_id.to_owned())
+                    .or_insert_with(|| Arc::new(std::sync::atomic::AtomicI64::new(0))),
+            )
+        };
+        flag.store(true, Ordering::Release);
+        started.store(now_epoch_secs(), Ordering::Release);
+        super::cockpit::notify_cockpit_dirty();
+        CloneInFlightGuard { flag, started }
+    }
+
+    pub(crate) fn in_flight_started_epoch(&self, clone_id: &str) -> Option<i64> {
+        let ep = self
+            .in_flight_started
+            .lock()
+            .ok()?
+            .get(clone_id)?
+            .load(Ordering::Acquire);
+        (ep > 0).then_some(ep)
+    }
+
     pub fn is_in_flight(&self, clone_id: &str) -> bool {
         self.in_flight
             .lock()
@@ -1072,7 +1117,7 @@ pub(crate) fn resolve_actor_conversation(
     {
         return Some(conv);
     }
-    if let Some(lp) = daemon.local_peers.get(actor)
+    if let Some(lp) = daemon.hot_local_peer(actor)
         && lp.enabled
         && let Some(conv) = lp.effective_conversation()
     {
@@ -1111,15 +1156,17 @@ pub(crate) fn effective_clone_desktop_delivery(
     rec: &CloneRecord,
 ) -> crate::daemon_config::DesktopDeliveryMode {
     use crate::daemon_config::DesktopDeliveryMode;
+    let Some(actor) = rec.desktop_actor.as_deref() else {
+        return rec.desktop_delivery;
+    };
+    if let Some(ov) = daemon.ephemeral_delivery(actor) {
+        return ov;
+    }
     if rec.desktop_delivery == DesktopDeliveryMode::Push {
         return DesktopDeliveryMode::Push;
     }
-    let Some(actor) = rec.desktop_actor.as_deref() else {
-        return DesktopDeliveryMode::Pull;
-    };
     if daemon
-        .local_peers
-        .get(actor)
+        .hot_local_peer(actor)
         .is_some_and(|lp| lp.enabled && lp.delivery == DesktopDeliveryMode::Push)
     {
         return DesktopDeliveryMode::Push;
@@ -1129,10 +1176,9 @@ pub(crate) fn effective_clone_desktop_delivery(
             && r.bot.actor_key == actor
             && matches!(
                 r.spec.runtime,
-                DaemonRuntimeSpec::DesktopPull {
-                    delivery: DesktopDeliveryMode::Push,
-                    ..
-                }
+                DaemonRuntimeSpec::DesktopPull { delivery, .. }
+                    if daemon.effective_route_delivery(&r.spec.lane_key, actor, delivery)
+                        == DesktopDeliveryMode::Push
             )
     }) {
         return DesktopDeliveryMode::Push;
@@ -1142,23 +1188,24 @@ pub(crate) fn effective_clone_desktop_delivery(
 
 fn actor_has_active_push_source(ctx: &DesktopIpcContext, actor: &str) -> bool {
     use crate::daemon_config::DesktopDeliveryMode;
+    if let Some(ov) = ctx.daemon.ephemeral_delivery(actor) {
+        return ov == DesktopDeliveryMode::Push;
+    }
     if ctx.daemon.routes.iter().any(|r| {
         r.spec.mode == crate::daemon_config::LaneMode::Active
             && r.bot.actor_key == actor
             && matches!(
                 r.spec.runtime,
-                DaemonRuntimeSpec::DesktopPull {
-                    delivery: DesktopDeliveryMode::Push,
-                    ..
-                }
+                DaemonRuntimeSpec::DesktopPull { delivery, .. }
+                    if ctx.daemon.effective_route_delivery(&r.spec.lane_key, actor, delivery)
+                        == DesktopDeliveryMode::Push
             )
     }) {
         return true;
     }
     if ctx
         .daemon
-        .local_peers
-        .get(actor)
+        .hot_local_peer(actor)
         .is_some_and(|lp| lp.enabled && lp.delivery == DesktopDeliveryMode::Push)
     {
         return true;
@@ -1179,7 +1226,7 @@ pub(crate) fn resolve_desktop_actor_meta(
     daemon: &ValidatedDaemon,
     actor: &str,
 ) -> Option<(PathBuf, Option<PathBuf>, Option<PathBuf>)> {
-    if let Some(lp) = daemon.local_peers.get(actor)
+    if let Some(lp) = daemon.hot_local_peer(actor)
         && lp.enabled
     {
         return Some((
@@ -1506,9 +1553,7 @@ pub(crate) fn execute_clone_turn(
     ensure_private_dir(&state_dir)?;
 
     let _conv_guard = conv_locks.lock("clone", clone_id);
-    let in_flight_flag = clones.in_flight_flag(clone_id);
-    in_flight_flag.store(true, Ordering::Release);
-    let _in_flight_guard = FlagGuard(in_flight_flag);
+    let _in_flight_guard = clones.enter_in_flight(clone_id);
 
     let cancel_flag = clones.canceller_for(clone_id);
     cancel_flag.store(false, Ordering::Release);
@@ -1530,13 +1575,14 @@ pub(crate) fn execute_clone_turn(
 
     let owner_label = daemon.actor_display_name(&rec.owner_bot);
     let base_prompt = if is_fresh {
+        let pb = daemon.hot_peer_bus();
         format!(
             "{}\n\n{prompt}",
             build_clone_identity_prompt_with_policy(
                 &rec,
                 &owner_label,
-                daemon.config.peer_bus.clone_to_root_policy,
-                &daemon.config.peer_bus.allow_clone_to_roots,
+                pb.clone_to_root_policy,
+                &pb.allow_clone_to_roots,
                 daemon.default_locale,
             )
         )
@@ -2489,7 +2535,7 @@ fn apply_native_lock_sync(
         true,
     );
     ctx.lifecycle_runner.spawn_hooks(
-        &ctx.daemon.config.lifecycle_hooks,
+        &ctx.daemon.hot_lifecycle_hooks(),
         LifecycleHookEvent::CloneArchive,
         super::lifecycle_hooks::LifecycleHookTrigger::ThreadLock,
         archived_rec.clone(),
@@ -2528,7 +2574,7 @@ fn apply_native_unlock_sync(
                 }
             });
         ctx.lifecycle_runner.spawn_hooks(
-            &ctx.daemon.config.lifecycle_hooks,
+            &ctx.daemon.hot_lifecycle_hooks(),
             LifecycleHookEvent::CloneRevive,
             super::lifecycle_hooks::LifecycleHookTrigger::ThreadUnlock,
             revived_rec.clone(),
@@ -2541,7 +2587,7 @@ fn apply_native_unlock_sync(
         ctx.clones
             .finish_thread_sync(revived_rec.thread_id, false, false, Instant::now());
         ctx.lifecycle_runner.spawn_hooks(
-            &ctx.daemon.config.lifecycle_hooks,
+            &ctx.daemon.hot_lifecycle_hooks(),
             LifecycleHookEvent::CloneRevive,
             super::lifecycle_hooks::LifecycleHookTrigger::ThreadUnlock,
             revived_rec.clone(),
@@ -2690,7 +2736,7 @@ pub(crate) fn handle_clone_archive_core(
         if prev_status == Some(CloneStatus::Active) {
             if fire_cli_hook {
                 ctx.lifecycle_runner.spawn_hooks(
-                    &ctx.daemon.config.lifecycle_hooks,
+                    &ctx.daemon.hot_lifecycle_hooks(),
                     LifecycleHookEvent::CloneArchive,
                     super::lifecycle_hooks::LifecycleHookTrigger::Cli,
                     rec.clone(),
@@ -2752,7 +2798,7 @@ pub(crate) fn handle_clone_revive(ctx: &DesktopIpcContext, clone_id: &str) -> Va
         }
         if prev_status == Some(CloneStatus::Archived) {
             ctx.lifecycle_runner.spawn_hooks(
-                &ctx.daemon.config.lifecycle_hooks,
+                &ctx.daemon.hot_lifecycle_hooks(),
                 LifecycleHookEvent::CloneRevive,
                 super::lifecycle_hooks::LifecycleHookTrigger::Cli,
                 rec.clone(),

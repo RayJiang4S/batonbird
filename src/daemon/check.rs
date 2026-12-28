@@ -17,7 +17,7 @@ pub(crate) fn load_and_compile(config_path: &Path) -> Result<ValidatedDaemon> {
     check_private_file(config_path)?;
     let raw = fs::read(config_path).map_err(|_| "config_read")?;
     let cfg = DaemonConfig::from_json_bytes(&raw)?;
-    ValidatedDaemon::compile(cfg)
+    ValidatedDaemon::compile(cfg).map(|d| d.with_config_path(config_path.to_path_buf()))
 }
 
 pub(crate) fn verify_active_executables(daemon: &ValidatedDaemon) -> Result<()> {

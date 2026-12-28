@@ -1378,7 +1378,7 @@ fn run_bot_gateway(
                                         }
                                     });
                                 spec.ipc_ctx.lifecycle_runner.spawn_hooks(
-                                    &spec.ipc_ctx.daemon.config.lifecycle_hooks,
+                                    &spec.ipc_ctx.daemon.hot_lifecycle_hooks(),
                                     crate::daemon_config::LifecycleHookEvent::CloneArchive,
                                     super::lifecycle_hooks::LifecycleHookTrigger::Button,
                                     rec,
@@ -1547,7 +1547,7 @@ fn run_bot_gateway(
                 frame,
                 daemon.config.guild,
                 daemon.config.owner,
-                &daemon.config.reaction_hooks,
+                &daemon.hot_reaction_hooks(),
             ) {
                 let target_meta = spec
                     .live_routes

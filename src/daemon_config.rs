@@ -17,7 +17,7 @@ use std::{
     fs,
     num::NonZeroU64 as Id,
     path::{Component, Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, RwLock, mpsc},
     thread,
 };
 
@@ -53,7 +53,7 @@ fn default_quota_cache_ttl_secs() -> u64 {
     60
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaConfig {
     #[serde(default)]
@@ -86,7 +86,7 @@ impl Default for QuotaConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BotSpec {
     pub actor_key: String,
@@ -120,7 +120,7 @@ impl LaneMode {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RouteSurfaceSpec {
     PrivateSolo,
@@ -170,7 +170,7 @@ impl TransportMode {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonRuntimeSpec {
     Agy {
@@ -273,7 +273,7 @@ impl MirrorScope {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RouteSpec {
     pub lane_key: String,
@@ -287,7 +287,7 @@ pub struct RouteSpec {
     pub runtime: DaemonRuntimeSpec,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalPeerSpec {
     pub actor_key: String,
@@ -368,7 +368,7 @@ impl CloneToRootPolicy {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerBusConfig {
     #[serde(default)]
@@ -399,7 +399,7 @@ fn default_max_inline_chars() -> usize {
     crate::presentation::OVERFLOW_TOTAL_CHARS
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryConfig {
     #[serde(default = "default_max_inline_chars")]
@@ -732,13 +732,33 @@ pub struct CompiledRoute {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) struct HotDaemonState {
+    pub(crate) route_deliveries: BTreeMap<String, DesktopDeliveryMode>,
+    pub(crate) ephemeral_deliveries: BTreeMap<String, DesktopDeliveryMode>,
+    pub(crate) local_peers: BTreeMap<String, LocalPeerSpec>,
+    pub(crate) lifecycle_hooks: Vec<LifecycleHookSpec>,
+    pub(crate) reaction_hooks: Vec<ReactionHookSpec>,
+    pub(crate) peer_bus: PeerBusConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HotReloadReport {
+    pub(crate) reloaded_fields: Vec<String>,
+    pub(crate) restart_required: Vec<String>,
+    pub(crate) cleared_ephemeral_count: usize,
+    pub(crate) touched_actors: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ValidatedDaemon {
     pub config: DaemonConfig,
+    pub(crate) config_path: Option<PathBuf>,
     pub locale_setting: crate::i18n::LocaleSetting,
     pub default_locale: crate::i18n::Locale,
     pub bots: BTreeMap<String, BotSpec>,
     pub local_peers: BTreeMap<String, LocalPeerSpec>,
     pub routes: Vec<CompiledRoute>,
+    pub(crate) hot: Arc<RwLock<HotDaemonState>>,
 }
 
 impl ValidatedDaemon {
@@ -1263,13 +1283,29 @@ impl ValidatedDaemon {
             }
         }
 
+        let mut route_deliveries = BTreeMap::new();
+        for route in &routes {
+            if let DaemonRuntimeSpec::DesktopPull { delivery, .. } = &route.spec.runtime {
+                route_deliveries.insert(route.spec.lane_key.clone(), *delivery);
+            }
+        }
+        let hot = Arc::new(RwLock::new(HotDaemonState {
+            route_deliveries,
+            ephemeral_deliveries: BTreeMap::new(),
+            local_peers: local_peers.clone(),
+            lifecycle_hooks: cfg.lifecycle_hooks.clone(),
+            reaction_hooks: cfg.reaction_hooks.clone(),
+            peer_bus: cfg.peer_bus.clone(),
+        }));
         let compiled = Self {
             config: cfg,
+            config_path: None,
             locale_setting,
             default_locale,
             bots,
             local_peers,
             routes,
+            hot,
         };
         let pb = &compiled.config.peer_bus;
         let mut seen_allow_roots = BTreeSet::new();
@@ -1302,8 +1338,244 @@ impl ValidatedDaemon {
         Ok(compiled)
     }
 
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        self.config_path = Some(path);
+        self
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
+    }
+
+    pub(crate) fn ephemeral_delivery(&self, actor_key: &str) -> Option<DesktopDeliveryMode> {
+        self.hot
+            .read()
+            .ok()?
+            .ephemeral_deliveries
+            .get(actor_key)
+            .copied()
+    }
+
+    pub(crate) fn set_ephemeral_delivery(&self, actor_key: &str, mode: DesktopDeliveryMode) {
+        if let Ok(mut hot) = self.hot.write() {
+            hot.ephemeral_deliveries.insert(actor_key.to_owned(), mode);
+        }
+    }
+
+    pub(crate) fn effective_route_delivery(
+        &self,
+        lane_key: &str,
+        actor_key: &str,
+        fallback: DesktopDeliveryMode,
+    ) -> DesktopDeliveryMode {
+        if let Ok(hot) = self.hot.read() {
+            if let Some(m) = hot.ephemeral_deliveries.get(actor_key) {
+                return *m;
+            }
+            if let Some(m) = hot.route_deliveries.get(lane_key) {
+                return *m;
+            }
+        }
+        fallback
+    }
+
+    pub(crate) fn effective_local_peer_delivery(
+        &self,
+        actor_key: &str,
+        fallback: DesktopDeliveryMode,
+    ) -> DesktopDeliveryMode {
+        if let Ok(hot) = self.hot.read() {
+            if let Some(m) = hot.ephemeral_deliveries.get(actor_key) {
+                return *m;
+            }
+            if let Some(lp) = hot.local_peers.get(actor_key) {
+                return lp.delivery;
+            }
+        }
+        fallback
+    }
+
+    pub(crate) fn hot_local_peer(&self, actor_key: &str) -> Option<LocalPeerSpec> {
+        self.hot.read().ok()?.local_peers.get(actor_key).cloned()
+    }
+
+    pub(crate) fn hot_enabled_local_peers(&self) -> Vec<LocalPeerSpec> {
+        self.hot
+            .read()
+            .map(|h| {
+                h.local_peers
+                    .values()
+                    .filter(|p| p.enabled)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn hot_lifecycle_hooks(&self) -> Vec<LifecycleHookSpec> {
+        self.hot
+            .read()
+            .map(|h| h.lifecycle_hooks.clone())
+            .unwrap_or_else(|_| self.config.lifecycle_hooks.clone())
+    }
+
+    pub(crate) fn hot_reaction_hooks(&self) -> Vec<ReactionHookSpec> {
+        self.hot
+            .read()
+            .map(|h| h.reaction_hooks.clone())
+            .unwrap_or_else(|_| self.config.reaction_hooks.clone())
+    }
+
+    pub(crate) fn hot_peer_bus(&self) -> PeerBusConfig {
+        self.hot
+            .read()
+            .map(|h| h.peer_bus.clone())
+            .unwrap_or_else(|_| self.config.peer_bus.clone())
+    }
+
+    pub(crate) fn apply_hot_reload(&self, fresh: &ValidatedDaemon) -> HotReloadReport {
+        let mut restart_required = Vec::new();
+        if self.config.guild != fresh.config.guild {
+            restart_required.push("guild".to_owned());
+        }
+        if self.config.owner != fresh.config.owner {
+            restart_required.push("owner".to_owned());
+        }
+        if self.config.guild_owner != fresh.config.guild_owner {
+            restart_required.push("guild_owner".to_owned());
+        }
+        if self.config.state_dir != fresh.config.state_dir {
+            restart_required.push("state_dir".to_owned());
+        }
+        if self.config.desktop_socket != fresh.config.desktop_socket {
+            restart_required.push("desktop_socket".to_owned());
+        }
+        if self.config.locale != fresh.config.locale {
+            restart_required.push("locale".to_owned());
+        }
+        if self.config.trusted_admin_bots != fresh.config.trusted_admin_bots {
+            restart_required.push("trusted_admin_bots".to_owned());
+        }
+        if self.config.bots != fresh.config.bots {
+            restart_required.push("bots".to_owned());
+        }
+        let norm_routes = |routes: &[RouteSpec]| -> Vec<RouteSpec> {
+            routes
+                .iter()
+                .map(|r| {
+                    let mut copy = r.clone();
+                    if let DaemonRuntimeSpec::DesktopPull { delivery, .. } = &mut copy.runtime {
+                        *delivery = DesktopDeliveryMode::Pull;
+                    }
+                    copy
+                })
+                .collect()
+        };
+        if norm_routes(&self.config.routes) != norm_routes(&fresh.config.routes) {
+            restart_required.push("routes".to_owned());
+        }
+        if self.config.federation != fresh.config.federation {
+            restart_required.push("federation".to_owned());
+        }
+        if self.config.cockpit != fresh.config.cockpit {
+            restart_required.push("cockpit".to_owned());
+        }
+        if self.config.quota != fresh.config.quota {
+            restart_required.push("quota".to_owned());
+        }
+        if self.config.watchdog != fresh.config.watchdog {
+            restart_required.push("watchdog".to_owned());
+        }
+        if self.config.delivery != fresh.config.delivery {
+            restart_required.push("delivery".to_owned());
+        }
+
+        let mut fresh_route_deliveries = BTreeMap::new();
+        for route in &fresh.routes {
+            if let DaemonRuntimeSpec::DesktopPull { delivery, .. } = &route.spec.runtime {
+                fresh_route_deliveries.insert(route.spec.lane_key.clone(), *delivery);
+            }
+        }
+        let mut touched: BTreeSet<String> = BTreeSet::new();
+        for r in &self.routes {
+            if matches!(r.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+                touched.insert(r.bot.actor_key.clone());
+            }
+        }
+        for r in &fresh.routes {
+            if matches!(r.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+                touched.insert(r.bot.actor_key.clone());
+            }
+        }
+
+        let mut reloaded_fields = Vec::new();
+        let mut cleared_ephemeral_count = 0usize;
+        if let Ok(mut hot) = self.hot.write() {
+            for k in hot.local_peers.keys() {
+                touched.insert(k.clone());
+            }
+            for k in fresh.local_peers.keys() {
+                touched.insert(k.clone());
+            }
+            for k in hot.ephemeral_deliveries.keys() {
+                touched.insert(k.clone());
+            }
+            cleared_ephemeral_count = hot.ephemeral_deliveries.len();
+            if hot.route_deliveries != fresh_route_deliveries || cleared_ephemeral_count > 0 {
+                reloaded_fields.push("routes.delivery".to_owned());
+            }
+            if hot.local_peers != fresh.local_peers {
+                reloaded_fields.push("local_peers".to_owned());
+            }
+            if hot.lifecycle_hooks != fresh.config.lifecycle_hooks {
+                reloaded_fields.push("lifecycle_hooks".to_owned());
+            }
+            if hot.reaction_hooks != fresh.config.reaction_hooks {
+                reloaded_fields.push("reaction_hooks".to_owned());
+            }
+            if hot.peer_bus != fresh.config.peer_bus {
+                reloaded_fields.push("peer_bus".to_owned());
+            }
+            hot.route_deliveries = fresh_route_deliveries;
+            hot.ephemeral_deliveries.clear();
+            hot.local_peers = fresh.local_peers.clone();
+            hot.lifecycle_hooks = fresh.config.lifecycle_hooks.clone();
+            hot.reaction_hooks = fresh.config.reaction_hooks.clone();
+            hot.peer_bus = fresh.config.peer_bus.clone();
+        }
+        HotReloadReport {
+            reloaded_fields,
+            restart_required,
+            cleared_ephemeral_count,
+            touched_actors: touched.into_iter().collect(),
+        }
+    }
+
     pub fn enabled_local_peers(&self) -> Vec<&LocalPeerSpec> {
         self.local_peers.values().filter(|p| p.enabled).collect()
+    }
+
+    pub fn actor_trust_domain_owned(&self, actor_key: &str) -> Option<String> {
+        if let Some(lp) = self.hot_local_peer(actor_key) {
+            return lp.enabled.then_some(lp.trust_domain);
+        }
+        let bot = self.bots.get(actor_key)?;
+        if !bot.enabled {
+            return None;
+        }
+        self.routes
+            .iter()
+            .find(|r| {
+                r.spec.mode.is_live()
+                    && r.bot.actor_key == actor_key
+                    && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            })
+            .or_else(|| {
+                self.routes
+                    .iter()
+                    .find(|r| r.spec.mode.is_live() && r.bot.actor_key == actor_key)
+            })
+            .map(|r| r.spec.trust_domain.clone())
     }
 
     pub fn actor_trust_domain(&self, actor_key: &str) -> Option<&str> {
@@ -1331,7 +1603,7 @@ impl ValidatedDaemon {
     }
 
     pub fn actor_display_name(&self, actor_key: &str) -> String {
-        if let Some(lp) = self.local_peers.get(actor_key) {
+        if let Some(lp) = self.hot_local_peer(actor_key) {
             return lp
                 .display_name
                 .as_deref()
@@ -1360,18 +1632,19 @@ impl ValidatedDaemon {
         if src == dst || src.trim().is_empty() || dst.trim().is_empty() {
             return false;
         }
-        let (Some(src_dom), Some(dst_dom)) =
-            (self.actor_trust_domain(src), self.actor_trust_domain(dst))
-        else {
+        let (Some(src_dom), Some(dst_dom)) = (
+            self.actor_trust_domain_owned(src),
+            self.actor_trust_domain_owned(dst),
+        ) else {
             return false;
         };
-        if is_restricted_shared_domain(src_dom) || is_restricted_shared_domain(dst_dom) {
+        if is_restricted_shared_domain(&src_dom) || is_restricted_shared_domain(&dst_dom) {
             return false;
         }
         if src_dom == dst_dom {
             return true;
         }
-        self.config.peer_bus.allow_cross_domain.iter().any(|pair| {
+        self.hot_peer_bus().allow_cross_domain.iter().any(|pair| {
             (pair[0] == src && pair[1] == dst) || (pair[0] == src_dom && pair[1] == dst_dom)
         })
     }
@@ -3122,5 +3395,76 @@ mod tests {
         ] {
             assert_eq!(compile(base(bad)).unwrap_err(), "daemon_peer_bus_config");
         }
+    }
+
+    #[test]
+    fn hot_reload_diffs_safe_fields_clears_ephemeral_and_flags_restart_required() {
+        let mut doc = synthetic_multi_bot_json();
+        doc["routes"][2]["mode"] = json!("active");
+        doc["routes"][1]["trust_domain"] = json!("company");
+        doc["local_peers"] = json!([
+            {
+                "actor_key": "sub-home",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-home"
+            }
+        ]);
+        let d = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(!d.peer_bus_allowed("sub-home", "lead-ops"));
+
+        d.set_ephemeral_delivery("lead-main", DesktopDeliveryMode::Push);
+        assert_eq!(
+            d.ephemeral_delivery("lead-main"),
+            Some(DesktopDeliveryMode::Push)
+        );
+
+        let mut next = doc.clone();
+        next["peer_bus"] = json!({
+            "allow_cross_domain": [["personal", "company"]],
+            "max_hops": 12,
+            "max_auto_turns": 12
+        });
+        next["local_peers"] = json!([
+            {
+                "actor_key": "sub-home",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-home"
+            },
+            {
+                "actor_key": "sub-new",
+                "trust_domain": "company",
+                "queue_dir": "/private/tmp/q-new",
+                "transcript_path": "/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl",
+                "delivery": "push"
+            }
+        ]);
+        next["locale"] = json!("zh-CN");
+        next["routes"][0]["mode"] = json!("shadow");
+        let fresh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&next).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = d.apply_hot_reload(&fresh);
+        assert_eq!(report.cleared_ephemeral_count, 1);
+        assert_eq!(d.ephemeral_delivery("lead-main"), None);
+        assert!(
+            report
+                .reloaded_fields
+                .iter()
+                .any(|f| f == "routes.delivery")
+        );
+        assert!(report.reloaded_fields.iter().any(|f| f == "local_peers"));
+        assert!(report.reloaded_fields.iter().any(|f| f == "peer_bus"));
+        assert!(report.restart_required.iter().any(|f| f == "locale"));
+        assert!(report.restart_required.iter().any(|f| f == "routes"));
+        assert!(d.peer_bus_allowed("sub-home", "lead-ops"));
+        assert!(d.peer_bus_allowed("batonbird", "sub-new"));
+        assert_eq!(
+            d.effective_local_peer_delivery("sub-new", DesktopDeliveryMode::Pull),
+            DesktopDeliveryMode::Push
+        );
     }
 }

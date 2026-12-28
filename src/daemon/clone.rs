@@ -1654,7 +1654,7 @@ pub(crate) fn execute_clone_turn(
     conv_locks: &Arc<ConversationLocks>,
     overrides: &Arc<RuntimeOverridesStore>,
     model_catalog: &Arc<super::model_catalog::ModelCatalogStore>,
-    session_pool: &Arc<super::codex_app_server::EngineSessionPool>,
+    session_pool: &Arc<super::session_pool::EngineSessionPool>,
     live: &Arc<AtomicBool>,
     clone_id: &str,
     msg_id: u64,
@@ -2130,7 +2130,7 @@ pub(crate) fn spawn_owner_clone_turn(
     conv_locks: Arc<ConversationLocks>,
     overrides: Arc<RuntimeOverridesStore>,
     model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
-    session_pool: Arc<super::codex_app_server::EngineSessionPool>,
+    session_pool: Arc<super::session_pool::EngineSessionPool>,
     ask_store: Arc<super::ask::AskStore>,
     live: Arc<AtomicBool>,
     rec: CloneRecord,
@@ -3466,11 +3466,15 @@ pub(crate) fn handle_clone_adopt(
             let eng = ActiveEngine::parse(engine_opt.ok_or("clone_engine_invalid")?)
                 .ok_or("clone_engine_invalid")?;
             let eff_transport = resolve_clone_transport(eng, false, explicit_transport);
-            if fork
-                && eng == ActiveEngine::Agy
-                && eff_transport != Some(crate::daemon_config::TransportMode::Persistent)
-            {
-                return Err("fork_unsupported_for_agy");
+            let caps = eng.capabilities(
+                eff_transport.unwrap_or(crate::daemon_config::TransportMode::OneShot),
+            );
+            if fork && !caps.supports_fork() {
+                return Err(if eng == ActiveEngine::Agy {
+                    "fork_unsupported_for_agy"
+                } else {
+                    "fork_unsupported"
+                });
             }
             let sid = session_id_opt
                 .map(str::trim)
@@ -4335,7 +4339,7 @@ mod tests {
             model_catalog,
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
-            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
@@ -4640,6 +4644,33 @@ mod tests {
         assert_eq!(agy_fork["ok"], false);
         assert_eq!(agy_fork["error"], "fork_unsupported_for_agy");
         assert!(clones.get("agy-fork-bad").is_none());
+
+        // Grok --fork is rejected cleanly via EngineCapabilities.
+        let grok_fork = handle_clone_adopt(
+            &ctx,
+            "lead-work",
+            "GrokForkBad",
+            Some(9997),
+            None,
+            None,
+            Some("grok-fork-bad"),
+            Some("grok"),
+            Some("grok-sess-1"),
+            None,
+            None,
+            true,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(grok_fork["ok"], false);
+        assert_eq!(grok_fork["error"], "fork_unsupported");
+        assert!(clones.get("grok-fork-bad").is_none());
 
         // AGY --fork with omitted transport defaults to Persistent and sets pending_fork.
         let agy_fork_acp = handle_clone_adopt(
@@ -5359,7 +5390,7 @@ mod tests {
             )),
             explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
             ask_store: Arc::new(super::super::ask::AskStore::new()),
-            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
@@ -5556,7 +5587,7 @@ mod tests {
             ask_store: Arc::new(
                 super::super::ask::AskStore::open(&daemon.config.state_dir).unwrap(),
             ),
-            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
             federation: None,
@@ -5873,7 +5904,7 @@ mod tests {
             Duration::from_secs(60),
             None,
         ));
-        let session_pool = Arc::new(super::super::codex_app_server::EngineSessionPool::new());
+        let session_pool = Arc::new(super::super::session_pool::EngineSessionPool::new());
         let live = Arc::new(AtomicBool::new(true));
         let res = execute_clone_turn(
             &daemon,
@@ -6076,7 +6107,7 @@ mod tests {
             ask_store: Arc::new(
                 super::super::ask::AskStore::open(&daemon.config.state_dir).unwrap(),
             ),
-            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::clone(&wakes),
             federation: None,

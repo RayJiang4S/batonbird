@@ -1,6 +1,7 @@
 //! `/model` panel rendering, autocomplete choices, cross-engine switch and
 //! model/effort/fast mutation helpers with SWR quota refresh.
 use super::{
+    engine_capabilities::{EngineRuntimeKind, capabilities_for},
     engines::{
         ActiveEngine, DEFAULT_CODEX_EFFORT, DEFAULT_CODEX_MODEL, DEFAULT_GROK_EFFORT,
         DEFAULT_GROK_MODEL,
@@ -725,12 +726,18 @@ pub fn build_model_panel_in(
     }
 
     if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+        let _ = capabilities_for(
+            EngineRuntimeKind::AgyDesktop,
+            crate::daemon_config::TransportMode::OneShot,
+        );
         return (embed, json!([]));
     }
 
     let active_engine = effective_engine_for_route(target, ov);
+    let caps = active_engine.capabilities(crate::daemon_config::TransportMode::Persistent);
     let row1 = build_engine_row_in(target, active_engine, override_active, locale);
-    let (row2, row3) = match active_engine {
+    let (cur_eff, placeholder, options, catalog_supported_efforts, fast_state) = match active_engine
+    {
         ActiveEngine::Agy => {
             let cur_cli = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
             let cur_planner = ov
@@ -750,34 +757,12 @@ pub fn build_model_panel_in(
                 .find_group(cur_base)
                 .map(|g| g.efforts.as_slice())
                 .unwrap_or(&[]);
-            let mut eff_btns = Vec::new();
-            for (eff, label) in [
-                ("low", "Low"),
-                ("medium", "Medium"),
-                ("high", "High"),
-                ("xhigh", "XHigh"),
-            ] {
-                if !supported.is_empty() && !supported.iter().any(|e| e == eff) {
-                    continue;
-                }
-                eff_btns.push(json!({
-                    "type": 2,
-                    "style": if cur_eff == eff { 1 } else { 2 },
-                    "label": label,
-                    "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
-                }));
-            }
             (
-                json!({
-                    "type": 1,
-                    "components": [{
-                        "type": 3,
-                        "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
-                        "placeholder": locale.pick("Select AGY model…", "选择 AGY 模型..."),
-                        "options": options
-                    }]
-                }),
-                json!({"type": 1, "components": eff_btns}),
+                cur_eff.to_owned(),
+                locale.pick("Select AGY model…", "选择 AGY 模型..."),
+                options,
+                supported,
+                None,
             )
         }
         ActiveEngine::Codex => {
@@ -794,38 +779,12 @@ pub fn build_model_panel_in(
                 || matches!(target.spec.surface, RouteSurfaceSpec::SharedLocked { .. });
             let codex_models = model_catalog.cached_codex();
             let options = build_catalog_select_options(&codex_models, cur_m, quota);
-            let mut eff_btns = Vec::new();
-            for (eff, label) in [
-                ("low", "Low"),
-                ("medium", "Medium"),
-                ("high", "High"),
-                ("xhigh", "XHigh"),
-            ] {
-                eff_btns.push(json!({
-                    "type": 2,
-                    "style": if cur_e == eff { 1 } else { 2 },
-                    "label": label,
-                    "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
-                }));
-            }
-            eff_btns.push(json!({
-                "type": 2,
-                "style": if cur_f { 1 } else { 2 },
-                "label": "⚡ Fast",
-                "custom_id": format!("bb:model_fast:{}", target.spec.lane_key),
-                "disabled": restricted
-            }));
             (
-                json!({
-                    "type": 1,
-                    "components": [{
-                        "type": 3,
-                        "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
-                        "placeholder": locale.pick("Select Codex model…", "选择 Codex 模型..."),
-                        "options": options
-                    }]
-                }),
-                json!({"type": 1, "components": eff_btns}),
+                cur_e.to_owned(),
+                locale.pick("Select Codex model…", "选择 Codex 模型..."),
+                options,
+                &[][..],
+                Some((cur_f, restricted)),
             )
         }
         ActiveEngine::Grok => {
@@ -837,29 +796,57 @@ pub fn build_model_panel_in(
                 .unwrap_or(DEFAULT_GROK_EFFORT);
             let grok_models = model_catalog.cached_grok();
             let options = build_catalog_select_options(&grok_models, cur_m, quota);
-            let mut eff_btns = Vec::new();
-            for (eff, label) in [("low", "Low"), ("medium", "Medium"), ("high", "High")] {
-                eff_btns.push(json!({
-                    "type": 2,
-                    "style": if cur_e == eff { 1 } else { 2 },
-                    "label": label,
-                    "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
-                }));
-            }
             (
-                json!({
-                    "type": 1,
-                    "components": [{
-                        "type": 3,
-                        "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
-                        "placeholder": locale.pick("Select Grok model…", "选择 Grok 模型..."),
-                        "options": options
-                    }]
-                }),
-                json!({"type": 1, "components": eff_btns}),
+                cur_e.to_owned(),
+                locale.pick("Select Grok model…", "选择 Grok 模型..."),
+                options,
+                &[][..],
+                None,
             )
         }
     };
+    let mut eff_btns = Vec::new();
+    for &eff in caps.effort_levels {
+        if !catalog_supported_efforts.is_empty()
+            && !catalog_supported_efforts.iter().any(|e| e == eff)
+        {
+            continue;
+        }
+        let label = match eff {
+            "low" => "Low",
+            "medium" => "Medium",
+            "high" => "High",
+            "xhigh" => "XHigh",
+            other => other,
+        };
+        eff_btns.push(json!({
+            "type": 2,
+            "style": if cur_eff == eff { 1 } else { 2 },
+            "label": label,
+            "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
+        }));
+    }
+    if caps.supports_fast()
+        && let Some((cur_f, restricted)) = fast_state
+    {
+        eff_btns.push(json!({
+            "type": 2,
+            "style": if cur_f { 1 } else { 2 },
+            "label": "⚡ Fast",
+            "custom_id": format!("bb:model_fast:{}", target.spec.lane_key),
+            "disabled": restricted
+        }));
+    }
+    let row2 = json!({
+        "type": 1,
+        "components": [{
+            "type": 3,
+            "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
+            "placeholder": placeholder,
+            "options": options
+        }]
+    });
+    let row3 = json!({"type": 1, "components": eff_btns});
     (embed, json!([row1, row2, row3]))
 }
 
@@ -870,7 +857,13 @@ pub fn apply_engine_switch(
     in_flight: bool,
     new_engine: ActiveEngine,
 ) -> String {
-    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
+        && !capabilities_for(
+            EngineRuntimeKind::AgyDesktop,
+            crate::daemon_config::TransportMode::OneShot,
+        )
+        .supports_model_switch()
+    {
         return format!(
             "桌面车道 `{}` 不支持跨引擎热切，请在 Antigravity 客户端 UI 操作。",
             target.spec.lane_key

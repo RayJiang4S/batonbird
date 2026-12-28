@@ -1,6 +1,7 @@
 //! Persistent Codex `app-server --stdio` session pool with process-group
 //! isolation, idle reaping, config-fingerprint invalidation, native `turn/steer`,
 //! graceful `turn/interrupt`, and strict fail-closed disconnect semantics.
+pub use super::session_pool::EngineSessionPool;
 use super::{
     engines::{CodexTurnSpec, EngineTurnOutput},
     persistent_watchdog::{
@@ -11,13 +12,12 @@ use super::{
 };
 use crate::{
     collab::is_restricted_shared_domain,
-    i18n::Locale,
     lane_runtime::{Result, build_sandboxed_command, resolve_tmpdir},
     live_trace::{LiveEvent, redact_and_clip},
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     io::{self, BufReader, Read},
     os::unix::process::CommandExt,
     path::PathBuf,
@@ -31,7 +31,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const REAPER_TICK: Duration = Duration::from_secs(30);
 const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Enforce all 4 Steer security fences:
@@ -159,24 +158,24 @@ fn build_collaboration_mode(mode: &str, model: &str, effort: &str) -> Value {
     })
 }
 
-struct CodexAppServerHandle {
-    fingerprint: CodexSessionFingerprint,
+pub(crate) struct CodexAppServerHandle {
+    pub(crate) fingerprint: CodexSessionFingerprint,
     pgid: i32,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
-    alive: AtomicBool,
+    pub(crate) alive: AtomicBool,
     next_id: AtomicU64,
     pending_rpc: Mutex<HashMap<u64, RpcSlot>>,
     loaded_thread_id: Mutex<Option<String>>,
     last_turn_was_plan: AtomicBool,
     active_turn: Mutex<Option<ActiveTurnState>>,
-    in_flight: AtomicBool,
+    pub(crate) in_flight: AtomicBool,
     last_active_at: Mutex<Instant>,
     shutting_down: AtomicBool,
     reader_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
-fn shutdown_handle(handle: Arc<CodexAppServerHandle>, sigterm_grace: Duration) {
+pub(crate) fn shutdown_handle(handle: Arc<CodexAppServerHandle>, sigterm_grace: Duration) {
     if handle.shutting_down.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -244,7 +243,7 @@ fn shutdown_handle(handle: Arc<CodexAppServerHandle>, sigterm_grace: Duration) {
 }
 
 impl CodexAppServerHandle {
-    fn spawn(spec: &CodexTurnSpec<'_>) -> Result<Arc<Self>> {
+    pub(crate) fn spawn(spec: &CodexTurnSpec<'_>) -> Result<Arc<Self>> {
         let fingerprint = CodexSessionFingerprint::from_spec(spec);
         let mut cmd = build_sandboxed_command(spec.executable, true)?;
         cmd.current_dir(spec.cwd).env_clear();
@@ -498,13 +497,13 @@ impl CodexAppServerHandle {
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 
-    fn touch(&self) {
+    pub(crate) fn touch(&self) {
         if let Ok(mut ts) = self.last_active_at.lock() {
             *ts = Instant::now();
         }
     }
 
-    fn is_idle_expired(&self, ttl: Duration, now: Instant) -> bool {
+    pub(crate) fn is_idle_expired(&self, ttl: Duration, now: Instant) -> bool {
         if self.in_flight.load(Ordering::Acquire) {
             return false;
         }
@@ -580,1421 +579,1116 @@ fn extract_agent_text(item: &Value) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-enum SessionBackend {
-    Codex(Arc<CodexAppServerHandle>),
-    Agy(Arc<super::agy_acp::AgyAcpHandle>),
-}
+fn ensure_loaded_thread(
+    handle: &CodexAppServerHandle,
+    spec: &CodexTurnSpec<'_>,
+    developer_instructions: Option<&str>,
+    require_existing: bool,
+) -> Result<String> {
+    let sandbox_mode = if spec.sandbox || spec.restricted {
+        "read-only"
+    } else {
+        "danger-full-access"
+    };
+    let service_tier = if spec.fast && !spec.restricted {
+        "fast"
+    } else {
+        "default"
+    };
+    let existing_sid = spec.session_id.map(str::trim).filter(|s| !s.is_empty());
+    let loaded = handle.loaded_thread_id.lock().ok().and_then(|g| g.clone());
 
-impl SessionBackend {
-    fn shutdown(self, grace: Duration) {
-        match self {
-            Self::Codex(h) => shutdown_handle(h, grace),
-            Self::Agy(h) => super::agy_acp::shutdown_agy_handle(h, grace),
-        }
-    }
-
-    fn is_idle_expired(&self, ttl: Duration, now: Instant) -> bool {
-        match self {
-            Self::Codex(h) => h.is_idle_expired(ttl, now),
-            Self::Agy(h) => h.is_idle_expired(ttl, now),
-        }
-    }
-
-    fn in_flight(&self) -> bool {
-        match self {
-            Self::Codex(h) => h.in_flight.load(Ordering::Acquire),
-            Self::Agy(h) => h.in_flight.load(Ordering::Acquire),
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct EngineSessionPool {
-    sessions: Mutex<BTreeMap<String, SessionBackend>>,
-}
-
-impl EngineSessionPool {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn has_active_turn(&self, scope_id: &str) -> bool {
-        let backend = self
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|m| match m.get(scope_id) {
-                Some(SessionBackend::Codex(h)) => Some(SessionBackend::Codex(Arc::clone(h))),
-                Some(SessionBackend::Agy(h)) => Some(SessionBackend::Agy(Arc::clone(h))),
-                None => None,
-            });
-        let Some(b) = backend else {
-            return false;
-        };
-        match b {
-            SessionBackend::Codex(h) => {
-                if !h.alive.load(Ordering::Acquire) || !h.in_flight.load(Ordering::Acquire) {
-                    return false;
-                }
-                h.active_turn
-                    .lock()
-                    .ok()
-                    .and_then(|a| a.as_ref().and_then(|t| t.turn_id.as_ref()).map(|_| ()))
-                    .is_some()
-            }
-            SessionBackend::Agy(h) => h.has_active_turn(),
-        }
-    }
-
-    pub fn try_steer(&self, scope_id: &str, text: &str, locale: Locale) -> SteerOutcome {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return SteerOutcome::NotSteerable;
-        }
-        let backend = self
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|m| match m.get(scope_id) {
-                Some(SessionBackend::Codex(h)) => Some(SessionBackend::Codex(Arc::clone(h))),
-                Some(SessionBackend::Agy(h)) => Some(SessionBackend::Agy(Arc::clone(h))),
-                None => None,
-            });
-        let Some(b) = backend else {
-            return SteerOutcome::NotSteerable;
-        };
-        match b {
-            SessionBackend::Agy(h) => h.try_steer(trimmed, locale),
-            SessionBackend::Codex(h) => {
-                if !h.alive.load(Ordering::Acquire) || !h.in_flight.load(Ordering::Acquire) {
-                    return SteerOutcome::NotSteerable;
-                }
-                let (thread_id, turn_id, progress_tx) = {
-                    let Ok(guard) = h.active_turn.lock() else {
-                        return SteerOutcome::NotSteerable;
-                    };
-                    let Some(turn) = guard.as_ref() else {
-                        return SteerOutcome::NotSteerable;
-                    };
-                    let Some(ref tid) = turn.turn_id else {
-                        return SteerOutcome::NotSteerable;
-                    };
-                    (
-                        turn.thread_id.clone(),
-                        tid.clone(),
-                        turn.progress_tx.clone(),
-                    )
-                };
-                let params = json!({
-                    "threadId": thread_id,
-                    "expectedTurnId": turn_id,
-                    "input": [{"type": "text", "text": trimmed}],
-                });
-                if h.rpc_call("turn/steer", params, STEER_RPC_TIMEOUT).is_ok() {
-                    h.touch();
-                    if let Some(tx) = progress_tx {
-                        let excerpt = redact_and_clip(trimmed, None, 56);
-                        let _ = tx.try_send(LiveEvent::SteerInjected {
-                            excerpt: (!excerpt.is_empty()).then_some(excerpt),
-                        });
-                    }
-                    SteerOutcome::Steered
-                } else {
-                    SteerOutcome::NotSteerable
-                }
-            }
-        }
-    }
-
-    pub fn evict_scope(&self, scope_id: &str) {
-        let removed = self
-            .sessions
-            .lock()
-            .ok()
-            .and_then(|mut m| m.remove(scope_id));
-        if let Some(b) = removed {
-            b.shutdown(SIGTERM_GRACE_TIMEOUT);
-        }
-    }
-
-    pub fn reap_idle(&self, idle_ttl: Duration, now: Instant) -> usize {
-        let stale: Vec<SessionBackend> = {
-            let Ok(mut map) = self.sessions.lock() else {
-                return 0;
-            };
-            let keys: Vec<String> = map
-                .iter()
-                .filter(|(_, b)| b.is_idle_expired(idle_ttl, now))
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
-        };
-        let count = stale.len();
-        for b in stale {
-            b.shutdown(SIGTERM_GRACE_TIMEOUT);
-        }
-        count
-    }
-
-    pub fn shutdown_all(&self) {
-        let all: Vec<SessionBackend> = {
-            let Ok(mut map) = self.sessions.lock() else {
-                return;
-            };
-            std::mem::take(&mut *map).into_values().collect()
-        };
-        for b in all {
-            b.shutdown(SIGTERM_GRACE_TIMEOUT);
-        }
-    }
-
-    pub fn start_reaper(
-        self: &Arc<Self>,
-        stopping: Arc<AtomicBool>,
-        idle_ttl: Duration,
-    ) -> JoinHandle<()> {
-        let pool = Arc::clone(self);
-        thread::Builder::new()
-            .name("engine-session-reaper".to_owned())
-            .spawn(move || {
-                while !stopping.load(Ordering::Acquire) {
-                    let deadline = Instant::now() + REAPER_TICK;
-                    while !stopping.load(Ordering::Acquire) && Instant::now() < deadline {
-                        thread::sleep(Duration::from_millis(250));
-                    }
-                    if stopping.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let _ = pool.reap_idle(idle_ttl, Instant::now());
-                }
-            })
-            .expect("spawn engine session reaper")
-    }
-
-    pub(crate) fn acquire_or_spawn_agy(
-        &self,
-        scope_id: &str,
-        spec: &crate::lane_runtime::AgyTurnSpec<'_>,
-        restricted: bool,
-    ) -> Result<Arc<super::agy_acp::AgyAcpHandle>> {
-        let want_fp = super::agy_acp::AgySessionFingerprint::from_spec(spec, restricted);
-        let stale = {
-            let mut map = self.sessions.lock().map_err(|_| "lock")?;
-            match map.get(scope_id) {
-                Some(SessionBackend::Agy(h))
-                    if h.alive.load(Ordering::Acquire)
-                        && h.fingerprint == want_fp
-                        && !h.in_flight.swap(true, Ordering::AcqRel) =>
-                {
-                    h.touch();
-                    return Ok(Arc::clone(h));
-                }
-                Some(b) if !b.in_flight() => map.remove(scope_id),
-                Some(_) => return Err("agy_session_busy"),
-                None => None,
-            }
-        };
-        if let Some(old) = stale {
-            old.shutdown(SIGTERM_GRACE_TIMEOUT);
-        }
-        let spawned = super::agy_acp::AgyAcpHandle::spawn(spec, restricted)?;
-        spawned.in_flight.store(true, Ordering::Release);
-        let mut map = self.sessions.lock().map_err(|_| {
-            super::agy_acp::shutdown_agy_handle(Arc::clone(&spawned), SIGTERM_GRACE_TIMEOUT);
-            "lock"
-        })?;
-        map.insert(
-            scope_id.to_owned(),
-            SessionBackend::Agy(Arc::clone(&spawned)),
-        );
-        Ok(spawned)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_agy_turn(
-        &self,
-        scope_id: &str,
-        spec: &crate::lane_runtime::AgyTurnSpec<'_>,
-        restricted: bool,
-        prompt: &str,
-        existing_sid: Option<&str>,
-        fork_session: bool,
-        system_prompt_append: Option<&str>,
-        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
-        running: &dyn Fn() -> bool,
-        on_first_step: impl FnMut(),
-    ) -> Result<EngineTurnOutput> {
-        self.run_agy_turn_with_max_wall(
-            scope_id,
-            spec,
-            restricted,
-            prompt,
-            existing_sid,
-            fork_session,
-            system_prompt_append,
-            progress_tx,
-            running,
-            on_first_step,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_agy_turn_with_max_wall(
-        &self,
-        scope_id: &str,
-        spec: &crate::lane_runtime::AgyTurnSpec<'_>,
-        restricted: bool,
-        prompt: &str,
-        existing_sid: Option<&str>,
-        fork_session: bool,
-        system_prompt_append: Option<&str>,
-        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
-        running: &dyn Fn() -> bool,
-        on_first_step: impl FnMut(),
-        max_wall: Option<Duration>,
-    ) -> Result<EngineTurnOutput> {
-        super::agy_acp::run_agy_turn_on_pool(
-            self,
-            scope_id,
-            spec,
-            restricted,
-            prompt,
-            existing_sid,
-            fork_session,
-            system_prompt_append,
-            progress_tx,
-            running,
-            on_first_step,
-            max_wall,
-        )
-    }
-
-    fn acquire_or_spawn(
-        &self,
-        scope_id: &str,
-        spec: &CodexTurnSpec<'_>,
-    ) -> Result<Arc<CodexAppServerHandle>> {
-        let want_fp = CodexSessionFingerprint::from_spec(spec);
-        let stale = {
-            let mut map = self.sessions.lock().map_err(|_| "lock")?;
-            match map.get(scope_id) {
-                Some(SessionBackend::Codex(h))
-                    if h.alive.load(Ordering::Acquire)
-                        && h.fingerprint == want_fp
-                        && !h.in_flight.swap(true, Ordering::AcqRel) =>
-                {
-                    h.touch();
-                    return Ok(Arc::clone(h));
-                }
-                Some(b) if !b.in_flight() => map.remove(scope_id),
-                Some(_) => return Err("codex_session_busy"),
-                None => None,
-            }
-        };
-        if let Some(old) = stale {
-            old.shutdown(SIGTERM_GRACE_TIMEOUT);
-        }
-        let spawned = CodexAppServerHandle::spawn(spec)?;
-        spawned.in_flight.store(true, Ordering::Release);
-        let mut map = self.sessions.lock().map_err(|_| {
-            shutdown_handle(Arc::clone(&spawned), SIGTERM_GRACE_TIMEOUT);
-            "lock"
-        })?;
-        map.insert(
-            scope_id.to_owned(),
-            SessionBackend::Codex(Arc::clone(&spawned)),
-        );
-        Ok(spawned)
-    }
-
-    fn ensure_loaded_thread(
-        handle: &CodexAppServerHandle,
-        spec: &CodexTurnSpec<'_>,
-        developer_instructions: Option<&str>,
-        require_existing: bool,
-    ) -> Result<String> {
-        let sandbox_mode = if spec.sandbox || spec.restricted {
-            "read-only"
+    let thread_id = if spec.fork_session
+        && let Some(sid) = existing_sid
+    {
+        let params = json!({
+            "threadId": sid,
+            "cwd": spec.cwd.to_string_lossy(),
+            "sandbox": sandbox_mode,
+            "approvalPolicy": "never",
+            "model": spec.model.trim(),
+            "serviceTier": service_tier,
+        });
+        let v = handle.rpc_call("thread/fork", params, RPC_HANDSHAKE_TIMEOUT)?;
+        v["thread"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("codex_thread_missing")?
+    } else if let Some(sid) = existing_sid {
+        if loaded.as_deref() == Some(sid) {
+            sid.to_owned()
         } else {
-            "danger-full-access"
-        };
-        let service_tier = if spec.fast && !spec.restricted {
-            "fast"
-        } else {
-            "default"
-        };
-        let existing_sid = spec.session_id.map(str::trim).filter(|s| !s.is_empty());
-        let loaded = handle.loaded_thread_id.lock().ok().and_then(|g| g.clone());
-
-        let thread_id = if spec.fork_session
-            && let Some(sid) = existing_sid
-        {
             let params = json!({
                 "threadId": sid,
+                "excludeTurns": true,
                 "cwd": spec.cwd.to_string_lossy(),
                 "sandbox": sandbox_mode,
                 "approvalPolicy": "never",
                 "model": spec.model.trim(),
                 "serviceTier": service_tier,
             });
-            let v = handle.rpc_call("thread/fork", params, RPC_HANDSHAKE_TIMEOUT)?;
+            let v = handle.rpc_call("thread/resume", params, RPC_HANDSHAKE_TIMEOUT)?;
             v["thread"]["id"]
                 .as_str()
                 .map(str::to_owned)
-                .ok_or("codex_thread_missing")?
-        } else if let Some(sid) = existing_sid {
-            if loaded.as_deref() == Some(sid) {
-                sid.to_owned()
-            } else {
-                let params = json!({
-                    "threadId": sid,
-                    "excludeTurns": true,
-                    "cwd": spec.cwd.to_string_lossy(),
-                    "sandbox": sandbox_mode,
-                    "approvalPolicy": "never",
-                    "model": spec.model.trim(),
-                    "serviceTier": service_tier,
-                });
-                let v = handle.rpc_call("thread/resume", params, RPC_HANDSHAKE_TIMEOUT)?;
-                v["thread"]["id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| sid.to_owned())
-            }
-        } else if require_existing {
-            return Err("codex_session_missing");
-        } else {
-            let mut params = json!({
-                "cwd": spec.cwd.to_string_lossy(),
-                "sandbox": sandbox_mode,
-                "approvalPolicy": "never",
-                "model": spec.model.trim(),
-                "serviceTier": service_tier,
-            });
-            if let Some(dev) = developer_instructions
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                params["developerInstructions"] = json!(dev);
-            }
-            let v = handle.rpc_call("thread/start", params, RPC_HANDSHAKE_TIMEOUT)?;
-            v["thread"]["id"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or("codex_thread_missing")?
-        };
-        if let Ok(mut g) = handle.loaded_thread_id.lock() {
-            *g = Some(thread_id.clone());
+                .unwrap_or_else(|| sid.to_owned())
         }
-        Ok(thread_id)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_codex_turn(
-        &self,
-        scope_id: &str,
-        spec: &CodexTurnSpec<'_>,
-        prompt: &str,
-        developer_instructions: Option<&str>,
-        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
-        running: &dyn Fn() -> bool,
-        on_first_step: impl FnMut(),
-    ) -> Result<EngineTurnOutput> {
-        self.run_codex_turn_with_mode(
-            scope_id,
-            spec,
-            prompt,
-            developer_instructions,
-            CodexTurnMode::Default,
-            progress_tx,
-            running,
-            on_first_step,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_codex_turn_with_mode(
-        &self,
-        scope_id: &str,
-        spec: &CodexTurnSpec<'_>,
-        prompt: &str,
-        developer_instructions: Option<&str>,
-        mode: CodexTurnMode,
-        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
-        running: &dyn Fn() -> bool,
-        mut on_first_step: impl FnMut(),
-    ) -> Result<EngineTurnOutput> {
-        if spec.model.trim().is_empty()
-            || spec.model.starts_with('-')
-            || spec.model.chars().any(char::is_control)
-        {
-            return Err("policy");
-        }
-        if !running() {
-            return Err("inactive");
-        }
-        let handle = self.acquire_or_spawn(scope_id, spec)?;
-        struct InFlightReset<'a>(&'a CodexAppServerHandle);
-        impl Drop for InFlightReset<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut active) = self.0.active_turn.lock() {
-                    active.take();
-                }
-                self.0.in_flight.store(false, Ordering::Release);
-                self.0.touch();
-            }
-        }
-        let _inflight = InFlightReset(&handle);
-
-        let service_tier = if spec.fast && !spec.restricted {
-            "fast"
-        } else {
-            "default"
-        };
-        let thread_id =
-            match Self::ensure_loaded_thread(&handle, spec, developer_instructions, false) {
-                Ok(id) => id,
-                Err(e) => {
-                    drop(_inflight);
-                    self.evict_scope(scope_id);
-                    return Err(e);
-                }
-            };
-
-        // Register turn event channel BEFORE `turn/start` so zero notifications are missed.
-        let (event_tx, event_rx) = mpsc::channel();
-        if let Ok(mut active) = handle.active_turn.lock() {
-            *active = Some(ActiveTurnState {
-                thread_id: thread_id.clone(),
-                turn_id: None,
-                event_tx,
-                progress_tx: progress_tx.clone(),
-            });
-        }
-
-        let mut start_params = json!({
-            "threadId": thread_id,
-            "input": [{"type": "text", "text": prompt}],
+    } else if require_existing {
+        return Err("codex_session_missing");
+    } else {
+        let mut params = json!({
+            "cwd": spec.cwd.to_string_lossy(),
+            "sandbox": sandbox_mode,
             "approvalPolicy": "never",
+            "model": spec.model.trim(),
             "serviceTier": service_tier,
-            "serviceTierForTurn": service_tier,
         });
-        match mode {
-            CodexTurnMode::Plan => {
-                start_params["collaborationMode"] =
-                    build_collaboration_mode("plan", spec.model, spec.effort);
-            }
-            CodexTurnMode::Default => {
-                start_params["model"] = json!(spec.model.trim());
-                if !spec.effort.trim().is_empty() {
-                    start_params["effort"] = json!(spec.effort.trim());
-                }
-                if handle.last_turn_was_plan.load(Ordering::Acquire) {
-                    start_params["collaborationMode"] =
-                        build_collaboration_mode("default", spec.model, spec.effort);
-                }
-            }
-        }
-        let start_res = match handle.rpc_call("turn/start", start_params, RPC_HANDSHAKE_TIMEOUT) {
-            Ok(v) => v,
-            Err(e) => {
-                drop(_inflight);
-                self.evict_scope(scope_id);
-                return Err(e);
-            }
-        };
-        handle
-            .last_turn_was_plan
-            .store(mode == CodexTurnMode::Plan, Ordering::Release);
-        let Some(active_turn_id) = start_res["turn"]["id"]
-            .as_str()
+        if let Some(dev) = developer_instructions
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        else {
-            drop(_inflight);
-            self.evict_scope(scope_id);
-            return Err("codex_turn_id_missing");
-        };
-        if let Ok(mut active) = handle.active_turn.lock()
-            && let Some(t) = active.as_mut()
         {
-            t.turn_id = Some(active_turn_id.clone());
+            params["developerInstructions"] = json!(dev);
         }
-        if let Some(ref tx) = progress_tx {
-            let _ = tx.try_send(LiveEvent::ModelInfo {
-                model: spec.model.trim().to_owned(),
+        let v = handle.rpc_call("thread/start", params, RPC_HANDSHAKE_TIMEOUT)?;
+        v["thread"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or("codex_thread_missing")?
+    };
+    if let Ok(mut g) = handle.loaded_thread_id.lock() {
+        *g = Some(thread_id.clone());
+    }
+    Ok(thread_id)
+}
+
+pub(crate) fn codex_handle_has_active_turn(handle: &CodexAppServerHandle) -> bool {
+    if !handle.alive.load(Ordering::Acquire) || !handle.in_flight.load(Ordering::Acquire) {
+        return false;
+    }
+    handle
+        .active_turn
+        .lock()
+        .ok()
+        .and_then(|a| a.as_ref().and_then(|t| t.turn_id.as_ref()).map(|_| ()))
+        .is_some()
+}
+
+pub(crate) fn try_steer_codex_handle(handle: &CodexAppServerHandle, trimmed: &str) -> SteerOutcome {
+    if !handle.alive.load(Ordering::Acquire) || !handle.in_flight.load(Ordering::Acquire) {
+        return SteerOutcome::NotSteerable;
+    }
+    let (thread_id, turn_id, progress_tx) = {
+        let Ok(guard) = handle.active_turn.lock() else {
+            return SteerOutcome::NotSteerable;
+        };
+        let Some(turn) = guard.as_ref() else {
+            return SteerOutcome::NotSteerable;
+        };
+        let Some(ref tid) = turn.turn_id else {
+            return SteerOutcome::NotSteerable;
+        };
+        (
+            turn.thread_id.clone(),
+            tid.clone(),
+            turn.progress_tx.clone(),
+        )
+    };
+    let params = json!({
+        "threadId": thread_id,
+        "expectedTurnId": turn_id,
+        "input": [{"type": "text", "text": trimmed}],
+    });
+    if handle
+        .rpc_call("turn/steer", params, STEER_RPC_TIMEOUT)
+        .is_ok()
+    {
+        handle.touch();
+        if let Some(tx) = progress_tx {
+            let excerpt = redact_and_clip(trimmed, None, 56);
+            let _ = tx.try_send(LiveEvent::SteerInjected {
+                excerpt: (!excerpt.is_empty()).then_some(excerpt),
             });
         }
+        SteerOutcome::Steered
+    } else {
+        SteerOutcome::NotSteerable
+    }
+}
 
-        // Per-turn state reset.
-        let mut step_map: HashMap<String, u64> = HashMap::new();
-        let mut next_step: u64 = 1;
-        let mut item_deltas: HashMap<String, String> = HashMap::new();
-        let mut last_agent_message: Option<String> = None;
-        let mut last_final_agent_message: Option<String> = None;
-        let mut last_plan_message: Option<String> = None;
-        let mut output_bytes: u64 = 0;
-        let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Turn, Instant::now());
-
-        loop {
-            let now = Instant::now();
-            if !running() {
-                match interrupt_sent_at {
-                    None => {
-                        interrupt_sent_at = Some(now);
-                        let _ = handle.rpc_call(
-                            "turn/interrupt",
-                            json!({"threadId": thread_id, "turnId": active_turn_id}),
-                            STEER_RPC_TIMEOUT,
-                        );
-                    }
-                    Some(sent)
-                        if now.saturating_duration_since(sent) >= INTERRUPT_GRACE_TIMEOUT =>
-                    {
-                        drop(_inflight);
-                        self.evict_scope(scope_id);
-                        return Err("cancelled");
-                    }
-                    Some(_) => {}
-                }
-            } else if let Err(stage) = watchdog.poll(
-                now,
-                handle.pgid,
-                output_bytes,
-                "codex",
-                scope_id,
-                progress_tx.as_ref(),
-            ) {
-                let _ = super::emit(json!({
-                    "engine_timeout": true,
-                    "engine": "codex",
-                    "stage": stage,
-                    "elapsed_secs": watchdog.elapsed_secs(now),
-                    "silent_secs": watchdog.silent_secs(now),
-                    "no_progress_secs": watchdog.no_progress_secs(now),
-                    "first_fired": watchdog.first_fired(),
-                    "scope": scope_id,
-                }));
-                drop(_inflight);
-                self.evict_scope(scope_id);
-                return Err(stage);
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_codex_turn_on_pool(
+    pool: &EngineSessionPool,
+    scope_id: &str,
+    spec: &CodexTurnSpec<'_>,
+    prompt: &str,
+    developer_instructions: Option<&str>,
+    mode: CodexTurnMode,
+    progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+    running: &dyn Fn() -> bool,
+    mut on_first_step: impl FnMut(),
+) -> Result<EngineTurnOutput> {
+    if spec.model.trim().is_empty()
+        || spec.model.starts_with('-')
+        || spec.model.chars().any(char::is_control)
+    {
+        return Err("policy");
+    }
+    if !running() {
+        return Err("inactive");
+    }
+    let handle = pool.acquire_or_spawn_codex(scope_id, spec)?;
+    struct InFlightReset<'a>(&'a CodexAppServerHandle);
+    impl Drop for InFlightReset<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut active) = self.0.active_turn.lock() {
+                active.take();
             }
-
-            match event_rx.recv_timeout(Duration::from_millis(150)) {
-                Ok(ServerTurnEvent::Eof) => {
-                    // Fail-closed: NEVER replay in-flight prompt or steered messages.
-                    drop(_inflight);
-                    self.evict_scope(scope_id);
-                    return Err("stream");
-                }
-                Ok(ServerTurnEvent::Notification { method, params }) => {
-                    if let Some(ev_turn) = params["turnId"]
-                        .as_str()
-                        .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
-                        && ev_turn != active_turn_id
-                    {
-                        continue;
-                    }
-                    if method == "error" {
-                        handle.touch();
-                        if params["willRetry"].as_bool().unwrap_or(false) {
-                            let raw_msg = params
-                                .pointer("/error/message")
-                                .and_then(Value::as_str)
-                                .or_else(|| {
-                                    params
-                                        .pointer("/error/codexErrorInfo")
-                                        .and_then(Value::as_str)
-                                })
-                                .unwrap_or("upstream error");
-                            let err_now = Instant::now();
-                            if let Err(stage) = watchdog.note_upstream_retry(
-                                err_now,
-                                "codex",
-                                scope_id,
-                                None,
-                                raw_msg,
-                                progress_tx.as_ref(),
-                            ) {
-                                let _ = super::emit(json!({
-                                    "engine_timeout": true,
-                                    "engine": "codex",
-                                    "stage": stage,
-                                    "elapsed_secs": watchdog.elapsed_secs(err_now),
-                                    "silent_secs": watchdog.silent_secs(err_now),
-                                    "no_progress_secs": watchdog.no_progress_secs(err_now),
-                                    "first_fired": watchdog.first_fired(),
-                                    "scope": scope_id,
-                                }));
-                                drop(_inflight);
-                                self.evict_scope(scope_id);
-                                return Err(stage);
-                            }
-                        }
-                        continue;
-                    }
-                    watchdog.note_rpc_event_kind(
-                        Instant::now(),
-                        is_codex_substantive_notification(&method, &params),
-                        progress_tx.as_ref(),
-                    );
-                    handle.touch();
-                    match method.as_str() {
-                        "item/started" => {
-                            let item = &params["item"];
-                            let raw_type = item["type"].as_str().unwrap_or("item");
-                            if matches!(raw_type, "userMessage" | "user_message") {
-                                continue;
-                            }
-                            if !watchdog.first_fired() {
-                                watchdog.mark_first_fired();
-                                on_first_step();
-                            }
-                            if matches!(
-                                raw_type,
-                                "reasoning" | "agentMessage" | "agent_message" | "plan"
-                            ) {
-                                continue;
-                            }
-                            let item_id = item["id"].as_str().unwrap_or("");
-                            let idx = if !item_id.is_empty() {
-                                *step_map.entry(item_id.to_owned()).or_insert_with(|| {
-                                    let id = next_step;
-                                    next_step += 1;
-                                    id
-                                })
-                            } else {
-                                let id = next_step;
-                                next_step += 1;
-                                id
-                            };
-                            let (kind, detail) = item_summary(item);
-                            if let Some(ref tx) = progress_tx {
-                                let _ = tx.try_send(LiveEvent::StepStart {
-                                    step_index: Some(idx),
-                                    kind,
-                                    detail,
-                                });
-                            }
-                        }
-                        "item/commandExecution/outputDelta" => {
-                            if let Some(delta) = params["delta"].as_str() {
-                                output_bytes = output_bytes.saturating_add(delta.len() as u64);
-                            }
-                        }
-                        "item/agentMessage/delta" | "item/plan/delta" => {
-                            if !watchdog.first_fired() {
-                                watchdog.mark_first_fired();
-                                on_first_step();
-                            }
-                            let item_id = params["itemId"].as_str().unwrap_or("");
-                            if let Some(delta) = params["delta"].as_str() {
-                                output_bytes = output_bytes.saturating_add(delta.len() as u64);
-                                if !item_id.is_empty() {
-                                    let buf = item_deltas.entry(item_id.to_owned()).or_default();
-                                    if buf.len() + delta.len() <= MAX_OUTPUT_CHARS {
-                                        buf.push_str(delta);
-                                    }
-                                }
-                                if let Some(ref tx) = progress_tx {
-                                    let _ = tx.try_send(LiveEvent::StreamPreview {
-                                        text: delta.to_owned(),
-                                    });
-                                }
-                            }
-                        }
-                        "item/completed" => {
-                            let item = &params["item"];
-                            let raw_type = item["type"].as_str().unwrap_or("item");
-                            let item_id = item["id"].as_str().unwrap_or("");
-                            if raw_type == "plan" {
-                                let msg = extract_agent_text(item).or_else(|| {
-                                    item_deltas
-                                        .get(item_id)
-                                        .map(|s| s.trim().to_owned())
-                                        .filter(|s| !s.is_empty())
-                                });
-                                if let Some(m) = msg {
-                                    last_plan_message = Some(m);
-                                }
-                            } else if raw_type == "agentMessage" || raw_type == "agent_message" {
-                                let msg = extract_agent_text(item).or_else(|| {
-                                    item_deltas
-                                        .get(item_id)
-                                        .map(|s| s.trim().to_owned())
-                                        .filter(|s| !s.is_empty())
-                                });
-                                if let Some(m) = msg {
-                                    if item["phase"].as_str() == Some("final_answer") {
-                                        last_final_agent_message = Some(m.clone());
-                                    }
-                                    last_agent_message = Some(m);
-                                }
-                            } else if let Some(idx) = step_map.get(item_id).copied() {
-                                let status_str = item["status"].as_str().unwrap_or("");
-                                let ok = !matches!(status_str, "failed" | "declined" | "error")
-                                    && item
-                                        .get("exitCode")
-                                        .and_then(Value::as_i64)
-                                        .is_none_or(|c| c == 0);
-                                if let Some(ref tx) = progress_tx {
-                                    let _ = tx.try_send(LiveEvent::StepDone {
-                                        step_index: Some(idx),
-                                        ok,
-                                    });
-                                }
-                            }
-                        }
-                        "thread/tokenUsage/updated" => {
-                            // Heartbeat only; resets idle timer above.
-                        }
-                        "turn/completed" => {
-                            let status = params
-                                .pointer("/turn/status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("completed");
-                            return match status {
-                                "interrupted" => Err("cancelled"),
-                                "failed" => Err("codex_turn_failed"),
-                                _ => {
-                                    let text = match mode {
-                                        CodexTurnMode::Plan => last_plan_message
-                                            .or(last_final_agent_message)
-                                            .or(last_agent_message)
-                                            .unwrap_or_default(),
-                                        CodexTurnMode::Default => last_final_agent_message
-                                            .or(last_agent_message)
-                                            .unwrap_or_default(),
-                                    };
-                                    Ok(EngineTurnOutput {
-                                        text,
-                                        session_id: Some(thread_id),
-                                    })
-                                }
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    drop(_inflight);
-                    self.evict_scope(scope_id);
-                    return Err("stream");
-                }
-            }
+            self.0.in_flight.store(false, Ordering::Release);
+            self.0.touch();
         }
     }
+    let _inflight = InFlightReset(&handle);
 
-    pub fn run_codex_compact(
-        &self,
-        scope_id: &str,
-        spec: &CodexTurnSpec<'_>,
-        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
-        running: &dyn Fn() -> bool,
-        mut on_first_step: impl FnMut(),
-    ) -> Result<CodexCompactOutput> {
-        if spec.session_id.map(str::trim).is_none_or(str::is_empty) {
-            return Err("codex_session_missing");
-        }
-        if !running() {
-            return Err("inactive");
-        }
-        let handle = self.acquire_or_spawn(scope_id, spec)?;
-        struct InFlightReset<'a>(&'a CodexAppServerHandle);
-        impl Drop for InFlightReset<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut active) = self.0.active_turn.lock() {
-                    active.take();
-                }
-                self.0.in_flight.store(false, Ordering::Release);
-                self.0.touch();
-            }
-        }
-        let _inflight = InFlightReset(&handle);
-
-        let thread_id = match Self::ensure_loaded_thread(&handle, spec, None, true) {
-            Ok(id) => id,
-            Err(e) => {
-                drop(_inflight);
-                self.evict_scope(scope_id);
-                return Err(e);
-            }
-        };
-
-        // Register channel BEFORE `thread/compact/start` (`turn_id` stays `None` so compaction is non-steerable).
-        let (event_tx, event_rx) = mpsc::channel();
-        if let Ok(mut active) = handle.active_turn.lock() {
-            *active = Some(ActiveTurnState {
-                thread_id: thread_id.clone(),
-                turn_id: None,
-                event_tx,
-                progress_tx: progress_tx.clone(),
-            });
-        }
-        if let Err(e) = handle.rpc_call(
-            "thread/compact/start",
-            json!({"threadId": thread_id}),
-            RPC_HANDSHAKE_TIMEOUT,
-        ) {
+    let service_tier = if spec.fast && !spec.restricted {
+        "fast"
+    } else {
+        "default"
+    };
+    let thread_id = match ensure_loaded_thread(&handle, spec, developer_instructions, false) {
+        Ok(id) => id,
+        Err(e) => {
             drop(_inflight);
-            self.evict_scope(scope_id);
+            pool.evict_scope(scope_id);
             return Err(e);
         }
-        if let Some(ref tx) = progress_tx {
-            let _ = tx.try_send(LiveEvent::ModelInfo {
-                model: spec.model.trim().to_owned(),
-            });
+    };
+
+    // Register turn event channel BEFORE `turn/start` so zero notifications are missed.
+    let (event_tx, event_rx) = mpsc::channel();
+    if let Ok(mut active) = handle.active_turn.lock() {
+        *active = Some(ActiveTurnState {
+            thread_id: thread_id.clone(),
+            turn_id: None,
+            event_tx,
+            progress_tx: progress_tx.clone(),
+        });
+    }
+
+    let mut start_params = json!({
+        "threadId": thread_id,
+        "input": [{"type": "text", "text": prompt}],
+        "approvalPolicy": "never",
+        "serviceTier": service_tier,
+        "serviceTierForTurn": service_tier,
+    });
+    match mode {
+        CodexTurnMode::Plan => {
+            start_params["collaborationMode"] =
+                build_collaboration_mode("plan", spec.model, spec.effort);
         }
-
-        let mut compact_turn_id: Option<String> = None;
-        let mut last_tokens: Option<(u64, u64)> = None;
-        let mut compact_step_idx: Option<u64> = None;
-        let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Compact, Instant::now());
-
-        loop {
-            let now = Instant::now();
-            if !running() {
-                match interrupt_sent_at {
-                    None => {
-                        interrupt_sent_at = Some(now);
-                        if let Some(ref tid) = compact_turn_id {
-                            let _ = handle.rpc_call(
-                                "turn/interrupt",
-                                json!({"threadId": thread_id, "turnId": tid}),
-                                STEER_RPC_TIMEOUT,
-                            );
-                        }
-                    }
-                    Some(sent)
-                        if now.saturating_duration_since(sent) >= INTERRUPT_GRACE_TIMEOUT =>
-                    {
-                        drop(_inflight);
-                        self.evict_scope(scope_id);
-                        return Err("cancelled");
-                    }
-                    Some(_) => {}
-                }
-            } else if let Err(stage) =
-                watchdog.poll(now, handle.pgid, 0, "codex", scope_id, progress_tx.as_ref())
-            {
-                let _ = super::emit(json!({
-                    "engine_timeout": true,
-                    "engine": "codex",
-                    "stage": stage,
-                    "elapsed_secs": watchdog.elapsed_secs(now),
-                    "silent_secs": watchdog.silent_secs(now),
-                    "no_progress_secs": watchdog.no_progress_secs(now),
-                    "first_fired": watchdog.first_fired(),
-                    "scope": scope_id,
-                }));
-                drop(_inflight);
-                self.evict_scope(scope_id);
-                return Err(stage);
+        CodexTurnMode::Default => {
+            start_params["model"] = json!(spec.model.trim());
+            if !spec.effort.trim().is_empty() {
+                start_params["effort"] = json!(spec.effort.trim());
             }
-
-            match event_rx.recv_timeout(Duration::from_millis(150)) {
-                Ok(ServerTurnEvent::Eof) => {
-                    drop(_inflight);
-                    self.evict_scope(scope_id);
-                    return Err("stream");
-                }
-                Ok(ServerTurnEvent::Notification { method, params }) => {
-                    if let Some(ev_thread) = params["threadId"].as_str()
-                        && ev_thread != thread_id
-                    {
-                        continue;
-                    }
-                    if method == "error" {
-                        handle.touch();
-                        if params["willRetry"].as_bool().unwrap_or(false) {
-                            let raw_msg = params
-                                .pointer("/error/message")
-                                .and_then(Value::as_str)
-                                .or_else(|| {
-                                    params
-                                        .pointer("/error/codexErrorInfo")
-                                        .and_then(Value::as_str)
-                                })
-                                .unwrap_or("upstream error");
-                            let err_now = Instant::now();
-                            if let Err(stage) = watchdog.note_upstream_retry(
-                                err_now,
-                                "codex",
-                                scope_id,
-                                None,
-                                raw_msg,
-                                progress_tx.as_ref(),
-                            ) {
-                                let _ = super::emit(json!({
-                                    "engine_timeout": true,
-                                    "engine": "codex",
-                                    "stage": stage,
-                                    "elapsed_secs": watchdog.elapsed_secs(err_now),
-                                    "silent_secs": watchdog.silent_secs(err_now),
-                                    "no_progress_secs": watchdog.no_progress_secs(err_now),
-                                    "first_fired": watchdog.first_fired(),
-                                    "scope": scope_id,
-                                }));
-                                drop(_inflight);
-                                self.evict_scope(scope_id);
-                                return Err(stage);
-                            }
-                        }
-                        continue;
-                    }
-                    watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
-                    handle.touch();
-                    match method.as_str() {
-                        "turn/started" => {
-                            if compact_turn_id.is_none() {
-                                compact_turn_id = params
-                                    .pointer("/turn/id")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned);
-                            }
-                        }
-                        "item/started" => {
-                            if params["item"]["type"].as_str() == Some("contextCompaction") {
-                                if !watchdog.first_fired() {
-                                    watchdog.mark_first_fired();
-                                    on_first_step();
-                                }
-                                compact_step_idx = Some(1);
-                                if let Some(ref tx) = progress_tx {
-                                    let _ = tx.try_send(LiveEvent::StepStart {
-                                        step_index: Some(1),
-                                        kind: "context_compaction".to_owned(),
-                                        detail: None,
-                                    });
-                                }
-                            }
-                        }
-                        "item/completed" => {
-                            if params["item"]["type"].as_str() == Some("contextCompaction")
-                                && let Some(idx) = compact_step_idx.take()
-                                && let Some(ref tx) = progress_tx
-                            {
-                                let _ = tx.try_send(LiveEvent::StepDone {
-                                    step_index: Some(idx),
-                                    ok: true,
-                                });
-                            }
-                        }
-                        "thread/tokenUsage/updated" => {
-                            let last_total = params
-                                .pointer("/tokenUsage/last/totalTokens")
-                                .and_then(Value::as_u64);
-                            let ctx_win = params
-                                .pointer("/tokenUsage/modelContextWindow")
-                                .and_then(Value::as_u64);
-                            if let (Some(used), Some(win)) = (last_total, ctx_win) {
-                                last_tokens = Some((used, win));
-                            }
-                        }
-                        "thread/compacted" => {
-                            // Deprecated heartbeat; completion is confirmed by `turn/completed`.
-                        }
-                        "turn/completed" => {
-                            let ev_turn = params
-                                .pointer("/turn/id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if compact_turn_id
-                                .as_deref()
-                                .is_some_and(|cid| !ev_turn.is_empty() && ev_turn != cid)
-                            {
-                                continue;
-                            }
-                            let status = params
-                                .pointer("/turn/status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("completed");
-                            return match status {
-                                "interrupted" => Err("cancelled"),
-                                "failed" => Err("codex_compact_failed"),
-                                _ => {
-                                    let _ = super::emit(json!({
-                                        "codex_compacted": scope_id,
-                                        "thread_id": thread_id,
-                                        "elapsed_secs": watchdog.elapsed_secs(Instant::now()),
-                                    }));
-                                    Ok(CodexCompactOutput {
-                                        thread_id,
-                                        last_tokens,
-                                    })
-                                }
-                            };
-                        }
-                        _ => {}
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    drop(_inflight);
-                    self.evict_scope(scope_id);
-                    return Err("stream");
-                }
+            if handle.last_turn_was_plan.load(Ordering::Acquire) {
+                start_params["collaborationMode"] =
+                    build_collaboration_mode("default", spec.model, spec.effort);
             }
         }
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn run_codex_review(
-        &self,
-        scope_id: &str,
-        spec: &CodexTurnSpec<'_>,
-        target: CodexReviewTarget,
-        developer_instructions: Option<&str>,
-        progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
-        running: &dyn Fn() -> bool,
-        mut on_first_step: impl FnMut(),
-    ) -> Result<EngineTurnOutput> {
-        if spec.model.trim().is_empty()
-            || spec.model.starts_with('-')
-            || spec.model.chars().any(char::is_control)
-        {
-            return Err("policy");
-        }
-        let target_json = match target {
-            CodexReviewTarget::UncommittedChanges => json!({"type": "uncommittedChanges"}),
-            CodexReviewTarget::Custom(instr) => {
-                let trimmed = instr.trim();
-                if trimmed.is_empty() {
-                    return Err("policy");
-                }
-                json!({"type": "custom", "instructions": trimmed})
-            }
-        };
-        if !running() {
-            return Err("inactive");
-        }
-        let handle = self.acquire_or_spawn(scope_id, spec)?;
-        struct InFlightReset<'a>(&'a CodexAppServerHandle);
-        impl Drop for InFlightReset<'_> {
-            fn drop(&mut self) {
-                if let Ok(mut active) = self.0.active_turn.lock() {
-                    active.take();
-                }
-                self.0.in_flight.store(false, Ordering::Release);
-                self.0.touch();
-            }
-        }
-        let _inflight = InFlightReset(&handle);
-
-        let thread_id =
-            match Self::ensure_loaded_thread(&handle, spec, developer_instructions, false) {
-                Ok(id) => id,
-                Err(e) => {
-                    drop(_inflight);
-                    self.evict_scope(scope_id);
-                    return Err(e);
-                }
-            };
-
-        // Keep `active_turn.turn_id = None` so ordinary chat steer cannot inject into a review turn.
-        let (event_tx, event_rx) = mpsc::channel();
-        if let Ok(mut active) = handle.active_turn.lock() {
-            *active = Some(ActiveTurnState {
-                thread_id: thread_id.clone(),
-                turn_id: None,
-                event_tx,
-                progress_tx: progress_tx.clone(),
-            });
-        }
-        let start_res = match handle.rpc_call(
-            "review/start",
-            json!({
-                "threadId": thread_id,
-                "target": target_json,
-                "delivery": "inline",
-            }),
-            RPC_HANDSHAKE_TIMEOUT,
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                drop(_inflight);
-                self.evict_scope(scope_id);
-                return Err(e);
-            }
-        };
-        let Some(review_turn_id) = start_res["turn"]["id"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        else {
+    let start_res = match handle.rpc_call("turn/start", start_params, RPC_HANDSHAKE_TIMEOUT) {
+        Ok(v) => v,
+        Err(e) => {
             drop(_inflight);
-            self.evict_scope(scope_id);
-            return Err("codex_turn_id_missing");
-        };
-        if let Some(ref tx) = progress_tx {
-            let _ = tx.try_send(LiveEvent::ModelInfo {
-                model: spec.model.trim().to_owned(),
-            });
+            pool.evict_scope(scope_id);
+            return Err(e);
+        }
+    };
+    handle
+        .last_turn_was_plan
+        .store(mode == CodexTurnMode::Plan, Ordering::Release);
+    let Some(active_turn_id) = start_res["turn"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        drop(_inflight);
+        pool.evict_scope(scope_id);
+        return Err("codex_turn_id_missing");
+    };
+    if let Ok(mut active) = handle.active_turn.lock()
+        && let Some(t) = active.as_mut()
+    {
+        t.turn_id = Some(active_turn_id.clone());
+    }
+    if let Some(ref tx) = progress_tx {
+        let _ = tx.try_send(LiveEvent::ModelInfo {
+            model: spec.model.trim().to_owned(),
+        });
+    }
+
+    // Per-turn state reset.
+    let mut step_map: HashMap<String, u64> = HashMap::new();
+    let mut next_step: u64 = 1;
+    let mut item_deltas: HashMap<String, String> = HashMap::new();
+    let mut last_agent_message: Option<String> = None;
+    let mut last_final_agent_message: Option<String> = None;
+    let mut last_plan_message: Option<String> = None;
+    let mut output_bytes: u64 = 0;
+    let mut interrupt_sent_at: Option<Instant> = None;
+    let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Turn, Instant::now());
+
+    loop {
+        let now = Instant::now();
+        if !running() {
+            match interrupt_sent_at {
+                None => {
+                    interrupt_sent_at = Some(now);
+                    let _ = handle.rpc_call(
+                        "turn/interrupt",
+                        json!({"threadId": thread_id, "turnId": active_turn_id}),
+                        STEER_RPC_TIMEOUT,
+                    );
+                }
+                Some(sent) if now.saturating_duration_since(sent) >= INTERRUPT_GRACE_TIMEOUT => {
+                    drop(_inflight);
+                    pool.evict_scope(scope_id);
+                    return Err("cancelled");
+                }
+                Some(_) => {}
+            }
+        } else if let Err(stage) = watchdog.poll(
+            now,
+            handle.pgid,
+            output_bytes,
+            "codex",
+            scope_id,
+            progress_tx.as_ref(),
+        ) {
+            let _ = super::emit(json!({
+                "engine_timeout": true,
+                "engine": "codex",
+                "stage": stage,
+                "elapsed_secs": watchdog.elapsed_secs(now),
+                "silent_secs": watchdog.silent_secs(now),
+                "no_progress_secs": watchdog.no_progress_secs(now),
+                "first_fired": watchdog.first_fired(),
+                "scope": scope_id,
+            }));
+            drop(_inflight);
+            pool.evict_scope(scope_id);
+            return Err(stage);
         }
 
-        let mut step_map: HashMap<String, u64> = HashMap::new();
-        let mut next_step: u64 = 1;
-        let mut item_deltas: HashMap<String, String> = HashMap::new();
-        let mut last_agent_message: Option<String> = None;
-        let mut last_final_agent_message: Option<String> = None;
-        let mut last_review_message: Option<String> = None;
-        let mut output_bytes: u64 = 0;
-        let mut interrupt_sent_at: Option<Instant> = None;
-        let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Review, Instant::now());
-
-        loop {
-            let now = Instant::now();
-            if !running() {
-                match interrupt_sent_at {
-                    None => {
-                        interrupt_sent_at = Some(now);
-                        let _ = handle.rpc_call(
-                            "turn/interrupt",
-                            json!({"threadId": thread_id, "turnId": review_turn_id}),
-                            STEER_RPC_TIMEOUT,
-                        );
-                    }
-                    Some(sent)
-                        if now.saturating_duration_since(sent) >= INTERRUPT_GRACE_TIMEOUT =>
-                    {
-                        drop(_inflight);
-                        self.evict_scope(scope_id);
-                        return Err("cancelled");
-                    }
-                    Some(_) => {}
-                }
-            } else if let Err(stage) = watchdog.poll(
-                now,
-                handle.pgid,
-                output_bytes,
-                "codex",
-                scope_id,
-                progress_tx.as_ref(),
-            ) {
-                let _ = super::emit(json!({
-                    "engine_timeout": true,
-                    "engine": "codex",
-                    "stage": stage,
-                    "elapsed_secs": watchdog.elapsed_secs(now),
-                    "silent_secs": watchdog.silent_secs(now),
-                    "no_progress_secs": watchdog.no_progress_secs(now),
-                    "first_fired": watchdog.first_fired(),
-                    "scope": scope_id,
-                }));
+        match event_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(ServerTurnEvent::Eof) => {
+                // Fail-closed: NEVER replay in-flight prompt or steered messages.
                 drop(_inflight);
-                self.evict_scope(scope_id);
-                return Err(stage);
+                pool.evict_scope(scope_id);
+                return Err("stream");
             }
-
-            match event_rx.recv_timeout(Duration::from_millis(150)) {
-                Ok(ServerTurnEvent::Eof) => {
-                    drop(_inflight);
-                    self.evict_scope(scope_id);
-                    return Err("stream");
+            Ok(ServerTurnEvent::Notification { method, params }) => {
+                if let Some(ev_turn) = params["turnId"]
+                    .as_str()
+                    .or_else(|| params.pointer("/turn/id").and_then(Value::as_str))
+                    && ev_turn != active_turn_id
+                {
+                    continue;
                 }
-                Ok(ServerTurnEvent::Notification { method, params }) => {
-                    let ev_turn = params["turnId"]
-                        .as_str()
-                        .or_else(|| params.pointer("/turn/id").and_then(Value::as_str));
-                    let ev_root = params.pointer("/turn/rootTurnId").and_then(Value::as_str);
-                    if method != "turn/completed"
-                        && let Some(et) = ev_turn
-                        && et != review_turn_id
-                        && ev_root != Some(review_turn_id.as_str())
-                    {
-                        continue;
-                    }
-                    if method == "error" {
-                        handle.touch();
-                        if params["willRetry"].as_bool().unwrap_or(false) {
-                            let raw_msg = params
-                                .pointer("/error/message")
-                                .and_then(Value::as_str)
-                                .or_else(|| {
-                                    params
-                                        .pointer("/error/codexErrorInfo")
-                                        .and_then(Value::as_str)
-                                })
-                                .unwrap_or("upstream error");
-                            let err_now = Instant::now();
-                            if let Err(stage) = watchdog.note_upstream_retry(
-                                err_now,
-                                "codex",
-                                scope_id,
-                                None,
-                                raw_msg,
-                                progress_tx.as_ref(),
-                            ) {
-                                let _ = super::emit(json!({
-                                    "engine_timeout": true,
-                                    "engine": "codex",
-                                    "stage": stage,
-                                    "elapsed_secs": watchdog.elapsed_secs(err_now),
-                                    "silent_secs": watchdog.silent_secs(err_now),
-                                    "no_progress_secs": watchdog.no_progress_secs(err_now),
-                                    "first_fired": watchdog.first_fired(),
-                                    "scope": scope_id,
-                                }));
-                                drop(_inflight);
-                                self.evict_scope(scope_id);
-                                return Err(stage);
-                            }
-                        }
-                        continue;
-                    }
-                    watchdog.note_rpc_event_kind(
-                        Instant::now(),
-                        is_codex_substantive_notification(&method, &params),
-                        progress_tx.as_ref(),
-                    );
+                if method == "error" {
                     handle.touch();
-                    match method.as_str() {
-                        "item/started" => {
-                            let item = &params["item"];
-                            let raw_type = item["type"].as_str().unwrap_or("item");
-                            if matches!(
-                                raw_type,
-                                "userMessage" | "user_message" | "enteredReviewMode"
-                            ) {
-                                continue;
-                            }
-                            if !watchdog.first_fired() {
-                                watchdog.mark_first_fired();
-                                on_first_step();
-                            }
-                            if matches!(
-                                raw_type,
-                                "reasoning" | "agentMessage" | "agent_message" | "exitedReviewMode"
-                            ) {
-                                continue;
-                            }
-                            let item_id = item["id"].as_str().unwrap_or("");
-                            let idx = if !item_id.is_empty() {
-                                *step_map.entry(item_id.to_owned()).or_insert_with(|| {
-                                    let id = next_step;
-                                    next_step += 1;
-                                    id
-                                })
-                            } else {
+                    if params["willRetry"].as_bool().unwrap_or(false) {
+                        let raw_msg = params
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                params
+                                    .pointer("/error/codexErrorInfo")
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("upstream error");
+                        let err_now = Instant::now();
+                        if let Err(stage) = watchdog.note_upstream_retry(
+                            err_now,
+                            "codex",
+                            scope_id,
+                            None,
+                            raw_msg,
+                            progress_tx.as_ref(),
+                        ) {
+                            let _ = super::emit(json!({
+                                "engine_timeout": true,
+                                "engine": "codex",
+                                "stage": stage,
+                                "elapsed_secs": watchdog.elapsed_secs(err_now),
+                                "silent_secs": watchdog.silent_secs(err_now),
+                                "no_progress_secs": watchdog.no_progress_secs(err_now),
+                                "first_fired": watchdog.first_fired(),
+                                "scope": scope_id,
+                            }));
+                            drop(_inflight);
+                            pool.evict_scope(scope_id);
+                            return Err(stage);
+                        }
+                    }
+                    continue;
+                }
+                watchdog.note_rpc_event_kind(
+                    Instant::now(),
+                    is_codex_substantive_notification(&method, &params),
+                    progress_tx.as_ref(),
+                );
+                handle.touch();
+                match method.as_str() {
+                    "item/started" => {
+                        let item = &params["item"];
+                        let raw_type = item["type"].as_str().unwrap_or("item");
+                        if matches!(raw_type, "userMessage" | "user_message") {
+                            continue;
+                        }
+                        if !watchdog.first_fired() {
+                            watchdog.mark_first_fired();
+                            on_first_step();
+                        }
+                        if matches!(
+                            raw_type,
+                            "reasoning" | "agentMessage" | "agent_message" | "plan"
+                        ) {
+                            continue;
+                        }
+                        let item_id = item["id"].as_str().unwrap_or("");
+                        let idx = if !item_id.is_empty() {
+                            *step_map.entry(item_id.to_owned()).or_insert_with(|| {
                                 let id = next_step;
                                 next_step += 1;
                                 id
-                            };
-                            let (kind, detail) = item_summary(item);
+                            })
+                        } else {
+                            let id = next_step;
+                            next_step += 1;
+                            id
+                        };
+                        let (kind, detail) = item_summary(item);
+                        if let Some(ref tx) = progress_tx {
+                            let _ = tx.try_send(LiveEvent::StepStart {
+                                step_index: Some(idx),
+                                kind,
+                                detail,
+                            });
+                        }
+                    }
+                    "item/commandExecution/outputDelta" => {
+                        if let Some(delta) = params["delta"].as_str() {
+                            output_bytes = output_bytes.saturating_add(delta.len() as u64);
+                        }
+                    }
+                    "item/agentMessage/delta" | "item/plan/delta" => {
+                        if !watchdog.first_fired() {
+                            watchdog.mark_first_fired();
+                            on_first_step();
+                        }
+                        let item_id = params["itemId"].as_str().unwrap_or("");
+                        if let Some(delta) = params["delta"].as_str() {
+                            output_bytes = output_bytes.saturating_add(delta.len() as u64);
+                            if !item_id.is_empty() {
+                                let buf = item_deltas.entry(item_id.to_owned()).or_default();
+                                if buf.len() + delta.len() <= MAX_OUTPUT_CHARS {
+                                    buf.push_str(delta);
+                                }
+                            }
                             if let Some(ref tx) = progress_tx {
-                                let _ = tx.try_send(LiveEvent::StepStart {
-                                    step_index: Some(idx),
-                                    kind,
-                                    detail,
+                                let _ = tx.try_send(LiveEvent::StreamPreview {
+                                    text: delta.to_owned(),
                                 });
                             }
                         }
-                        "item/commandExecution/outputDelta" => {
-                            if let Some(delta) = params["delta"].as_str() {
-                                output_bytes = output_bytes.saturating_add(delta.len() as u64);
+                    }
+                    "item/completed" => {
+                        let item = &params["item"];
+                        let raw_type = item["type"].as_str().unwrap_or("item");
+                        let item_id = item["id"].as_str().unwrap_or("");
+                        if raw_type == "plan" {
+                            let msg = extract_agent_text(item).or_else(|| {
+                                item_deltas
+                                    .get(item_id)
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                            });
+                            if let Some(m) = msg {
+                                last_plan_message = Some(m);
+                            }
+                        } else if raw_type == "agentMessage" || raw_type == "agent_message" {
+                            let msg = extract_agent_text(item).or_else(|| {
+                                item_deltas
+                                    .get(item_id)
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                            });
+                            if let Some(m) = msg {
+                                if item["phase"].as_str() == Some("final_answer") {
+                                    last_final_agent_message = Some(m.clone());
+                                }
+                                last_agent_message = Some(m);
+                            }
+                        } else if let Some(idx) = step_map.get(item_id).copied() {
+                            let status_str = item["status"].as_str().unwrap_or("");
+                            let ok = !matches!(status_str, "failed" | "declined" | "error")
+                                && item
+                                    .get("exitCode")
+                                    .and_then(Value::as_i64)
+                                    .is_none_or(|c| c == 0);
+                            if let Some(ref tx) = progress_tx {
+                                let _ = tx.try_send(LiveEvent::StepDone {
+                                    step_index: Some(idx),
+                                    ok,
+                                });
                             }
                         }
-                        "item/agentMessage/delta" => {
+                    }
+                    "thread/tokenUsage/updated" => {
+                        // Heartbeat only; resets idle timer above.
+                    }
+                    "turn/completed" => {
+                        let status = params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed");
+                        return match status {
+                            "interrupted" => Err("cancelled"),
+                            "failed" => Err("codex_turn_failed"),
+                            _ => {
+                                let text = match mode {
+                                    CodexTurnMode::Plan => last_plan_message
+                                        .or(last_final_agent_message)
+                                        .or(last_agent_message)
+                                        .unwrap_or_default(),
+                                    CodexTurnMode::Default => last_final_agent_message
+                                        .or(last_agent_message)
+                                        .unwrap_or_default(),
+                                };
+                                Ok(EngineTurnOutput {
+                                    text,
+                                    session_id: Some(thread_id),
+                                })
+                            }
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(_inflight);
+                pool.evict_scope(scope_id);
+                return Err("stream");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_codex_compact_on_pool(
+    pool: &EngineSessionPool,
+    scope_id: &str,
+    spec: &CodexTurnSpec<'_>,
+    progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+    running: &dyn Fn() -> bool,
+    mut on_first_step: impl FnMut(),
+) -> Result<CodexCompactOutput> {
+    if spec.session_id.map(str::trim).is_none_or(str::is_empty) {
+        return Err("codex_session_missing");
+    }
+    if !running() {
+        return Err("inactive");
+    }
+    let handle = pool.acquire_or_spawn_codex(scope_id, spec)?;
+    struct InFlightReset<'a>(&'a CodexAppServerHandle);
+    impl Drop for InFlightReset<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut active) = self.0.active_turn.lock() {
+                active.take();
+            }
+            self.0.in_flight.store(false, Ordering::Release);
+            self.0.touch();
+        }
+    }
+    let _inflight = InFlightReset(&handle);
+
+    let thread_id = match ensure_loaded_thread(&handle, spec, None, true) {
+        Ok(id) => id,
+        Err(e) => {
+            drop(_inflight);
+            pool.evict_scope(scope_id);
+            return Err(e);
+        }
+    };
+
+    // Register channel BEFORE `thread/compact/start` (`turn_id` stays `None` so compaction is non-steerable).
+    let (event_tx, event_rx) = mpsc::channel();
+    if let Ok(mut active) = handle.active_turn.lock() {
+        *active = Some(ActiveTurnState {
+            thread_id: thread_id.clone(),
+            turn_id: None,
+            event_tx,
+            progress_tx: progress_tx.clone(),
+        });
+    }
+    if let Err(e) = handle.rpc_call(
+        "thread/compact/start",
+        json!({"threadId": thread_id}),
+        RPC_HANDSHAKE_TIMEOUT,
+    ) {
+        drop(_inflight);
+        pool.evict_scope(scope_id);
+        return Err(e);
+    }
+    if let Some(ref tx) = progress_tx {
+        let _ = tx.try_send(LiveEvent::ModelInfo {
+            model: spec.model.trim().to_owned(),
+        });
+    }
+
+    let mut compact_turn_id: Option<String> = None;
+    let mut last_tokens: Option<(u64, u64)> = None;
+    let mut compact_step_idx: Option<u64> = None;
+    let mut interrupt_sent_at: Option<Instant> = None;
+    let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Compact, Instant::now());
+
+    loop {
+        let now = Instant::now();
+        if !running() {
+            match interrupt_sent_at {
+                None => {
+                    interrupt_sent_at = Some(now);
+                    if let Some(ref tid) = compact_turn_id {
+                        let _ = handle.rpc_call(
+                            "turn/interrupt",
+                            json!({"threadId": thread_id, "turnId": tid}),
+                            STEER_RPC_TIMEOUT,
+                        );
+                    }
+                }
+                Some(sent) if now.saturating_duration_since(sent) >= INTERRUPT_GRACE_TIMEOUT => {
+                    drop(_inflight);
+                    pool.evict_scope(scope_id);
+                    return Err("cancelled");
+                }
+                Some(_) => {}
+            }
+        } else if let Err(stage) =
+            watchdog.poll(now, handle.pgid, 0, "codex", scope_id, progress_tx.as_ref())
+        {
+            let _ = super::emit(json!({
+                "engine_timeout": true,
+                "engine": "codex",
+                "stage": stage,
+                "elapsed_secs": watchdog.elapsed_secs(now),
+                "silent_secs": watchdog.silent_secs(now),
+                "no_progress_secs": watchdog.no_progress_secs(now),
+                "first_fired": watchdog.first_fired(),
+                "scope": scope_id,
+            }));
+            drop(_inflight);
+            pool.evict_scope(scope_id);
+            return Err(stage);
+        }
+
+        match event_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(ServerTurnEvent::Eof) => {
+                drop(_inflight);
+                pool.evict_scope(scope_id);
+                return Err("stream");
+            }
+            Ok(ServerTurnEvent::Notification { method, params }) => {
+                if let Some(ev_thread) = params["threadId"].as_str()
+                    && ev_thread != thread_id
+                {
+                    continue;
+                }
+                if method == "error" {
+                    handle.touch();
+                    if params["willRetry"].as_bool().unwrap_or(false) {
+                        let raw_msg = params
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                params
+                                    .pointer("/error/codexErrorInfo")
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("upstream error");
+                        let err_now = Instant::now();
+                        if let Err(stage) = watchdog.note_upstream_retry(
+                            err_now,
+                            "codex",
+                            scope_id,
+                            None,
+                            raw_msg,
+                            progress_tx.as_ref(),
+                        ) {
+                            let _ = super::emit(json!({
+                                "engine_timeout": true,
+                                "engine": "codex",
+                                "stage": stage,
+                                "elapsed_secs": watchdog.elapsed_secs(err_now),
+                                "silent_secs": watchdog.silent_secs(err_now),
+                                "no_progress_secs": watchdog.no_progress_secs(err_now),
+                                "first_fired": watchdog.first_fired(),
+                                "scope": scope_id,
+                            }));
+                            drop(_inflight);
+                            pool.evict_scope(scope_id);
+                            return Err(stage);
+                        }
+                    }
+                    continue;
+                }
+                watchdog.note_rpc_event(Instant::now(), progress_tx.as_ref());
+                handle.touch();
+                match method.as_str() {
+                    "turn/started" => {
+                        if compact_turn_id.is_none() {
+                            compact_turn_id = params
+                                .pointer("/turn/id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                        }
+                    }
+                    "item/started" => {
+                        if params["item"]["type"].as_str() == Some("contextCompaction") {
                             if !watchdog.first_fired() {
                                 watchdog.mark_first_fired();
                                 on_first_step();
                             }
-                            let item_id = params["itemId"].as_str().unwrap_or("");
-                            if let Some(delta) = params["delta"].as_str() {
-                                output_bytes = output_bytes.saturating_add(delta.len() as u64);
-                                if !item_id.is_empty() {
-                                    let buf = item_deltas.entry(item_id.to_owned()).or_default();
-                                    if buf.len() + delta.len() <= MAX_OUTPUT_CHARS {
-                                        buf.push_str(delta);
-                                    }
-                                }
-                                if let Some(ref tx) = progress_tx {
-                                    let _ = tx.try_send(LiveEvent::StreamPreview {
-                                        text: delta.to_owned(),
-                                    });
-                                }
-                            }
-                        }
-                        "item/completed" => {
-                            let item = &params["item"];
-                            let raw_type = item["type"].as_str().unwrap_or("item");
-                            let item_id = item["id"].as_str().unwrap_or("");
-                            if raw_type == "exitedReviewMode" {
-                                if let Some(rev) = item["review"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                {
-                                    last_review_message = Some(rev.to_owned());
-                                }
-                            } else if raw_type == "agentMessage" || raw_type == "agent_message" {
-                                let msg = extract_agent_text(item).or_else(|| {
-                                    item_deltas
-                                        .get(item_id)
-                                        .map(|s| s.trim().to_owned())
-                                        .filter(|s| !s.is_empty())
+                            compact_step_idx = Some(1);
+                            if let Some(ref tx) = progress_tx {
+                                let _ = tx.try_send(LiveEvent::StepStart {
+                                    step_index: Some(1),
+                                    kind: "context_compaction".to_owned(),
+                                    detail: None,
                                 });
-                                if let Some(m) = msg {
-                                    if item["phase"].as_str() == Some("final_answer") {
-                                        last_final_agent_message = Some(m.clone());
-                                    }
-                                    last_agent_message = Some(m);
-                                }
-                            } else if let Some(idx) = step_map.get(item_id).copied() {
-                                let status_str = item["status"].as_str().unwrap_or("");
-                                let ok = !matches!(status_str, "failed" | "declined" | "error")
-                                    && item
-                                        .get("exitCode")
-                                        .and_then(Value::as_i64)
-                                        .is_none_or(|c| c == 0);
-                                if let Some(ref tx) = progress_tx {
-                                    let _ = tx.try_send(LiveEvent::StepDone {
-                                        step_index: Some(idx),
-                                        ok,
-                                    });
-                                }
                             }
                         }
-                        "turn/completed" => {
-                            let ev_id = params
-                                .pointer("/turn/id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if ev_id != review_turn_id {
-                                continue;
-                            }
-                            let status = params
-                                .pointer("/turn/status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("completed");
-                            return match status {
-                                "interrupted" => Err("cancelled"),
-                                "failed" => Err("codex_review_failed"),
-                                _ => {
-                                    let text = last_final_agent_message
-                                        .or(last_agent_message)
-                                        .or(last_review_message)
-                                        .unwrap_or_default();
-                                    Ok(EngineTurnOutput {
-                                        text,
-                                        session_id: Some(thread_id),
-                                    })
-                                }
-                            };
-                        }
-                        _ => {}
                     }
+                    "item/completed" => {
+                        if params["item"]["type"].as_str() == Some("contextCompaction")
+                            && let Some(idx) = compact_step_idx.take()
+                            && let Some(ref tx) = progress_tx
+                        {
+                            let _ = tx.try_send(LiveEvent::StepDone {
+                                step_index: Some(idx),
+                                ok: true,
+                            });
+                        }
+                    }
+                    "thread/tokenUsage/updated" => {
+                        let last_total = params
+                            .pointer("/tokenUsage/last/totalTokens")
+                            .and_then(Value::as_u64);
+                        let ctx_win = params
+                            .pointer("/tokenUsage/modelContextWindow")
+                            .and_then(Value::as_u64);
+                        if let (Some(used), Some(win)) = (last_total, ctx_win) {
+                            last_tokens = Some((used, win));
+                        }
+                    }
+                    "thread/compacted" => {
+                        // Deprecated heartbeat; completion is confirmed by `turn/completed`.
+                    }
+                    "turn/completed" => {
+                        let ev_turn = params
+                            .pointer("/turn/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if compact_turn_id
+                            .as_deref()
+                            .is_some_and(|cid| !ev_turn.is_empty() && ev_turn != cid)
+                        {
+                            continue;
+                        }
+                        let status = params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed");
+                        return match status {
+                            "interrupted" => Err("cancelled"),
+                            "failed" => Err("codex_compact_failed"),
+                            _ => {
+                                let _ = super::emit(json!({
+                                    "codex_compacted": scope_id,
+                                    "thread_id": thread_id,
+                                    "elapsed_secs": watchdog.elapsed_secs(Instant::now()),
+                                }));
+                                Ok(CodexCompactOutput {
+                                    thread_id,
+                                    last_tokens,
+                                })
+                            }
+                        };
+                    }
+                    _ => {}
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(_inflight);
+                pool.evict_scope(scope_id);
+                return Err("stream");
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_codex_review_on_pool(
+    pool: &EngineSessionPool,
+    scope_id: &str,
+    spec: &CodexTurnSpec<'_>,
+    target: CodexReviewTarget,
+    developer_instructions: Option<&str>,
+    progress_tx: Option<mpsc::SyncSender<LiveEvent>>,
+    running: &dyn Fn() -> bool,
+    mut on_first_step: impl FnMut(),
+) -> Result<EngineTurnOutput> {
+    if spec.model.trim().is_empty()
+        || spec.model.starts_with('-')
+        || spec.model.chars().any(char::is_control)
+    {
+        return Err("policy");
+    }
+    let target_json = match target {
+        CodexReviewTarget::UncommittedChanges => json!({"type": "uncommittedChanges"}),
+        CodexReviewTarget::Custom(instr) => {
+            let trimmed = instr.trim();
+            if trimmed.is_empty() {
+                return Err("policy");
+            }
+            json!({"type": "custom", "instructions": trimmed})
+        }
+    };
+    if !running() {
+        return Err("inactive");
+    }
+    let handle = pool.acquire_or_spawn_codex(scope_id, spec)?;
+    struct InFlightReset<'a>(&'a CodexAppServerHandle);
+    impl Drop for InFlightReset<'_> {
+        fn drop(&mut self) {
+            if let Ok(mut active) = self.0.active_turn.lock() {
+                active.take();
+            }
+            self.0.in_flight.store(false, Ordering::Release);
+            self.0.touch();
+        }
+    }
+    let _inflight = InFlightReset(&handle);
+
+    let thread_id = match ensure_loaded_thread(&handle, spec, developer_instructions, false) {
+        Ok(id) => id,
+        Err(e) => {
+            drop(_inflight);
+            pool.evict_scope(scope_id);
+            return Err(e);
+        }
+    };
+
+    // Keep `active_turn.turn_id = None` so ordinary chat steer cannot inject into a review turn.
+    let (event_tx, event_rx) = mpsc::channel();
+    if let Ok(mut active) = handle.active_turn.lock() {
+        *active = Some(ActiveTurnState {
+            thread_id: thread_id.clone(),
+            turn_id: None,
+            event_tx,
+            progress_tx: progress_tx.clone(),
+        });
+    }
+    let start_res = match handle.rpc_call(
+        "review/start",
+        json!({
+            "threadId": thread_id,
+            "target": target_json,
+            "delivery": "inline",
+        }),
+        RPC_HANDSHAKE_TIMEOUT,
+    ) {
+        Ok(v) => v,
+        Err(e) => {
+            drop(_inflight);
+            pool.evict_scope(scope_id);
+            return Err(e);
+        }
+    };
+    let Some(review_turn_id) = start_res["turn"]["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+    else {
+        drop(_inflight);
+        pool.evict_scope(scope_id);
+        return Err("codex_turn_id_missing");
+    };
+    if let Some(ref tx) = progress_tx {
+        let _ = tx.try_send(LiveEvent::ModelInfo {
+            model: spec.model.trim().to_owned(),
+        });
+    }
+
+    let mut step_map: HashMap<String, u64> = HashMap::new();
+    let mut next_step: u64 = 1;
+    let mut item_deltas: HashMap<String, String> = HashMap::new();
+    let mut last_agent_message: Option<String> = None;
+    let mut last_final_agent_message: Option<String> = None;
+    let mut last_review_message: Option<String> = None;
+    let mut output_bytes: u64 = 0;
+    let mut interrupt_sent_at: Option<Instant> = None;
+    let mut watchdog = codex_turn_watchdog(CodexWatchdogKind::Review, Instant::now());
+
+    loop {
+        let now = Instant::now();
+        if !running() {
+            match interrupt_sent_at {
+                None => {
+                    interrupt_sent_at = Some(now);
+                    let _ = handle.rpc_call(
+                        "turn/interrupt",
+                        json!({"threadId": thread_id, "turnId": review_turn_id}),
+                        STEER_RPC_TIMEOUT,
+                    );
+                }
+                Some(sent) if now.saturating_duration_since(sent) >= INTERRUPT_GRACE_TIMEOUT => {
                     drop(_inflight);
-                    self.evict_scope(scope_id);
-                    return Err("stream");
+                    pool.evict_scope(scope_id);
+                    return Err("cancelled");
                 }
+                Some(_) => {}
+            }
+        } else if let Err(stage) = watchdog.poll(
+            now,
+            handle.pgid,
+            output_bytes,
+            "codex",
+            scope_id,
+            progress_tx.as_ref(),
+        ) {
+            let _ = super::emit(json!({
+                "engine_timeout": true,
+                "engine": "codex",
+                "stage": stage,
+                "elapsed_secs": watchdog.elapsed_secs(now),
+                "silent_secs": watchdog.silent_secs(now),
+                "no_progress_secs": watchdog.no_progress_secs(now),
+                "first_fired": watchdog.first_fired(),
+                "scope": scope_id,
+            }));
+            drop(_inflight);
+            pool.evict_scope(scope_id);
+            return Err(stage);
+        }
+
+        match event_rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(ServerTurnEvent::Eof) => {
+                drop(_inflight);
+                pool.evict_scope(scope_id);
+                return Err("stream");
+            }
+            Ok(ServerTurnEvent::Notification { method, params }) => {
+                let ev_turn = params["turnId"]
+                    .as_str()
+                    .or_else(|| params.pointer("/turn/id").and_then(Value::as_str));
+                let ev_root = params.pointer("/turn/rootTurnId").and_then(Value::as_str);
+                if method != "turn/completed"
+                    && let Some(et) = ev_turn
+                    && et != review_turn_id
+                    && ev_root != Some(review_turn_id.as_str())
+                {
+                    continue;
+                }
+                if method == "error" {
+                    handle.touch();
+                    if params["willRetry"].as_bool().unwrap_or(false) {
+                        let raw_msg = params
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                params
+                                    .pointer("/error/codexErrorInfo")
+                                    .and_then(Value::as_str)
+                            })
+                            .unwrap_or("upstream error");
+                        let err_now = Instant::now();
+                        if let Err(stage) = watchdog.note_upstream_retry(
+                            err_now,
+                            "codex",
+                            scope_id,
+                            None,
+                            raw_msg,
+                            progress_tx.as_ref(),
+                        ) {
+                            let _ = super::emit(json!({
+                                "engine_timeout": true,
+                                "engine": "codex",
+                                "stage": stage,
+                                "elapsed_secs": watchdog.elapsed_secs(err_now),
+                                "silent_secs": watchdog.silent_secs(err_now),
+                                "no_progress_secs": watchdog.no_progress_secs(err_now),
+                                "first_fired": watchdog.first_fired(),
+                                "scope": scope_id,
+                            }));
+                            drop(_inflight);
+                            pool.evict_scope(scope_id);
+                            return Err(stage);
+                        }
+                    }
+                    continue;
+                }
+                watchdog.note_rpc_event_kind(
+                    Instant::now(),
+                    is_codex_substantive_notification(&method, &params),
+                    progress_tx.as_ref(),
+                );
+                handle.touch();
+                match method.as_str() {
+                    "item/started" => {
+                        let item = &params["item"];
+                        let raw_type = item["type"].as_str().unwrap_or("item");
+                        if matches!(
+                            raw_type,
+                            "userMessage" | "user_message" | "enteredReviewMode"
+                        ) {
+                            continue;
+                        }
+                        if !watchdog.first_fired() {
+                            watchdog.mark_first_fired();
+                            on_first_step();
+                        }
+                        if matches!(
+                            raw_type,
+                            "reasoning" | "agentMessage" | "agent_message" | "exitedReviewMode"
+                        ) {
+                            continue;
+                        }
+                        let item_id = item["id"].as_str().unwrap_or("");
+                        let idx = if !item_id.is_empty() {
+                            *step_map.entry(item_id.to_owned()).or_insert_with(|| {
+                                let id = next_step;
+                                next_step += 1;
+                                id
+                            })
+                        } else {
+                            let id = next_step;
+                            next_step += 1;
+                            id
+                        };
+                        let (kind, detail) = item_summary(item);
+                        if let Some(ref tx) = progress_tx {
+                            let _ = tx.try_send(LiveEvent::StepStart {
+                                step_index: Some(idx),
+                                kind,
+                                detail,
+                            });
+                        }
+                    }
+                    "item/commandExecution/outputDelta" => {
+                        if let Some(delta) = params["delta"].as_str() {
+                            output_bytes = output_bytes.saturating_add(delta.len() as u64);
+                        }
+                    }
+                    "item/agentMessage/delta" => {
+                        if !watchdog.first_fired() {
+                            watchdog.mark_first_fired();
+                            on_first_step();
+                        }
+                        let item_id = params["itemId"].as_str().unwrap_or("");
+                        if let Some(delta) = params["delta"].as_str() {
+                            output_bytes = output_bytes.saturating_add(delta.len() as u64);
+                            if !item_id.is_empty() {
+                                let buf = item_deltas.entry(item_id.to_owned()).or_default();
+                                if buf.len() + delta.len() <= MAX_OUTPUT_CHARS {
+                                    buf.push_str(delta);
+                                }
+                            }
+                            if let Some(ref tx) = progress_tx {
+                                let _ = tx.try_send(LiveEvent::StreamPreview {
+                                    text: delta.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    "item/completed" => {
+                        let item = &params["item"];
+                        let raw_type = item["type"].as_str().unwrap_or("item");
+                        let item_id = item["id"].as_str().unwrap_or("");
+                        if raw_type == "exitedReviewMode" {
+                            if let Some(rev) = item["review"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                last_review_message = Some(rev.to_owned());
+                            }
+                        } else if raw_type == "agentMessage" || raw_type == "agent_message" {
+                            let msg = extract_agent_text(item).or_else(|| {
+                                item_deltas
+                                    .get(item_id)
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                            });
+                            if let Some(m) = msg {
+                                if item["phase"].as_str() == Some("final_answer") {
+                                    last_final_agent_message = Some(m.clone());
+                                }
+                                last_agent_message = Some(m);
+                            }
+                        } else if let Some(idx) = step_map.get(item_id).copied() {
+                            let status_str = item["status"].as_str().unwrap_or("");
+                            let ok = !matches!(status_str, "failed" | "declined" | "error")
+                                && item
+                                    .get("exitCode")
+                                    .and_then(Value::as_i64)
+                                    .is_none_or(|c| c == 0);
+                            if let Some(ref tx) = progress_tx {
+                                let _ = tx.try_send(LiveEvent::StepDone {
+                                    step_index: Some(idx),
+                                    ok,
+                                });
+                            }
+                        }
+                    }
+                    "turn/completed" => {
+                        let ev_id = params
+                            .pointer("/turn/id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if ev_id != review_turn_id {
+                            continue;
+                        }
+                        let status = params
+                            .pointer("/turn/status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("completed");
+                        return match status {
+                            "interrupted" => Err("cancelled"),
+                            "failed" => Err("codex_review_failed"),
+                            _ => {
+                                let text = last_final_agent_message
+                                    .or(last_agent_message)
+                                    .or(last_review_message)
+                                    .unwrap_or_default();
+                                Ok(EngineTurnOutput {
+                                    text,
+                                    session_id: Some(thread_id),
+                                })
+                            }
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                drop(_inflight);
+                pool.evict_scope(scope_id);
+                return Err("stream");
             }
         }
     }
@@ -2003,6 +1697,7 @@ impl EngineSessionPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Locale;
     use std::{fs, os::unix::fs::PermissionsExt};
 
     fn write_mock_codex(dir: &std::path::Path, mode: &str) -> PathBuf {

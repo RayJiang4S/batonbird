@@ -82,6 +82,21 @@ impl ActiveEngine {
             Self::Grok => RenderEngine::Grok,
         }
     }
+
+    pub const fn runtime_kind(self) -> super::engine_capabilities::EngineRuntimeKind {
+        match self {
+            Self::Agy => super::engine_capabilities::EngineRuntimeKind::AgyHeadless,
+            Self::Codex => super::engine_capabilities::EngineRuntimeKind::CodexHeadless,
+            Self::Grok => super::engine_capabilities::EngineRuntimeKind::GrokHeadless,
+        }
+    }
+
+    pub const fn capabilities(
+        self,
+        transport: crate::daemon_config::TransportMode,
+    ) -> super::engine_capabilities::EngineCapabilities {
+        super::engine_capabilities::capabilities_for(self.runtime_kind(), transport)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

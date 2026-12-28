@@ -2,6 +2,12 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.14.0`
+
+- Add a strongly typed 15-item AI engine capability contract (`src/daemon/engine_capabilities.rs` and `docs/engine-capabilities.md`) classifying every runtime slot across `AGY Headless`, `AGY Desktop`, `Codex Headless`, and `Grok Headless` as `native`, `compensated`, or `unsupported`.
+- Decouple shared session pooling into `src/daemon/session_pool.rs` (`EngineSessionPool`), removing all cross-engine references between `codex_app_server.rs` and `agy_acp.rs` (zero `agy_acp` mentions in `codex_app_server.rs`, zero `codex_app_server` mentions in `agy_acp.rs`).
+- Drive `/compact`, `/cmd`, `/model` effort/fast controls, and Clone Thread `--fork` validation directly from `EngineCapabilities`, preserving existing runtime behavior while adding clean capability-gated rejection (`fork_unsupported`) for Grok `--fork`.
+
 ## `v0.13.4`
 
 - Preserve silent `peer_bus` completion receipts on desktop passive trace cards even when compact transcripts truncate long shell commands:

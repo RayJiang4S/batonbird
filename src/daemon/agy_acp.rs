@@ -3,13 +3,13 @@
 //! `end_turn` responses on superseded `session/prompt` calls), dynamic model sync,
 //! graceful `session/cancel`, and strict fail-closed disconnect semantics.
 use super::{
-    codex_app_server::EngineSessionPool,
     engines::EngineTurnOutput,
     persistent_watchdog::{
         BoundedLineRead, INTERRUPT_GRACE_TIMEOUT, MAX_LINE_BYTES, MAX_OUTPUT_CHARS,
         PersistentTurnWatchdog, RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT, SteerOutcome,
         kill_process_group, read_bounded_line_checked, send_raw_json,
     },
+    session_pool::EngineSessionPool,
 };
 
 /// Optional best-effort fail-open parser for AGY ACP server `CallWithRetry` log lines.

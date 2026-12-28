@@ -120,69 +120,7 @@ pub(crate) fn find_exact_target_for_channel(
         .map(|r| ExactSlashTarget::Route(Box::new(r)))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct EngineCmdSpec {
-    name: &'static str,
-    requires_prompt: bool,
-    desc_en: &'static str,
-    desc_zh: &'static str,
-}
-
-const AGY_CMDS: &[EngineCmdSpec] = &[
-    EngineCmdSpec {
-        name: "goal",
-        requires_prompt: true,
-        desc_en: "goal — Deep goal-driven execution (prompt required)",
-        desc_zh: "goal — 长程目标模式（需填写说明）",
-    },
-    EngineCmdSpec {
-        name: "plan",
-        requires_prompt: true,
-        desc_en: "plan — Draft a plan before executing (prompt required)",
-        desc_zh: "plan — 先规划再执行（需填写说明）",
-    },
-    EngineCmdSpec {
-        name: "grill-me",
-        requires_prompt: true,
-        desc_en: "grill-me — Interactive design interview (prompt required)",
-        desc_zh: "grill-me — 交互式追问对齐方案（需填写说明）",
-    },
-    EngineCmdSpec {
-        name: "boost",
-        requires_prompt: true,
-        desc_en: "boost — Deep reasoning and verification (prompt required)",
-        desc_zh: "boost — 深度思考与严谨验证（需填写说明）",
-    },
-    EngineCmdSpec {
-        name: "learn",
-        requires_prompt: false,
-        desc_en: "learn — Persist lessons for future tasks",
-        desc_zh: "learn — 沉淀经验供后续任务复用",
-    },
-];
-
-const CODEX_CMDS: &[EngineCmdSpec] = &[
-    EngineCmdSpec {
-        name: "review",
-        requires_prompt: false,
-        desc_en: "review — Native code review (uncommitted changes or custom instructions)",
-        desc_zh: "review — 原生代码审查（默认审未提交改动）",
-    },
-    EngineCmdSpec {
-        name: "plan",
-        requires_prompt: true,
-        desc_en: "plan — Native collaborationMode plan (prompt required)",
-        desc_zh: "plan — 原生规划模式（需填写说明）",
-    },
-];
-
-fn allowed_cmds_for_engine(engine: ActiveEngine) -> &'static [EngineCmdSpec] {
-    match engine {
-        ActiveEngine::Agy => AGY_CMDS,
-        ActiveEngine::Codex => CODEX_CMDS,
-        ActiveEngine::Grok => &[],
-    }
-}
+use super::engine_capabilities::CompactCapability;
 
 fn target_engine_and_transport(
     target: &ExactSlashTarget,
@@ -306,24 +244,29 @@ pub(crate) fn build_cmd_autocomplete_choices(
             "桌面会话暂不支持 /cmd",
         );
     };
-    if engine == ActiveEngine::Grok {
-        return unsupported_choice(
-            locale,
-            "Grok headless does not support /cmd",
-            "Grok 无头模式暂不支持 /cmd",
-        );
-    }
-    if engine == ActiveEngine::Codex && transport != TransportMode::Persistent {
-        return unsupported_choice(
-            locale,
-            "Codex /cmd requires persistent transport",
-            "Codex /cmd 需启用 persistent 长连接模式",
-        );
+    let caps = engine.capabilities(transport);
+    if !caps.supports_cmd() {
+        return match engine {
+            ActiveEngine::Grok => unsupported_choice(
+                locale,
+                "Grok headless does not support /cmd",
+                "Grok 无头模式暂不支持 /cmd",
+            ),
+            ActiveEngine::Codex => unsupported_choice(
+                locale,
+                "Codex /cmd requires persistent transport",
+                "Codex /cmd 需启用 persistent 长连接模式",
+            ),
+            _ => unsupported_choice(
+                locale,
+                "This engine does not support /cmd",
+                "当前引擎暂不支持 /cmd",
+            ),
+        };
     }
     let q = focused.trim().to_ascii_lowercase();
-    let specs = allowed_cmds_for_engine(engine);
     let mut choices = Vec::new();
-    for spec in specs {
+    for spec in caps.native_commands {
         if !q.is_empty() && !spec.name.contains(&q) {
             continue;
         }
@@ -434,23 +377,35 @@ pub(crate) fn validate_compact_request(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    match engine {
-        ActiveEngine::Grok => Err(locale
-            .pick(
-                "Grok headless does not support native `/compact` (it treats `/compact` as an ordinary chat prompt). Refused fail-closed.",
-                "Grok 无头模式暂不支持原生 `/compact`（会把 `/compact` 当普通聊天发给模型），已拒绝执行。",
-            )
-            .to_owned()),
-        ActiveEngine::Codex => {
-            if transport != TransportMode::Persistent {
-                return Err(locale
-                    .pick(
-                        "Codex `/compact` requires `persistent` (`app-server`) transport; current lane is `one_shot`.",
-                        "Codex `/compact` 需要 `persistent`（`app-server`）长连接模式；当前车道为 `one_shot`。",
-                    )
-                    .to_owned());
-            }
-            let codex_fresh = ov.as_ref().is_some_and(|o| o.fresh_engines.contains("codex"));
+    let caps = engine.capabilities(transport);
+    if !caps.supports_compact() {
+        return Err(match engine {
+            ActiveEngine::Grok => locale
+                .pick(
+                    "Grok headless does not support native `/compact` (it treats `/compact` as an ordinary chat prompt). Refused fail-closed.",
+                    "Grok 无头模式暂不支持原生 `/compact`（会把 `/compact` 当普通聊天发给模型），已拒绝执行。",
+                )
+                .to_owned(),
+            ActiveEngine::Codex => locale
+                .pick(
+                    "Codex `/compact` requires `persistent` (`app-server`) transport; current lane is `one_shot`.",
+                    "Codex `/compact` 需要 `persistent`（`app-server`）长连接模式；当前车道为 `one_shot`。",
+                )
+                .to_owned(),
+            _ => locale
+                .pick(
+                    "This engine does not support native `/compact`.",
+                    "当前引擎暂不支持原生 `/compact`。",
+                )
+                .to_owned(),
+        });
+    }
+    match caps.compact {
+        CompactCapability::Unsupported => unreachable!("checked above"),
+        CompactCapability::Native => {
+            let codex_fresh = ov
+                .as_ref()
+                .is_some_and(|o| o.fresh_engines.contains("codex"));
             let sid = if codex_fresh {
                 None
             } else {
@@ -480,7 +435,7 @@ pub(crate) fn validate_compact_request(
                 focus,
             })
         }
-        ActiveEngine::Agy => {
+        CompactCapability::NativeWithFocus => {
             let agy_fresh = ov.as_ref().is_some_and(|o| o.fresh_engines.contains("agy"));
             let sid = if agy_fresh {
                 None
@@ -541,21 +496,28 @@ pub(crate) fn validate_cmd_request(
             )
             .to_owned());
     };
-    if engine == ActiveEngine::Grok {
-        return Err(locale
-            .pick(
-                "Grok headless does not support `/cmd`.",
-                "Grok 无头模式暂不支持 `/cmd`。",
-            )
-            .to_owned());
-    }
-    if engine == ActiveEngine::Codex && transport != TransportMode::Persistent {
-        return Err(locale
-            .pick(
-                "Codex `/cmd` requires `persistent` (`app-server`) transport; current lane is `one_shot`.",
-                "Codex `/cmd` 需要 `persistent`（`app-server`）长连接模式；当前车道为 `one_shot`。",
-            )
-            .to_owned());
+    let caps = engine.capabilities(transport);
+    if !caps.supports_cmd() {
+        return Err(match engine {
+            ActiveEngine::Grok => locale
+                .pick(
+                    "Grok headless does not support `/cmd`.",
+                    "Grok 无头模式暂不支持 `/cmd`。",
+                )
+                .to_owned(),
+            ActiveEngine::Codex => locale
+                .pick(
+                    "Codex `/cmd` requires `persistent` (`app-server`) transport; current lane is `one_shot`.",
+                    "Codex `/cmd` 需要 `persistent`（`app-server`）长连接模式；当前车道为 `one_shot`。",
+                )
+                .to_owned(),
+            _ => locale
+                .pick(
+                    "This engine does not support `/cmd`.",
+                    "当前引擎暂不支持 `/cmd`。",
+                )
+                .to_owned(),
+        });
     }
     let command = raw_command
         .trim()
@@ -569,7 +531,7 @@ pub(crate) fn validate_cmd_request(
             )
             .to_owned());
     }
-    let specs = allowed_cmds_for_engine(engine);
+    let specs = caps.native_commands;
     let Some(spec) = specs.iter().find(|s| s.name == command) else {
         let valid: Vec<&str> = specs.iter().map(|s| s.name).collect();
         return Err(match locale {
@@ -717,7 +679,7 @@ fn run_agy_for_slash(
     target: &ExactSlashTarget,
     overrides: &RuntimeOverridesStore,
     model_catalog: &super::model_catalog::ModelCatalogStore,
-    session_pool: &super::codex_app_server::EngineSessionPool,
+    session_pool: &super::session_pool::EngineSessionPool,
     transport: TransportMode,
     existing_sid: Option<&str>,
     prompt: &str,
@@ -2011,7 +1973,7 @@ mod tests {
         fs::create_dir_all(&agy_dir).unwrap();
         fs::create_dir_all(&codex_dir).unwrap();
 
-        let pool = super::super::codex_app_server::EngineSessionPool::new();
+        let pool = super::super::session_pool::EngineSessionPool::new();
 
         // 1. Live AGY ACP: turn 1 -> read tokens -> /compact -> checkpoint -> follow-up -> /plan
         let agy_models = vec!["gemini-4-neon-high".to_owned()];

@@ -138,7 +138,7 @@ pub(crate) struct LaneContext {
     pub(crate) conv_locks: Arc<ConversationLocks>,
     pub(crate) overrides: Arc<RuntimeOverridesStore>,
     pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
-    pub(crate) session_pool: Arc<super::codex_app_server::EngineSessionPool>,
+    pub(crate) session_pool: Arc<super::session_pool::EngineSessionPool>,
     pub(crate) active_cancelled: Arc<AtomicBool>,
     pub(crate) live: Arc<AtomicBool>,
 }
@@ -3215,7 +3215,7 @@ mod tests {
                 Duration::from_secs(1200),
                 None,
             )),
-            session_pool: Arc::new(crate::daemon::codex_app_server::EngineSessionPool::new()),
+            session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
             active_cancelled: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(true)),
         };
@@ -3791,7 +3791,7 @@ for raw in sys.stdin:
                 Duration::from_secs(60),
                 None,
             )),
-            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             active_cancelled: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(true)),
         };
@@ -4012,7 +4012,7 @@ for raw in sys.stdin:
                 Duration::from_secs(60),
                 None,
             )),
-            session_pool: Arc::new(super::super::codex_app_server::EngineSessionPool::new()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             active_cancelled: Arc::clone(&active_cancelled),
             live: Arc::clone(&live),
         });

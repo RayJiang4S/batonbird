@@ -30,7 +30,9 @@ flowchart TB
    - `ConversationLocks` serialize lanes sharing the same `(runtime_kind, conversation_id)` UUID so concurrent triggers never collide on CLI session locks.
    - `batonbird drain` pauses intake, returns HTTP `503` for new inbound federation dispatches, waits for active work to finish, and latches draining for zero-interruption restarts.
 
-2. **Persistent & One-Shot Engine Adapters (`src/daemon/codex_app_server.rs`, `src/daemon/agy_acp.rs`, `src/daemon/engines.rs`, `src/desktop_pull.rs`)**
+2. **Persistent & One-Shot Engine Adapters (`src/daemon/engine_capabilities.rs`, `src/daemon/session_pool.rs`, `src/daemon/codex_app_server.rs`, `src/daemon/agy_acp.rs`, `src/daemon/engines.rs`, `src/desktop_pull.rs`)**
+   - Shared control-plane UI and slash gating read the declarative 15-item [`EngineCapabilities` matrix](engine-capabilities.md) (`native` / `compensated` / `unsupported`) instead of hardcoded engine branches.
+   - `session_pool.rs` owns `EngineSessionPool` so sibling engine drivers (`agy_acp.rs` and `codex_app_server.rs`) remain strictly isolated from each other.
    - **Codex**: Persistent `app-server` transport with native mid-turn `turn/steer`, dynamic model/effort selection, and `thread/compact/start`, plus `one_shot` fallback to `codex exec --json`.
    - **AGY**: Persistent `acp --stdio` transport with native mid-turn steer, `session/resume`, and `session/cancel`, plus `one_shot` fallback to `agy -p` with `ProcessTreeLiveness` renewal.
    - **Grok Build**: `grok -p --output-format stream-json` (`-r` / `--fork-session`, allowlisted `grok-*` models, post-tool text deduplication).

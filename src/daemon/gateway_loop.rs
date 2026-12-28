@@ -296,7 +296,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     let desktop_hub = Some(hub_arc);
 
     let conv_locks = Arc::new(super::turn::ConversationLocks::default());
-    let session_pool = Arc::new(super::codex_app_server::EngineSessionPool::new());
+    let session_pool = Arc::new(super::session_pool::EngineSessionPool::new());
     crate::i18n::set_process_locale(daemon.default_locale);
     let overrides = Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir));
     let quota_store = Arc::new(QuotaStore::from_daemon(&daemon));

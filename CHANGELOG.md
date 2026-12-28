@@ -2,6 +2,11 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.11.5`
+
+- Remove internal watchdog-timer gray receipts (`DeferredTimer`) on silent turns: timer-only silent turns now delete their transient progress card with zero channel residue instead of collapsing into auto-check timer notices.
+- Suppress duplicate trace-card relay collapses when a non-`--silent` `batonbird peer send --intent dispatch|followup` already posted `peer_bus`'s own dispatch receipt (`DispatchedWithReceipt`), while keeping single relay receipts when `--silent` suppressed it.
+
 ## `v0.11.4`
 
 - Isolate Live Cockpit `Collapsible` (`type: 24`) drawers with stable positive component IDs (`collapsible_with_id` in `components_v2.rs`): `1001` (`Unread Completions`), `1002` (`Idle`), and `1003` (`Federation`). Clearing `Unread Completions` no longer shifts `Idle` to index `0` or inherits its expanded state in Discord clients.

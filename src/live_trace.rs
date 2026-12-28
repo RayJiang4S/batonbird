@@ -36,14 +36,16 @@ const MAX_EPHEMERAL_STATUS_COLS: usize = 100;
 /// (never claims `✅ Completed` on non-reply background/relay turns).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SilentFinishOutcome {
+    /// Non-`--silent` `dispatch`/`followup` where `peer_bus` already posted its own receipt.
+    DispatchedWithReceipt,
     RelayedTo {
+        target: String,
+    },
+    RepliedSilentlyTo {
         target: String,
     },
     DeferredTimer {
         secs: u64,
-    },
-    RepliedSilentlyTo {
-        target: String,
     },
     #[default]
     HandledSilently,
@@ -52,9 +54,10 @@ pub enum SilentFinishOutcome {
 impl SilentFinishOutcome {
     pub fn rank(&self) -> u8 {
         match self {
+            Self::DispatchedWithReceipt => 4,
             Self::RelayedTo { .. } => 3,
-            Self::DeferredTimer { .. } => 2,
-            Self::RepliedSilentlyTo { .. } => 1,
+            Self::RepliedSilentlyTo { .. } => 2,
+            Self::DeferredTimer { .. } => 1,
             Self::HandledSilently => 0,
         }
     }
@@ -1347,6 +1350,8 @@ impl LiveTraceCard {
         let subj = self.concrete_subject();
         let dur = format_duration_compact(now.saturating_duration_since(self.started_at));
         let line = match outcome {
+            SilentFinishOutcome::DispatchedWithReceipt
+            | SilentFinishOutcome::DeferredTimer { .. } => return None,
             SilentFinishOutcome::RelayedTo { target } => {
                 if let Some(t) = sanitize_outcome_target(target) {
                     match (self.locale, subj.as_deref()) {
@@ -1362,21 +1367,6 @@ impl LiveTraceCard {
                     match self.locale {
                         Locale::En => format!("☑️ Handled silently · {s} · {dur}"),
                         Locale::ZhCn => format!("☑️ 已静默处理 · {s} · 耗时 {dur}"),
-                    }
-                }
-            }
-            SilentFinishOutcome::DeferredTimer { secs } if *secs > 0 => {
-                let delay = format_timer_delay(*secs);
-                match (self.locale, subj.as_deref()) {
-                    (Locale::En, Some(s)) => {
-                        format!("⏳ Deferred (auto-check in {delay}) · {s} · {dur}")
-                    }
-                    (Locale::En, None) => format!("⏳ Deferred (auto-check in {delay}) · {dur}"),
-                    (Locale::ZhCn, Some(s)) => {
-                        format!("⏳ 已挂 {delay} 定时复查（待继续） · {s} · 耗时 {dur}")
-                    }
-                    (Locale::ZhCn, None) => {
-                        format!("⏳ 已挂 {delay} 定时复查（待继续） · 耗时 {dur}")
                     }
                 }
             }
@@ -1400,7 +1390,7 @@ impl LiveTraceCard {
                     }
                 }
             }
-            SilentFinishOutcome::DeferredTimer { .. } | SilentFinishOutcome::HandledSilently => {
+            SilentFinishOutcome::HandledSilently => {
                 let s = subj?;
                 match self.locale {
                     Locale::En => format!("☑️ Handled silently · {s} · {dur}"),
@@ -3352,6 +3342,8 @@ second line";
         assert_eq!(format_timer_delay(5400), "1h30m");
 
         let mut outcome = SilentFinishOutcome::HandledSilently;
+        outcome.merge(SilentFinishOutcome::DeferredTimer { secs: 900 });
+        assert_eq!(outcome, SilentFinishOutcome::DeferredTimer { secs: 900 });
         outcome.merge(SilentFinishOutcome::RepliedSilentlyTo {
             target: "Alpha".to_owned(),
         });
@@ -3361,8 +3353,14 @@ second line";
                 target: "Alpha".to_owned()
             }
         );
-        outcome.merge(SilentFinishOutcome::DeferredTimer { secs: 900 });
-        assert_eq!(outcome, SilentFinishOutcome::DeferredTimer { secs: 900 });
+        // Lower rank (`DeferredTimer`) never overwrites `RepliedSilentlyTo`.
+        outcome.merge(SilentFinishOutcome::DeferredTimer { secs: 60 });
+        assert_eq!(
+            outcome,
+            SilentFinishOutcome::RepliedSilentlyTo {
+                target: "Alpha".to_owned()
+            }
+        );
         outcome.merge(SilentFinishOutcome::RelayedTo {
             target: "Beta".to_owned(),
         });
@@ -3390,6 +3388,13 @@ second line";
                 target: "Gamma".to_owned()
             }
         );
+        // `DispatchedWithReceipt` outranks `RelayedTo`.
+        outcome.merge(SilentFinishOutcome::DispatchedWithReceipt);
+        assert_eq!(outcome, SilentFinishOutcome::DispatchedWithReceipt);
+        outcome.merge(SilentFinishOutcome::RelayedTo {
+            target: "Delta".to_owned(),
+        });
+        assert_eq!(outcome, SilentFinishOutcome::DispatchedWithReceipt);
 
         let t0 = Instant::now();
         let zh_with = LiveTraceCard::with_start(None, 100, t0)
@@ -3436,29 +3441,36 @@ second line";
         );
 
         let deferred = SilentFinishOutcome::DeferredTimer { secs: 900 };
-        assert_eq!(
+        assert!(
             zh_with
                 .render_silent_outcome_summary(t0 + Duration::from_secs(27), &deferred)
-                .unwrap(),
-            "-# ⏳ 已挂 15m 定时复查（待继续） · 来自 🐦 Bot 回执 · 耗时 27s"
+                .is_none()
         );
-        assert_eq!(
+        assert!(
             zh_bare
                 .render_silent_outcome_summary(t0 + Duration::from_secs(27), &deferred)
-                .unwrap(),
-            "-# ⏳ 已挂 15m 定时复查（待继续） · 耗时 27s"
+                .is_none()
         );
-        assert_eq!(
+        assert!(
             en_with
                 .render_silent_outcome_summary(t0 + Duration::from_secs(27), &deferred)
-                .unwrap(),
-            "-# ⏳ Deferred (auto-check in 15m) · From Alpha · handback · 27s"
+                .is_none()
         );
-        assert_eq!(
+        assert!(
             en_bare
                 .render_silent_outcome_summary(t0 + Duration::from_secs(27), &deferred)
-                .unwrap(),
-            "-# ⏳ Deferred (auto-check in 15m) · 27s"
+                .is_none()
+        );
+        let dispatched = SilentFinishOutcome::DispatchedWithReceipt;
+        assert!(
+            zh_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(10), &dispatched)
+                .is_none()
+        );
+        assert!(
+            en_with
+                .render_silent_outcome_summary(t0 + Duration::from_secs(10), &dispatched)
+                .is_none()
         );
 
         let replied = SilentFinishOutcome::RepliedSilentlyTo {

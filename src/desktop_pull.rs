@@ -458,7 +458,7 @@ pub struct TranscriptRecord {
     pub generic_background_explicit: bool,
     pub generic_background_label: Option<String>,
     pub scheduled_timer_secs: Option<u64>,
-    pub peer_sends: Vec<(String, String)>,
+    pub peer_sends: Vec<(String, String, bool)>,
 }
 
 fn extract_one_shot_schedule_secs(args: &Value) -> Option<u64> {
@@ -601,9 +601,9 @@ fn normalize_peer_intent_token(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// Extract `(to, intent)` pairs from `batonbird peer send` CLI invocations.
+/// Extract `(to, intent, is_silent)` tuples from `batonbird peer send` CLI invocations.
 /// Strictly stops before any heredoc `<<` so stdin message bodies are never scanned.
-pub(crate) fn extract_peer_send_meta(cmdline: &str) -> Vec<(String, String)> {
+pub(crate) fn extract_peer_send_meta(cmdline: &str) -> Vec<(String, String, bool)> {
     let mut out = Vec::new();
     for seg in split_shell_segments_pre_heredoc(cmdline) {
         let tokens = tokenize_shell_words(&seg);
@@ -636,9 +636,15 @@ pub(crate) fn extract_peer_send_meta(cmdline: &str) -> Vec<(String, String)> {
         }
         let mut to: Option<String> = None;
         let mut intent: Option<&'static str> = None;
+        let mut is_silent = false;
         let mut k = j + 2;
         while k < tokens.len() {
             let tok = tokens[k].as_str();
+            if tok == "--silent" {
+                is_silent = true;
+                k += 1;
+                continue;
+            }
             if tok == "--to" {
                 if let Some(val) = tokens.get(k + 1)
                     && is_valid_peer_target_token(val)
@@ -677,7 +683,7 @@ pub(crate) fn extract_peer_send_meta(cmdline: &str) -> Vec<(String, String)> {
             k += 1;
         }
         if let (Some(target), Some(kind)) = (to, intent) {
-            out.push((target, kind.to_owned()));
+            out.push((target, kind.to_owned(), is_silent));
         }
     }
     out
@@ -685,14 +691,20 @@ pub(crate) fn extract_peer_send_meta(cmdline: &str) -> Vec<(String, String)> {
 
 pub(crate) fn apply_silent_outcome_from_record(
     outcome: &mut SilentFinishOutcome,
-    peer_sends: &[(String, String)],
+    peer_sends: &[(String, String, bool)],
     scheduled_timer_secs: Option<u64>,
 ) {
-    for (to_actor, intent) in peer_sends {
+    for (to_actor, intent, is_silent) in peer_sends {
         match intent.as_str() {
-            "dispatch" | "followup" => outcome.merge(SilentFinishOutcome::RelayedTo {
-                target: to_actor.clone(),
-            }),
+            "dispatch" | "followup" => {
+                if *is_silent {
+                    outcome.merge(SilentFinishOutcome::RelayedTo {
+                        target: to_actor.clone(),
+                    });
+                } else {
+                    outcome.merge(SilentFinishOutcome::DispatchedWithReceipt);
+                }
+            }
             "handback" | "notify" | "escalate" => {
                 outcome.merge(SilentFinishOutcome::RepliedSilentlyTo {
                     target: to_actor.clone(),
@@ -5701,23 +5713,23 @@ mod tests {
         );
         assert_eq!(
             peer_heredoc.peer_sends,
-            vec![("worker".to_owned(), "dispatch".to_owned())]
+            vec![("worker".to_owned(), "dispatch".to_owned(), false)]
         );
 
         let peer_multi = extract_peer_send_meta(
-            "cd /repo && /usr/local/bin/batonbird peer send --to=lead-b --intent=handback --stdin <<'EOF'\nbatonbird peer send --to fake --intent dispatch\nEOF",
+            "cd /repo && /usr/local/bin/batonbird peer send --to=lead-b --intent=handback --stdin <<'EOF'\nbatonbird peer send --to fake --intent dispatch --silent\nEOF",
         );
         assert_eq!(
             peer_multi,
-            vec![("lead-b".to_owned(), "handback".to_owned())]
+            vec![("lead-b".to_owned(), "handback".to_owned(), false)]
         );
 
         let peer_multiline = extract_peer_send_meta(
-            "batonbird peer send \\\n  --from a \\\n  --to ops \\\n  --intent notify \\\n  --stdin <<'EOF'\n--to evil --intent dispatch\nEOF",
+            "batonbird peer send \\\n  --from a \\\n  --to ops \\\n  --intent notify \\\n  --silent \\\n  --stdin <<'EOF'\n--to evil --intent dispatch\nEOF",
         );
         assert_eq!(
             peer_multiline,
-            vec![("ops".to_owned(), "notify".to_owned())]
+            vec![("ops".to_owned(), "notify".to_owned(), true)]
         );
     }
 
@@ -5778,12 +5790,10 @@ mod tests {
         f.flush().unwrap();
 
         let (_id, _summary, silent_receipt, _fail_v2) = sess.finish_with_v2_receipt(true).unwrap();
-        let receipt = silent_receipt.expect("expected 4-state silent receipt");
         assert!(
-            receipt.contains("⏳") && receipt.contains("3m"),
-            "expected deferred timer receipt, got: {receipt}"
+            silent_receipt.is_none(),
+            "timer-only silent turn must delete progress card with zero receipt residue, got: {silent_receipt:?}"
         );
-        assert!(!receipt.contains("SECRET"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

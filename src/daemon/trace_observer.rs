@@ -376,7 +376,7 @@ pub struct ObservedTranscriptEvent {
     pub generic_background_explicit: bool,
     pub generic_background_label: Option<String>,
     pub scheduled_timer_secs: Option<u64>,
-    pub peer_sends: Vec<(String, String)>,
+    pub peer_sends: Vec<(String, String, bool)>,
 }
 
 /// Classify a `SYSTEM_MESSAGE` strictly by structural markers (never copies body text).
@@ -433,7 +433,7 @@ pub struct InitialTailSnapshot {
     pub current_steps: Option<Vec<PlanStep>>,
     pub recent_tool_calls: Vec<(String, String)>,
     pub current_turn_step_count: usize,
-    pub silent_peer_sends: Vec<(String, String)>,
+    pub silent_peer_sends: Vec<(String, String, bool)>,
     pub silent_timer_secs: Option<u64>,
 }
 
@@ -3593,7 +3593,7 @@ mod tests {
         .with_card_delay(Duration::ZERO)
         .with_actor_resolver(resolver);
 
-        // Case 1: dispatch + timer in same turn -> dispatch wins (RelayedTo > DeferredTimer).
+        // Case 1: non-silent dispatch + timer -> peer_bus already posted receipt, so delete card (no duplicate/no timer).
         append_line(
             &tp,
             r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] from=lead"}"#,
@@ -3617,6 +3617,44 @@ mod tests {
             None,
             t0 + Duration::from_secs(5),
         );
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap().0,
+            "DELETE",
+            "non-silent dispatch must delete trace card instead of duplicating peer_bus receipt"
+        );
+
+        // Case 1b: --silent dispatch + timer -> RelayedTo wins and collapses to single receipt.
+        append_line(
+            &tp,
+            r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] from=lead"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird peer send --from worker --to ops --intent dispatch --silent --stdin <<'EOF'\nsecret body\nEOF"}},{"name":"schedule","args":{"DurationSeconds":900,"Prompt":"SECRET_PROMPT"}}]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(6),
+        );
+        assert!(obs.active_card.is_some());
+        append_line(
+            &tp,
+            r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        );
+        obs.tick_with_signals(
+            &api,
+            &reg,
+            false,
+            (0, false),
+            0,
+            None,
+            t0 + Duration::from_secs(8),
+        );
         {
             let recorded = calls.lock().unwrap();
             let txt = recorded.last().unwrap().2["components"][0]["content"]
@@ -3631,7 +3669,7 @@ mod tests {
             assert!(!txt.contains("secret"));
         }
 
-        // Case 2: timer-only turn with fold_gen arriving BEFORE poll reads final batch.
+        // Case 2: timer-only turn with fold_gen arriving BEFORE poll reads final batch -> DELETE (0 residue, no timer noise).
         append_line(
             &tp,
             r#"{"type":"SYSTEM_MESSAGE","content":"[PEER_BUS] from=lead"}"#,
@@ -3664,17 +3702,11 @@ mod tests {
             None,
             t0 + Duration::from_secs(15),
         );
-        {
-            let recorded = calls.lock().unwrap();
-            let txt = recorded.last().unwrap().2["components"][0]["content"]
-                .as_str()
-                .unwrap();
-            assert!(
-                txt.contains("⏳") && txt.contains("15m"),
-                "expected deferred timer receipt from peek race guard, got: {txt}"
-            );
-            assert!(!txt.contains("NEVER_READ"));
-        }
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap().0,
+            "DELETE",
+            "timer-only turn from peek race guard must delete trace card with zero residue"
+        );
 
         // Case 3: handback silent turn -> RepliedSilentlyTo.
         append_line(

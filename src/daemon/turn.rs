@@ -414,6 +414,46 @@ fn extract_headless_common(
     }
 }
 
+fn resolve_agy_runtime_for_route(
+    daemon: &ValidatedDaemon,
+    route: &CompiledRoute,
+) -> Result<(
+    PathBuf,
+    Id,
+    Id,
+    Vec<String>,
+    crate::daemon_config::TransportMode,
+)> {
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::Agy {
+            executable,
+            profile,
+            worker,
+            models,
+            transport,
+            ..
+        } => Ok((
+            executable.clone(),
+            *profile,
+            *worker,
+            models.clone(),
+            *transport,
+        )),
+        DaemonRuntimeSpec::Codex { .. } => {
+            let (profile, worker, models) = super::clone::fallback_agy_ids(daemon, route.bot.bot);
+            let executable = super::clone::fallback_agy_executable(daemon);
+            Ok((
+                executable,
+                profile,
+                worker,
+                models,
+                crate::daemon_config::TransportMode::OneShot,
+            ))
+        }
+        DaemonRuntimeSpec::DesktopPull { .. } => Err("runtime_unsupported"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_headless_engine_turn(
     ctx: &LaneContext,
@@ -507,18 +547,8 @@ fn run_headless_engine_turn(
 
     let out = match active_engine {
         ActiveEngine::Agy => {
-            let DaemonRuntimeSpec::Agy {
-                executable,
-                conversation: _,
-                profile,
-                worker,
-                models,
-                transport,
-                ..
-            } = &ctx.route.spec.runtime
-            else {
-                return Err("runtime_unsupported");
-            };
+            let (executable, profile, worker, models, transport) =
+                resolve_agy_runtime_for_route(&ctx.daemon, &ctx.route)?;
             let dynamic_models = ctx.model_catalog.all_agy_raw_ids();
             let agy_ov = ov
                 .as_ref()
@@ -528,13 +558,13 @@ fn run_headless_engine_turn(
                 owner,
                 bot: bot_id,
                 channel,
-                profile: *profile,
-                worker: *worker,
+                profile,
+                worker,
                 conversation: existing_sid
                     .as_deref()
                     .unwrap_or(super::clone::PLACEHOLDER_AGY_CONV_ID),
-                models,
-                executable,
+                models: &models,
+                executable: &executable,
                 cwd,
                 state_dir: &ctx.state_dir,
                 add_dirs,
@@ -4214,5 +4244,114 @@ for raw in sys.stdin:
         for ch in [ch_solo, ch_non_term, ch_shared] {
             let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch);
         }
+    }
+
+    #[test]
+    fn resolve_agy_runtime_for_route_supports_agy_and_codex_fallback_and_rejects_desktop() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-agy-fallback-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "agybot", "bot": 10, "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "codexbot", "bot": 11, "keychain_service": "s", "keychain_account": "b"},
+                {"actor_key": "deskbot", "bot": 12, "keychain_service": "s", "keychain_account": "c"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "agy-solo",
+                    "channel": 100,
+                    "bot_actor": "agybot",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "agy",
+                        "cwd": dir,
+                        "executable": "/usr/bin/true",
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "profile": 7,
+                        "worker": 6,
+                        "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+                        "transport": "persistent"
+                    }
+                },
+                {
+                    "lane_key": "codex-solo",
+                    "channel": 101,
+                    "bot_actor": "codexbot",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "codex",
+                        "cwd": dir,
+                        "executable": "/usr/bin/true",
+                        "codex_home": dir.join("codex"),
+                        "model": "gpt-6.3-astra",
+                        "effort": "medium"
+                    }
+                },
+                {
+                    "lane_key": "desk-solo",
+                    "channel": 102,
+                    "bot_actor": "deskbot",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q"),
+                        "conversation": "22222222-3333-4444-5555-666666666666"
+                    }
+                }
+            ]
+        });
+        let daemon = ValidatedDaemon::compile(
+            crate::daemon_config::DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let agy_route = daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "agy-solo")
+            .unwrap();
+        let (exe, profile, worker, models, transport) =
+            resolve_agy_runtime_for_route(&daemon, agy_route).unwrap();
+        assert_eq!(exe, PathBuf::from("/usr/bin/true"));
+        assert_eq!(profile, Id::new(7).unwrap());
+        assert_eq!(worker, Id::new(6).unwrap());
+        assert_eq!(models.len(), 2);
+        assert_eq!(transport, crate::daemon_config::TransportMode::Persistent);
+
+        let codex_route = daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "codex-solo")
+            .unwrap();
+        let (fb_exe, fb_profile, fb_worker, fb_models, fb_transport) =
+            resolve_agy_runtime_for_route(&daemon, codex_route).unwrap();
+        assert_eq!(fb_exe, PathBuf::from("/usr/bin/true"));
+        assert_eq!(fb_profile, Id::new(7).unwrap());
+        assert_eq!(fb_worker, Id::new(6).unwrap());
+        assert_eq!(fb_models, models);
+        assert_eq!(fb_transport, crate::daemon_config::TransportMode::OneShot);
+
+        let desk_route = daemon
+            .routes
+            .iter()
+            .find(|r| r.spec.lane_key == "desk-solo")
+            .unwrap();
+        assert_eq!(
+            resolve_agy_runtime_for_route(&daemon, desk_route).unwrap_err(),
+            "runtime_unsupported"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

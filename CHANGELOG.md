@@ -2,6 +2,11 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.16.5`
+
+- Allow native `codex` routes switched to `ActiveEngine::Agy` via `/model` to fall back to `fallback_agy_ids` / `fallback_agy_executable` in `one_shot` mode instead of returning `runtime_unsupported` (`src/daemon/turn.rs`).
+- Document `v0.16.4` backend-verified model telemetry (`lanes[].last_verified_model`, `verified_clone_models`), fail-closed `model_mismatch` verification across all five headless transports, and persistent AGY ACP orchestrator default-planner semantics in `skills/batonbird/SKILL.md`.
+
 ## `v0.16.4`
 
 - Harden model, effort, and service-tier consistency fail-closed across all five headless transports (`src/daemon/engines/mod.rs`, `src/daemon/agy_acp.rs`, `src/daemon/codex_app_server.rs`, `src/daemon/engines/codex.rs`, `src/daemon/engines/grok.rs`, `src/daemon/slash_model.rs`, `src/daemon/clone.rs`, `src/daemon/turn.rs`, `src/daemon/slash_exec.rs`):

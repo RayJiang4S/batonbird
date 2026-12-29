@@ -1,0 +1,67 @@
+name: Windows EDR Smoke
+
+on:
+  push:
+    branches: ['feat/windows-edr-smoke']
+  workflow_dispatch:
+
+concurrency:
+  group: windows-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-smoke:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        working-directory: tools/windows-edr-smoke
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/windows-edr-smoke -> target
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run unit tests
+        run: cargo test -- --test-threads=4
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Verify PE version metadata
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\batonbird-edr-smoke.exe"
+          $vi = (Get-Item $exe).VersionInfo
+          Write-Host "ProductName=$($vi.ProductName) OriginalFilename=$($vi.OriginalFilename) FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion)"
+          if ($vi.ProductName -ne "BatonBird") { throw "Unexpected ProductName: $($vi.ProductName)" }
+          if ($vi.OriginalFilename -ne "batonbird-edr-smoke.exe") { throw "Unexpected OriginalFilename: $($vi.OriginalFilename)" }
+      - name: Execute self-cleaning smoke checks on windows-latest
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\batonbird-edr-smoke.exe"
+          & $exe --hold-secs 3 --run-schtasks --json
+          if ($LASTEXITCODE -ne 0) { throw "Smoke checks failed with exit code $LASTEXITCODE" }
+      - name: Prepare artifact and checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $src = "target\x86_64-pc-windows-msvc\release\batonbird-edr-smoke.exe"
+          $dst = "dist\batonbird-edr-smoke.exe"
+          Copy-Item $src $dst -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $dst).Hash.ToLowerInvariant()
+          "$hash  batonbird-edr-smoke.exe" | Set-Content -Encoding ascii -NoNewline dist\SHA256SUMS.txt
+          Add-Content -Encoding ascii dist\SHA256SUMS.txt ""
+          Get-Content dist\SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: batonbird-edr-smoke-windows-x86_64
+          path: tools/windows-edr-smoke/dist/*
+          retention-days: 14

@@ -849,6 +849,37 @@ pub(crate) struct CockpitRecentItem {
     pub(crate) summary: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CockpitRemoteRunningRoute {
+    pub(crate) channel_id: u64,
+    pub(crate) display_name: String,
+    pub(crate) model_label: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CockpitRemoteRunningClone {
+    pub(crate) thread_id: u64,
+    pub(crate) name: String,
+    pub(crate) engine: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CockpitSameOwnerNode {
+    pub(crate) node_id: String,
+    pub(crate) reachable: bool,
+    pub(crate) healthy: bool,
+    pub(crate) version: String,
+    pub(crate) bots_online: u64,
+    pub(crate) bots_total: u64,
+    pub(crate) active_routes: Vec<CockpitRemoteRunningRoute>,
+    pub(crate) active_clones: Vec<CockpitRemoteRunningClone>,
+    pub(crate) pending_ask_count: u64,
+    pub(crate) offline_waiters_count: usize,
+    pub(crate) degraded_lanes_count: usize,
+    pub(crate) topology_conflict: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CockpitSnapshot {
     pub(crate) guild_id: u64,
@@ -862,6 +893,7 @@ pub(crate) struct CockpitSnapshot {
     pub(crate) idle_groups: Vec<CockpitIdleGroup>,
     pub(crate) federation_enabled: bool,
     pub(crate) federation_listener_bound: bool,
+    pub(crate) same_owner_nodes: Vec<CockpitSameOwnerNode>,
     pub(crate) remote_nodes: Vec<CockpitRemoteNode>,
 }
 
@@ -1322,16 +1354,22 @@ pub(crate) fn collect_cockpit_snapshot(
 
     let mut federation_enabled = false;
     let mut federation_listener_bound = true;
+    let mut same_owner_nodes = Vec::new();
     let mut remote_nodes = Vec::new();
     if include_federation && let Some(fed) = federation {
         let sum = fed.cached_status_summary();
         federation_enabled = sum["enabled"].as_bool().unwrap_or(false);
         federation_listener_bound = sum["listener_bound"].as_bool().unwrap_or(true);
+        let mut probed_by_id: BTreeMap<String, &Value> = BTreeMap::new();
         if let Some(arr) = sum["nodes"].as_array() {
             for n in arr {
                 let Some(node_id) = n["node_id"].as_str() else {
                     continue;
                 };
+                probed_by_id.insert(node_id.to_owned(), n);
+                if n["trust_tier"].as_str() == Some("same_owner") {
+                    continue;
+                }
                 remote_nodes.push(CockpitRemoteNode {
                     node_id: node_id.to_owned(),
                     reachable: n["reachable"].as_bool().unwrap_or(false),
@@ -1352,6 +1390,100 @@ pub(crate) fn collect_cockpit_snapshot(
                 });
             }
         }
+        let topo_by_id: BTreeMap<String, _> = fed
+            .topology
+            .same_owner_snapshots()
+            .into_iter()
+            .map(|p| (p.node_id.clone(), p))
+            .collect();
+        for cfg_node in fed.same_owner_nodes() {
+            let probed = probed_by_id.get(&cfg_node.node_id).copied();
+            let topo = topo_by_id.get(&cfg_node.node_id);
+            let conflict = fed
+                .topology
+                .conflict_for(&cfg_node.node_id)
+                .map(|c| format!("{}:{}", c.kind, c.conflict_id));
+            let reachable = probed
+                .and_then(|n| n["reachable"].as_bool())
+                .or_else(|| topo.map(|t| t.connected))
+                .unwrap_or_else(|| fed.tunnels.has_session(&cfg_node.node_id));
+            let bots_online = probed
+                .and_then(|n| n["bots_online"].as_u64())
+                .or_else(|| {
+                    topo.map(|t| t.snapshot.bots.iter().filter(|b| b.online).count() as u64)
+                })
+                .unwrap_or(0);
+            let bots_total = probed
+                .and_then(|n| n["bots_total"].as_u64())
+                .or_else(|| topo.map(|t| t.snapshot.bots.len() as u64))
+                .unwrap_or(0);
+            let healthy = probed
+                .and_then(|n| n["healthy"].as_bool())
+                .unwrap_or(reachable && conflict.is_none());
+            let version = probed
+                .and_then(|n| n["version"].as_str())
+                .or_else(|| topo.map(|t| t.snapshot.version.as_str()))
+                .unwrap_or("")
+                .to_owned();
+            let active_routes = topo
+                .map(|t| {
+                    t.snapshot
+                        .routes
+                        .iter()
+                        .filter(|r| r.in_flight)
+                        .map(|r| CockpitRemoteRunningRoute {
+                            channel_id: r.channel_id,
+                            display_name: r.display_name.clone(),
+                            model_label: r.model_label.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let active_clones = topo
+                .map(|t| {
+                    t.snapshot
+                        .clones
+                        .iter()
+                        .filter(|c| c.in_flight)
+                        .map(|c| CockpitRemoteRunningClone {
+                            thread_id: c.thread_id,
+                            name: c.name.clone(),
+                            engine: c.engine.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let pending_ask_count = probed
+                .and_then(|n| n["pending_ask_count"].as_u64())
+                .or_else(|| topo.map(|t| t.snapshot.pending_ask_count))
+                .unwrap_or(0);
+            let offline_waiters_count = probed
+                .and_then(|n| n["offline_waiters"].as_array().map(Vec::len))
+                .or_else(|| topo.map(|t| t.snapshot.offline_waiters_count))
+                .unwrap_or(0);
+            let degraded_lanes_count = probed
+                .and_then(|n| n["degraded_lanes"].as_array().map(Vec::len))
+                .or_else(|| topo.map(|t| t.snapshot.degraded_lanes_count))
+                .unwrap_or(0);
+            let error = probed
+                .and_then(|n| n["error"].as_str().map(str::to_owned))
+                .or_else(|| (!reachable).then(|| "tunnel_disconnected".to_owned()));
+            same_owner_nodes.push(CockpitSameOwnerNode {
+                node_id: cfg_node.node_id.clone(),
+                reachable,
+                healthy,
+                version,
+                bots_online,
+                bots_total,
+                active_routes,
+                active_clones,
+                pending_ask_count,
+                offline_waiters_count,
+                degraded_lanes_count,
+                topology_conflict: conflict,
+                error,
+            });
+        }
     }
 
     let recent_completions = recent_completions_ring()
@@ -1371,6 +1503,7 @@ pub(crate) fn collect_cockpit_snapshot(
         idle_groups,
         federation_enabled,
         federation_listener_bound,
+        same_owner_nodes,
         remote_nodes,
     }
 }
@@ -1527,15 +1660,34 @@ pub(crate) fn render_cockpit_v2(
         .iter()
         .map(|g| usize::from(g.main_running).saturating_add(g.active_clones.len()))
         .sum();
+    let same_owner_running_units: usize = snap
+        .same_owner_nodes
+        .iter()
+        .filter(|n| n.reachable)
+        .map(|n| n.active_routes.len().saturating_add(n.active_clones.len()))
+        .sum();
+    let total_running_units = local_running_units.saturating_add(same_owner_running_units);
     let remote_ask_total: usize = snap
         .remote_nodes
         .iter()
         .filter(|n| n.reachable)
         .map(|n| n.pending_ask_count as usize)
-        .sum();
-    let any_remote_degraded = snap.federation_enabled
+        .sum::<usize>()
+        .saturating_add(
+            snap.same_owner_nodes
+                .iter()
+                .filter(|n| n.reachable)
+                .map(|n| n.pending_ask_count as usize)
+                .sum(),
+        );
+    let any_same_owner_degraded = snap
+        .same_owner_nodes
+        .iter()
+        .any(|n| !n.reachable || !n.healthy || n.topology_conflict.is_some());
+    let any_remote_degraded = (snap.federation_enabled
         && (!snap.federation_listener_bound
-            || snap.remote_nodes.iter().any(|n| !n.reachable || !n.healthy));
+            || snap.remote_nodes.iter().any(|n| !n.reachable || !n.healthy)))
+        || any_same_owner_degraded;
     let total_pending_attention = snap
         .pending_asks
         .len()
@@ -1555,7 +1707,7 @@ pub(crate) fn render_cockpit_v2(
         COLOR_RED
     } else if has_normal_pending {
         COLOR_AMBER
-    } else if local_running_units > 0 {
+    } else if total_running_units > 0 {
         COLOR_BLUE
     } else {
         COLOR_GREEN
@@ -1563,8 +1715,8 @@ pub(crate) fn render_cockpit_v2(
 
     let title = locale.pick("📡 Live Cockpit", "📡 实时运行中枢");
     let mut kpi_parts = vec![match locale {
-        Locale::En => format!("🔄 Running **{local_running_units}**"),
-        Locale::ZhCn => format!("🔄 运行 **{local_running_units}**"),
+        Locale::En => format!("🔄 Running **{total_running_units}**"),
+        Locale::ZhCn => format!("🔄 运行 **{total_running_units}**"),
     }];
     if total_pending_attention > 0 {
         let dot = if has_danger_or_fault { "🔴" } else { "🟠" };
@@ -1739,16 +1891,45 @@ pub(crate) fn render_cockpit_v2(
                     Locale::ZhCn => format!("🌐 `{}` · 失联或降级（`{err}`）", rn.node_id),
                 });
             }
+            for sn in snap
+                .same_owner_nodes
+                .iter()
+                .filter(|n| !n.reachable || !n.healthy || n.topology_conflict.is_some())
+                .take(4)
+            {
+                let detail = sn
+                    .topology_conflict
+                    .as_deref()
+                    .or(sn.error.as_deref())
+                    .unwrap_or("degraded");
+                body_lines.push(match locale {
+                    Locale::En => format!("🖥️ `{}` · degraded (`{detail}`)", sn.node_id),
+                    Locale::ZhCn => format!("🖥️ `{}` · 异常/冲突（`{detail}`）", sn.node_id),
+                });
+            }
         }
     }
 
     // 2. Hierarchical Running block (owner_bot -> subordinate Clone Threads tree).
+    //    When `same_owner_nodes` is empty, keep single-node rendering completely unchanged.
     body_lines.push(String::new());
     body_lines.push(
         locale
             .pick("**🔄 Running Now**", "**🔄 正在运行**")
             .to_owned(),
     );
+    if !snap.same_owner_nodes.is_empty() {
+        body_lines.push(match locale {
+            Locale::En => format!(
+                "🖥️ **Local** · {}/{} online",
+                snap.bots_online, snap.bots_total
+            ),
+            Locale::ZhCn => format!(
+                "🖥️ **本机节点** · {}/{} 在线",
+                snap.bots_online, snap.bots_total
+            ),
+        });
+    }
     let mut run_lines = Vec::new();
     let mut used_lines = 0usize;
     let mut hidden_groups = 0usize;
@@ -1855,6 +2036,50 @@ pub(crate) fn render_cockpit_v2(
         );
     }
     body_lines.extend(run_lines);
+
+    for sn in &snap.same_owner_nodes {
+        body_lines.push(String::new());
+        if !sn.reachable {
+            let err = sn.error.as_deref().unwrap_or("offline");
+            body_lines.push(match locale {
+                Locale::En => format!("🖥️ **{}** · 🔴 offline (`{err}`)", sn.node_id),
+                Locale::ZhCn => format!("🖥️ **{}** · 🔴 离线（`{err}`）", sn.node_id),
+            });
+            continue;
+        }
+        let dot = if sn.healthy && sn.topology_conflict.is_none() {
+            "🟢"
+        } else {
+            "⚠️"
+        };
+        let mut hdr = match locale {
+            Locale::En => format!(
+                "🖥️ **{}** · {dot} {}/{} online",
+                sn.node_id, sn.bots_online, sn.bots_total
+            ),
+            Locale::ZhCn => format!(
+                "🖥️ **{}** · {dot} {}/{} 在线",
+                sn.node_id, sn.bots_online, sn.bots_total
+            ),
+        };
+        if sn.pending_ask_count > 0 {
+            hdr.push_str(&match locale {
+                Locale::En => format!(" · {} pending", sn.pending_ask_count),
+                Locale::ZhCn => format!(" · {} 待确认", sn.pending_ask_count),
+            });
+        }
+        body_lines.push(hdr);
+        if sn.active_routes.is_empty() && sn.active_clones.is_empty() {
+            body_lines.push(locale.pick("└ 🟢 All idle", "└ 🟢 当前全部空闲").to_owned());
+        } else {
+            for r in sn.active_routes.iter().take(4) {
+                body_lines.push(format!("├ <#{}> · `{}`", r.channel_id, r.model_label));
+            }
+            for c in sn.active_clones.iter().take(4) {
+                body_lines.push(format!("└ 🧬 <#{}> · `{}`", c.thread_id, c.engine));
+            }
+        }
+    }
 
     let body = join_lines_within_char_budget(&body_lines, MAX_BODY_CHARS, locale);
 
@@ -2072,7 +2297,11 @@ pub(crate) fn render_cockpit_v2(
         extra.push(block);
     }
 
-    if snap.federation_enabled {
+    if snap.federation_enabled
+        && (snap.same_owner_nodes.is_empty()
+            || !snap.remote_nodes.is_empty()
+            || !snap.federation_listener_bound)
+    {
         let fed_lines: Vec<String> = if snap.remote_nodes.is_empty() {
             vec![
                 locale
@@ -4699,5 +4928,98 @@ mod tests {
         assert!(en.contains("⚠️ <#302> · [View status]("));
         assert!(en.contains("⚠️ <#303> · Timed out quietly ·"));
         assert!(en.contains("❌ <#304> · [View error]("));
+    }
+
+    #[test]
+    fn cockpit_keeps_single_node_unchanged_and_partitions_same_owner_nodes() {
+        let single = CockpitSnapshot {
+            guild_id: 3,
+            bots_online: 2,
+            bots_total: 2,
+            federation_enabled: false,
+            federation_listener_bound: true,
+            ..CockpitSnapshot::default()
+        };
+        let single_text = render_cockpit_v2(&single, Locale::En, None).to_string();
+        assert!(!single_text.contains("**Local**"));
+        assert!(single_text.contains("All assistants idle."));
+        assert!(!single_text.contains("Federation"));
+
+        let multi = CockpitSnapshot {
+            guild_id: 3,
+            bots_online: 2,
+            bots_total: 2,
+            federation_enabled: true,
+            federation_listener_bound: true,
+            same_owner_nodes: vec![
+                CockpitSameOwnerNode {
+                    node_id: "workstation".to_owned(),
+                    reachable: true,
+                    healthy: true,
+                    version: "0.18.0".to_owned(),
+                    bots_online: 1,
+                    bots_total: 1,
+                    active_routes: vec![CockpitRemoteRunningRoute {
+                        channel_id: 501,
+                        display_name: "Ops".to_owned(),
+                        model_label: "gemini-4-neon-high".to_owned(),
+                    }],
+                    active_clones: vec![CockpitRemoteRunningClone {
+                        thread_id: 601,
+                        name: "Fix".to_owned(),
+                        engine: "agy".to_owned(),
+                    }],
+                    pending_ask_count: 1,
+                    offline_waiters_count: 0,
+                    degraded_lanes_count: 0,
+                    topology_conflict: None,
+                    error: None,
+                },
+                CockpitSameOwnerNode {
+                    node_id: "standby".to_owned(),
+                    reachable: false,
+                    healthy: false,
+                    version: String::new(),
+                    bots_online: 0,
+                    bots_total: 0,
+                    active_routes: Vec::new(),
+                    active_clones: Vec::new(),
+                    pending_ask_count: 0,
+                    offline_waiters_count: 0,
+                    degraded_lanes_count: 0,
+                    topology_conflict: None,
+                    error: Some("tunnel_disconnected".to_owned()),
+                },
+            ],
+            remote_nodes: vec![CockpitRemoteNode {
+                node_id: "partner-mac".to_owned(),
+                reachable: true,
+                healthy: true,
+                version: "0.18.0".to_owned(),
+                bots_online: 1,
+                bots_total: 1,
+                desktop_online: 1,
+                desktop_total: 1,
+                active_routes: 0,
+                active_clones: 0,
+                active_count: 0,
+                pending_ask_count: 0,
+                offline_waiters_count: 0,
+                api_retry_waiters_count: 0,
+                degraded_lanes_count: 0,
+                error: None,
+            }],
+            ..CockpitSnapshot::default()
+        };
+        let multi_text = render_cockpit_v2(&multi, Locale::En, None).to_string();
+        assert!(multi_text.contains("**Local**"));
+        assert!(multi_text.contains("**workstation**"));
+        assert!(multi_text.contains("<#501>"));
+        assert!(multi_text.contains("<#601>"));
+        assert!(multi_text.contains("**standby**"));
+        assert!(multi_text.contains("tunnel_disconnected"));
+        // CrossOwnerPeer stays in the collapsed Federation drawer (`1003`).
+        assert!(multi_text.contains("Federation (1)"));
+        assert!(multi_text.contains("partner-mac"));
     }
 }

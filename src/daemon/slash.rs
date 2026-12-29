@@ -494,7 +494,7 @@ fn find_owner_solo_channel(daemon: &ValidatedDaemon, owner_actor: &str) -> Optio
         .map(|r| r.spec.channel.get())
 }
 
-fn find_target_route_or_clone(
+pub(crate) fn find_target_route_or_clone(
     daemon: &ValidatedDaemon,
     live_routes: &[CompiledRoute],
     clones: Option<&Arc<super::clone::CloneRegistry>>,
@@ -509,7 +509,7 @@ fn find_target_route_or_clone(
     find_target_route(daemon, live_routes, channel_id).cloned()
 }
 
-fn find_route_or_clone_by_lane_key(
+pub(crate) fn find_route_or_clone_by_lane_key(
     daemon: &ValidatedDaemon,
     clones: Option<&Arc<super::clone::CloneRegistry>>,
     lane_key: &str,
@@ -520,6 +520,213 @@ fn find_route_or_clone_by_lane_key(
     let reg = clones?;
     let rec = reg.get(lane_key)?;
     super::clone::synthesize_compiled_route(daemon, &rec)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RouteOwner {
+    Local,
+    RemoteNode {
+        node_id: String,
+        #[allow(dead_code)]
+        lane_key: String,
+        online: bool,
+    },
+}
+
+pub(crate) fn resolve_channel_route_owner(
+    ctx: &SlashContext<'_>,
+    channel_id: u64,
+) -> Option<RouteOwner> {
+    if find_target_route_or_clone(ctx.daemon, ctx.live_routes, ctx.clones, channel_id).is_some() {
+        return Some(RouteOwner::Local);
+    }
+    let owner = ctx
+        .ipc_ctx
+        .and_then(|c| c.federation.as_ref())
+        .and_then(|f| f.topology.resolve_channel_owner(channel_id))?;
+    Some(RouteOwner::RemoteNode {
+        node_id: owner.node_id,
+        lane_key: owner.lane_key,
+        online: owner.online,
+    })
+}
+
+pub(crate) fn resolve_lane_route_owner(
+    ctx: &SlashContext<'_>,
+    lane_key: &str,
+) -> Option<RouteOwner> {
+    if find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, lane_key).is_some() {
+        return Some(RouteOwner::Local);
+    }
+    let owner = ctx
+        .ipc_ctx
+        .and_then(|c| c.federation.as_ref())
+        .and_then(|f| f.topology.resolve_lane_owner(lane_key))?;
+    Some(RouteOwner::RemoteNode {
+        node_id: owner.node_id,
+        lane_key: owner.lane_key,
+        online: owner.online,
+    })
+}
+
+fn locale_wire_str(locale: Locale) -> &'static str {
+    match locale {
+        Locale::En => "en",
+        Locale::ZhCn => "zh-CN",
+    }
+}
+
+fn remote_offline_notice_card(node_id: &str, reason: &str, locale: Locale) -> Value {
+    let body = match locale {
+        Locale::En => format!(
+            "🔴 Remote node `{node_id}` is currently offline or unreachable (`{reason}`). Action rejected fail-closed."
+        ),
+        Locale::ZhCn => format!(
+            "🔴 远端节点 `{node_id}` 当前离线或超时（`{reason}`），已按 fail-closed 原则拦截，未执行任何操作。"
+        ),
+    };
+    crate::components_v2::status_notice_card(
+        COLOR_RED,
+        locale.pick("🔴 Remote Node Offline", "🔴 远端节点离线"),
+        &body,
+        locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn proxy_remote_slash_command(
+    ctx: &SlashContext<'_>,
+    node_id: &str,
+    online: bool,
+    command: &str,
+    channel_id: u64,
+    interaction_id: &str,
+    application_id: &str,
+    token: &str,
+    is_owner: bool,
+    options: Value,
+    locale: Locale,
+) {
+    if !online {
+        let card = remote_offline_notice_card(node_id, "tunnel_disconnected", locale);
+        let _ = ctx
+            .api
+            .respond_interaction_ephemeral_v2(interaction_id, token, &card);
+        return;
+    }
+    let Some(fed) = ctx.ipc_ctx.and_then(|c| c.federation.clone()) else {
+        let card = remote_offline_notice_card(node_id, "federation_unavailable", locale);
+        let _ = ctx
+            .api
+            .respond_interaction_ephemeral_v2(interaction_id, token, &card);
+        return;
+    };
+    if !ctx
+        .api
+        .respond_interaction_deferred_ephemeral(interaction_id, token)
+    {
+        return;
+    }
+    let api = Arc::clone(ctx.api);
+    let node_owned = node_id.to_owned();
+    let app_id = application_id.to_owned();
+    let tok = token.to_owned();
+    let req_body = json!({
+        "command": command,
+        "channel_id": channel_id,
+        "locale": locale_wire_str(locale),
+        "is_owner": is_owner,
+        "options": options,
+        "interaction_id": interaction_id,
+    });
+    let _ = thread::Builder::new()
+        .name("fed-slash-proxy".to_owned())
+        .spawn(move || {
+            let v2 = match fed.call_remote_control(
+                &node_owned,
+                super::federation::control::PATH_CONTROL_SLASH,
+                &req_body,
+                super::federation::control::REMOTE_SLASH_TIMEOUT,
+            ) {
+                Ok(resp) => resp.get("v2_payload").cloned().unwrap_or_else(|| {
+                    remote_offline_notice_card(&node_owned, "bad_response", locale)
+                }),
+                Err(err) => remote_offline_notice_card(&node_owned, &err, locale),
+            };
+            let _ = api.patch_interaction_original_v2(&app_id, &tok, &v2);
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn proxy_remote_component(
+    ctx: &SlashContext<'_>,
+    node_id: &str,
+    online: bool,
+    action: &str,
+    lane_key: &str,
+    value: &str,
+    interaction_id: &str,
+    application_id: &str,
+    token: &str,
+    update_existing: bool,
+    locale: Locale,
+) {
+    if !online {
+        let card = remote_offline_notice_card(node_id, "tunnel_disconnected", locale);
+        let _ = ctx
+            .api
+            .respond_interaction_ephemeral_v2(interaction_id, token, &card);
+        return;
+    }
+    let Some(fed) = ctx.ipc_ctx.and_then(|c| c.federation.clone()) else {
+        let card = remote_offline_notice_card(node_id, "federation_unavailable", locale);
+        let _ = ctx
+            .api
+            .respond_interaction_ephemeral_v2(interaction_id, token, &card);
+        return;
+    };
+    let acked = if update_existing {
+        ctx.api
+            .respond_interaction_deferred_update(interaction_id, token)
+    } else {
+        ctx.api
+            .respond_interaction_deferred_ephemeral(interaction_id, token)
+    };
+    if !acked {
+        return;
+    }
+    let api = Arc::clone(ctx.api);
+    let node_owned = node_id.to_owned();
+    let app_id = application_id.to_owned();
+    let tok = token.to_owned();
+    let req_body = json!({
+        "action": action,
+        "lane_key": lane_key,
+        "value": value,
+        "locale": locale_wire_str(locale),
+    });
+    let _ = thread::Builder::new()
+        .name("fed-comp-proxy".to_owned())
+        .spawn(move || {
+            let v2 = match fed.call_remote_control(
+                &node_owned,
+                super::federation::control::PATH_CONTROL_COMPONENT,
+                &req_body,
+                super::federation::control::REMOTE_SLASH_TIMEOUT,
+            ) {
+                Ok(resp) => resp.get("v2_payload").cloned().unwrap_or_else(|| {
+                    remote_offline_notice_card(&node_owned, "bad_response", locale)
+                }),
+                Err(err) => remote_offline_notice_card(&node_owned, &err, locale),
+            };
+            let _ = api.patch_interaction_original_v2(&app_id, &tok, &v2);
+        });
+}
+
+fn has_same_owner_nodes(ctx: &SlashContext<'_>) -> bool {
+    ctx.ipc_ctx
+        .and_then(|c| c.federation.as_ref())
+        .is_some_and(|f| !f.same_owner_nodes().is_empty())
 }
 
 fn lane_in_flight(
@@ -534,7 +741,7 @@ fn lane_in_flight(
         || clones.is_some_and(|reg| reg.is_in_flight(lane_key))
 }
 
-fn sync_clone_override(
+pub(crate) fn sync_clone_override(
     clones: Option<&Arc<super::clone::CloneRegistry>>,
     overrides: &RuntimeOverridesStore,
     lane_key: &str,
@@ -952,6 +1159,47 @@ pub(crate) fn build_status_v2_panel_in(
     status_rows: &Value,
     federation_summary: Option<&Value>,
 ) -> Value {
+    build_status_v2_panel_with_remote_in(
+        daemon,
+        live_routes,
+        clones,
+        telemetry,
+        desktop_hub,
+        overrides,
+        model_catalog,
+        socket_path,
+        channel_id,
+        scope,
+        quota,
+        now_epoch,
+        locale,
+        is_owner,
+        status_rows,
+        federation_summary,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_status_v2_panel_with_remote_in(
+    daemon: &ValidatedDaemon,
+    live_routes: &[CompiledRoute],
+    clones: Option<&Arc<super::clone::CloneRegistry>>,
+    telemetry: &DaemonTelemetry,
+    desktop_hub: Option<&Arc<DesktopHub>>,
+    overrides: &RuntimeOverridesStore,
+    model_catalog: &ModelCatalogStore,
+    socket_path: &Path,
+    channel_id: u64,
+    scope: &str,
+    quota: Option<&QuotaSnapshot>,
+    now_epoch: i64,
+    locale: Locale,
+    is_owner: bool,
+    status_rows: &Value,
+    federation_summary: Option<&Value>,
+    remote_same_owner_status: &[(String, std::result::Result<Value, String>)],
+) -> Value {
     let embed = build_status_embed_with_quota_in(
         daemon,
         live_routes,
@@ -1116,63 +1364,141 @@ pub(crate) fn build_status_v2_panel_in(
             }
         }
 
+        for (node_id, res) in remote_same_owner_status {
+            match res {
+                Ok(body) => {
+                    let online = body["bots_online"].as_u64().unwrap_or(0);
+                    let total = body["bots_total"].as_u64().unwrap_or(0);
+                    let up = body["uptime_secs"].as_u64().unwrap_or(0);
+                    let mut lines = vec![match locale {
+                        Locale::En => format!("Uptime {}", locale.format_uptime(up)),
+                        Locale::ZhCn => format!("已持续运行 {}", locale.format_uptime(up)),
+                    }];
+                    if let Some(arr) = body["assistants"].as_array() {
+                        for a in arr.iter().take(10) {
+                            let name = a["display_name"].as_str().unwrap_or("-");
+                            let model = a["model_label"].as_str().unwrap_or("-");
+                            let busy = a["in_flight"] == true;
+                            let dot = if busy { "🟡" } else { "🟢" };
+                            let st = if busy {
+                                locale.pick("Running", "执行中")
+                            } else {
+                                locale.pick("Idle", "空闲")
+                            };
+                            lines.push(format!("{dot} **{name}** · {st} · `{model}`"));
+                        }
+                    }
+                    if let Some(arr) = body["active_clones"].as_array()
+                        && !arr.is_empty()
+                    {
+                        lines.push(match locale {
+                            Locale::En => format!("🧬 {} active clone(s)", arr.len()),
+                            Locale::ZhCn => format!("🧬 活跃分身 {} 个", arr.len()),
+                        });
+                    }
+                    coll_items.push(crate::components_v2::CollapsibleItem {
+                        label: match locale {
+                            Locale::En => format!("🖥️ Node `{node_id}` · {online}/{total} online"),
+                            Locale::ZhCn => format!("🖥️ 节点 `{node_id}` · {online}/{total} 在线"),
+                        },
+                        description: None,
+                        expanded: online < total,
+                        components: vec![crate::components_v2::text_display(lines.join("\n"))],
+                    });
+                }
+                Err(err) => {
+                    coll_items.push(crate::components_v2::CollapsibleItem {
+                        label: match locale {
+                            Locale::En => format!("🔴 Node `{node_id}` · offline/timeout"),
+                            Locale::ZhCn => format!("🔴 节点 `{node_id}` · 离线/超时"),
+                        },
+                        description: None,
+                        expanded: true,
+                        components: vec![crate::components_v2::text_display(format!("`{err}`"))],
+                    });
+                }
+            }
+        }
+
         if let Some(fed) = federation_summary
             && fed["enabled"] == true
         {
-            let nodes = fed["nodes"].as_array().cloned().unwrap_or_default();
-            let probed_epoch = fed["probed_epoch"].as_i64().unwrap_or(0);
-            let configured = fed["configured_nodes"]
-                .as_u64()
-                .unwrap_or(nodes.len() as u64) as usize;
-            let bound = fed["listener_bound"].as_bool().unwrap_or(false);
-            let healthy_nodes = nodes
-                .iter()
-                .filter(|n| n["reachable"] == true && n["healthy"] == true)
-                .count();
-            let mut fed_lines = vec![match (locale, bound) {
-                (Locale::En, true) => "Listener: 🟢 bound".to_owned(),
-                (Locale::En, false) => "Listener: 🔴 unbound (retrying)".to_owned(),
-                (Locale::ZhCn, true) => "本机监听：🟢 已绑定".to_owned(),
-                (Locale::ZhCn, false) => "本机监听：🔴 未绑定（退避重连中）".to_owned(),
-            }];
-            if nodes.is_empty() && probed_epoch == 0 {
-                fed_lines.push(
-                    locale
-                        .pick("⏳ Pending first health probe.", "⏳ 待首次健康巡检。")
-                        .to_owned(),
-                );
-            } else {
-                for n in &nodes {
-                    let nid = n["node_id"].as_str().unwrap_or("-");
-                    let ok = n["reachable"] == true && n["healthy"] == true;
-                    let ver = n["version"].as_str().unwrap_or("-");
-                    let dot = if ok { "🟢" } else { "🔴" };
-                    if ok {
-                        fed_lines.push(format!("{dot} `{nid}` · `v{ver}`"));
-                    } else {
-                        let err = n["error"].as_str().unwrap_or("unreachable");
-                        fed_lines.push(format!("{dot} `{nid}` · `{err}`"));
+            let nodes: Vec<Value> = fed["nodes"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|n| {
+                            remote_same_owner_status.is_empty()
+                                || n["trust_tier"].as_str() != Some("same_owner")
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let show_fed_drawer = !nodes.is_empty()
+                || remote_same_owner_status.is_empty()
+                || fed["listener_bound"] == false;
+            if show_fed_drawer {
+                let probed_epoch = fed["probed_epoch"].as_i64().unwrap_or(0);
+                let configured = if remote_same_owner_status.is_empty() {
+                    fed["configured_nodes"]
+                        .as_u64()
+                        .unwrap_or(nodes.len() as u64) as usize
+                } else {
+                    nodes.len()
+                };
+                let bound = fed["listener_bound"].as_bool().unwrap_or(false);
+                let healthy_nodes = nodes
+                    .iter()
+                    .filter(|n| n["reachable"] == true && n["healthy"] == true)
+                    .count();
+                let mut fed_lines = vec![match (locale, bound) {
+                    (Locale::En, true) => "Listener: 🟢 bound".to_owned(),
+                    (Locale::En, false) => "Listener: 🔴 unbound (retrying)".to_owned(),
+                    (Locale::ZhCn, true) => "本机监听：🟢 已绑定".to_owned(),
+                    (Locale::ZhCn, false) => "本机监听：🔴 未绑定（退避重连中）".to_owned(),
+                }];
+                if nodes.is_empty() && probed_epoch == 0 {
+                    fed_lines.push(
+                        locale
+                            .pick("⏳ Pending first health probe.", "⏳ 待首次健康巡检。")
+                            .to_owned(),
+                    );
+                } else {
+                    for n in &nodes {
+                        let nid = n["node_id"].as_str().unwrap_or("-");
+                        let ok = n["reachable"] == true && n["healthy"] == true;
+                        let ver = n["version"].as_str().unwrap_or("-");
+                        let dot = if ok { "🟢" } else { "🔴" };
+                        if ok {
+                            fed_lines.push(format!("{dot} `{nid}` · `v{ver}`"));
+                        } else {
+                            let err = n["error"].as_str().unwrap_or("unreachable");
+                            fed_lines.push(format!("{dot} `{nid}` · `{err}`"));
+                        }
                     }
                 }
+                let any_degraded = !bound || (probed_epoch > 0 && healthy_nodes < configured);
+                coll_items.push(crate::components_v2::CollapsibleItem {
+                    label: match (locale, probed_epoch > 0) {
+                        (Locale::En, true) => {
+                            format!("🌐 Federation · {healthy_nodes}/{configured} healthy")
+                        }
+                        (Locale::En, false) => {
+                            format!("🌐 Federation · {configured} node(s) · pending probe")
+                        }
+                        (Locale::ZhCn, true) => {
+                            format!("🌐 跨机联邦 · {healthy_nodes}/{configured} 正常")
+                        }
+                        (Locale::ZhCn, false) => {
+                            format!("🌐 跨机联邦 · {configured} 节点 · 待巡检")
+                        }
+                    },
+                    description: None,
+                    expanded: any_degraded,
+                    components: vec![crate::components_v2::text_display(fed_lines.join("\n"))],
+                });
             }
-            let any_degraded = !bound || (probed_epoch > 0 && healthy_nodes < configured);
-            coll_items.push(crate::components_v2::CollapsibleItem {
-                label: match (locale, probed_epoch > 0) {
-                    (Locale::En, true) => {
-                        format!("🌐 Federation · {healthy_nodes}/{configured} healthy")
-                    }
-                    (Locale::En, false) => {
-                        format!("🌐 Federation · {configured} node(s) · pending probe")
-                    }
-                    (Locale::ZhCn, true) => {
-                        format!("🌐 跨机联邦 · {healthy_nodes}/{configured} 正常")
-                    }
-                    (Locale::ZhCn, false) => format!("🌐 跨机联邦 · {configured} 节点 · 待巡检"),
-                },
-                description: None,
-                expanded: any_degraded,
-                components: vec![crate::components_v2::text_display(fed_lines.join("\n"))],
-            });
         }
 
         let extra = crate::components_v2::collapsible(coll_items)
@@ -1434,26 +1760,95 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
         let choices = if parsed.command_name == "model" {
             let quota = ctx.quota_store.cached_latest().map(|(s, _)| s);
             let catalog = ctx.model_catalog.cached_agy();
-            find_target_route_or_clone(ctx.daemon, ctx.live_routes, ctx.clones, parsed.channel_id)
-                .map(|r| {
-                    build_model_autocomplete_choices_in(
-                        &r,
-                        &catalog,
-                        &parsed.focused_value,
-                        quota.as_ref(),
-                        locale,
-                    )
-                })
+            if let Some(local) = find_target_route_or_clone(
+                ctx.daemon,
+                ctx.live_routes,
+                ctx.clones,
+                parsed.channel_id,
+            ) {
+                build_model_autocomplete_choices_in(
+                    &local,
+                    &catalog,
+                    &parsed.focused_value,
+                    quota.as_ref(),
+                    locale,
+                )
+            } else if let Some(RouteOwner::RemoteNode {
+                node_id,
+                online: true,
+                ..
+            }) = resolve_channel_route_owner(ctx, parsed.channel_id)
+                && let Some(fed) = ctx.ipc_ctx.and_then(|c| c.federation.as_ref())
+            {
+                fed.call_remote_control(
+                    &node_id,
+                    super::federation::control::PATH_CONTROL_AUTOCOMPLETE,
+                    &json!({
+                        "command": "model",
+                        "channel_id": parsed.channel_id,
+                        "focused": parsed.focused_value,
+                        "locale": locale_wire_str(locale),
+                    }),
+                    super::federation::control::REMOTE_AUTOCOMPLETE_TIMEOUT,
+                )
+                .ok()
+                .and_then(|resp| resp["choices"].as_array().cloned())
                 .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
         } else if parsed.command_name == "cmd" {
-            super::slash_exec::build_cmd_autocomplete_choices(
+            if super::slash_exec::find_exact_target_for_channel(
                 ctx.daemon,
                 ctx.clones,
-                ctx.overrides,
                 parsed.channel_id,
-                &parsed.focused_value,
-                locale,
             )
+            .is_some()
+            {
+                super::slash_exec::build_cmd_autocomplete_choices(
+                    ctx.daemon,
+                    ctx.clones,
+                    ctx.overrides,
+                    parsed.channel_id,
+                    &parsed.focused_value,
+                    locale,
+                )
+            } else if let Some(RouteOwner::RemoteNode {
+                node_id, online, ..
+            }) = resolve_channel_route_owner(ctx, parsed.channel_id)
+            {
+                if online
+                    && let Some(fed) = ctx.ipc_ctx.and_then(|c| c.federation.as_ref())
+                    && let Ok(resp) = fed.call_remote_control(
+                        &node_id,
+                        super::federation::control::PATH_CONTROL_AUTOCOMPLETE,
+                        &json!({
+                            "command": "cmd",
+                            "channel_id": parsed.channel_id,
+                            "focused": parsed.focused_value,
+                            "locale": locale_wire_str(locale),
+                        }),
+                        super::federation::control::REMOTE_AUTOCOMPLETE_TIMEOUT,
+                    )
+                    && let Some(choices) = resp["choices"].as_array()
+                {
+                    choices.clone()
+                } else {
+                    vec![json!({
+                        "name": locale.pick("Remote node offline", "远端节点离线"),
+                        "value": "__unsupported__"
+                    })]
+                }
+            } else {
+                super::slash_exec::build_cmd_autocomplete_choices(
+                    ctx.daemon,
+                    ctx.clones,
+                    ctx.overrides,
+                    parsed.channel_id,
+                    &parsed.focused_value,
+                    locale,
+                )
+            }
         } else {
             Vec::new()
         };
@@ -1472,6 +1867,89 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 .get("scope")
                 .map(String::as_str)
                 .unwrap_or("current");
+            if scope != "all"
+                && let Some(RouteOwner::RemoteNode {
+                    node_id, online, ..
+                }) = resolve_channel_route_owner(ctx, parsed.channel_id)
+            {
+                proxy_remote_slash_command(
+                    ctx,
+                    &node_id,
+                    online,
+                    "status",
+                    parsed.channel_id,
+                    &parsed.interaction_id,
+                    &parsed.application_id,
+                    &parsed.token,
+                    parsed.is_owner,
+                    json!({ "scope": scope }),
+                    locale,
+                );
+                return;
+            }
+            if scope == "all" && has_same_owner_nodes(ctx) {
+                if !ctx
+                    .api
+                    .respond_interaction_deferred_ephemeral(&parsed.interaction_id, &parsed.token)
+                {
+                    return;
+                }
+                let api = Arc::clone(ctx.api);
+                let daemon = Arc::clone(ctx.daemon);
+                let live_routes = ctx.live_routes.to_vec();
+                let clones_bg = ctx.clones.cloned();
+                let telemetry = Arc::clone(ctx.telemetry);
+                let desktop_hub = ctx.desktop_hub.cloned();
+                let overrides = Arc::clone(ctx.overrides);
+                let quota_store = Arc::clone(ctx.quota_store);
+                let model_catalog = Arc::clone(ctx.model_catalog);
+                let fed_opt = ctx.ipc_ctx.and_then(|c| c.federation.clone());
+                let socket_path = ctx.socket_path.to_path_buf();
+                let ch_id = parsed.channel_id;
+                let is_owner = parsed.is_owner;
+                let app_id = parsed.application_id;
+                let tok = parsed.token;
+                let _ = thread::Builder::new()
+                    .name("status-all-fanout".to_owned())
+                    .spawn(move || {
+                        let remote_status = fed_opt
+                            .as_ref()
+                            .map(|f| {
+                                f.fanout_same_owner_readonly(
+                                    super::federation::control::PATH_CONTROL_STATUS_ALL,
+                                    &json!({ "locale": locale_wire_str(locale) }),
+                                    super::federation::control::REMOTE_FANOUT_TIMEOUT,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let fed_summary = fed_opt.as_ref().map(|f| f.cached_status_summary());
+                        let quota = quota_store
+                            .cached_latest()
+                            .map(|(q, _)| q)
+                            .unwrap_or_else(|| quota_store.get_or_refresh());
+                        let v2 = build_status_v2_panel_with_remote_in(
+                            &daemon,
+                            &live_routes,
+                            clones_bg.as_ref(),
+                            &telemetry,
+                            desktop_hub.as_ref(),
+                            &overrides,
+                            &model_catalog,
+                            &socket_path,
+                            ch_id,
+                            "all",
+                            Some(&quota),
+                            now_epoch_secs(),
+                            locale,
+                            is_owner,
+                            &json!([]),
+                            fed_summary.as_ref(),
+                            &remote_status,
+                        );
+                        let _ = api.patch_interaction_original_v2(&app_id, &tok, &v2);
+                    });
+                return;
+            }
             let status_rows = if parsed.is_owner {
                 status_action_rows_in(
                     ctx.daemon,
@@ -1574,6 +2052,29 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
             }
         }
         "model" => {
+            if let Some(RouteOwner::RemoteNode {
+                node_id, online, ..
+            }) = resolve_channel_route_owner(ctx, parsed.channel_id)
+            {
+                proxy_remote_slash_command(
+                    ctx,
+                    &node_id,
+                    online,
+                    "model",
+                    parsed.channel_id,
+                    &parsed.interaction_id,
+                    &parsed.application_id,
+                    &parsed.token,
+                    parsed.is_owner,
+                    json!({
+                        "model": parsed.string_options.get("model"),
+                        "effort": parsed.string_options.get("effort"),
+                        "fast": parsed.bool_options.get("fast"),
+                    }),
+                    locale,
+                );
+                return;
+            }
             let Some(target) = find_target_route_or_clone(
                 ctx.daemon,
                 ctx.live_routes,
@@ -1623,6 +2124,44 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
             );
         }
         "quota" => {
+            if has_same_owner_nodes(ctx) {
+                if !ctx
+                    .api
+                    .respond_interaction_deferred_ephemeral(&parsed.interaction_id, &parsed.token)
+                {
+                    return;
+                }
+                let api = Arc::clone(ctx.api);
+                let store = Arc::clone(ctx.quota_store);
+                let fed_opt = ctx.ipc_ctx.and_then(|c| c.federation.clone());
+                let app_id = parsed.application_id;
+                let token = parsed.token;
+                let _ = thread::Builder::new()
+                    .name("quota-fanout".to_owned())
+                    .spawn(move || {
+                        let remote_quotas = fed_opt
+                            .as_ref()
+                            .map(|f| {
+                                f.fanout_same_owner_readonly(
+                                    super::federation::control::PATH_CONTROL_QUOTA,
+                                    &json!({ "locale": locale_wire_str(locale) }),
+                                    super::federation::control::REMOTE_FANOUT_TIMEOUT,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let snap = store
+                            .cached_if_fresh()
+                            .unwrap_or_else(|| store.get_or_refresh());
+                        let v2 = super::quota::build_quota_v2_panel_with_remote_at_in(
+                            &snap,
+                            &remote_quotas,
+                            now_epoch_secs(),
+                            locale,
+                        );
+                        let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
+                    });
+                return;
+            }
             if let Some(cached) = ctx.quota_store.cached_if_fresh() {
                 let v2 = super::quota::build_quota_v2_panel_in(&cached, locale);
                 let _ = ctx.api.respond_interaction_ephemeral_v2(
@@ -1651,6 +2190,25 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 });
         }
         "stop" => {
+            if let Some(RouteOwner::RemoteNode {
+                node_id, online, ..
+            }) = resolve_channel_route_owner(ctx, parsed.channel_id)
+            {
+                proxy_remote_slash_command(
+                    ctx,
+                    &node_id,
+                    online,
+                    "stop",
+                    parsed.channel_id,
+                    &parsed.interaction_id,
+                    &parsed.application_id,
+                    &parsed.token,
+                    parsed.is_owner,
+                    json!({}),
+                    locale,
+                );
+                return;
+            }
             let Some(target) = find_target_route_or_clone(
                 ctx.daemon,
                 ctx.live_routes,
@@ -1742,6 +2300,58 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
             );
         }
         "jobs" => {
+            if has_same_owner_nodes(ctx) {
+                if !ctx
+                    .api
+                    .respond_interaction_deferred_ephemeral(&parsed.interaction_id, &parsed.token)
+                {
+                    return;
+                }
+                let api = Arc::clone(ctx.api);
+                let daemon = Arc::clone(ctx.daemon);
+                let pagination = Arc::clone(ctx.pagination);
+                let wakes = ctx
+                    .ipc_ctx
+                    .map(|c| c.wakes.list_pending(None))
+                    .unwrap_or_default();
+                let fed_opt = ctx.ipc_ctx.and_then(|c| c.federation.clone());
+                let app_id = parsed.application_id;
+                let token = parsed.token;
+                let _ = thread::Builder::new()
+                    .name("jobs-fanout".to_owned())
+                    .spawn(move || {
+                        let remote_jobs = fed_opt
+                            .as_ref()
+                            .map(|f| {
+                                f.fanout_same_owner_readonly(
+                                    super::federation::control::PATH_CONTROL_JOBS,
+                                    &json!({ "locale": locale_wire_str(locale) }),
+                                    super::federation::control::REMOTE_FANOUT_TIMEOUT,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let jobs_dir = daemon
+                            .effective_jobs_dir()
+                            .or_else(super::jobs::default_scheduled_jobs_dir);
+                        let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
+                        let base_v2 = super::jobs::build_jobs_v2_panel_with_wakes_in(
+                            &snap,
+                            super::jobs::JobsView::Overview,
+                            "all",
+                            Some(&daemon),
+                            locale,
+                            Some(&pagination),
+                            &wakes,
+                        );
+                        let v2 = super::jobs::append_remote_jobs_sections_to_v2(
+                            base_v2,
+                            &remote_jobs,
+                            locale,
+                        );
+                        let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
+                    });
+                return;
+            }
             let jobs_dir = ctx
                 .daemon
                 .effective_jobs_dir()
@@ -1844,14 +2454,35 @@ pub(crate) fn handle_component_interaction(
             }
             let api = Arc::clone(ctx.api);
             let store = Arc::clone(ctx.quota_store);
+            let fed_opt = ctx.ipc_ctx.and_then(|c| c.federation.clone());
             let app_id = parsed.application_id;
             let token = parsed.token;
             let _ = thread::Builder::new()
                 .name("quota-btn-refresh".to_owned())
                 .spawn(move || {
+                    let remote_quotas = if qv == QuotaView::Overview {
+                        fed_opt
+                            .as_ref()
+                            .filter(|f| !f.same_owner_nodes().is_empty())
+                            .map(|f| {
+                                f.fanout_same_owner_readonly(
+                                    super::federation::control::PATH_CONTROL_QUOTA,
+                                    &json!({ "locale": locale_wire_str(locale) }),
+                                    super::federation::control::REMOTE_FANOUT_TIMEOUT,
+                                )
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
                     let snap = store.force_refresh();
                     let v2 = if qv == QuotaView::Overview {
-                        super::quota::build_quota_v2_panel_in(&snap, locale)
+                        super::quota::build_quota_v2_panel_with_remote_at_in(
+                            &snap,
+                            &remote_quotas,
+                            now_epoch_secs(),
+                            locale,
+                        )
                     } else {
                         let embed = build_quota_embed_in(&snap, qv, locale);
                         let comps =
@@ -1872,6 +2503,25 @@ pub(crate) fn handle_component_interaction(
             );
         }
         ButtonAction::LaneRotate { lane_key } => {
+            if let Some(RouteOwner::RemoteNode {
+                node_id, online, ..
+            }) = resolve_lane_route_owner(ctx, &lane_key)
+            {
+                proxy_remote_component(
+                    ctx,
+                    &node_id,
+                    online,
+                    "lane_rotate",
+                    &lane_key,
+                    "",
+                    &parsed.interaction_id,
+                    &parsed.application_id,
+                    &parsed.token,
+                    false,
+                    locale,
+                );
+                return;
+            }
             let Some(ipc_ctx) = ctx.ipc_ctx else {
                 let card = crate::components_v2::status_notice_card(
                     COLOR_RED,
@@ -1926,6 +2576,25 @@ pub(crate) fn handle_component_interaction(
         ButtonAction::ModelEngine { lane_key, engine } => {
             let Some(target) = find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, &lane_key)
             else {
+                if let Some(RouteOwner::RemoteNode {
+                    node_id, online, ..
+                }) = resolve_lane_route_owner(ctx, &lane_key)
+                {
+                    proxy_remote_component(
+                        ctx,
+                        &node_id,
+                        online,
+                        "model_engine",
+                        &lane_key,
+                        &engine,
+                        &parsed.interaction_id,
+                        &parsed.application_id,
+                        &parsed.token,
+                        true,
+                        locale,
+                    );
+                    return;
+                }
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
@@ -1960,6 +2629,25 @@ pub(crate) fn handle_component_interaction(
         ButtonAction::ModelSelect { lane_key, value } => {
             let Some(target) = find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, &lane_key)
             else {
+                if let Some(RouteOwner::RemoteNode {
+                    node_id, online, ..
+                }) = resolve_lane_route_owner(ctx, &lane_key)
+                {
+                    proxy_remote_component(
+                        ctx,
+                        &node_id,
+                        online,
+                        "model_select",
+                        &lane_key,
+                        &value,
+                        &parsed.interaction_id,
+                        &parsed.application_id,
+                        &parsed.token,
+                        true,
+                        locale,
+                    );
+                    return;
+                }
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
@@ -1995,6 +2683,25 @@ pub(crate) fn handle_component_interaction(
         ButtonAction::ModelEffort { lane_key, effort } => {
             let Some(target) = find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, &lane_key)
             else {
+                if let Some(RouteOwner::RemoteNode {
+                    node_id, online, ..
+                }) = resolve_lane_route_owner(ctx, &lane_key)
+                {
+                    proxy_remote_component(
+                        ctx,
+                        &node_id,
+                        online,
+                        "model_effort",
+                        &lane_key,
+                        &effort,
+                        &parsed.interaction_id,
+                        &parsed.application_id,
+                        &parsed.token,
+                        true,
+                        locale,
+                    );
+                    return;
+                }
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
@@ -2030,6 +2737,25 @@ pub(crate) fn handle_component_interaction(
         ButtonAction::ModelReset { lane_key } => {
             let Some(target) = find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, &lane_key)
             else {
+                if let Some(RouteOwner::RemoteNode {
+                    node_id, online, ..
+                }) = resolve_lane_route_owner(ctx, &lane_key)
+                {
+                    proxy_remote_component(
+                        ctx,
+                        &node_id,
+                        online,
+                        "model_reset",
+                        &lane_key,
+                        "reset",
+                        &parsed.interaction_id,
+                        &parsed.application_id,
+                        &parsed.token,
+                        true,
+                        locale,
+                    );
+                    return;
+                }
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
@@ -2065,6 +2791,25 @@ pub(crate) fn handle_component_interaction(
         ButtonAction::ModelFastToggle { lane_key } => {
             let Some(target) = find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, &lane_key)
             else {
+                if let Some(RouteOwner::RemoteNode {
+                    node_id, online, ..
+                }) = resolve_lane_route_owner(ctx, &lane_key)
+                {
+                    proxy_remote_component(
+                        ctx,
+                        &node_id,
+                        online,
+                        "model_fast_toggle",
+                        &lane_key,
+                        "",
+                        &parsed.interaction_id,
+                        &parsed.application_id,
+                        &parsed.token,
+                        true,
+                        locale,
+                    );
+                    return;
+                }
                 let _ = ctx.api.respond_interaction_ephemeral(
                     &parsed.interaction_id,
                     &parsed.token,
@@ -2108,6 +2853,59 @@ pub(crate) fn handle_component_interaction(
         ButtonAction::JobsOwner { view, owner }
         | ButtonAction::JobsView { view, owner }
         | ButtonAction::JobsRefresh { view, owner } => {
+            if has_same_owner_nodes(ctx) {
+                if !ctx
+                    .api
+                    .respond_interaction_deferred_update(&parsed.interaction_id, &parsed.token)
+                {
+                    return;
+                }
+                let api = Arc::clone(ctx.api);
+                let daemon = Arc::clone(ctx.daemon);
+                let pagination = Arc::clone(ctx.pagination);
+                let wakes = ctx
+                    .ipc_ctx
+                    .map(|c| c.wakes.list_pending(None))
+                    .unwrap_or_default();
+                let fed_opt = ctx.ipc_ctx.and_then(|c| c.federation.clone());
+                let jv = super::jobs::JobsView::parse(&view);
+                let app_id = parsed.application_id;
+                let token = parsed.token;
+                let _ = thread::Builder::new()
+                    .name("jobs-btn-fanout".to_owned())
+                    .spawn(move || {
+                        let remote_jobs = fed_opt
+                            .as_ref()
+                            .map(|f| {
+                                f.fanout_same_owner_readonly(
+                                    super::federation::control::PATH_CONTROL_JOBS,
+                                    &json!({ "locale": locale_wire_str(locale) }),
+                                    super::federation::control::REMOTE_FANOUT_TIMEOUT,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let jobs_dir = daemon
+                            .effective_jobs_dir()
+                            .or_else(super::jobs::default_scheduled_jobs_dir);
+                        let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
+                        let base_v2 = super::jobs::build_jobs_v2_panel_with_wakes_in(
+                            &snap,
+                            jv,
+                            &owner,
+                            Some(&daemon),
+                            locale,
+                            Some(&pagination),
+                            &wakes,
+                        );
+                        let v2 = super::jobs::append_remote_jobs_sections_to_v2(
+                            base_v2,
+                            &remote_jobs,
+                            locale,
+                        );
+                        let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
+                    });
+                return;
+            }
             let jobs_dir = ctx
                 .daemon
                 .effective_jobs_dir()

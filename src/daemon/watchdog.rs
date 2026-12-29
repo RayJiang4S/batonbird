@@ -37,6 +37,7 @@ const STDOUT_ROTATE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const STARTUP_GRACE_SECS: u64 = 90;
 const DESKTOP_OFFLINE_ALERT_SECS: i64 = 180;
 const REMOTE_ALERT_SECS: i64 = 180;
+const SAME_OWNER_OFFLINE_ALERT_SECS: i64 = 300;
 const DESKTOP_TRANSCRIPT_ACTIVE_WINDOW: Duration = Duration::from_secs(240);
 const HEADLESS_CONSECUTIVE_FAIL_THRESHOLD: u64 = 2;
 const QUOTA_REDLINE_PCT: u8 = 15;
@@ -221,7 +222,12 @@ impl RemoteHealthTracker {
                 self.degraded_since.remove(node_id);
                 self.alerted_degraded.remove(node_id);
                 let first_seen = *self.down_since.entry(node_id.to_owned()).or_insert(now);
-                if now - first_seen >= REMOTE_ALERT_SECS && !self.alerted_down.contains(node_id) {
+                let threshold_secs = if node["trust_tier"].as_str() == Some("same_owner") {
+                    SAME_OWNER_OFFLINE_ALERT_SECS
+                } else {
+                    REMOTE_ALERT_SECS
+                };
+                if now - first_seen >= threshold_secs && !self.alerted_down.contains(node_id) {
                     self.alerted_down.insert(node_id.to_owned());
                     let mins = ((now - first_seen) / 60).max(1);
                     let detail = if !reachable {
@@ -1284,5 +1290,82 @@ mod tests {
         assert!(en_alerts[0].contains("API retry loop"));
         assert!(en_alerts[0].contains("listener detached"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_owner_dead_mans_switch_uses_300s_threshold_and_edges_only() {
+        let mut tracker = RemoteHealthTracker::default();
+        let down_same_owner = vec![serde_json::json!({
+            "node_id": "workstation",
+            "trust_tier": "same_owner",
+            "reachable": false,
+            "healthy": false,
+            "error": "tunnel_disconnected",
+        })];
+        let down_cross_owner = vec![serde_json::json!({
+            "node_id": "partner",
+            "trust_tier": "cross_owner_peer",
+            "reachable": false,
+            "healthy": false,
+            "error": "timeout",
+        })];
+        // First seen at t=100.
+        assert!(
+            tracker
+                .evaluate(&down_same_owner, 100, i18n::Locale::En)
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .evaluate(&down_cross_owner, 100, i18n::Locale::En)
+                .is_empty()
+        );
+        // At t=280 (180s elapsed): cross_owner alerts, same_owner stays quiet.
+        let at_280_cross = tracker.evaluate(&down_cross_owner, 280, i18n::Locale::En);
+        assert_eq!(at_280_cross.len(), 1);
+        assert!(at_280_cross[0].contains("partner"));
+        assert!(
+            tracker
+                .evaluate(&down_same_owner, 280, i18n::Locale::En)
+                .is_empty()
+        );
+        // At t=340 (240s elapsed): same_owner still quiet (<300s).
+        assert!(
+            tracker
+                .evaluate(&down_same_owner, 340, i18n::Locale::En)
+                .is_empty()
+        );
+        // At t=400 (300s elapsed): same_owner fires ONCE.
+        let at_400 = tracker.evaluate(&down_same_owner, 400, i18n::Locale::En);
+        assert_eq!(at_400.len(), 1);
+        assert!(at_400[0].contains("workstation"));
+        // Subsequent polls do not spam.
+        assert!(
+            tracker
+                .evaluate(&down_same_owner, 460, i18n::Locale::En)
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .evaluate(&down_same_owner, 520, i18n::Locale::En)
+                .is_empty()
+        );
+        // Recovery emits ONE recovery notification.
+        let up_same_owner = vec![serde_json::json!({
+            "node_id": "workstation",
+            "trust_tier": "same_owner",
+            "reachable": true,
+            "healthy": true,
+            "bots_online": 2,
+            "bots_total": 2,
+        })];
+        let rec = tracker.evaluate(&up_same_owner, 540, i18n::Locale::En);
+        assert_eq!(rec.len(), 1);
+        assert!(rec[0].contains("workstation"));
+        assert!(
+            tracker
+                .evaluate(&up_same_owner, 600, i18n::Locale::En)
+                .is_empty()
+        );
     }
 }

@@ -481,15 +481,47 @@ pub struct FederationActorRule {
     pub to_actor: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeTrustTier {
+    #[default]
+    CrossOwnerPeer,
+    SameOwner,
+}
+
+impl NodeTrustTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CrossOwnerPeer => "cross_owner_peer",
+            Self::SameOwner => "same_owner",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct FederationNodeConfig {
     pub node_id: String,
+    #[serde(default)]
     pub base_url: String,
+    #[serde(default)]
+    pub trust_tier: NodeTrustTier,
+    #[serde(default)]
+    pub allowed_trust_domains: Vec<String>,
+    #[serde(default)]
+    pub tunnel_url: Option<String>,
     #[serde(default)]
     pub keychain_account: Option<String>,
     #[serde(default)]
     pub secret_env: Option<String>,
+    #[serde(default)]
+    pub cf_access_client_id_account: Option<String>,
+    #[serde(default)]
+    pub cf_access_client_secret_account: Option<String>,
+    #[serde(default)]
+    pub cf_access_client_id_env: Option<String>,
+    #[serde(default)]
+    pub cf_access_client_secret_env: Option<String>,
     #[serde(default)]
     pub allow_outbound_to: Vec<FederationActorRule>,
     #[serde(default)]
@@ -607,6 +639,84 @@ fn is_valid_federation_base_url(raw: &str) -> bool {
     };
     let host_port = rest.split('/').next().unwrap_or("");
     !host_port.is_empty() && !host_port.contains('@')
+}
+
+pub fn is_valid_federation_tunnel_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return false;
+    }
+    let (is_tls, rest) = if let Some(r) = trimmed.strip_prefix("wss://") {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix("ws://") {
+        (false, r)
+    } else {
+        return false;
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((auth, tail)) => (auth, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if !path.is_empty() && path != "/v1/federation/tunnel" {
+        return false;
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, port_part)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if !port_part.is_empty() {
+            let Some(p) = port_part.strip_prefix(':') else {
+                return false;
+            };
+            if p.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        ipv6
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if p.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if is_tls {
+        return true;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(is_allowed_private_listen_ip)
+}
+
+fn is_valid_optional_cred_ref(
+    keychain_service: Option<&str>,
+    account: Option<&str>,
+    env_name: Option<&str>,
+) -> bool {
+    let has_account = account
+        .is_some_and(|a| !a.trim().is_empty() && !a.chars().any(char::is_control))
+        && keychain_service.is_some_and(|s| !s.trim().is_empty());
+    let has_env = env_name.is_some_and(is_valid_secret_env_name);
+    if account.is_some() && !has_account {
+        return false;
+    }
+    if env_name.is_some() && !has_env {
+        return false;
+    }
+    has_account || has_env
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1289,7 +1399,14 @@ impl ValidatedDaemon {
             if !is_valid_federation_node_id(&fed.node_id) {
                 return Err("federation_node_id_invalid");
             }
-            let _ = validate_federation_listen_addr(&fed.listen_addr)?;
+            let any_outbound_tunnel = fed.nodes.iter().any(|n| n.tunnel_url.is_some());
+            if fed.listen_addr.trim().is_empty() {
+                if !any_outbound_tunnel {
+                    return Err("federation_listen_addr_invalid");
+                }
+            } else {
+                let _ = validate_federation_listen_addr(&fed.listen_addr)?;
+            }
             if !(1..=86_400).contains(&fed.default_reply_ttl_secs)
                 || !(5..=600).contains(&fed.max_clock_skew_secs)
                 || !(1024..=1_048_576).contains(&fed.max_body_bytes)
@@ -1303,10 +1420,20 @@ impl ValidatedDaemon {
             }
             let mut seen_nodes = BTreeSet::new();
             for node in &fed.nodes {
+                let base_non_empty = !node.base_url.trim().is_empty();
+                let tunnel_valid = node
+                    .tunnel_url
+                    .as_deref()
+                    .is_none_or(is_valid_federation_tunnel_url);
+                let has_endpoint = base_non_empty
+                    || node.tunnel_url.is_some()
+                    || node.trust_tier == NodeTrustTier::SameOwner;
                 if !is_valid_federation_node_id(&node.node_id)
                     || node.node_id == fed.node_id
                     || !seen_nodes.insert(node.node_id.clone())
-                    || !is_valid_federation_base_url(&node.base_url)
+                    || (base_non_empty && !is_valid_federation_base_url(&node.base_url))
+                    || !tunnel_valid
+                    || !has_endpoint
                 {
                     return Err("daemon_federation_config");
                 }
@@ -1324,6 +1451,38 @@ impl ValidatedDaemon {
                     .is_some_and(is_valid_secret_env_name);
                 if !has_keychain && !has_env {
                     return Err("daemon_federation_config");
+                }
+                let any_cf_id = node.cf_access_client_id_account.is_some()
+                    || node.cf_access_client_id_env.is_some();
+                let any_cf_secret = node.cf_access_client_secret_account.is_some()
+                    || node.cf_access_client_secret_env.is_some();
+                if any_cf_id || any_cf_secret {
+                    if !any_cf_id || !any_cf_secret {
+                        return Err("daemon_federation_config");
+                    }
+                    if !is_valid_optional_cred_ref(
+                        fed.keychain_service.as_deref(),
+                        node.cf_access_client_id_account.as_deref(),
+                        node.cf_access_client_id_env.as_deref(),
+                    ) || !is_valid_optional_cred_ref(
+                        fed.keychain_service.as_deref(),
+                        node.cf_access_client_secret_account.as_deref(),
+                        node.cf_access_client_secret_env.as_deref(),
+                    ) {
+                        return Err("daemon_federation_config");
+                    }
+                }
+                for dom in &node.allowed_trust_domains {
+                    let trimmed = dom.trim();
+                    if trimmed.is_empty()
+                        || trimmed.len() > 64
+                        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+                    {
+                        return Err("daemon_federation_config");
+                    }
+                    if is_restricted_shared_domain(trimmed) {
+                        return Err("restricted_federation_forbidden");
+                    }
                 }
                 for rule in node
                     .allow_outbound_to

@@ -399,6 +399,9 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     let wakes = Arc::new(super::wake::WakeStore::open(&daemon.config.state_dir)?);
     let reaction_runner = Arc::new(super::reaction_hooks::ReactionHookRunner::new());
     let federation = super::federation::FederationManager::open(&daemon)?;
+    if let Some(ref fed) = federation {
+        fed.set_quota_store(Arc::clone(&quota_store));
+    }
     let ipc_ctx = Arc::new(super::desktop_ipc::DesktopIpcContext {
         daemon: Arc::clone(&daemon),
         hub: desktop_hub.clone(),

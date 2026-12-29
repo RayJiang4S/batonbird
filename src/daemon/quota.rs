@@ -67,6 +67,17 @@ pub enum QuotaPool {
     Codex,
 }
 
+impl QuotaPool {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gemini => "gemini",
+            Self::Claude => "claude",
+            Self::Grok => "grok",
+            Self::Codex => "codex",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuotaBucket {
     pub remaining_pct: u8,
@@ -1450,7 +1461,7 @@ pub(crate) fn format_pool_detail_value_in(
     }
 }
 
-fn format_pool_section_with_heading_in(
+pub(crate) fn format_pool_section_with_heading_in(
     snap: &QuotaSnapshot,
     pool: QuotaPool,
     now_epoch: i64,
@@ -1564,6 +1575,15 @@ pub fn build_quota_v2_panel_in(snap: &QuotaSnapshot, locale: Locale) -> Value {
 }
 
 pub fn build_quota_v2_panel_at_in(snap: &QuotaSnapshot, now_epoch: i64, locale: Locale) -> Value {
+    build_quota_v2_panel_with_remote_at_in(snap, &[], now_epoch, locale)
+}
+
+pub fn build_quota_v2_panel_with_remote_at_in(
+    snap: &QuotaSnapshot,
+    remote_nodes: &[(String, std::result::Result<Value, String>)],
+    now_epoch: i64,
+    locale: Locale,
+) -> Value {
     let age = now_epoch.saturating_sub(snap.fetched_epoch).max(0);
     let footer = match locale {
         Locale::En => format!("Cached {age}s · 0-Token · Only visible to you"),
@@ -1590,7 +1610,7 @@ pub fn build_quota_v2_panel_at_in(snap: &QuotaSnapshot, now_epoch: i64, locale: 
         }]
     });
     let title = locale.pick("📊 Live Quota Overview", "📊 实时额度总览");
-    if visible_pools.is_empty() {
+    if visible_pools.is_empty() && remote_nodes.is_empty() {
         return crate::components_v2::card_container_v2(
             COLOR_AMBER,
             None,
@@ -1609,9 +1629,11 @@ pub fn build_quota_v2_panel_at_in(snap: &QuotaSnapshot, now_epoch: i64, locale: 
         .iter()
         .filter_map(|&p| pool_min_pct(snap, p))
         .collect();
+    let any_remote_err = remote_nodes.iter().any(|(_, r)| r.is_err());
     let color = if snap.agy_error.is_some() || mins.iter().any(|&m| m < LOW_QUOTA_PCT) {
         COLOR_RED
-    } else if (snap.has_codex() && snap.codex_stale)
+    } else if any_remote_err
+        || (snap.has_codex() && snap.codex_stale)
         || (snap.has_grok() && snap.grok_stale)
         || mins.iter().any(|&m| m < WARN_QUOTA_PCT)
     {
@@ -1633,13 +1655,71 @@ pub fn build_quota_v2_panel_at_in(snap: &QuotaSnapshot, now_epoch: i64, locale: 
             });
         }
     }
-    let mut extra = Vec::with_capacity(visible_pools.len().saturating_mul(2));
-    for (idx, &p) in visible_pools.iter().enumerate() {
-        if idx > 0 {
-            extra.push(crate::components_v2::separator(true));
+    let mut extra = Vec::with_capacity(
+        visible_pools
+            .len()
+            .saturating_add(remote_nodes.len())
+            .saturating_mul(2),
+    );
+    if !remote_nodes.is_empty() {
+        extra.push(crate::components_v2::text_display(
+            locale.pick("**🖥️ Local Node**", "**🖥️ 本机节点**"),
+        ));
+    }
+    if visible_pools.is_empty() {
+        extra.push(crate::components_v2::text_display(locale.pick(
+            "⚪ No local quota cache detected.",
+            "⚪ 本机暂无额度缓存。",
+        )));
+    } else {
+        for (idx, &p) in visible_pools.iter().enumerate() {
+            if idx > 0 {
+                extra.push(crate::components_v2::separator(true));
+            }
+            let section = format_pool_section_with_heading_in(snap, p, now_epoch, locale);
+            extra.push(crate::components_v2::text_display(section));
         }
-        let section = format_pool_section_with_heading_in(snap, p, now_epoch, locale);
-        extra.push(crate::components_v2::text_display(section));
+    }
+    for (node_id, res) in remote_nodes {
+        extra.push(crate::components_v2::separator(true));
+        let block = match res {
+            Ok(body) => {
+                let mut lines = vec![match locale {
+                    Locale::En => format!("**🖥️ Node `{node_id}`**"),
+                    Locale::ZhCn => format!("**🖥️ 节点 `{node_id}`**"),
+                }];
+                if let Some(err) = body["agy_error"].as_str().filter(|s| !s.is_empty()) {
+                    lines.push(match locale {
+                        Locale::En => format!("⚪ AGY unavailable ({err})"),
+                        Locale::ZhCn => format!("⚪ AGY 暂不可用（{err}）"),
+                    });
+                }
+                if let Some(pools) = body["pools"].as_array()
+                    && !pools.is_empty()
+                {
+                    for p in pools {
+                        if let Some(sec) = p["section"].as_str() {
+                            lines.push(sec.to_owned());
+                        }
+                    }
+                } else {
+                    lines.push(
+                        locale
+                            .pick(
+                                "⚪ No cached quota on this node yet.",
+                                "⚪ 该节点暂无缓存额度。",
+                            )
+                            .to_owned(),
+                    );
+                }
+                lines.join("\n\n")
+            }
+            Err(err) => match locale {
+                Locale::En => format!("**🖥️ Node `{node_id}`**\n🔴 Degraded / offline (`{err}`)"),
+                Locale::ZhCn => format!("**🖥️ 节点 `{node_id}`**\n🔴 离线或超时（`{err}`）"),
+            },
+        };
+        extra.push(crate::components_v2::text_display(block));
     }
     crate::components_v2::card_container_v2(
         color,

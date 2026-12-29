@@ -1,0 +1,1913 @@
+//! Dual-node loopback attack/defense and `v0.18.0` Same-Owner Multi-Node /
+//! Reverse-WSS tunnel integration tests.
+use super::{
+    auth::{
+        HDR_NODE, HDR_NONCE, HDR_SIGNATURE, HDR_TIMESTAMP, load_cf_access_headers, random_hex,
+        resolve_cf_access_headers_with, sha256_hex, sign_request,
+    },
+    control::{
+        NodeTopologySnapshot, PATH_CONTROL_AUTOCOMPLETE, PATH_CONTROL_COMPONENT, PATH_CONTROL_JOBS,
+        PATH_CONTROL_QUOTA, PATH_CONTROL_SLASH, PATH_CONTROL_STATUS_ALL, RemoteBotSummary,
+        RemoteCloneSummary, RemoteRouteSummary,
+    },
+    direct_http::{
+        ActiveConnGuard, FEDERATION_BIND_BACKOFF_SECS, handle_connection, spawn_federation_server,
+        spawn_federation_server_with_backoff, wake_federation_server,
+    },
+    leases::InboundReplyGrant,
+    reverse_tunnel::{PATH_TUNNEL, TunnelFrame, jittered_backoff_duration, parse_tunnel_url},
+    *,
+};
+use crate::{
+    daemon::telemetry::DaemonTelemetry,
+    daemon_config::{
+        DaemonConfig, FederationConfig, FederationNodeConfig, NodeTrustTier, ValidatedDaemon,
+        is_valid_federation_tunnel_url, validate_federation_listen_addr,
+    },
+    desktop_pull::{DesktopHub, DesktopQueue},
+    i18n::Locale,
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+    path::PathBuf,
+    sync::atomic::AtomicUsize,
+    thread::JoinHandle,
+};
+
+struct TestNode {
+    dir: PathBuf,
+    addr: SocketAddr,
+    stopping: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+    ctx: Arc<DesktopIpcContext>,
+    hub: Arc<DesktopHub>,
+    fed: Arc<FederationManager>,
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.fed.wake_listener();
+        wake_federation_server(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "batonbird-fed-{tag}-{}-{}",
+        std::process::id(),
+        next_local_msg_id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_node(
+    tag: &str,
+    node_id: &str,
+    peer_node_id: &str,
+    peer_url: &str,
+    actors: &[&str],
+    allow_out: &[(&str, &str)],
+    allow_in: &[(&str, &str)],
+    secret: &[u8],
+    reply_ttl_secs: u64,
+    max_body_bytes: usize,
+) -> TestNode {
+    let dir = temp_dir(tag);
+    let state_dir = dir.join("state");
+    let local_peers: Vec<Value> = actors
+        .iter()
+        .map(|a| {
+            json!({
+                "actor_key": a,
+                "display_name": a,
+                "trust_domain": "personal",
+                "queue_dir": dir.join(format!("q-{a}"))
+            })
+        })
+        .collect();
+    let out_rules: Vec<Value> = allow_out
+        .iter()
+        .map(|(f, t)| json!({"from_actor": f, "to_actor": t}))
+        .collect();
+    let in_rules: Vec<Value> = allow_in
+        .iter()
+        .map(|(f, t)| json!({"from_actor": f, "to_actor": t}))
+        .collect();
+    let doc = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": state_dir,
+        "local_peers": local_peers,
+        "federation": {
+            "enabled": true,
+            "node_id": node_id,
+            "listen_addr": "127.0.0.1:0",
+            "default_reply_ttl_secs": reply_ttl_secs,
+            "max_clock_skew_secs": 60,
+            "max_body_bytes": max_body_bytes,
+            "nodes": [
+                {
+                    "node_id": peer_node_id,
+                    "base_url": peer_url,
+                    "secret_env": "BATONBIRD_TEST_FED_SECRET",
+                    "allow_outbound_to": out_rules,
+                    "allow_inbound_from": in_rules
+                }
+            ]
+        },
+        "bots": [
+            {"actor_key": "bot-main", "bot": 10, "keychain_service": "svc", "keychain_account": "acct"}
+        ],
+        "routes": [
+            {
+                "lane_key": "bot-main-solo",
+                "channel": 100,
+                "bot_actor": "bot-main",
+                "mode": "disabled",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-bot"), "conversation": "11111111-2222-3333-4444-555555555555"}
+            }
+        ]
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut qs = BTreeMap::new();
+    for a in actors {
+        qs.insert(
+            (*a).to_owned(),
+            DesktopQueue::open(&dir.join(format!("q-{a}"))).unwrap(),
+        );
+    }
+    let hub = Arc::new(DesktopHub::new(qs));
+    let mut overrides = BTreeMap::new();
+    overrides.insert(peer_node_id.to_owned(), secret.to_vec());
+    let fed = Arc::new(
+        FederationManager::open_with_config(
+            daemon.config.federation.clone().unwrap(),
+            &daemon.config.state_dir,
+            overrides,
+        )
+        .unwrap(),
+    );
+    let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+    let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+    let model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+        &daemon,
+    ));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: Some(Arc::clone(&hub)),
+        telemetry,
+        socket_path: dir.join("d.sock"),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones,
+        conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+        overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        )),
+        model_catalog,
+        explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(super::super::ask::AskStore::new()),
+        session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+        federation: Some(Arc::clone(&fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::clone(&stopping),
+    });
+    let srv = spawn_federation_server(Arc::clone(&ctx), Arc::clone(&stopping))
+        .unwrap()
+        .unwrap();
+    let addr = srv.local_addr.unwrap();
+    let handle = srv.listener_handle;
+    TestNode {
+        dir,
+        addr,
+        stopping,
+        handle,
+        ctx,
+        hub,
+        fed,
+    }
+}
+
+fn build_pair(reply_ttl_secs: u64, max_body_bytes: usize) -> (TestNode, TestNode, Vec<u8>) {
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let mut node_b = build_node(
+        "b",
+        "host-b",
+        "host-a",
+        "http://127.0.0.1:9",
+        &["coordinator", "other"],
+        &[],
+        &[("lead-main", "coordinator")],
+        &secret,
+        reply_ttl_secs,
+        max_body_bytes,
+    );
+    let url_b = format!("http://{}", node_b.addr);
+    let mut node_a = build_node(
+        "a",
+        "host-a",
+        "host-b",
+        &url_b,
+        &["lead-main", "other"],
+        &[("lead-main", "coordinator")],
+        &[],
+        &secret,
+        reply_ttl_secs,
+        max_body_bytes,
+    );
+    let old_url_a = format!("http://{}", node_a.addr);
+    node_b.stopping.store(true, Ordering::Release);
+    wake_federation_server(node_b.addr);
+    if let Some(h) = node_b.handle.take() {
+        let _ = h.join();
+    }
+    let mut node_b = build_node(
+        "b2",
+        "host-b",
+        "host-a",
+        &old_url_a,
+        &["coordinator", "other"],
+        &[],
+        &[("lead-main", "coordinator")],
+        &secret,
+        reply_ttl_secs,
+        max_body_bytes,
+    );
+    let real_url_b = format!("http://{}", node_b.addr);
+    node_a.stopping.store(true, Ordering::Release);
+    wake_federation_server(node_a.addr);
+    if let Some(h) = node_a.handle.take() {
+        let _ = h.join();
+    }
+    let node_a = build_node(
+        "a2",
+        "host-a",
+        "host-b",
+        &real_url_b,
+        &["lead-main", "other"],
+        &[("lead-main", "coordinator")],
+        &[],
+        &secret,
+        reply_ttl_secs,
+        max_body_bytes,
+    );
+    let final_url_a = format!("http://{}", node_a.addr);
+    let mut cfg_b = node_b.fed.config.clone();
+    cfg_b.nodes[0].base_url = final_url_a;
+    let mut ov_b = BTreeMap::new();
+    ov_b.insert("host-a".to_owned(), secret.clone());
+    let fed_b = Arc::new(
+        FederationManager::open_with_config(cfg_b, &node_b.dir.join("state"), ov_b).unwrap(),
+    );
+    let stopping_b = Arc::new(AtomicBool::new(false));
+    node_b.stopping.store(true, Ordering::Release);
+    wake_federation_server(node_b.addr);
+    if let Some(h) = node_b.handle.take() {
+        let _ = h.join();
+    }
+    let ctx_b = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&node_b.ctx.daemon),
+        hub: node_b.ctx.hub.clone(),
+        telemetry: Arc::clone(&node_b.ctx.telemetry),
+        socket_path: node_b.ctx.socket_path.clone(),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::clone(&node_b.ctx.clones),
+        conv_locks: Arc::clone(&node_b.ctx.conv_locks),
+        overrides: Arc::clone(&node_b.ctx.overrides),
+        model_catalog: Arc::clone(&node_b.ctx.model_catalog),
+        explicit_handbacks: Arc::clone(&node_b.ctx.explicit_handbacks),
+        ask_store: Arc::clone(&node_b.ctx.ask_store),
+        session_pool: Arc::clone(&node_b.ctx.session_pool),
+        lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+        federation: Some(Arc::clone(&fed_b)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::clone(&stopping_b),
+    });
+    let listener_b = TcpListener::bind(node_b.addr).unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let ctx_srv = Arc::clone(&ctx_b);
+    let fed_srv = Arc::clone(&fed_b);
+    let stop_srv = Arc::clone(&stopping_b);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let handle_b = thread::spawn(move || {
+        for incoming in listener_b.incoming() {
+            if stop_srv.load(Ordering::Acquire) {
+                break;
+            }
+            let Ok(stream) = incoming else {
+                continue;
+            };
+            let g = ActiveConnGuard(Arc::clone(&active_conns));
+            let cc = Arc::clone(&ctx_srv);
+            let ff = Arc::clone(&fed_srv);
+            thread::spawn(move || {
+                let _g = g;
+                handle_connection(stream, cc, ff);
+            });
+        }
+    });
+    let final_b = TestNode {
+        dir: std::mem::replace(&mut node_b.dir, temp_dir("empty-b")),
+        addr: addr_b,
+        stopping: stopping_b,
+        handle: Some(handle_b),
+        ctx: ctx_b,
+        hub: Arc::clone(&node_b.hub),
+        fed: fed_b,
+    };
+    (node_a, final_b, secret)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn raw_signed_request(
+    addr: SocketAddr,
+    secret: &[u8],
+    sender_node: &str,
+    method: &str,
+    path: &str,
+    ts: i64,
+    nonce: &str,
+    body: &[u8],
+    sig_override: Option<&str>,
+) -> (u16, Value) {
+    let sig = sig_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| sign_request(secret, method, path, sender_node, ts, nonce, body));
+    let mut stream = TcpStream::connect(addr).unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{HDR_NODE}: {sender_node}\r\n{HDR_TIMESTAMP}: {ts}\r\n{HDR_NONCE}: {nonce}\r\n{HDR_SIGNATURE}: {sig}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw);
+    let (hdr, bdy) = text.split_once("\r\n\r\n").unwrap();
+    let status: u16 = hdr
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let json_body: Value = serde_json::from_str(bdy).unwrap_or(Value::Null);
+    (status, json_body)
+}
+
+#[test]
+fn federation_all_8_loopback_attack_defense_cases() {
+    let (a, b, secret) = build_pair(1800, 131_072);
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let d1 = super::super::peer_bus::handle_peer_send(
+        &a.ctx,
+        "lead-main",
+        "host-b:coordinator",
+        "dispatch",
+        Some("t-fed-1"),
+        "Run read-only audit",
+        false,
+    );
+    assert_eq!(d1["ok"], true, "dispatch failed: {d1}");
+    assert_eq!(d1["mode"], "federated_dispatch");
+    let w_b = b
+        .hub
+        .wait_for_next("coordinator", true, Some(Duration::from_secs(1)), &stop)
+        .unwrap();
+    assert!(
+        w_b["item"]["prompt"].as_str().unwrap().contains(
+            "[FEDERATED_DISPATCH | from=host-a:lead-main | intent=dispatch | thread=t-fed-1 | reply_only=1]"
+        )
+    );
+    let leases_path = a.dir.join("state/federation/leases.json");
+    let inbound_path = b.dir.join("state/federation/inbound_replies.json");
+    assert!(leases_path.exists());
+    assert!(inbound_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&leases_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&inbound_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let grant_token = b
+        .fed
+        .inbound_replies
+        .peek_grant(
+            "t-fed-1",
+            "coordinator",
+            "host-a",
+            "lead-main",
+            now_epoch_secs(),
+        )
+        .unwrap()
+        .reply_token;
+    let leases_raw = fs::read_to_string(&leases_path).unwrap();
+    assert!(!leases_raw.contains(&grant_token));
+    assert!(leases_raw.contains(&sha256_hex(grant_token.as_bytes())));
+
+    let r1 = super::super::peer_bus::handle_peer_send(
+        &b.ctx,
+        "coordinator",
+        "host-a:lead-main",
+        "handback",
+        Some("t-fed-1"),
+        "Audit green",
+        true,
+    );
+    assert_eq!(r1["ok"], true, "handback failed: {r1}");
+    assert_eq!(r1["mode"], "federated_reply");
+    let w_a = a
+        .hub
+        .wait_for_next("lead-main", true, Some(Duration::from_secs(1)), &stop)
+        .unwrap();
+    assert!(
+        w_a["item"]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("[FEDERATED_REPLY | from=host-b:coordinator | thread=t-fed-1]")
+    );
+
+    let st = a.fed.status_snapshot();
+    assert_eq!(st["ok"], true);
+    assert_eq!(st["nodes"][0]["reachable"], true);
+    assert_eq!(st["nodes"][0]["version"], env!("CARGO_PKG_VERSION"));
+    assert!(st["nodes"][0].get("lanes").is_none());
+    assert!(st["nodes"][0].get("bots").is_none());
+
+    // Replay consumed reply_token -> 403.
+    let replay_body = serde_json::to_vec(&json!({
+        "thread_id": "t-fed-1",
+        "from_actor": "coordinator",
+        "to_actor": "lead-main",
+        "text": "replayed reply",
+        "reply_token": grant_token,
+    }))
+    .unwrap();
+    let (replay_status, replay_json) = raw_signed_request(
+        a.addr,
+        &secret,
+        "host-b",
+        "POST",
+        PATH_REPLY,
+        now_epoch_secs(),
+        &random_hex(16).unwrap(),
+        &replay_body,
+        None,
+    );
+    assert_eq!(replay_status, 403, "expected 403 replay: {replay_json}");
+    assert_eq!(replay_json["error"], "reply_token_invalid");
+
+    // Reverse unsolicited dispatch/notify -> denied.
+    let rev_cli = super::super::peer_bus::handle_peer_send(
+        &b.ctx,
+        "coordinator",
+        "host-a:lead-main",
+        "dispatch",
+        Some("t-rev"),
+        "reverse attempt",
+        false,
+    );
+    assert_eq!(rev_cli["error"], "federation_outbound_denied");
+    let rev_notify = super::super::peer_bus::handle_peer_send(
+        &b.ctx,
+        "coordinator",
+        "host-a:lead-main",
+        "notify",
+        Some("t-rev"),
+        "reverse notify",
+        false,
+    );
+    assert_eq!(rev_notify["error"], "federation_intent_forbidden");
+    let rev_body = serde_json::to_vec(&json!({
+        "thread_id": "t-rev",
+        "intent": "dispatch",
+        "from_actor": "coordinator",
+        "to_actor": "lead-main",
+        "text": "unsolicited",
+        "reply_token": random_hex(32).unwrap(),
+        "expires_epoch": now_epoch_secs() + 600,
+    }))
+    .unwrap();
+    let (rev_status, rev_json) = raw_signed_request(
+        a.addr,
+        &secret,
+        "host-b",
+        "POST",
+        PATH_DISPATCH,
+        now_epoch_secs(),
+        &random_hex(16).unwrap(),
+        &rev_body,
+        None,
+    );
+    assert_eq!(rev_status, 403, "expected 403 reverse: {rev_json}");
+    assert_eq!(rev_json["error"], "federation_inbound_denied");
+
+    // CrossOwnerPeer is denied access to control-plane endpoints (`403`).
+    let (ctrl_status, ctrl_json) = raw_signed_request(
+        b.addr,
+        &secret,
+        "host-a",
+        "POST",
+        PATH_CONTROL_STATUS_ALL,
+        now_epoch_secs(),
+        &random_hex(16).unwrap(),
+        b"{}",
+        None,
+    );
+    assert_eq!(ctrl_status, 403, "expected 403 control: {ctrl_json}");
+    assert_eq!(ctrl_json["error"], "federation_control_forbidden");
+
+    // Non-whitelisted peers rejected.
+    let nw_src = super::super::peer_bus::handle_peer_send(
+        &a.ctx,
+        "other",
+        "host-b:coordinator",
+        "dispatch",
+        Some("t-nw1"),
+        "bad src",
+        false,
+    );
+    assert_eq!(nw_src["error"], "federation_outbound_denied");
+    let nw_dst = super::super::peer_bus::handle_peer_send(
+        &a.ctx,
+        "lead-main",
+        "host-b:other",
+        "dispatch",
+        Some("t-nw2"),
+        "bad dst",
+        false,
+    );
+    assert_eq!(nw_dst["error"], "federation_outbound_denied");
+    let nw_body = serde_json::to_vec(&json!({
+        "thread_id": "t-nw-http",
+        "intent": "dispatch",
+        "from_actor": "other",
+        "to_actor": "coordinator",
+        "text": "unauthorized sender",
+        "reply_token": random_hex(32).unwrap(),
+        "expires_epoch": now_epoch_secs() + 600,
+    }))
+    .unwrap();
+    let (nw_status, _) = raw_signed_request(
+        b.addr,
+        &secret,
+        "host-a",
+        "POST",
+        PATH_DISPATCH,
+        now_epoch_secs(),
+        &random_hex(16).unwrap(),
+        &nw_body,
+        None,
+    );
+    assert_eq!(nw_status, 403);
+
+    // Same-thread followup issues a fresh one-shot token.
+    let fu = super::super::peer_bus::handle_peer_send(
+        &a.ctx,
+        "lead-main",
+        "host-b:coordinator",
+        "followup",
+        Some("t-fed-1"),
+        "Follow-up question",
+        true,
+    );
+    assert_eq!(fu["ok"], true);
+    let fu_token = b
+        .fed
+        .inbound_replies
+        .peek_grant(
+            "t-fed-1",
+            "coordinator",
+            "host-a",
+            "lead-main",
+            now_epoch_secs(),
+        )
+        .unwrap()
+        .reply_token;
+    assert_ne!(fu_token, grant_token);
+    let fu_reply = super::super::peer_bus::handle_peer_send(
+        &b.ctx,
+        "coordinator",
+        "host-a:lead-main",
+        "handback",
+        Some("t-fed-1"),
+        "Follow-up answer",
+        true,
+    );
+    assert_eq!(fu_reply["ok"], true);
+    let fu_replay_body = serde_json::to_vec(&json!({
+        "thread_id": "t-fed-1",
+        "from_actor": "coordinator",
+        "to_actor": "lead-main",
+        "text": "second replay",
+        "reply_token": fu_token,
+    }))
+    .unwrap();
+    let (fu_replay_status, _) = raw_signed_request(
+        a.addr,
+        &secret,
+        "host-b",
+        "POST",
+        PATH_REPLY,
+        now_epoch_secs(),
+        &random_hex(16).unwrap(),
+        &fu_replay_body,
+        None,
+    );
+    assert_eq!(fu_replay_status, 403);
+
+    // Expired reply_token -> 403.
+    let (exp_token, _) = a
+        .fed
+        .leases
+        .issue_lease(
+            "t-exp",
+            "host-b",
+            "coordinator",
+            "lead-main",
+            1,
+            now_epoch_secs() - 10,
+        )
+        .unwrap();
+    let exp_body = serde_json::to_vec(&json!({
+        "thread_id": "t-exp",
+        "from_actor": "coordinator",
+        "to_actor": "lead-main",
+        "text": "late reply",
+        "reply_token": exp_token,
+    }))
+    .unwrap();
+    let (exp_status, exp_json) = raw_signed_request(
+        a.addr,
+        &secret,
+        "host-b",
+        "POST",
+        PATH_REPLY,
+        now_epoch_secs(),
+        &random_hex(16).unwrap(),
+        &exp_body,
+        None,
+    );
+    assert_eq!(exp_status, 403);
+    assert_eq!(exp_json["error"], "reply_token_expired");
+    b.fed
+        .inbound_replies
+        .store_grant(
+            InboundReplyGrant {
+                thread_id: "t-exp-local".to_owned(),
+                local_actor: "coordinator".to_owned(),
+                return_node: "host-a".to_owned(),
+                return_actor: "lead-main".to_owned(),
+                reply_token: random_hex(32).unwrap(),
+                received_epoch: now_epoch_secs() - 20,
+                expires_epoch: now_epoch_secs() - 1,
+            },
+            now_epoch_secs() - 20,
+        )
+        .unwrap();
+    let exp_local = super::super::peer_bus::handle_peer_send(
+        &b.ctx,
+        "coordinator",
+        "host-a:lead-main",
+        "handback",
+        Some("t-exp-local"),
+        "late local reply",
+        true,
+    );
+    assert_eq!(exp_local["error"], "federation_reply_lease_expired");
+
+    // Tampered body / nonce replay / clock skew -> 401; oversize -> 413.
+    let now = now_epoch_secs();
+    let orig_sig = sign_request(
+        &secret,
+        "POST",
+        PATH_REPLY,
+        "host-b",
+        now,
+        "00112233445566778899aabbccddeeff",
+        br#"{"x":1}"#,
+    );
+    let (tamper_status, tamper_json) = raw_signed_request(
+        a.addr,
+        &secret,
+        "host-b",
+        "POST",
+        PATH_REPLY,
+        now,
+        "00112233445566778899aabbccddeeff",
+        br#"{"x":2}"#,
+        Some(&orig_sig),
+    );
+    assert_eq!(tamper_status, 401);
+    assert_eq!(tamper_json["error"], "bad_signature");
+
+    let replay_nonce = random_hex(16).unwrap();
+    let (ok_h, ok_health) = raw_signed_request(
+        b.addr,
+        &secret,
+        "host-a",
+        "GET",
+        PATH_HEALTH,
+        now,
+        &replay_nonce,
+        b"",
+        None,
+    );
+    assert_eq!(ok_h, 200);
+    assert!(ok_health["desktop_waiters_online"].is_u64());
+    assert!(ok_health["offline_waiters"].is_array());
+    assert!(ok_health["trusted_admin_bots"].is_array());
+    let (dup_n, dup_json) = raw_signed_request(
+        b.addr,
+        &secret,
+        "host-a",
+        "GET",
+        PATH_HEALTH,
+        now,
+        &replay_nonce,
+        b"",
+        None,
+    );
+    assert_eq!(dup_n, 401);
+    assert_eq!(dup_json["error"], "nonce_replay");
+
+    let (skew_old, skew_json) = raw_signed_request(
+        b.addr,
+        &secret,
+        "host-a",
+        "GET",
+        PATH_HEALTH,
+        now - 120,
+        &random_hex(16).unwrap(),
+        b"",
+        None,
+    );
+    assert_eq!(skew_old, 401);
+    assert_eq!(skew_json["error"], "timestamp_skew");
+
+    let (skew_fut, _) = raw_signed_request(
+        b.addr,
+        &secret,
+        "host-a",
+        "GET",
+        PATH_HEALTH,
+        now + 120,
+        &random_hex(16).unwrap(),
+        b"",
+        None,
+    );
+    assert_eq!(skew_fut, 401);
+
+    let big_body = vec![b'a'; 131_073];
+    let (big_status, _) = raw_signed_request(
+        b.addr,
+        &secret,
+        "host-a",
+        "POST",
+        PATH_DISPATCH,
+        now,
+        &random_hex(16).unwrap(),
+        &big_body,
+        None,
+    );
+    assert_eq!(big_status, 413);
+}
+
+#[test]
+fn federation_listen_addr_rejects_wildcard_and_public_ips() {
+    for bad in [
+        "0.0.0.0:18790",
+        "[::]:18790",
+        "8.8.8.8:18790",
+        "1.1.1.1:8080",
+        "100.128.0.1:18790",
+        "172.32.0.1:18790",
+    ] {
+        assert_eq!(
+            validate_federation_listen_addr(bad).unwrap_err(),
+            "federation_listen_addr_forbidden",
+            "expected forbidden for {bad}"
+        );
+    }
+    for ok in [
+        "127.0.0.1:18790",
+        "127.0.0.1:0",
+        "[::1]:18790",
+        "10.0.0.5:18790",
+        "172.16.0.1:18790",
+        "192.168.1.20:18790",
+        "100.64.0.10:18790",
+        "100.127.255.254:18790",
+    ] {
+        assert!(validate_federation_listen_addr(ok).is_ok());
+    }
+    let dir = temp_dir("cfg-disabled");
+    let disabled_cfg = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "federation": {"enabled": false},
+        "bots": [{"actor_key": "bot-main", "bot": 10, "keychain_service": "s", "keychain_account": "a"}],
+        "routes": [{
+            "lane_key": "bot-main-solo",
+            "channel": 100,
+            "bot_actor": "bot-main",
+            "surface": {"kind": "private_solo"},
+            "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q"), "conversation": "11111111-2222-3333-4444-555555555555"}
+        }]
+    });
+    assert!(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&disabled_cfg).unwrap()).unwrap()
+        )
+        .is_ok()
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn federation_v018_config_validation_trust_tiers_and_cf_access() {
+    assert!(is_valid_federation_tunnel_url(
+        "wss://hub.example.com/v1/federation/tunnel"
+    ));
+    assert!(is_valid_federation_tunnel_url("wss://hub.example.com"));
+    assert!(is_valid_federation_tunnel_url(
+        "ws://127.0.0.1:18790/v1/federation/tunnel"
+    ));
+    assert!(is_valid_federation_tunnel_url("ws://localhost:18790"));
+    assert!(!is_valid_federation_tunnel_url(
+        "ws://hub.example.com/v1/federation/tunnel"
+    ));
+    assert!(!is_valid_federation_tunnel_url(
+        "ws://8.8.8.8:18790/v1/federation/tunnel"
+    ));
+    assert!(!is_valid_federation_tunnel_url(
+        "wss://user:pass@hub.example.com/v1/federation/tunnel"
+    ));
+    assert!(!is_valid_federation_tunnel_url(
+        "wss://hub.example.com/wrong"
+    ));
+
+    let parsed = parse_tunnel_url("wss://hub.example.com").unwrap();
+    assert!(parsed.is_tls);
+    assert_eq!(parsed.port, 443);
+    assert_eq!(parsed.path, PATH_TUNNEL);
+
+    // Backward-compatible deserialization defaults to CrossOwnerPeer with empty domains.
+    let legacy: FederationNodeConfig = serde_json::from_value(json!({
+        "node_id": "peer-a",
+        "base_url": "http://127.0.0.1:18790",
+        "secret_env": "BB_TEST_SECRET"
+    }))
+    .unwrap();
+    assert_eq!(legacy.trust_tier, NodeTrustTier::CrossOwnerPeer);
+    assert!(legacy.allowed_trust_domains.is_empty());
+    assert!(legacy.tunnel_url.is_none());
+
+    let dir = temp_dir("cfg-v018");
+    // Outbound-only Spoke with empty listen_addr + wss tunnel_url compiles cleanly.
+    let spoke_ok = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "federation": {
+            "enabled": true,
+            "node_id": "spoke-a",
+            "listen_addr": "",
+            "nodes": [{
+                "node_id": "hub-main",
+                "trust_tier": "same_owner",
+                "allowed_trust_domains": ["work"],
+                "tunnel_url": "wss://hub.example.com/v1/federation/tunnel",
+                "secret_env": "BB_TEST_SECRET",
+                "cf_access_client_id_env": "BB_CF_ID",
+                "cf_access_client_secret_env": "BB_CF_SECRET"
+            }]
+        },
+        "bots": [{"actor_key": "bot-main", "bot": 10, "keychain_service": "s", "keychain_account": "a"}],
+        "routes": [{
+            "lane_key": "bot-main-solo",
+            "channel": 100,
+            "bot_actor": "bot-main",
+            "trust_domain": "work",
+            "surface": {"kind": "private_solo"},
+            "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q"), "conversation": "11111111-2222-3333-4444-555555555555"}
+        }]
+    });
+    assert!(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&spoke_ok).unwrap()).unwrap()
+        )
+        .is_ok()
+    );
+
+    // Empty listen_addr without any tunnel_url fails.
+    let mut bad_listen = spoke_ok.clone();
+    bad_listen["federation"]["nodes"][0] = json!({
+        "node_id": "hub-main",
+        "trust_tier": "same_owner",
+        "secret_env": "BB_TEST_SECRET"
+    });
+    assert_eq!(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_listen).unwrap()).unwrap()
+        )
+        .unwrap_err(),
+        "federation_listen_addr_invalid"
+    );
+
+    // Half-configured CF Access credential pair fails.
+    let mut bad_cf = spoke_ok.clone();
+    bad_cf["federation"]["nodes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("cf_access_client_secret_env");
+    assert_eq!(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_cf).unwrap()).unwrap()
+        )
+        .unwrap_err(),
+        "daemon_federation_config"
+    );
+
+    // Restricted trust domain in allowed_trust_domains fails closed.
+    let mut bad_dom = spoke_ok.clone();
+    bad_dom["federation"]["nodes"][0]["allowed_trust_domains"] = json!(["family_restricted"]);
+    assert_eq!(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_dom).unwrap()).unwrap()
+        )
+        .unwrap_err(),
+        "restricted_federation_forbidden"
+    );
+
+    // CF Access header loading returns None when unset, resolves both headers,
+    // and rejects incomplete pairs without mutating process env.
+    let cfg_none = FederationConfig::default();
+    assert!(
+        load_cf_access_headers(&cfg_none, &legacy)
+            .unwrap()
+            .is_none()
+    );
+    let cf_node = FederationNodeConfig {
+        node_id: "hub-cf".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        cf_access_client_id_env: Some("BB_CF_ID".to_owned()),
+        cf_access_client_secret_env: Some("BB_CF_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let cf_ok = resolve_cf_access_headers_with(
+        &cfg_none,
+        &cf_node,
+        &|k| match k {
+            "BB_CF_ID" => Ok("client-id-123".to_owned()),
+            "BB_CF_SECRET" => Ok("client-secret-456".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        },
+        &|_, _| Err("unused"),
+    )
+    .unwrap();
+    assert_eq!(
+        cf_ok,
+        Some(("client-id-123".to_owned(), "client-secret-456".to_owned()))
+    );
+    let cf_half = FederationNodeConfig {
+        cf_access_client_secret_env: None,
+        ..cf_node
+    };
+    assert_eq!(
+        resolve_cf_access_headers_with(
+            &cfg_none,
+            &cf_half,
+            &|k| match k {
+                "BB_CF_ID" => Ok("client-id-123".to_owned()),
+                _ => Err(std::env::VarError::NotPresent),
+            },
+            &|_, _| Err("unused"),
+        )
+        .unwrap_err(),
+        "federation_cf_access_incomplete"
+    );
+
+    // TunnelFrame Ping/Pong serde round-trip.
+    for frame in [TunnelFrame::Ping { ts: 42 }, TunnelFrame::Pong { ts: 42 }] {
+        let raw = serde_json::to_string(&frame).unwrap();
+        let decoded: TunnelFrame = serde_json::from_str(&raw).unwrap();
+        match (frame, decoded) {
+            (TunnelFrame::Ping { ts: a }, TunnelFrame::Ping { ts: b })
+            | (TunnelFrame::Pong { ts: a }, TunnelFrame::Pong { ts: b }) => assert_eq!(a, b),
+            other => panic!("unexpected round-trip mismatch: {other:?}"),
+        }
+    }
+
+    // Jittered backoff stays within ±20% and capped at 30s.
+    assert!(jittered_backoff_duration(0, 0) >= Duration::from_millis(800));
+    assert!(jittered_backoff_duration(0, 40) <= Duration::from_millis(1200));
+    assert!(jittered_backoff_duration(99, 40) <= Duration::from_secs(30));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn federated_header_and_envelopes_en_mode_have_no_cjk() {
+    let hdr = format_federated_header("node-a", "ops", "reply", Locale::En);
+    assert_eq!(hdr, "-# 🌐 From node-a:ops · reply");
+    assert!(!hdr.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+    let env = format_federated_dispatch_envelope(
+        "node-a",
+        "ops",
+        "worker",
+        PeerIntent::Dispatch,
+        "t-1",
+        "check",
+        true,
+        Locale::En,
+    );
+    assert!(!env.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+}
+
+fn build_deferred_test_context(
+    tag: &str,
+    listen_addr: SocketAddr,
+    secret: &[u8],
+) -> (PathBuf, Arc<DesktopIpcContext>, Arc<FederationManager>) {
+    let dir = temp_dir(tag);
+    let state_dir = dir.join("state");
+    let queue_dir = dir.join("q-main");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&queue_dir).unwrap();
+    let cfg = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": state_dir,
+        "bots": [{
+            "actor_key": "bot-main",
+            "bot": 10,
+            "keychain_service": "s",
+            "keychain_account": "a"
+        }],
+        "routes": [{
+            "lane_key": "bot-main-solo",
+            "channel": 100,
+            "bot_actor": "bot-main",
+            "surface": {"kind": "private_solo"},
+            "runtime": {
+                "kind": "desktop_pull",
+                "queue_dir": queue_dir,
+                "conversation": "11111111-2222-3333-4444-555555555555"
+            }
+        }]
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&cfg).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let fed_cfg = FederationConfig {
+        enabled: true,
+        node_id: "host-a".to_owned(),
+        listen_addr: listen_addr.to_string(),
+        keychain_service: None,
+        default_reply_ttl_secs: 1800,
+        max_clock_skew_secs: 60,
+        max_body_bytes: 131_072,
+        nodes: vec![FederationNodeConfig {
+            node_id: "host-b".to_owned(),
+            base_url: "http://127.0.0.1:9".to_owned(),
+            secret_env: None,
+            ..Default::default()
+        }],
+    };
+    let mut overrides = BTreeMap::new();
+    overrides.insert("host-b".to_owned(), secret.to_vec());
+    let fed =
+        Arc::new(FederationManager::open_with_config(fed_cfg, &state_dir, overrides).unwrap());
+    let q = DesktopQueue::open(&queue_dir).unwrap();
+    let mut queues = BTreeMap::new();
+    queues.insert("bot-main".to_owned(), q);
+    let hub = Arc::new(DesktopHub::new(queues));
+    let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+    let model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+        &daemon,
+    ));
+    let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon,
+        hub: Some(hub),
+        telemetry,
+        socket_path: dir.join("desktop.sock"),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones,
+        conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+        overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        )),
+        model_catalog,
+        explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(super::super::ask::AskStore::new()),
+        session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+        federation: Some(Arc::clone(&fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping,
+    });
+    (dir, ctx, fed)
+}
+
+#[test]
+fn federation_bind_backoff_schedule_matches_spec() {
+    assert_eq!(FEDERATION_BIND_BACKOFF_SECS, &[2, 5, 15, 30]);
+}
+
+#[test]
+fn federation_deferred_bind_does_not_block_and_auto_rebinds_when_port_frees() {
+    let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_addr = blocker.local_addr().unwrap();
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let (dir, ctx, fed) = build_deferred_test_context("deferred-rebind", busy_addr, &secret);
+    let stopping = Arc::clone(&ctx.stopping);
+    let srv = spawn_federation_server_with_backoff(
+        Arc::clone(&ctx),
+        Arc::clone(&stopping),
+        vec![Duration::from_millis(20), Duration::from_millis(40)],
+    )
+    .unwrap()
+    .unwrap();
+    assert!(srv.local_addr.is_none());
+    assert_eq!(fed.status_snapshot()["listener_bound"], false);
+    drop(blocker);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !fed.listener_snapshot().bound {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(fed.listener_snapshot().bound);
+    let (code, body) = raw_signed_request(
+        busy_addr,
+        &secret,
+        "host-b",
+        "GET",
+        PATH_HEALTH,
+        now_epoch_secs(),
+        "00112233445566778899aabbccddeeff",
+        b"",
+        None,
+    );
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["rebind_count"], 1);
+    stopping.store(true, Ordering::Release);
+    srv.wake_and_join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn federation_unbound_backoff_wakes_immediately_on_stop() {
+    let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy_addr = blocker.local_addr().unwrap();
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let (dir, ctx, fed) = build_deferred_test_context("unbound-wake", busy_addr, &secret);
+    let stopping = Arc::clone(&ctx.stopping);
+    let srv = spawn_federation_server_with_backoff(
+        Arc::clone(&ctx),
+        Arc::clone(&stopping),
+        vec![Duration::from_secs(30)],
+    )
+    .unwrap()
+    .unwrap();
+    assert!(srv.local_addr.is_none());
+    assert!(!fed.listener_snapshot().bound);
+    let start = Instant::now();
+    stopping.store(true, Ordering::Release);
+    srv.wake_and_join();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    drop(blocker);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn federated_inbound_intents_default_to_suppress_push_except_escalate() {
+    for intent in [
+        PeerIntent::Dispatch,
+        PeerIntent::Followup,
+        PeerIntent::Handback,
+        PeerIntent::Notify,
+    ] {
+        assert_eq!(
+            super::super::turn::peer_reply_notify_for_intent(intent, false),
+            super::super::turn::PeerReplyNotify::SuppressPush
+        );
+        assert_eq!(
+            super::super::turn::peer_reply_notify_for_intent(intent, true),
+            super::super::turn::PeerReplyNotify::SuppressPush
+        );
+    }
+    assert_eq!(
+        super::super::turn::peer_reply_notify_for_intent(PeerIntent::Escalate, false),
+        super::super::turn::PeerReplyNotify::AllowPush
+    );
+    assert_eq!(
+        super::super::turn::peer_reply_notify_for_intent(PeerIntent::Escalate, true),
+        super::super::turn::PeerReplyNotify::SuppressPush
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_same_owner_context(
+    tag: &str,
+    node_id: &str,
+    listen_addr: &str,
+    bot_id: u64,
+    channel_id: u64,
+    trust_domain: &str,
+    peer_cfg: FederationNodeConfig,
+    secret: &[u8],
+) -> (PathBuf, Arc<DesktopIpcContext>, Arc<FederationManager>) {
+    let dir = temp_dir(tag);
+    let state_dir = dir.join("state");
+    let queue_dir = dir.join("q-main");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&queue_dir).unwrap();
+    let cfg = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": state_dir,
+        "bots": [{
+            "actor_key": format!("bot-{node_id}"),
+            "bot": bot_id,
+            "display_name": format!("Bot {node_id}"),
+            "keychain_service": "s",
+            "keychain_account": "a"
+        }],
+        "routes": [{
+            "lane_key": format!("lane-{node_id}"),
+            "channel": channel_id,
+            "bot_actor": format!("bot-{node_id}"),
+            "trust_domain": trust_domain,
+            "surface": {"kind": "private_solo"},
+            "runtime": {
+                "kind": "desktop_pull",
+                "queue_dir": queue_dir,
+                "conversation": "11111111-2222-3333-4444-555555555555"
+            }
+        }]
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&cfg).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let peer_id = peer_cfg.node_id.clone();
+    let fed_cfg = FederationConfig {
+        enabled: true,
+        node_id: node_id.to_owned(),
+        listen_addr: listen_addr.to_owned(),
+        keychain_service: None,
+        default_reply_ttl_secs: 1800,
+        max_clock_skew_secs: 60,
+        max_body_bytes: 131_072,
+        nodes: vec![peer_cfg],
+    };
+    let mut overrides = BTreeMap::new();
+    overrides.insert(peer_id, secret.to_vec());
+    let fed =
+        Arc::new(FederationManager::open_with_config(fed_cfg, &state_dir, overrides).unwrap());
+    let q = DesktopQueue::open(&queue_dir).unwrap();
+    let mut queues = BTreeMap::new();
+    queues.insert(format!("bot-{node_id}"), q);
+    let hub = Arc::new(DesktopHub::new(queues));
+    let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+    let model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+        &daemon,
+    ));
+    let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+    let stopping = Arc::new(AtomicBool::new(false));
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon,
+        hub: Some(hub),
+        telemetry,
+        socket_path: dir.join("desktop.sock"),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones,
+        conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+        overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        )),
+        model_catalog,
+        explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(super::super::ask::AskStore::new()),
+        session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+        federation: Some(Arc::clone(&fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping,
+    });
+    (dir, ctx, fed)
+}
+
+#[test]
+fn reverse_wss_tunnel_handshake_multiplexing_topology_and_slash_controls() {
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let hub_peer_cfg = FederationNodeConfig {
+        node_id: "spoke-1".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["work".to_owned()],
+        secret_env: Some("BB_TEST_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let (hub_dir, hub_ctx, hub_fed) = build_same_owner_context(
+        "tun-hub",
+        "hub-1",
+        "127.0.0.1:0",
+        10,
+        100,
+        "personal",
+        hub_peer_cfg,
+        &secret,
+    );
+    let hub_srv = spawn_federation_server(Arc::clone(&hub_ctx), Arc::clone(&hub_ctx.stopping))
+        .unwrap()
+        .unwrap();
+    let hub_addr = hub_srv.local_addr.unwrap();
+
+    // 1. Bad signature and nonce replay on WS upgrade are rejected with 401.
+    let (bad_st, bad_json) = raw_signed_request(
+        hub_addr,
+        b"wrong-secret-0000000000000000000",
+        "spoke-1",
+        "GET",
+        PATH_TUNNEL,
+        now_epoch_secs(),
+        &random_hex(16).unwrap(),
+        b"",
+        None,
+    );
+    assert_eq!(bad_st, 401);
+    assert_eq!(bad_json["error"], "bad_signature");
+
+    let replay_nonce = random_hex(16).unwrap();
+    let (missing_ws_st, _) = raw_signed_request(
+        hub_addr,
+        &secret,
+        "spoke-1",
+        "GET",
+        PATH_TUNNEL,
+        now_epoch_secs(),
+        &replay_nonce,
+        b"",
+        None,
+    );
+    assert_eq!(missing_ws_st, 400);
+    let (replay_ws_st, replay_ws_json) = raw_signed_request(
+        hub_addr,
+        &secret,
+        "spoke-1",
+        "GET",
+        PATH_TUNNEL,
+        now_epoch_secs(),
+        &replay_nonce,
+        b"",
+        None,
+    );
+    assert_eq!(replay_ws_st, 401);
+    assert_eq!(replay_ws_json["error"], "nonce_replay");
+
+    // 2. Outbound-only Spoke (empty listen_addr) connects over ws://127.0.0.1:<port>/v1/federation/tunnel.
+    let spoke_peer_cfg = FederationNodeConfig {
+        node_id: "hub-1".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["work".to_owned()],
+        tunnel_url: Some(format!("ws://{hub_addr}{PATH_TUNNEL}")),
+        secret_env: Some("BB_TEST_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let (spoke_dir, spoke_ctx, spoke_fed) = build_same_owner_context(
+        "tun-spoke",
+        "spoke-1",
+        "",
+        20,
+        200,
+        "work",
+        spoke_peer_cfg,
+        &secret,
+    );
+    let spoke_srv =
+        spawn_federation_server(Arc::clone(&spoke_ctx), Arc::clone(&spoke_ctx.stopping))
+            .unwrap()
+            .unwrap();
+    assert!(spoke_srv.local_addr.is_none());
+    assert!(spoke_fed.listener_snapshot().outbound_only);
+
+    // Wait for tunnel connection + initial TopologySync.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && (!hub_fed.tunnels.has_session("spoke-1")
+            || hub_fed.topology.resolve_channel_owner(200).is_none())
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        hub_fed.tunnels.has_session("spoke-1"),
+        "tunnel did not connect"
+    );
+    let owner = hub_fed.topology.resolve_channel_owner(200).unwrap();
+    assert_eq!(owner.node_id, "spoke-1");
+    assert!(owner.online);
+
+    // 3. Health probe seamlessly traverses ReverseTunnel even though spoke base_url is empty.
+    let health = hub_fed.probe_node_health(hub_fed.node_config("spoke-1").unwrap());
+    assert_eq!(health["reachable"], true, "health={health}");
+    assert_eq!(health["transport"], "reverse_tunnel");
+    assert_eq!(health["trust_tier"], "same_owner");
+
+    // 4. Multiplexed concurrent RPC calls over the single ReverseTunnel connection.
+    let responses = thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            hub_fed.call_remote_control(
+                "spoke-1",
+                PATH_CONTROL_STATUS_ALL,
+                &json!({"locale": "en"}),
+                Duration::from_secs(5),
+            )
+        });
+        let h2 = s.spawn(|| {
+            hub_fed.call_remote_control(
+                "spoke-1",
+                PATH_CONTROL_QUOTA,
+                &json!({"locale": "en"}),
+                Duration::from_secs(5),
+            )
+        });
+        let h3 = s.spawn(|| {
+            hub_fed.call_remote_control(
+                "spoke-1",
+                PATH_CONTROL_JOBS,
+                &json!({"locale": "en"}),
+                Duration::from_secs(5),
+            )
+        });
+        (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+    });
+    assert_eq!(responses.0.unwrap()["node_id"], "spoke-1");
+    assert_eq!(responses.1.unwrap()["node_id"], "spoke-1");
+    assert_eq!(responses.2.unwrap()["node_id"], "spoke-1");
+
+    // 5. Channel-scoped slash proxy checks (`/status current`, `/model`, `/stop`, `/compact`, `/cmd`, autocomplete, component).
+    for (cmd, opts) in [
+        ("status", json!({"scope": "current"})),
+        ("model", json!({})),
+        ("stop", json!({})),
+        ("compact", json!({})),
+        ("cmd", json!({"command": "review"})),
+    ] {
+        let res = hub_fed
+            .call_remote_control(
+                "spoke-1",
+                PATH_CONTROL_SLASH,
+                &json!({
+                    "command": cmd,
+                    "channel_id": 200,
+                    "locale": "en",
+                    "is_owner": true,
+                    "options": opts,
+                }),
+                Duration::from_secs(5),
+            )
+            .unwrap_or_else(|e| panic!("slash {cmd} failed: {e}"));
+        assert_eq!(res["ok"], true);
+        assert!(res["v2_payload"].is_array(), "missing v2_payload for {cmd}");
+    }
+    let ac = hub_fed
+        .call_remote_control(
+            "spoke-1",
+            PATH_CONTROL_AUTOCOMPLETE,
+            &json!({"command": "cmd", "channel_id": 200, "focused": "", "locale": "en"}),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(ac["choices"].is_array());
+    let comp = hub_fed
+        .call_remote_control(
+            "spoke-1",
+            PATH_CONTROL_COMPONENT,
+            &json!({"action": "lane_compact", "lane_key": "lane-spoke-1", "value": "", "locale": "en"}),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert!(comp["v2_payload"].is_array());
+
+    // 6. Forced drop triggers automatic reconnect.
+    hub_fed.tunnels.force_close_session("spoke-1");
+    let drop_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < drop_deadline && hub_fed.tunnels.has_session("spoke-1") {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let reconn_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < reconn_deadline && !hub_fed.tunnels.has_session("spoke-1") {
+        thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        hub_fed.tunnels.has_session("spoke-1"),
+        "spoke failed to reconnect after forced drop"
+    );
+
+    spoke_ctx.stopping.store(true, Ordering::Release);
+    spoke_srv.wake_and_join();
+    hub_ctx.stopping.store(true, Ordering::Release);
+    hub_srv.wake_and_join();
+    let _ = fs::remove_dir_all(&spoke_dir);
+    let _ = fs::remove_dir_all(&hub_dir);
+}
+
+#[test]
+fn topology_registry_enforces_domain_isolation_and_single_home_node() {
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let peer_work = FederationNodeConfig {
+        node_id: "node-w".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["work".to_owned()],
+        secret_env: Some("BB_TEST_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let (dir, ctx, fed) = build_same_owner_context(
+        "topo-check",
+        "hub",
+        "127.0.0.1:0",
+        10,
+        100,
+        "personal",
+        peer_work.clone(),
+        &secret,
+    );
+
+    let valid_snap = NodeTopologySnapshot {
+        node_id: "node-w".to_owned(),
+        version: "0.18.0".to_owned(),
+        bots: vec![RemoteBotSummary {
+            actor_key: "w-bot".to_owned(),
+            bot_id: 20,
+            display_name: "Work".to_owned(),
+            online: true,
+        }],
+        routes: vec![RemoteRouteSummary {
+            lane_key: "w-solo".to_owned(),
+            bot_actor: "w-bot".to_owned(),
+            channel_id: 200,
+            trust_domain: "work".to_owned(),
+            is_desktop: true,
+            in_flight: false,
+            queued: 0,
+            model_label: "gemini".to_owned(),
+            display_name: "Work".to_owned(),
+        }],
+        clones: vec![RemoteCloneSummary {
+            clone_id: "clone-w-1".to_owned(),
+            name: "Fix".to_owned(),
+            owner_bot: "w-bot".to_owned(),
+            thread_id: 201,
+            parent_channel: 200,
+            trust_domain: "work".to_owned(),
+            engine: "agy".to_owned(),
+            is_desktop_proxy: false,
+            in_flight: false,
+        }],
+        active_routes: 0,
+        active_clones: 0,
+        pending_ask_count: 0,
+        offline_waiters_count: 0,
+        degraded_lanes_count: 0,
+        updated_epoch: now_epoch_secs(),
+    };
+
+    // CrossOwnerPeer rejected.
+    let cross_peer = FederationNodeConfig {
+        trust_tier: NodeTrustTier::CrossOwnerPeer,
+        ..peer_work.clone()
+    };
+    assert_eq!(
+        fed.topology
+            .register_snapshot(&ctx.daemon, &ctx.clones, &cross_peer, valid_snap.clone())
+            .unwrap_err()
+            .kind,
+        "trust_tier_forbidden"
+    );
+
+    // SameOwner with empty allowed_trust_domains rejected fail-closed.
+    let empty_dom_peer = FederationNodeConfig {
+        allowed_trust_domains: Vec::new(),
+        ..peer_work.clone()
+    };
+    assert_eq!(
+        fed.topology
+            .register_snapshot(
+                &ctx.daemon,
+                &ctx.clones,
+                &empty_dom_peer,
+                valid_snap.clone()
+            )
+            .unwrap_err()
+            .kind,
+        "trust_domain_denied"
+    );
+
+    // Disallowed trust domain in route rejected fail-closed.
+    let mut bad_dom_snap = valid_snap.clone();
+    bad_dom_snap.routes[0].trust_domain = "personal".to_owned();
+    assert_eq!(
+        fed.topology
+            .register_snapshot(&ctx.daemon, &ctx.clones, &peer_work, bad_dom_snap)
+            .unwrap_err()
+            .kind,
+        "trust_domain_denied"
+    );
+
+    // Bot ID collision with local daemon rejected fail-closed.
+    let mut dup_bot_snap = valid_snap.clone();
+    dup_bot_snap.bots[0].bot_id = 10;
+    assert_eq!(
+        fed.topology
+            .register_snapshot(&ctx.daemon, &ctx.clones, &peer_work, dup_bot_snap)
+            .unwrap_err()
+            .kind,
+        "bot_id_conflict"
+    );
+
+    // Channel ID collision with local daemon rejected fail-closed.
+    let mut dup_ch_snap = valid_snap.clone();
+    dup_ch_snap.routes[0].channel_id = 100;
+    assert_eq!(
+        fed.topology
+            .register_snapshot(&ctx.daemon, &ctx.clones, &peer_work, dup_ch_snap)
+            .unwrap_err()
+            .kind,
+        "channel_id_conflict"
+    );
+
+    // Valid snapshot registers cleanly and clears prior conflict.
+    assert!(
+        fed.topology
+            .register_snapshot(&ctx.daemon, &ctx.clones, &peer_work, valid_snap.clone())
+            .is_ok()
+    );
+    assert!(fed.topology.conflicts().is_empty());
+    assert_eq!(
+        fed.topology.resolve_channel_owner(201).unwrap().node_id,
+        "node-w"
+    );
+
+    // Second remote node colliding on bot_id or thread_id rejected fail-closed.
+    let peer_w2 = FederationNodeConfig {
+        node_id: "node-w2".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["work".to_owned()],
+        secret_env: Some("BB_TEST_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let mut cross_dup = valid_snap.clone();
+    cross_dup.node_id = "node-w2".to_owned();
+    assert_eq!(
+        fed.topology
+            .register_snapshot(&ctx.daemon, &ctx.clones, &peer_w2, cross_dup.clone())
+            .unwrap_err()
+            .kind,
+        "bot_id_conflict"
+    );
+    cross_dup.bots[0].bot_id = 30;
+    cross_dup.routes[0].channel_id = 201;
+    assert_eq!(
+        fed.topology
+            .register_snapshot(&ctx.daemon, &ctx.clones, &peer_w2, cross_dup)
+            .unwrap_err()
+            .kind,
+        "channel_id_conflict"
+    );
+
+    // Disconnect marks owner offline while preserving owner lookup for clear error card.
+    fed.topology.mark_node_disconnected("node-w");
+    let offline_owner = fed.topology.resolve_channel_owner(200).unwrap();
+    assert!(!offline_owner.online);
+    assert_eq!(offline_owner.node_id, "node-w");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_quota_and_jobs_panels_render_remote_degraded_without_blocking_local() {
+    let q_snap = crate::daemon::quota::QuotaSnapshot {
+        fetched_epoch: 1000,
+        agy_detected: true,
+        agy_gemini_5h: Some(crate::daemon::quota::QuotaBucket {
+            remaining_pct: 80,
+            reset_time: None,
+            reset_epoch: Some(4600),
+            window_mins: Some(300),
+        }),
+        ..Default::default()
+    };
+    let single_q = crate::daemon::quota::build_quota_v2_panel_at_in(&q_snap, 1010, Locale::En);
+    assert!(!single_q.to_string().contains("Local Node"));
+
+    let multi_q = crate::daemon::quota::build_quota_v2_panel_with_remote_at_in(
+        &q_snap,
+        &[
+            (
+                "workstation".to_owned(),
+                Ok(json!({
+                    "pools": [{"pool": "gemini", "section": "💎 Gemini\n80%"}]
+                })),
+            ),
+            ("standby".to_owned(), Err("tunnel_disconnected".to_owned())),
+        ],
+        1010,
+        Locale::En,
+    );
+    let mq_str = multi_q.to_string();
+    assert!(mq_str.contains("Local Node"));
+    assert!(mq_str.contains("workstation"));
+    assert!(mq_str.contains("standby"));
+    assert!(mq_str.contains("tunnel_disconnected"));
+
+    let base_jobs = crate::daemon::jobs::build_jobs_v2_panel_with_wakes_in(
+        &crate::daemon::jobs::JobsSnapshot {
+            entries: Vec::new(),
+            source_missing: true,
+        },
+        crate::daemon::jobs::JobsView::Overview,
+        "all",
+        None,
+        Locale::En,
+        None,
+        &[],
+    );
+    let multi_jobs = crate::daemon::jobs::append_remote_jobs_sections_to_v2(
+        base_jobs,
+        &[
+            (
+                "workstation".to_owned(),
+                Ok(json!({
+                    "source_missing": false,
+                    "active_count": 3,
+                    "disabled_count": 1,
+                    "failed_count": 0,
+                    "blocked_count": 0,
+                    "pending_wakes_count": 0,
+                    "issue_lines": []
+                })),
+            ),
+            ("standby".to_owned(), Err("tunnel_timeout".to_owned())),
+        ],
+        Locale::En,
+    );
+    let mj_str = multi_jobs.to_string();
+    assert!(mj_str.contains("workstation"));
+    assert!(mj_str.contains("active `3`"));
+    assert!(mj_str.contains("standby"));
+    assert!(mj_str.contains("tunnel_timeout"));
+
+    // `/status all` renders both healthy and offline SameOwner nodes while
+    // preserving the CrossOwnerPeer Federation drawer unchanged.
+    let dir = temp_dir("status-all-multi");
+    let state_dir = dir.join("state");
+    let queue_dir = dir.join("q-local");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&queue_dir).unwrap();
+    let cfg = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": state_dir,
+        "bots": [{
+            "actor_key": "local-bot",
+            "bot": 10,
+            "keychain_service": "s",
+            "keychain_account": "a"
+        }],
+        "routes": [{
+            "lane_key": "local-solo",
+            "channel": 100,
+            "bot_actor": "local-bot",
+            "surface": {"kind": "private_solo"},
+            "runtime": {
+                "kind": "desktop_pull",
+                "queue_dir": queue_dir,
+                "conversation": "11111111-2222-3333-4444-555555555555"
+            }
+        }]
+    });
+    let daemon = ValidatedDaemon::compile(
+        DaemonConfig::from_json_bytes(&serde_json::to_vec(&cfg).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let telemetry = DaemonTelemetry::new(&daemon);
+    let overrides = super::super::overrides::RuntimeOverridesStore::open(&state_dir);
+    let model_catalog = super::super::model_catalog::ModelCatalogStore::from_daemon(&daemon);
+    let live_routes: Vec<_> = daemon
+        .routes
+        .iter()
+        .filter(|r| r.spec.mode.is_live())
+        .cloned()
+        .collect();
+    let fed_summary = json!({
+        "enabled": true,
+        "listener_bound": true,
+        "probed_epoch": 1000,
+        "configured_nodes": 3,
+        "nodes": [
+            {"node_id": "partner-mac", "trust_tier": "cross_owner_peer", "reachable": true, "healthy": true, "version": "0.18.0"},
+            {"node_id": "workstation", "trust_tier": "same_owner", "reachable": true, "healthy": true, "version": "0.18.0"},
+            {"node_id": "standby", "trust_tier": "same_owner", "reachable": false, "healthy": false, "error": "tunnel_disconnected"}
+        ]
+    });
+    let status_v2 = super::super::slash::build_status_v2_panel_with_remote_in(
+        &daemon,
+        &live_routes,
+        None,
+        &telemetry,
+        None,
+        &overrides,
+        &model_catalog,
+        &dir.join("d.sock"),
+        100,
+        "all",
+        Some(&q_snap),
+        1010,
+        Locale::En,
+        true,
+        &json!([]),
+        Some(&fed_summary),
+        &[
+            (
+                "workstation".to_owned(),
+                Ok(json!({
+                    "bots_online": 1,
+                    "bots_total": 1,
+                    "uptime_secs": 120,
+                    "assistants": [{
+                        "display_name": "Ops",
+                        "model_label": "gemini-4-neon-high",
+                        "in_flight": false
+                    }],
+                    "active_clones": []
+                })),
+            ),
+            ("standby".to_owned(), Err("tunnel_disconnected".to_owned())),
+        ],
+    );
+    let st_str = status_v2.to_string();
+    assert!(st_str.contains("Node `workstation` · 1/1 online"));
+    assert!(st_str.contains("Node `standby` · offline/timeout"));
+    assert!(st_str.contains("Federation · 1/1 healthy"));
+    assert!(st_str.contains("partner-mac"));
+    let _ = fs::remove_dir_all(&dir);
+}

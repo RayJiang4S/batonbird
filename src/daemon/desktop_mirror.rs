@@ -464,6 +464,88 @@ fn is_explicit_silent_directive(raw: &str) -> bool {
     non_empty.next_back().is_some_and(line_has_silent_directive)
 }
 
+fn is_silent_directive_delim(c: char) -> bool {
+    c.is_whitespace() || matches!(c, ':' | '：' | '-' | '—' | '·' | '|' | ',' | '，')
+}
+
+fn strip_leading_silent_tag(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        let low = trimmed.to_ascii_lowercase();
+        let mut stripped = None;
+        for tag in ["[silent]", "[no_mirror]"] {
+            if let Some(after) = low.strip_prefix(tag) {
+                let consumed = trimmed.len() - after.len();
+                let tail = &trimmed[consumed..];
+                if tail.is_empty() {
+                    stripped = Some("");
+                    break;
+                }
+                if tail.starts_with(is_silent_directive_delim) {
+                    // Preserve grammatical English prose like "`[SILENT]` suppresses ...":
+                    // horizontal whitespace only followed by an ASCII lowercase letter.
+                    let after_horiz = tail.trim_start_matches([' ', '\t']);
+                    let only_horiz_ws = after_horiz.len() < tail.len()
+                        && !after_horiz.starts_with(is_silent_directive_delim);
+                    if only_horiz_ws
+                        && after_horiz
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_lowercase())
+                    {
+                        return s;
+                    }
+                    stripped = Some(tail.trim_start_matches(is_silent_directive_delim));
+                    break;
+                }
+            }
+        }
+        match stripped {
+            Some(next) if next.len() < s.len() => s = next,
+            _ => return s,
+        }
+    }
+}
+
+fn strip_trailing_silent_tag(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_end();
+        let low = trimmed.to_ascii_lowercase();
+        let mut stripped = None;
+        for tag in ["[silent]", "[no_mirror]"] {
+            if let Some(before) = low.strip_suffix(tag) {
+                let head = &trimmed[..before.len()];
+                if head.is_empty() || head.ends_with(is_silent_directive_delim) {
+                    stripped = Some(head.trim_end_matches(is_silent_directive_delim));
+                    break;
+                }
+            }
+        }
+        match stripped {
+            Some(next) if next.len() < s.len() => s = next,
+            _ => return s,
+        }
+    }
+}
+
+/// Strip accidental leading/trailing `[SILENT]` / `[NO_MIRROR]` protocol tags
+/// from human replies when `desktop_reply_mode: "auto"` or `UserExplicit`
+/// mirroring refuses to silence the reply. Falls back to `raw.trim()` if
+/// stripping would leave empty content.
+pub(crate) fn strip_accidental_silent_directives(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let after_lead = strip_leading_silent_tag(trimmed);
+    let after_both = strip_trailing_silent_tag(after_lead).trim();
+    if after_both.is_empty() {
+        trimmed.to_owned()
+    } else {
+        after_both.to_owned()
+    }
+}
+
 fn is_listener_heartbeat_reply(raw: &str) -> bool {
     if is_silent_reply_marker(raw) {
         return true;
@@ -893,7 +975,8 @@ pub fn format_mirrored_assistant_reply(
     home_dir: Option<&Path>,
     locale: Locale,
 ) -> String {
-    let cleaned = redact_mirror_text(raw.trim(), workspace_root, home_dir);
+    let stripped = strip_accidental_silent_directives(raw);
+    let cleaned = redact_mirror_text(stripped.trim(), workspace_root, home_dir);
     format!("{}\n{cleaned}", mirror_desktop_reply_header(locale))
 }
 
@@ -2649,12 +2732,13 @@ impl DesktopMirrorState {
                                 thread::sleep(Duration::from_millis(SAME_TICK_PACE_MS));
                             }
                             let target_ch = Id::new(channel).unwrap_or(self.channel);
+                            let cleaned_raw = strip_accidental_silent_directives(&raw);
                             let sent_opt = Id::new(msg_id).and_then(|reply_to| {
                                 send_l1_auto_reply(
                                     api,
                                     target_ch,
                                     reply_to,
-                                    &raw,
+                                    &cleaned_raw,
                                     self.owner_id,
                                     self.workspace_root.as_deref(),
                                     self.home_dir.as_deref(),
@@ -2680,7 +2764,7 @@ impl DesktopMirrorState {
                                     cs.update_watermark(cid, last_id.get());
                                 }
                                 let summary = crate::live_trace::extract_task_subject(
-                                    raw.trim(),
+                                    cleaned_raw.trim(),
                                     self.workspace_root.as_deref(),
                                     80,
                                 );
@@ -5012,5 +5096,45 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         assert_eq!(recorded[0].2["content"], "All healthy.");
         assert_eq!(recorded[0].2["message_reference"]["message_id"], "9001");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_accidental_silent_directives_cleans_human_replies_without_weakening_wakeup() {
+        assert_eq!(
+            strip_accidental_silent_directives("[SILENT] Final answer for owner."),
+            "Final answer for owner."
+        );
+        assert_eq!(
+            strip_accidental_silent_directives("[NO_MIRROR]：Completed the build."),
+            "Completed the build."
+        );
+        assert_eq!(
+            strip_accidental_silent_directives("[silent]\nLine 1\nLine 2\n[no_mirror]"),
+            "Line 1\nLine 2"
+        );
+        assert_eq!(
+            strip_accidental_silent_directives("Done.\n[SILENT]"),
+            "Done."
+        );
+        // Never produce empty text if the raw message is solely a tag.
+        assert_eq!(strip_accidental_silent_directives("[SILENT]"), "[SILENT]");
+        // Mid-sentence mentions and prose discussing the token remain untouched.
+        assert_eq!(
+            strip_accidental_silent_directives("[SILENT] suppresses wakeup mirrors only."),
+            "[SILENT] suppresses wakeup mirrors only."
+        );
+        assert_eq!(
+            strip_accidental_silent_directives("Explained the [SILENT] flag behavior."),
+            "Explained the [SILENT] flag behavior."
+        );
+        // SystemWakeup explicit silent detection stays intact.
+        assert!(is_explicit_silent_directive("[SILENT] Deferral memo"));
+        assert!(is_explicit_silent_directive("Wait note\n[NO_MIRROR]"));
+        assert!(!is_explicit_silent_directive("Normal report"));
+
+        let mirrored =
+            format_mirrored_assistant_reply("[SILENT]: Human reply text", None, None, Locale::En);
+        assert!(mirrored.contains("Human reply text"));
+        assert!(!mirrored.contains("[SILENT]"));
     }
 }

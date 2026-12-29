@@ -562,7 +562,7 @@ pub fn load_jobs_snapshot(jobs_dir: Option<&Path>) -> JobsSnapshot {
     }
 }
 
-fn format_job_line(
+pub(crate) fn format_job_line(
     j: &JobEntry,
     show_owner: bool,
     daemon: Option<&ValidatedDaemon>,
@@ -1288,6 +1288,97 @@ pub fn build_jobs_v2_panel_with_wakes_in(
     store
         .render_page("jobs", &token, 1)
         .unwrap_or_else(|| crate::components_v2::embed_to_v2_components(&embed, &components))
+}
+
+/// Append sanitized read-only `SameOwner` remote node job summaries onto a `/jobs`
+/// Components V2 card without modifying single-node output when `remote_jobs` is empty.
+pub fn append_remote_jobs_sections_to_v2(
+    mut v2: Value,
+    remote_jobs: &[(String, std::result::Result<Value, String>)],
+    locale: Locale,
+) -> Value {
+    if remote_jobs.is_empty() {
+        return v2;
+    }
+    let mut lines = Vec::new();
+    for (node_id, res) in remote_jobs {
+        match res {
+            Ok(body) => {
+                if body["source_missing"] == true {
+                    lines.push(match locale {
+                        Locale::En => {
+                            format!(
+                                "**🖥️ Node `{node_id}`** · ⚪ no scheduler directory configured"
+                            )
+                        }
+                        Locale::ZhCn => {
+                            format!("**🖥️ 节点 `{node_id}`** · ⚪ 未配置调度任务目录")
+                        }
+                    });
+                    continue;
+                }
+                let active = body["active_count"].as_u64().unwrap_or(0);
+                let disabled = body["disabled_count"].as_u64().unwrap_or(0);
+                let failed = body["failed_count"].as_u64().unwrap_or(0);
+                let blocked = body["blocked_count"].as_u64().unwrap_or(0);
+                let wakes = body["pending_wakes_count"].as_u64().unwrap_or(0);
+                let dot = if failed > 0 {
+                    "🔴"
+                } else if blocked > 0 {
+                    "⚠️"
+                } else {
+                    "🟢"
+                };
+                let mut hdr = match locale {
+                    Locale::En => format!(
+                        "{dot} **Node `{node_id}`** · active `{active}` · disabled `{disabled}` · failed `{failed}` · blocked `{blocked}`"
+                    ),
+                    Locale::ZhCn => format!(
+                        "{dot} **节点 `{node_id}`** · 运行中 `{active}` · 停用 `{disabled}` · 失败 `{failed}` · 阻塞 `{blocked}`"
+                    ),
+                };
+                if wakes > 0 {
+                    hdr.push_str(&match locale {
+                        Locale::En => format!(" · wakes `{wakes}`"),
+                        Locale::ZhCn => format!(" · 唤醒 `{wakes}`"),
+                    });
+                }
+                lines.push(hdr);
+                if let Some(issues) = body["issue_lines"].as_array() {
+                    for line in issues.iter().take(4).filter_map(Value::as_str) {
+                        lines.push(format!("  {line}"));
+                    }
+                }
+            }
+            Err(err) => {
+                lines.push(match locale {
+                    Locale::En => format!("🔴 **Node `{node_id}`** · offline/timeout (`{err}`)"),
+                    Locale::ZhCn => format!("🔴 **节点 `{node_id}`** · 离线或超时（`{err}`）"),
+                });
+            }
+        }
+    }
+    if let Some(top) = v2.as_array_mut()
+        && let Some(container) = top.iter_mut().find(|v| v["type"].as_u64() == Some(17))
+        && let Some(inner) = container
+            .get_mut("components")
+            .and_then(Value::as_array_mut)
+    {
+        let insert_idx = inner
+            .iter()
+            .position(|item| {
+                item["type"] == 1
+                    || item
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.starts_with("-# "))
+            })
+            .unwrap_or(inner.len());
+        let block = crate::components_v2::text_display(lines.join("\n"));
+        inner.insert(insert_idx, crate::components_v2::separator(true));
+        inner.insert(insert_idx + 1, block);
+    }
+    v2
 }
 
 #[cfg(test)]

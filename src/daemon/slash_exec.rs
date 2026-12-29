@@ -61,7 +61,7 @@ impl ExactSlashTarget {
         }
     }
 
-    fn lane_key(&self) -> &str {
+    pub(crate) fn lane_key(&self) -> &str {
         match self {
             Self::Route(r) => &r.spec.lane_key,
             Self::Clone(c) => &c.clone_id,
@@ -75,7 +75,7 @@ impl ExactSlashTarget {
         }
     }
 
-    fn is_clone(&self) -> bool {
+    pub(crate) fn is_clone(&self) -> bool {
         matches!(self, Self::Clone(_))
     }
 
@@ -962,6 +962,28 @@ fn format_compact_summary_body(
     lines.join("\n")
 }
 
+fn notify_slash_or_channel(
+    patch_target: Option<&(Arc<crate::preview::DiscordPreview>, String, String)>,
+    channel_api: &crate::preview::DiscordPreview,
+    channel: Id,
+    color: u32,
+    title: &str,
+    body: &str,
+    locale: Locale,
+) {
+    if let Some((slash_api, app_id, tok)) = patch_target {
+        patch_notice_card(slash_api, app_id, tok, color, title, body, locale);
+        return;
+    }
+    let card = crate::components_v2::status_notice_card(
+        color,
+        title,
+        body,
+        locale.pick("Remote node command result", "远端节点命令结果"),
+    );
+    let _ = channel_api.send_standalone_v2(channel, &card, true);
+}
+
 pub(crate) fn handle_compact_slash(
     ctx: &SlashContext<'_>,
     parsed: ParsedSlashInteraction,
@@ -969,6 +991,26 @@ pub(crate) fn handle_compact_slash(
 ) {
     let target = find_exact_target_for_channel(ctx.daemon, ctx.clones, parsed.channel_id);
     let focus_arg = parsed.string_options.get("focus").map(String::as_str);
+    if target.is_none()
+        && let Some(super::slash::RouteOwner::RemoteNode {
+            node_id, online, ..
+        }) = super::slash::resolve_channel_route_owner(ctx, parsed.channel_id)
+    {
+        super::slash::proxy_remote_slash_command(
+            ctx,
+            &node_id,
+            online,
+            "compact",
+            parsed.channel_id,
+            &parsed.interaction_id,
+            &parsed.application_id,
+            &parsed.token,
+            parsed.is_owner,
+            json!({ "focus": focus_arg }),
+            locale,
+        );
+        return;
+    }
     handle_compact_for_target(
         ctx,
         &parsed.interaction_id,
@@ -1000,6 +1042,26 @@ pub(crate) fn handle_compact_button(
                 .and_then(|reg| reg.get(lane_key))
                 .map(|c| ExactSlashTarget::Clone(Box::new(c)))
         });
+    if target.is_none()
+        && let Some(super::slash::RouteOwner::RemoteNode {
+            node_id, online, ..
+        }) = super::slash::resolve_lane_route_owner(ctx, lane_key)
+    {
+        super::slash::proxy_remote_component(
+            ctx,
+            &node_id,
+            online,
+            "lane_compact",
+            lane_key,
+            "",
+            interaction_id,
+            application_id,
+            token,
+            false,
+            locale,
+        );
+        return;
+    }
     handle_compact_for_target(
         ctx,
         interaction_id,
@@ -1009,6 +1071,32 @@ pub(crate) fn handle_compact_button(
         None,
         locale,
     );
+}
+
+pub(crate) fn spawn_remote_compact(
+    ipc_ctx: Arc<super::desktop_ipc::DesktopIpcContext>,
+    target: ExactSlashTarget,
+    plan: CompactPlan,
+    locale: Locale,
+) {
+    let Some(target_api) = ipc_ctx.clients.get(target.bot_actor()).cloned() else {
+        return;
+    };
+    let synth_id = Id::new(super::peer_bus::next_local_msg_id()).unwrap_or(Id::MIN);
+    spawn_compact_worker(ipc_ctx, target, plan, target_api, None, synth_id, locale);
+}
+
+pub(crate) fn spawn_remote_cmd(
+    ipc_ctx: Arc<super::desktop_ipc::DesktopIpcContext>,
+    target: ExactSlashTarget,
+    plan: CmdPlan,
+    locale: Locale,
+) {
+    let Some(target_api) = ipc_ctx.clients.get(target.bot_actor()).cloned() else {
+        return;
+    };
+    let synth_id = Id::new(super::peer_bus::next_local_msg_id()).unwrap_or(Id::MIN);
+    spawn_cmd_worker(ipc_ctx, target, plan, target_api, None, synth_id, locale);
 }
 
 fn handle_compact_for_target(
@@ -1056,13 +1144,38 @@ fn handle_compact_for_target(
         return;
     }
 
-    let daemon = Arc::clone(ctx.daemon);
     let slash_api = Arc::clone(ctx.api);
     let target_api = ipc_ctx
         .clients
         .get(target.bot_actor())
         .cloned()
         .unwrap_or_else(|| Arc::clone(ctx.api));
+    let synth_id = interaction_id
+        .parse::<u64>()
+        .ok()
+        .and_then(Id::new)
+        .unwrap_or(Id::MIN);
+    spawn_compact_worker(
+        Arc::clone(ipc_ctx),
+        target,
+        plan,
+        target_api,
+        Some((slash_api, application_id.to_owned(), token.to_owned())),
+        synth_id,
+        locale,
+    );
+}
+
+fn spawn_compact_worker(
+    ipc_ctx: Arc<super::desktop_ipc::DesktopIpcContext>,
+    target: ExactSlashTarget,
+    plan: CompactPlan,
+    target_api: Arc<crate::preview::DiscordPreview>,
+    patch_target: Option<(Arc<crate::preview::DiscordPreview>, String, String)>,
+    synth_id: Id,
+    locale: Locale,
+) {
+    let daemon = Arc::clone(&ipc_ctx.daemon);
     let conv_locks = Arc::clone(&ipc_ctx.conv_locks);
     let telemetry = Arc::clone(&ipc_ctx.telemetry);
     let clones = Arc::clone(&ipc_ctx.clones);
@@ -1079,27 +1192,34 @@ fn handle_compact_for_target(
             .map(|lc| Arc::clone(&lc.active_cancelled))
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
     };
-    let app_id = application_id.to_owned();
-    let tok = token.to_owned();
-    let synth_id = interaction_id
-        .parse::<u64>()
-        .ok()
-        .and_then(Id::new)
-        .unwrap_or(Id::MIN);
 
     let _ = thread::Builder::new()
         .name("slash-compact".to_owned())
         .spawn(move || {
+            let Some(target_ch) = Id::new(target.channel_id()) else {
+                if let Some((ref api, ref app_id, ref tok)) = patch_target {
+                    patch_notice_card(
+                        api,
+                        app_id,
+                        tok,
+                        COLOR_RED,
+                        locale.pick("❌ Failed", "❌ 执行失败"),
+                        "invalid_channel",
+                        locale,
+                    );
+                }
+                return;
+            };
             let (lock_kind, lock_key) = if target.is_clone() {
                 ("clone", target.lane_key())
             } else {
                 ("bot", target.bot_actor())
             };
             let Some(_conv_guard) = conv_locks.try_lock(lock_kind, lock_key) else {
-                patch_notice_card(
-                    &slash_api,
-                    &app_id,
-                    &tok,
+                notify_slash_or_channel(
+                    patch_target.as_ref(),
+                    &target_api,
+                    target_ch,
                     COLOR_AMBER,
                     locale.pick("⏳ Busy", "⏳ 当前繁忙"),
                     locale.pick(
@@ -1127,18 +1247,6 @@ fn handle_compact_for_target(
             let _cancel_guard = ResetBoolGuard(Arc::clone(&cancel_flag));
 
             let before = resolve_target_context(&daemon, &target, &overrides);
-            let Some(target_ch) = Id::new(target.channel_id()) else {
-                patch_notice_card(
-                    &slash_api,
-                    &app_id,
-                    &tok,
-                    COLOR_RED,
-                    locale.pick("❌ Failed", "❌ 执行失败"),
-                    "invalid_channel",
-                    locale,
-                );
-                return;
-            };
             let ws_root = resolve_target_exec_env(&daemon, &target).map(|e| e.cwd);
             let progress = ProgressHandle::start_standalone_with_stop(
                 Arc::clone(&target_api),
@@ -1184,10 +1292,10 @@ fn handle_compact_for_target(
                         if let Some((c, ref s)) = card {
                             let _ = target_api.trace_collapse_v2(target_ch, synth_id, c, s);
                         }
-                        patch_notice_card(
-                            &slash_api,
-                            &app_id,
-                            &tok,
+                        notify_slash_or_channel(
+                            patch_target.as_ref(),
+                            &target_api,
+                            target_ch,
                             COLOR_RED,
                             locale.pick("❌ Compact Failed", "❌ 压缩失败"),
                             "runtime_unsupported",
@@ -1261,10 +1369,10 @@ fn handle_compact_for_target(
                         codex_tokens,
                         locale,
                     );
-                    patch_notice_card(
-                        &slash_api,
-                        &app_id,
-                        &tok,
+                    notify_slash_or_channel(
+                        patch_target.as_ref(),
+                        &target_api,
+                        target_ch,
                         COLOR_GREEN,
                         locale.pick("🗜️ Context Compacted", "🗜️ 上下文已压缩"),
                         &body,
@@ -1277,10 +1385,10 @@ fn handle_compact_for_target(
                     } else {
                         reason
                     };
-                    patch_notice_card(
-                        &slash_api,
-                        &app_id,
-                        &tok,
+                    notify_slash_or_channel(
+                        patch_target.as_ref(),
+                        &target_api,
+                        target_ch,
                         COLOR_RED,
                         locale.pick("❌ Compact Failed", "❌ 压缩失败"),
                         &format!("{}\n(`{mapped}`)", failure_notice_in(mapped, locale)),
@@ -1307,15 +1415,35 @@ pub(crate) fn handle_cmd_slash(
         return;
     };
     let target = find_exact_target_for_channel(ctx.daemon, ctx.clones, parsed.channel_id);
-    let in_flight = target
-        .as_ref()
-        .is_some_and(|t| is_target_busy(ctx, ipc_ctx, t));
     let raw_cmd = parsed
         .string_options
         .get("command")
         .map(String::as_str)
         .unwrap_or("");
     let raw_prompt = parsed.string_options.get("prompt").map(String::as_str);
+    if target.is_none()
+        && let Some(super::slash::RouteOwner::RemoteNode {
+            node_id, online, ..
+        }) = super::slash::resolve_channel_route_owner(ctx, parsed.channel_id)
+    {
+        super::slash::proxy_remote_slash_command(
+            ctx,
+            &node_id,
+            online,
+            "cmd",
+            parsed.channel_id,
+            &parsed.interaction_id,
+            &parsed.application_id,
+            &parsed.token,
+            parsed.is_owner,
+            json!({ "command": raw_cmd, "prompt": raw_prompt }),
+            locale,
+        );
+        return;
+    }
+    let in_flight = target
+        .as_ref()
+        .is_some_and(|t| is_target_busy(ctx, ipc_ctx, t));
     let plan = match validate_cmd_request(
         target.as_ref(),
         ctx.overrides,
@@ -1340,13 +1468,39 @@ pub(crate) fn handle_cmd_slash(
         return;
     }
 
-    let daemon = Arc::clone(ctx.daemon);
     let slash_api = Arc::clone(ctx.api);
     let target_api = ipc_ctx
         .clients
         .get(target.bot_actor())
         .cloned()
         .unwrap_or_else(|| Arc::clone(ctx.api));
+    let synth_id = parsed
+        .interaction_id
+        .parse::<u64>()
+        .ok()
+        .and_then(Id::new)
+        .unwrap_or(Id::MIN);
+    spawn_cmd_worker(
+        Arc::clone(ipc_ctx),
+        target,
+        plan,
+        target_api,
+        Some((slash_api, parsed.application_id, parsed.token)),
+        synth_id,
+        locale,
+    );
+}
+
+fn spawn_cmd_worker(
+    ipc_ctx: Arc<super::desktop_ipc::DesktopIpcContext>,
+    target: ExactSlashTarget,
+    plan: CmdPlan,
+    target_api: Arc<crate::preview::DiscordPreview>,
+    patch_target: Option<(Arc<crate::preview::DiscordPreview>, String, String)>,
+    synth_id: Id,
+    locale: Locale,
+) {
+    let daemon = Arc::clone(&ipc_ctx.daemon);
     let conv_locks = Arc::clone(&ipc_ctx.conv_locks);
     let telemetry = Arc::clone(&ipc_ctx.telemetry);
     let clones = Arc::clone(&ipc_ctx.clones);
@@ -1363,28 +1517,34 @@ pub(crate) fn handle_cmd_slash(
             .map(|lc| Arc::clone(&lc.active_cancelled))
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
     };
-    let app_id = parsed.application_id;
-    let tok = parsed.token;
-    let synth_id = parsed
-        .interaction_id
-        .parse::<u64>()
-        .ok()
-        .and_then(Id::new)
-        .unwrap_or(Id::MIN);
 
     let _ = thread::Builder::new()
         .name("slash-cmd".to_owned())
         .spawn(move || {
+            let Some(target_ch) = Id::new(target.channel_id()) else {
+                if let Some((ref api, ref app_id, ref tok)) = patch_target {
+                    patch_notice_card(
+                        api,
+                        app_id,
+                        tok,
+                        COLOR_RED,
+                        locale.pick("❌ Failed", "❌ 执行失败"),
+                        "invalid_channel",
+                        locale,
+                    );
+                }
+                return;
+            };
             let (lock_kind, lock_key) = if target.is_clone() {
                 ("clone", target.lane_key())
             } else {
                 ("bot", target.bot_actor())
             };
             let Some(_conv_guard) = conv_locks.try_lock(lock_kind, lock_key) else {
-                patch_notice_card(
-                    &slash_api,
-                    &app_id,
-                    &tok,
+                notify_slash_or_channel(
+                    patch_target.as_ref(),
+                    &target_api,
+                    target_ch,
                     COLOR_AMBER,
                     locale.pick("⏳ Busy", "⏳ 当前繁忙"),
                     locale.pick(
@@ -1411,18 +1571,6 @@ pub(crate) fn handle_cmd_slash(
             cancel_flag.store(false, Ordering::Release);
             let _cancel_guard = ResetBoolGuard(Arc::clone(&cancel_flag));
 
-            let Some(target_ch) = Id::new(target.channel_id()) else {
-                patch_notice_card(
-                    &slash_api,
-                    &app_id,
-                    &tok,
-                    COLOR_RED,
-                    locale.pick("❌ Failed", "❌ 执行失败"),
-                    "invalid_channel",
-                    locale,
-                );
-                return;
-            };
             let ws_root = resolve_target_exec_env(&daemon, &target).map(|e| e.cwd);
             let header = format!("-# ⚡ `/cmd {}`", plan.command);
             let progress = ProgressHandle::start_standalone_with_stop(
@@ -1485,10 +1633,10 @@ pub(crate) fn handle_cmd_slash(
                         if let Some((c, ref s)) = card {
                             let _ = target_api.trace_collapse_v2(target_ch, synth_id, c, s);
                         }
-                        patch_notice_card(
-                            &slash_api,
-                            &app_id,
-                            &tok,
+                        notify_slash_or_channel(
+                            patch_target.as_ref(),
+                            &target_api,
+                            target_ch,
                             COLOR_RED,
                             locale.pick("❌ Command Failed", "❌ 命令执行失败"),
                             "runtime_unsupported",
@@ -1587,10 +1735,10 @@ pub(crate) fn handle_cmd_slash(
             let out = match run_res {
                 Ok(o) => o,
                 Err(reason) => {
-                    patch_notice_card(
-                        &slash_api,
-                        &app_id,
-                        &tok,
+                    notify_slash_or_channel(
+                        patch_target.as_ref(),
+                        &target_api,
+                        target_ch,
                         COLOR_RED,
                         locale.pick("❌ Command Failed", "❌ 命令执行失败"),
                         &format!("{}\n(`{reason}`)", failure_notice_in(reason, locale)),
@@ -1663,10 +1811,10 @@ pub(crate) fn handle_cmd_slash(
                         }
                     }
                     Err(e) => {
-                        patch_notice_card(
-                            &slash_api,
-                            &app_id,
-                            &tok,
+                        notify_slash_or_channel(
+                            patch_target.as_ref(),
+                            &target_api,
+                            target_ch,
                             COLOR_RED,
                             locale.pick("❌ Delivery Failed", "❌ 投递失败"),
                             &format!("`{e}`"),
@@ -1676,25 +1824,27 @@ pub(crate) fn handle_cmd_slash(
                     }
                 }
             }
-            let display = target.display_name(&daemon);
-            patch_notice_card(
-                &slash_api,
-                &app_id,
-                &tok,
-                COLOR_GREEN,
-                locale.pick("⚡ Command Completed", "⚡ 命令已执行"),
-                &match locale {
-                    Locale::En => format!(
-                        "✅ Ran `/{}` on **{display}** (<#{target_ch}>).",
-                        plan.command
-                    ),
-                    Locale::ZhCn => format!(
-                        "✅ 已在 **{display}**（<#{target_ch}>）执行 `/{}`。",
-                        plan.command
-                    ),
-                },
-                locale,
-            );
+            if let Some((ref slash_api, ref app_id, ref tok)) = patch_target {
+                let display = target.display_name(&daemon);
+                patch_notice_card(
+                    slash_api,
+                    app_id,
+                    tok,
+                    COLOR_GREEN,
+                    locale.pick("⚡ Command Completed", "⚡ 命令已执行"),
+                    &match locale {
+                        Locale::En => format!(
+                            "✅ Ran `/{}` on **{display}** (<#{target_ch}>).",
+                            plan.command
+                        ),
+                        Locale::ZhCn => format!(
+                            "✅ 已在 **{display}**（<#{target_ch}>）执行 `/{}`。",
+                            plan.command
+                        ),
+                    },
+                    locale,
+                );
+            }
         });
 }
 

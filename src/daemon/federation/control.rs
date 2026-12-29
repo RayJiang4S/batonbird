@@ -442,7 +442,14 @@ pub(crate) fn collect_local_topology_snapshot(
 
     let mut clones = Vec::new();
     for c in ctx.clones.list(None, false) {
-        if c.status != CloneStatus::Active || !is_domain_allowed_for_node(peer, &c.trust_domain) {
+        let proxy_peer_disabled = c
+            .desktop_actor
+            .as_deref()
+            .is_some_and(|da| ctx.daemon.hot_local_peer(da).is_some_and(|lp| !lp.enabled));
+        if c.status != CloneStatus::Active
+            || !is_domain_allowed_for_node(peer, &c.trust_domain)
+            || proxy_peer_disabled
+        {
             continue;
         }
         allowed_bots.insert(c.owner_bot.clone());

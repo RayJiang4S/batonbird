@@ -6142,7 +6142,8 @@ mod tests {
 
         let reg =
             Arc::new(super::super::trace_observer::ActiveTraceRegistry::open(&state_dir).unwrap());
-        super::super::trace_observer::install_global_registry(Arc::clone(&reg));
+        let _trace_reg_guard =
+            super::super::trace_observer::install_global_registry_for_test(Arc::clone(&reg));
         reg.register(super::super::trace_observer::ActiveTraceEntry {
             channel_id: 200,
             card_msg_id: 1001,

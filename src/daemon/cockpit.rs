@@ -95,6 +95,17 @@ fn is_false(b: &bool) -> bool {
 
 static RECENT_COMPLETIONS: OnceLock<Mutex<VecDeque<RecentCompletionRecord>>> = OnceLock::new();
 static COCKPIT_STORE: OnceLock<Mutex<Option<Arc<CockpitStateStore>>>> = OnceLock::new();
+static COCKPIT_CLONES: OnceLock<Mutex<Option<Arc<CloneRegistry>>>> = OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CockpitCompletionPolicy {
+    /// Create or refresh an unread `ok: true` entry and clear any `soft_stale` failure.
+    InsertOrRefresh,
+    /// Only replace an existing unread `ok: true` entry in-place; always clear `soft_stale`.
+    RefreshExistingOnly,
+    /// Never insert or modify `ok: true` unread entries; only clear `soft_stale` on recovery.
+    ClearStaleOnly,
+}
 
 fn recent_completions_ring() -> &'static Mutex<VecDeque<RecentCompletionRecord>> {
     RECENT_COMPLETIONS.get_or_init(|| Mutex::new(VecDeque::new()))
@@ -104,10 +115,44 @@ fn global_store_slot() -> &'static Mutex<Option<Arc<CockpitStateStore>>> {
     COCKPIT_STORE.get_or_init(|| Mutex::new(None))
 }
 
+fn global_clones_slot() -> &'static Mutex<Option<Arc<CloneRegistry>>> {
+    COCKPIT_CLONES.get_or_init(|| Mutex::new(None))
+}
+
 fn bind_global_store(store: Arc<CockpitStateStore>) {
     if let Ok(mut slot) = global_store_slot().lock() {
         *slot = Some(store);
     }
+}
+
+fn bind_global_clones(clones: Arc<CloneRegistry>) {
+    if let Ok(mut slot) = global_clones_slot().lock() {
+        *slot = Some(clones);
+    }
+}
+
+fn global_clones() -> Option<Arc<CloneRegistry>> {
+    global_clones_slot()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+}
+
+fn resolve_record_owner_with_clones(
+    clones: Option<&CloneRegistry>,
+    owner_bot: &str,
+    channel_id: u64,
+    is_clone: bool,
+) -> Option<(String, bool)> {
+    if let Some(rec) = clones.and_then(|c| c.find_by_thread_id(channel_id)) {
+        if rec.status != CloneStatus::Active
+            || crate::collab::is_restricted_shared_domain(&rec.trust_domain)
+        {
+            return None;
+        }
+        return Some((rec.owner_bot, true));
+    }
+    Some((owner_bot.to_owned(), is_clone))
 }
 
 fn persist_global_recent(items: &[RecentCompletionRecord]) {
@@ -389,6 +434,33 @@ fn clear_recent_in(ring: &mut VecDeque<RecentCompletionRecord>) -> bool {
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+fn refresh_existing_recent_completion_in(
+    ring: &mut VecDeque<RecentCompletionRecord>,
+    owner_bot: &str,
+    channel_id: u64,
+    message_id: Option<u64>,
+    is_clone: bool,
+    summary: Option<&str>,
+    now_epoch: i64,
+) -> bool {
+    let cutoff = now_epoch.saturating_sub(RECENT_COMPLETION_TTL_SECS);
+    let before = ring.len();
+    ring.retain(|r| r.ended_epoch > cutoff);
+    let mut changed = ring.len() != before;
+    if clear_stale_failure_in(ring, channel_id, now_epoch) {
+        changed = true;
+    }
+    let has_existing_ok = ring.iter().any(|r| r.channel_id == channel_id && r.ok);
+    if has_existing_ok {
+        push_recent_completion_ex_at(
+            ring, owner_bot, channel_id, message_id, is_clone, true, false, summary, now_epoch,
+        );
+        changed = true;
+    }
+    changed
+}
+
 fn record_recent_completion_inner(
     owner_bot: &str,
     channel_id: u64,
@@ -401,13 +473,19 @@ fn record_recent_completion_inner(
     if channel_id == 0 {
         return;
     }
+    let clones = global_clones();
+    let Some((resolved_owner, resolved_is_clone)) =
+        resolve_record_owner_with_clones(clones.as_deref(), owner_bot, channel_id, is_clone)
+    else {
+        return;
+    };
     let snapshot = if let Ok(mut ring) = recent_completions_ring().lock() {
         push_recent_completion_ex_at(
             &mut ring,
-            owner_bot,
+            &resolved_owner,
             channel_id,
             message_id,
-            is_clone,
+            resolved_is_clone,
             ok,
             soft_stale,
             summary,
@@ -421,6 +499,75 @@ fn record_recent_completion_inner(
         persist_global_recent(&items);
     }
     notify_cockpit_dirty();
+}
+
+/// Update an existing unread `ok: true` entry in-place (clearing any
+/// `soft_stale` timeout) without creating a brand-new inbox entry.
+pub(crate) fn refresh_existing_recent_completion(
+    owner_bot: &str,
+    channel_id: u64,
+    message_id: Option<u64>,
+    is_clone: bool,
+    summary: Option<&str>,
+) -> bool {
+    if channel_id == 0 {
+        return false;
+    }
+    let clones = global_clones();
+    let Some((resolved_owner, resolved_is_clone)) =
+        resolve_record_owner_with_clones(clones.as_deref(), owner_bot, channel_id, is_clone)
+    else {
+        return mark_channel_seen(channel_id);
+    };
+    let changed = if let Ok(mut ring) = recent_completions_ring().lock() {
+        if refresh_existing_recent_completion_in(
+            &mut ring,
+            &resolved_owner,
+            channel_id,
+            message_id,
+            resolved_is_clone,
+            summary,
+            now_epoch_secs(),
+        ) {
+            Some(ring.iter().cloned().collect::<Vec<_>>())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(items) = changed {
+        persist_global_recent(&items);
+        notify_cockpit_dirty();
+        true
+    } else {
+        false
+    }
+}
+
+/// Apply the caller's unread-inbox completion policy for a successful turn.
+pub(crate) fn apply_completion_policy(
+    policy: CockpitCompletionPolicy,
+    owner_bot: &str,
+    channel_id: u64,
+    message_id: Option<u64>,
+    is_clone: bool,
+    summary: Option<&str>,
+) {
+    match policy {
+        CockpitCompletionPolicy::InsertOrRefresh => {
+            clear_stale_failure_for_channel(channel_id);
+            record_recent_completion(owner_bot, channel_id, message_id, is_clone, true, summary);
+        }
+        CockpitCompletionPolicy::RefreshExistingOnly => {
+            let _ = refresh_existing_recent_completion(
+                owner_bot, channel_id, message_id, is_clone, summary,
+            );
+        }
+        CockpitCompletionPolicy::ClearStaleOnly => {
+            let _ = clear_stale_failure_for_channel(channel_id);
+        }
+    }
 }
 
 /// Record a persistent 24h unread-completion entry for the Live Cockpit
@@ -569,14 +716,13 @@ pub(crate) fn recent_completion_for_channel_for_test(
     })
 }
 
-fn collect_recent_items_from_ring(
+fn prune_and_collect_recent_items_from_ring(
     ring: &mut VecDeque<RecentCompletionRecord>,
     daemon: &ValidatedDaemon,
     clones: &CloneRegistry,
     now_epoch: i64,
-) -> Vec<CockpitRecentItem> {
+) -> (Vec<CockpitRecentItem>, bool) {
     let cutoff = now_epoch.saturating_sub(RECENT_COMPLETION_TTL_SECS);
-    ring.retain(|r| r.ended_epoch > cutoff);
     let restricted_channels: BTreeSet<u64> = daemon
         .routes
         .iter()
@@ -586,41 +732,80 @@ fn collect_recent_items_from_ring(
         })
         .map(|r| r.spec.channel.get())
         .collect();
+    let live_channels: BTreeSet<u64> = daemon
+        .routes
+        .iter()
+        .filter(|r| r.spec.mode.is_live())
+        .map(|r| r.spec.channel.get())
+        .collect();
+    let non_live_channels: BTreeSet<u64> = daemon
+        .routes
+        .iter()
+        .filter(|r| !r.spec.mode.is_live())
+        .map(|r| r.spec.channel.get())
+        .filter(|ch| !live_channels.contains(ch))
+        .collect();
     let known_bots: BTreeSet<&str> = daemon
         .config
         .bots
         .iter()
         .map(|b| b.actor_key.as_str())
         .collect();
+
+    let mut kept = VecDeque::with_capacity(ring.len());
     let mut out = Vec::new();
-    for r in ring.iter() {
-        if restricted_channels.contains(&r.channel_id) {
+    let mut mutated = false;
+    for mut r in ring.drain(..) {
+        if r.channel_id == 0
+            || r.ended_epoch <= cutoff
+            || restricted_channels.contains(&r.channel_id)
+            || non_live_channels.contains(&r.channel_id)
+        {
+            mutated = true;
             continue;
         }
-        let (owner_bot, is_clone) = if let Some(rec) = clones.find_by_thread_id(r.channel_id) {
-            if crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+        if let Some(rec) = clones.find_by_thread_id(r.channel_id) {
+            let proxy_peer_disabled = rec
+                .desktop_actor
+                .as_deref()
+                .is_some_and(|da| daemon.hot_local_peer(da).is_some_and(|lp| !lp.enabled));
+            if rec.status != CloneStatus::Active
+                || crate::collab::is_restricted_shared_domain(&rec.trust_domain)
+                || !known_bots.contains(rec.owner_bot.as_str())
+                || proxy_peer_disabled
+            {
+                mutated = true;
                 continue;
             }
-            (rec.owner_bot, true)
-        } else {
-            (r.owner_bot.clone(), r.is_clone)
-        };
-        if !known_bots.contains(owner_bot.as_str()) {
+            if r.owner_bot != rec.owner_bot || !r.is_clone {
+                r.owner_bot = rec.owner_bot.clone();
+                r.is_clone = true;
+                mutated = true;
+            }
+        } else if r.is_clone
+            || !known_bots.contains(r.owner_bot.as_str())
+            || daemon
+                .hot_local_peer(&r.owner_bot)
+                .is_some_and(|lp| !lp.enabled)
+        {
+            mutated = true;
             continue;
         }
         out.push(CockpitRecentItem {
-            owner_display: daemon.actor_display_name(&owner_bot),
-            owner_bot,
+            owner_display: daemon.actor_display_name(&r.owner_bot),
+            owner_bot: r.owner_bot.clone(),
             channel_id: r.channel_id,
             message_id: r.message_id,
-            is_clone,
+            is_clone: r.is_clone,
             ok: r.ok,
             soft_stale: r.soft_stale,
             ended_epoch: r.ended_epoch,
             summary: r.summary.clone(),
         });
+        kept.push_back(r);
     }
-    out
+    *ring = kept;
+    (out, mutated)
 }
 
 #[derive(Default)]
@@ -1486,10 +1671,22 @@ pub(crate) fn collect_cockpit_snapshot(
         }
     }
 
-    let recent_completions = recent_completions_ring()
+    let (recent_completions, pruned_to_persist) = recent_completions_ring()
         .lock()
-        .map(|mut ring| collect_recent_items_from_ring(&mut ring, daemon, clones, now_epoch_secs()))
+        .map(|mut ring| {
+            let (items, mutated) = prune_and_collect_recent_items_from_ring(
+                &mut ring,
+                daemon,
+                clones,
+                now_epoch_secs(),
+            );
+            let persisted = mutated.then(|| ring.iter().cloned().collect::<Vec<_>>());
+            (items, persisted)
+        })
         .unwrap_or_default();
+    if let Some(items) = pruned_to_persist {
+        persist_global_recent(&items);
+    }
 
     CockpitSnapshot {
         guild_id: daemon.config.guild.get(),
@@ -2617,26 +2814,30 @@ pub(crate) fn spawn_cockpit(
             return None;
         }
     };
-    // Seed unread-completions ring from disk (pruning >24h entries on startup).
+    // Seed unread-completions ring from disk, pruning expired, archived, or disabled entries.
     let now_ep = now_epoch_secs();
     let cutoff = now_ep.saturating_sub(RECENT_COMPLETION_TTL_SECS);
     let loaded_recent = store.recent_completions();
-    let pruned_recent: Vec<RecentCompletionRecord> = loaded_recent
+    let mut seeded_ring: VecDeque<RecentCompletionRecord> = loaded_recent
         .iter()
         .filter(|r| r.ended_epoch > cutoff && r.channel_id != 0)
         .take(MAX_RECENT_COMPLETIONS)
         .cloned()
         .collect();
+    let (_, pruned_mutated) =
+        prune_and_collect_recent_items_from_ring(&mut seeded_ring, &daemon, &clones, now_ep);
+    let pruned_recent: Vec<RecentCompletionRecord> = seeded_ring.into_iter().collect();
     if let Ok(mut ring) = recent_completions_ring().lock() {
         ring.clear();
         for item in &pruned_recent {
             ring.push_back(item.clone());
         }
     }
-    if pruned_recent.len() != loaded_recent.len() {
+    if pruned_mutated || pruned_recent.len() != loaded_recent.len() {
         let _ = store.set_recent_completions(&pruned_recent);
     }
     bind_global_store(Arc::clone(&store));
+    bind_global_clones(Arc::clone(&clones));
 
     let _ = signal_pair();
     let saved_change = store.last_change_epoch();
@@ -5021,5 +5222,373 @@ mod tests {
         // CrossOwnerPeer stays in the collapsed Federation drawer (`1003`).
         assert!(multi_text.contains("Federation (1)"));
         assert!(multi_text.contains("partner-mac"));
+    }
+
+    #[test]
+    fn resolve_record_owner_with_clones_normalizes_active_proxy_and_drops_archived() {
+        use crate::daemon::clone::CloneRecord;
+        use crate::daemon::engines::ActiveEngine;
+
+        let dir = temp_dir("resolve-owner");
+        let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+        let make_clone = |id: &str, tid: u64, status: CloneStatus, domain: &str| CloneRecord {
+            clone_id: id.to_owned(),
+            owner_bot: "ops".to_owned(),
+            parent_channel: 100,
+            thread_id: tid,
+            name: format!("Clone {id}"),
+            engine: ActiveEngine::Codex,
+            model: None,
+            planner: None,
+            effort: None,
+            fast: None,
+            trust_domain: domain.to_owned(),
+            status,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            cwd: dir.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
+            created_epoch: 100,
+            archived_epoch: (status == CloneStatus::Archived).then_some(200),
+            watermark: 0,
+            desktop_actor: Some("proxy-worker".to_owned()),
+            desktop_conversation: None,
+            desktop_transcript_path: None,
+            pending_fork: false,
+            transport: None,
+            mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::All,
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
+        };
+        clones
+            .insert(make_clone(
+                "c-active-proxy",
+                701,
+                CloneStatus::Active,
+                "personal",
+            ))
+            .unwrap();
+        clones
+            .insert(make_clone(
+                "c-archived-proxy",
+                702,
+                CloneStatus::Archived,
+                "personal",
+            ))
+            .unwrap();
+        clones
+            .insert(make_clone(
+                "c-restricted-proxy",
+                703,
+                CloneStatus::Active,
+                "family_restricted",
+            ))
+            .unwrap();
+
+        assert_eq!(
+            resolve_record_owner_with_clones(Some(&clones), "proxy-worker", 701, false),
+            Some(("ops".to_owned(), true))
+        );
+        assert_eq!(
+            resolve_record_owner_with_clones(Some(&clones), "proxy-worker", 702, false),
+            None
+        );
+        assert_eq!(
+            resolve_record_owner_with_clones(Some(&clones), "proxy-worker", 703, false),
+            None
+        );
+        assert_eq!(
+            resolve_record_owner_with_clones(Some(&clones), "ops", 100, false),
+            Some(("ops".to_owned(), false))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_and_collect_recent_items_purges_archived_disabled_and_normalizes_proxy() {
+        use crate::daemon::clone::CloneRecord;
+        use crate::daemon::engines::ActiveEngine;
+
+        let dir = temp_dir("prune-self-heal");
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "ops", "bot": 40, "display_name": "Ops", "keychain_service": "s", "keychain_account": "a"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "ops-solo",
+                    "channel": 100,
+                    "bot_actor": "ops",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-ops"),
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "workspace_root": dir
+                    }
+                }
+            ],
+            "local_peers": [
+                {
+                    "actor_key": "proxy-disabled",
+                    "enabled": false,
+                    "queue_dir": dir.join("q-disabled"),
+                    "conversation": "22222222-2222-3333-4444-555555555555"
+                },
+                {
+                    "actor_key": "proxy-active",
+                    "enabled": true,
+                    "queue_dir": dir.join("q-active"),
+                    "conversation": "33333333-2222-3333-4444-555555555555"
+                }
+            ]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+        let make_clone = |id: &str, tid: u64, actor: &str, status: CloneStatus| CloneRecord {
+            clone_id: id.to_owned(),
+            owner_bot: "ops".to_owned(),
+            parent_channel: 100,
+            thread_id: tid,
+            name: format!("Clone {id}"),
+            engine: ActiveEngine::Codex,
+            model: None,
+            planner: None,
+            effort: None,
+            fast: None,
+            trust_domain: "personal".to_owned(),
+            status,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            cwd: dir.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            linked_clones: BTreeSet::new(),
+            linked_roots: BTreeSet::new(),
+            created_epoch: 100,
+            archived_epoch: (status == CloneStatus::Archived).then_some(200),
+            watermark: 0,
+            desktop_actor: Some(actor.to_owned()),
+            desktop_conversation: None,
+            desktop_transcript_path: None,
+            pending_fork: false,
+            transport: None,
+            mirror_desktop_turns: false,
+            mirror_scope: crate::daemon_config::MirrorScope::All,
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
+        };
+        clones
+            .insert(make_clone(
+                "c-archived-proxy",
+                801,
+                "proxy-disabled",
+                CloneStatus::Archived,
+            ))
+            .unwrap();
+        clones
+            .insert(make_clone(
+                "c-active-proxy",
+                802,
+                "proxy-active",
+                CloneStatus::Active,
+            ))
+            .unwrap();
+        clones
+            .insert(make_clone(
+                "c-disabled-peer",
+                803,
+                "proxy-disabled",
+                CloneStatus::Active,
+            ))
+            .unwrap();
+
+        let t0 = 1_700_000_000i64;
+        let mut ring = VecDeque::from([
+            // (a) Archived desktop-proxy clone recorded under desktop_actor + is_clone=false.
+            RecentCompletionRecord {
+                owner_bot: "proxy-disabled".to_owned(),
+                channel_id: 801,
+                message_id: Some(11),
+                is_clone: false,
+                ok: false,
+                soft_stale: true,
+                ended_epoch: t0,
+                summary: None,
+            },
+            // (b) Active desktop-proxy clone recorded under desktop_actor + is_clone=false.
+            RecentCompletionRecord {
+                owner_bot: "proxy-active".to_owned(),
+                channel_id: 802,
+                message_id: Some(12),
+                is_clone: false,
+                ok: false,
+                soft_stale: true,
+                ended_epoch: t0 + 1,
+                summary: Some("waiting".to_owned()),
+            },
+            // (c) Active desktop-proxy clone whose local_peer is disabled.
+            RecentCompletionRecord {
+                owner_bot: "ops".to_owned(),
+                channel_id: 803,
+                message_id: Some(13),
+                is_clone: true,
+                ok: true,
+                soft_stale: false,
+                ended_epoch: t0 + 2,
+                summary: Some("stale".to_owned()),
+            },
+            // (d) Orphaned is_clone=true record missing from CloneRegistry.
+            RecentCompletionRecord {
+                owner_bot: "ops".to_owned(),
+                channel_id: 804,
+                message_id: Some(14),
+                is_clone: true,
+                ok: true,
+                soft_stale: false,
+                ended_epoch: t0 + 3,
+                summary: None,
+            },
+            // (e) Healthy main-bot record.
+            RecentCompletionRecord {
+                owner_bot: "ops".to_owned(),
+                channel_id: 100,
+                message_id: Some(15),
+                is_clone: false,
+                ok: true,
+                soft_stale: false,
+                ended_epoch: t0 + 4,
+                summary: Some("ready".to_owned()),
+            },
+        ]);
+
+        let (items, mutated) =
+            prune_and_collect_recent_items_from_ring(&mut ring, &daemon, &clones, t0 + 60);
+        assert!(mutated);
+        assert_eq!(ring.len(), 2);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].channel_id, 802);
+        assert_eq!(items[0].owner_bot, "ops");
+        assert!(items[0].is_clone);
+        assert_eq!(ring[0].owner_bot, "ops");
+        assert!(ring[0].is_clone);
+        assert_eq!(items[1].channel_id, 100);
+        assert_eq!(items[1].owner_bot, "ops");
+        assert!(!items[1].is_clone);
+
+        // Second pass over normalized ring reports mutated == false.
+        let (items2, mutated2) =
+            prune_and_collect_recent_items_from_ring(&mut ring, &daemon, &clones, t0 + 61);
+        assert!(!mutated2);
+        assert_eq!(items2, items);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_existing_recent_completion_updates_only_ok_and_clears_soft_stale() {
+        let t0 = 1_700_000_000i64;
+        let mut ring = VecDeque::new();
+
+        // Empty channel stays empty.
+        assert!(!refresh_existing_recent_completion_in(
+            &mut ring,
+            "ops",
+            9101,
+            Some(1),
+            false,
+            Some("handback"),
+            t0,
+        ));
+        assert!(ring.is_empty());
+
+        // soft_stale channel clears without inserting a new entry.
+        push_recent_completion_ex_at(
+            &mut ring,
+            "ops",
+            9102,
+            Some(2),
+            false,
+            false,
+            true,
+            Some("timeout"),
+            t0,
+        );
+        assert!(refresh_existing_recent_completion_in(
+            &mut ring,
+            "ops",
+            9102,
+            Some(3),
+            false,
+            Some("recovered"),
+            t0 + 10,
+        ));
+        assert!(ring.is_empty());
+
+        // Hard error channel is preserved untouched.
+        push_recent_completion_ex_at(
+            &mut ring,
+            "ops",
+            9103,
+            Some(4),
+            false,
+            false,
+            false,
+            Some("hard failure"),
+            t0,
+        );
+        assert!(!refresh_existing_recent_completion_in(
+            &mut ring,
+            "ops",
+            9103,
+            Some(5),
+            false,
+            Some("later handback"),
+            t0 + 20,
+        ));
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring[0].message_id, Some(4));
+        assert!(!ring[0].ok);
+
+        // Existing ok=true channel refreshes in-place.
+        push_recent_completion_ex_at(
+            &mut ring,
+            "ops",
+            9104,
+            Some(6),
+            false,
+            true,
+            false,
+            Some("old reply"),
+            t0,
+        );
+        assert!(refresh_existing_recent_completion_in(
+            &mut ring,
+            "ops",
+            9104,
+            Some(7),
+            false,
+            Some("final handback"),
+            t0 + 30,
+        ));
+        assert_eq!(ring.len(), 2);
+        let updated = ring.iter().find(|r| r.channel_id == 9104).unwrap();
+        assert_eq!(updated.message_id, Some(7));
+        assert!(updated.ok);
+        assert_eq!(updated.summary.as_deref(), Some("final handback"));
     }
 }

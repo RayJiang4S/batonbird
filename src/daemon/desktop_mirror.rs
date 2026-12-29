@@ -453,6 +453,43 @@ fn line_has_silent_directive(line: &str) -> bool {
 /// Explicit opt-out token (`[SILENT]` / `[NO_MIRROR]`) on the first or last
 /// non-empty line of a `SystemWakeup` reply so internal deferral memos never
 /// spam Discord while desktop session history stays intact.
+fn record_desktop_auto_reply_cockpit(
+    clones: Option<&super::clone::CloneRegistry>,
+    clone_id: Option<&str>,
+    actor: &str,
+    channel: u64,
+    first_sent_id: Option<Id>,
+    summary: Option<&str>,
+) {
+    if let Some(rec) = clones.and_then(|cs| {
+        clone_id
+            .and_then(|cid| cs.get(cid))
+            .or_else(|| cs.find_by_thread_id(channel))
+    }) {
+        if rec.status == super::clone::CloneStatus::Active
+            && !crate::collab::is_restricted_shared_domain(&rec.trust_domain)
+        {
+            super::cockpit::record_recent_completion(
+                &rec.owner_bot,
+                channel,
+                first_sent_id.map(Id::get),
+                true,
+                true,
+                summary,
+            );
+        }
+        return;
+    }
+    super::cockpit::record_recent_completion(
+        actor,
+        channel,
+        first_sent_id.map(Id::get),
+        false,
+        true,
+        summary,
+    );
+}
+
 fn is_explicit_silent_directive(raw: &str) -> bool {
     let mut non_empty = raw.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(first) = non_empty.next() else {
@@ -1896,12 +1933,12 @@ impl DesktopMirrorState {
                     self.workspace_root.as_deref(),
                     80,
                 );
-                super::cockpit::record_recent_completion(
+                record_desktop_auto_reply_cockpit(
+                    clones,
+                    self.clone_id.as_deref(),
                     &actor,
                     item.channel,
-                    sent_ids.first().copied().map(Id::get),
-                    false,
-                    true,
+                    sent_ids.first().copied(),
                     summary.as_deref(),
                 );
                 super::telemetry::record_mirror_sent();
@@ -2811,12 +2848,12 @@ impl DesktopMirrorState {
                                     self.workspace_root.as_deref(),
                                     80,
                                 );
-                                super::cockpit::record_recent_completion(
+                                record_desktop_auto_reply_cockpit(
+                                    clones,
+                                    self.clone_id.as_deref(),
                                     self.actor_key.as_deref().unwrap_or(&self.target_key),
                                     channel,
-                                    sent_ids.first().copied().map(Id::get),
-                                    false,
-                                    true,
+                                    sent_ids.first().copied(),
                                     summary.as_deref(),
                                 );
                                 super::telemetry::record_mirror_sent();

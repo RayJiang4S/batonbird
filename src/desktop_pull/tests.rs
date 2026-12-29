@@ -1902,7 +1902,8 @@ fn desktop_hub_passive_progress_and_actor_key_registration() {
     let reg = Arc::new(
         crate::daemon::trace_observer::ActiveTraceRegistry::open(&dir.join("traces")).unwrap(),
     );
-    crate::daemon::trace_observer::install_global_registry(Arc::clone(&reg));
+    let _trace_reg_guard =
+        crate::daemon::trace_observer::install_global_registry_for_test(Arc::clone(&reg));
     let api = Arc::new(
         DiscordPreview::connect(
             crate::preview::PreviewHttp::fixture(NoopDiscord),
@@ -3179,7 +3180,8 @@ fn start_trace_locked_finishes_displaced_session_and_one_way_never_clobbers_huma
 fn desktop_trace_session_drop_unregisters_abandoned_card() {
     let dir = temp_dir("trace-drop");
     let reg = Arc::new(crate::daemon::trace_observer::ActiveTraceRegistry::open(&dir).unwrap());
-    crate::daemon::trace_observer::install_global_registry(Arc::clone(&reg));
+    let _trace_reg_guard =
+        crate::daemon::trace_observer::install_global_registry_for_test(Arc::clone(&reg));
     let log = Arc::new(Mutex::new(Vec::new()));
     let api = mock_api(Arc::clone(&log));
     let sess = DesktopTraceSession::start_with_actor_and_resolver(
@@ -3543,7 +3545,8 @@ fn desktop_trace_session_circuit_breaks_on_permanent_patch_error_and_unregisters
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let reg = Arc::new(crate::daemon::trace_observer::ActiveTraceRegistry::open(&dir).unwrap());
-    crate::daemon::trace_observer::install_global_registry(Arc::clone(&reg));
+    let _trace_reg_guard =
+        crate::daemon::trace_observer::install_global_registry_for_test(Arc::clone(&reg));
     reg.register(crate::daemon::trace_observer::ActiveTraceEntry {
         channel_id: 100,
         card_msg_id: 9901,

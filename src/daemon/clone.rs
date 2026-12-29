@@ -1567,16 +1567,19 @@ pub(crate) enum CloneTurnNotifyMode {
     /// Owner resolved an interactive `ask` prompt or a peer `escalate` woke the clone:
     /// non-silent standalone reply (`flags = 0`, no reply anchor) and L1 failure (`<@owner>`).
     OwnerInteractive,
-    /// Background internal choreography (`peer_bus` non-escalate, `clone spawn` initial brief):
+    /// Background internal choreography (`peer_bus` non-escalate non-handback, `clone spawn` initial brief):
     /// L3 silent reply (`flags = 4096` all segments, zero owner mention).
     /// `alert_owner_on_failure = true` for `clone spawn`, `false` for `peer_bus` (which auto-escalates to initiator).
     BackgroundSilent { alert_owner_on_failure: bool },
+    /// Background `peer_bus` handback into a clone: L3 silent (`flags = 4096`, no owner mention),
+    /// refreshes an existing unread `ok: true` entry in-place without creating a new unread entry.
+    BackgroundHandback,
 }
 
 impl CloneTurnNotifyMode {
     pub(crate) fn reply_base_flags(self) -> u64 {
         match self {
-            Self::BackgroundSilent { .. } => FLAG_SUPPRESS_NOTIFICATIONS,
+            Self::BackgroundSilent { .. } | Self::BackgroundHandback => FLAG_SUPPRESS_NOTIFICATIONS,
             Self::OwnerDirect { .. } | Self::OwnerInteractive => 0,
         }
     }
@@ -1584,7 +1587,9 @@ impl CloneTurnNotifyMode {
     pub(crate) fn reply_anchor(self, notify_replied_user: bool) -> Option<(Id, bool)> {
         match self {
             Self::OwnerDirect { reply_to } => Some((reply_to, notify_replied_user)),
-            Self::OwnerInteractive | Self::BackgroundSilent { .. } => None,
+            Self::OwnerInteractive | Self::BackgroundSilent { .. } | Self::BackgroundHandback => {
+                None
+            }
         }
     }
 
@@ -1604,6 +1609,22 @@ impl CloneTurnNotifyMode {
             0
         } else {
             FLAG_SUPPRESS_NOTIFICATIONS
+        }
+    }
+
+    pub(crate) fn cockpit_success_policy(self) -> super::cockpit::CockpitCompletionPolicy {
+        match self {
+            Self::OwnerDirect { .. }
+            | Self::OwnerInteractive
+            | Self::BackgroundSilent {
+                alert_owner_on_failure: true,
+            } => super::cockpit::CockpitCompletionPolicy::InsertOrRefresh,
+            Self::BackgroundHandback => {
+                super::cockpit::CockpitCompletionPolicy::RefreshExistingOnly
+            }
+            Self::BackgroundSilent {
+                alert_owner_on_failure: false,
+            } => super::cockpit::CockpitCompletionPolicy::ClearStaleOnly,
         }
     }
 }
@@ -2098,17 +2119,7 @@ pub(crate) fn execute_clone_turn(
         || trimmed.eq_ignore_ascii_case("SILENT")
     {
         if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
-            let note = header_note
-                .as_deref()
-                .and_then(|h| super::cockpit::extract_cockpit_summary(h, 36));
-            super::cockpit::record_recent_completion(
-                &rec.owner_bot,
-                rec.thread_id,
-                None,
-                true,
-                true,
-                note.as_deref(),
-            );
+            let _ = super::cockpit::clear_stale_failure_for_channel(rec.thread_id);
         }
         return Ok((trimmed.to_owned(), None));
     }
@@ -2153,11 +2164,11 @@ pub(crate) fn execute_clone_turn(
                 .as_deref()
                 .and_then(|h| super::cockpit::extract_cockpit_summary(h, 36))
         });
-        super::cockpit::record_recent_completion(
+        super::cockpit::apply_completion_policy(
+            notify_mode.cockpit_success_policy(),
             &rec.owner_bot,
             rec.thread_id,
             first_sent_id.map(Id::get),
-            true,
             true,
             summary.as_deref(),
         );
@@ -3134,6 +3145,7 @@ pub(crate) fn handle_thread_update_sync(
                 sync_push_actor_state(ctx, actor);
                 cleanup_archived_clone_desktop_queue(ctx, actor);
             }
+            let _ = super::cockpit::mark_channel_seen(archived_rec.thread_id);
             ctx.clones.begin_thread_sync(ev.thread_id, now);
             #[cfg(test)]
             {
@@ -3226,6 +3238,7 @@ pub(crate) fn handle_clone_archive_core(
             sync_push_actor_state(ctx, actor);
             cleanup_archived_clone_desktop_queue(ctx, actor);
         }
+        let _ = super::cockpit::mark_channel_seen(rec.thread_id);
         let mut thread_archived = false;
         let mut thread_locked = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)
@@ -6058,6 +6071,33 @@ mod tests {
         assert_eq!(bg_spawn.reply_anchor(true), None);
         assert!(bg_spawn.failure_alert_owner());
         assert_eq!(bg_spawn.failure_flags(), 0);
+
+        let bg_handback = CloneTurnNotifyMode::BackgroundHandback;
+        assert_eq!(bg_handback.reply_base_flags(), FLAG_SUPPRESS_NOTIFICATIONS);
+        assert_eq!(bg_handback.reply_anchor(true), None);
+        assert!(!bg_handback.failure_alert_owner());
+        assert_eq!(bg_handback.failure_flags(), FLAG_SUPPRESS_NOTIFICATIONS);
+
+        assert_eq!(
+            owner_direct.cockpit_success_policy(),
+            super::super::cockpit::CockpitCompletionPolicy::InsertOrRefresh
+        );
+        assert_eq!(
+            interactive.cockpit_success_policy(),
+            super::super::cockpit::CockpitCompletionPolicy::InsertOrRefresh
+        );
+        assert_eq!(
+            bg_spawn.cockpit_success_policy(),
+            super::super::cockpit::CockpitCompletionPolicy::InsertOrRefresh
+        );
+        assert_eq!(
+            bg_handback.cockpit_success_policy(),
+            super::super::cockpit::CockpitCompletionPolicy::RefreshExistingOnly
+        );
+        assert_eq!(
+            bg_peer.cockpit_success_policy(),
+            super::super::cockpit::CockpitCompletionPolicy::ClearStaleOnly
+        );
     }
 
     #[cfg(unix)]
@@ -6497,9 +6537,27 @@ mod tests {
         assert_eq!(added["ok"], true);
         assert_eq!(wakes.list_pending(Some("c-dyn")).len(), 1);
 
-        // Archiving c-dyn cancels pending wake and drops idle dynamic queue from bot_statuses()
+        // Seed an unread completion for c-dyn; archiving must clear it.
+        super::super::cockpit::record_recent_completion(
+            "lead",
+            8001,
+            Some(999),
+            true,
+            true,
+            Some("pending unread"),
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(8001),
+            1
+        );
+
+        // Archiving c-dyn cancels pending wake, clears unread completion, and drops idle dynamic queue from bot_statuses()
         let arch = handle_clone_archive(&ctx, "c-dyn", None);
         assert_eq!(arch["ok"], true);
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(8001),
+            0
+        );
         assert!(wakes.list_pending(Some("c-dyn")).is_empty());
         assert!(!hub.bot_statuses().iter().any(|s| s["bot"] == "dyn-actor-1"));
 

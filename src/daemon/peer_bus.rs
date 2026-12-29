@@ -907,12 +907,12 @@ pub(crate) fn dispatch_peer_send_inner(
         let _ = thread::Builder::new()
             .name(format!("peer-bus-clone-{to}"))
             .spawn(move || {
-                let clone_notify = if intent == PeerIntent::Escalate {
-                    super::clone::CloneTurnNotifyMode::OwnerInteractive
-                } else {
-                    super::clone::CloneTurnNotifyMode::BackgroundSilent {
+                let clone_notify = match intent {
+                    PeerIntent::Escalate => super::clone::CloneTurnNotifyMode::OwnerInteractive,
+                    PeerIntent::Handback => super::clone::CloneTurnNotifyMode::BackgroundHandback,
+                    _ => super::clone::CloneTurnNotifyMode::BackgroundSilent {
                         alert_owner_on_failure: false,
-                    }
+                    },
                 };
                 let res = super::clone::execute_clone_turn(
                     &ctx_bg.daemon,
@@ -1243,7 +1243,7 @@ pub(crate) fn dispatch_peer_send_inner(
                         Some((hop, effective_max_hops)),
                         &text_owned,
                         super::turn::peer_reply_notify_for_intent(intent, false),
-                        intent.is_terminal(),
+                        super::turn::peer_cockpit_policy_for_intent(intent, false),
                     );
                     ctx_bg.telemetry.record_turn_result(&lane_key, res.is_ok());
 
@@ -1312,6 +1312,22 @@ pub(crate) fn dispatch_peer_send_inner(
                             }
                         }
                         Err(reason) => {
+                            if reason != "restarting"
+                                && intent == PeerIntent::Escalate
+                                && matches!(
+                                    lane_ctx.route.spec.surface,
+                                    crate::daemon_config::RouteSurfaceSpec::PrivateSolo
+                                )
+                            {
+                                super::cockpit::record_recent_completion(
+                                    &lane_ctx.route.bot.actor_key,
+                                    target_ch.get(),
+                                    None,
+                                    false,
+                                    false,
+                                    Some(reason),
+                                );
+                            }
                             let _ = super::emit(json!({
                                 "peer_bus_failed": msg_id,
                                 "from": from_owned,

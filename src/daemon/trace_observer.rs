@@ -152,6 +152,19 @@ pub fn install_global_registry(reg: Arc<ActiveTraceRegistry>) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn install_global_registry_for_test(
+    reg: Arc<ActiveTraceRegistry>,
+) -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let guard = TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    install_global_registry(reg);
+    guard
+}
+
 pub(crate) fn global_trace_registry() -> Option<Arc<ActiveTraceRegistry>> {
     GLOBAL_TRACE_REGISTRY
         .get()?

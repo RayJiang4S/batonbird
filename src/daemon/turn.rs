@@ -930,7 +930,7 @@ pub(crate) fn execute_local_notify_agy_with_header(
     }
     sync_headless_outbound_cockpit(
         &ctx.route.spec.surface,
-        true,
+        super::cockpit::CockpitCompletionPolicy::InsertOrRefresh,
         &ctx.route.bot.actor_key,
         channel.get(),
         sent_ids.first().copied(),
@@ -941,24 +941,25 @@ pub(crate) fn execute_local_notify_agy_with_header(
 
 fn sync_headless_outbound_cockpit(
     surface: &RouteSurfaceSpec,
-    record_unread: bool,
+    policy: super::cockpit::CockpitCompletionPolicy,
     actor_key: &str,
     channel_id: u64,
     first_sent_id: Option<Id>,
     reply_text: &str,
 ) {
-    super::cockpit::clear_stale_failure_for_channel(channel_id);
-    if record_unread && matches!(surface, RouteSurfaceSpec::PrivateSolo) {
-        let summary = super::cockpit::extract_cockpit_summary(reply_text, 36);
-        super::cockpit::record_recent_completion(
-            actor_key,
-            channel_id,
-            first_sent_id.map(Id::get),
-            false,
-            true,
-            summary.as_deref(),
-        );
+    if !matches!(surface, RouteSurfaceSpec::PrivateSolo) {
+        let _ = super::cockpit::clear_stale_failure_for_channel(channel_id);
+        return;
     }
+    let summary = super::cockpit::extract_cockpit_summary(reply_text, 36);
+    super::cockpit::apply_completion_policy(
+        policy,
+        actor_key,
+        channel_id,
+        first_sent_id.map(Id::get),
+        false,
+        summary.as_deref(),
+    );
 }
 
 pub(crate) fn select_collapse_summary(
@@ -1010,6 +1011,19 @@ pub(crate) fn peer_reply_notify_for_intent(
     }
 }
 
+pub(crate) fn peer_cockpit_policy_for_intent(
+    intent: super::peer_bus::PeerIntent,
+    is_reply: bool,
+) -> super::cockpit::CockpitCompletionPolicy {
+    if !is_reply && intent == super::peer_bus::PeerIntent::Escalate {
+        super::cockpit::CockpitCompletionPolicy::InsertOrRefresh
+    } else if is_reply || intent == super::peer_bus::PeerIntent::Handback {
+        super::cockpit::CockpitCompletionPolicy::RefreshExistingOnly
+    } else {
+        super::cockpit::CockpitCompletionPolicy::ClearStaleOnly
+    }
+}
+
 pub(crate) fn peer_reply_base_flags(notify: PeerReplyNotify) -> u64 {
     match notify {
         PeerReplyNotify::SuppressPush => FLAG_SUPPRESS_NOTIFICATIONS,
@@ -1046,7 +1060,7 @@ pub(crate) fn execute_peer_bus_headless(
     hop: Option<(u32, u32)>,
     prompt: &str,
     reply_notify: PeerReplyNotify,
-    record_cockpit_completion: bool,
+    cockpit_policy: super::cockpit::CockpitCompletionPolicy,
 ) -> Result<(String, Option<Id>)> {
     let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
     let channel = ctx.route.spec.channel;
@@ -1149,7 +1163,7 @@ pub(crate) fn execute_peer_bus_headless(
     }
     sync_headless_outbound_cockpit(
         &ctx.route.spec.surface,
-        record_cockpit_completion,
+        cockpit_policy,
         &ctx.route.bot.actor_key,
         channel.get(),
         first_sent_id,
@@ -4111,7 +4125,7 @@ for raw in sys.stdin:
                 Some((1, 10)),
                 "hello",
                 PeerReplyNotify::SuppressPush,
-                false,
+                super::super::cockpit::CockpitCompletionPolicy::ClearStaleOnly,
             )
         });
 
@@ -4144,16 +4158,55 @@ for raw in sys.stdin:
     }
 
     #[test]
+    fn peer_cockpit_policy_for_intent_blocks_l3_notify_and_allows_escalate_and_handback_refresh() {
+        use super::super::cockpit::CockpitCompletionPolicy as P;
+        use super::super::peer_bus::PeerIntent;
+
+        for intent in [
+            PeerIntent::Notify,
+            PeerIntent::Dispatch,
+            PeerIntent::Followup,
+        ] {
+            assert_eq!(
+                peer_cockpit_policy_for_intent(intent, false),
+                P::ClearStaleOnly
+            );
+            assert_eq!(
+                peer_cockpit_policy_for_intent(intent, true),
+                P::RefreshExistingOnly
+            );
+        }
+        assert_eq!(
+            peer_cockpit_policy_for_intent(PeerIntent::Handback, false),
+            P::RefreshExistingOnly
+        );
+        assert_eq!(
+            peer_cockpit_policy_for_intent(PeerIntent::Handback, true),
+            P::RefreshExistingOnly
+        );
+        assert_eq!(
+            peer_cockpit_policy_for_intent(PeerIntent::Escalate, false),
+            P::InsertOrRefresh
+        );
+        assert_eq!(
+            peer_cockpit_policy_for_intent(PeerIntent::Escalate, true),
+            P::RefreshExistingOnly
+        );
+    }
+
+    #[test]
     fn sync_headless_outbound_cockpit_refreshes_terminal_and_protects_non_terminal() {
+        use super::super::cockpit::CockpitCompletionPolicy as P;
         let base_ch = 9_900_000_000_000_000u64 + (std::process::id() as u64) * 100;
         let ch_solo = base_ch + 1;
         let ch_non_term = base_ch + 2;
         let ch_shared = base_ch + 3;
-        for ch in [ch_solo, ch_non_term, ch_shared] {
+        let ch_refresh_empty = base_ch + 4;
+        for ch in [ch_solo, ch_non_term, ch_shared, ch_refresh_empty] {
             let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch);
         }
 
-        // 1. PrivateSolo with older unread completion gets refreshed in-place on terminal reply.
+        // 1. PrivateSolo with older unread completion gets refreshed in-place on handback or InsertOrRefresh.
         let old_msg = Id::new(1001).unwrap();
         let new_msg = Id::new(1002).unwrap();
         super::super::cockpit::record_recent_completion(
@@ -4166,7 +4219,7 @@ for raw in sys.stdin:
         );
         sync_headless_outbound_cockpit(
             &RouteSurfaceSpec::PrivateSolo,
-            true,
+            P::RefreshExistingOnly,
             "bot-a",
             ch_solo,
             Some(new_msg),
@@ -4183,10 +4236,10 @@ for raw in sys.stdin:
         assert!(!soft_stale);
         assert!(summary.as_deref().unwrap_or("").contains("v0.13.2"));
 
-        // Non-terminal hop does NOT overwrite existing ok: true entry.
+        // ClearStaleOnly (notify/dispatch/followup) does NOT overwrite existing ok: true entry.
         sync_headless_outbound_cockpit(
             &RouteSurfaceSpec::PrivateSolo,
-            false,
+            P::ClearStaleOnly,
             "bot-a",
             ch_solo,
             Id::new(1003),
@@ -4197,10 +4250,38 @@ for raw in sys.stdin:
         assert_eq!(msg_id_after, Some(new_msg.get()));
         assert!(ok_after);
 
-        // 2. Non-terminal hop creates no unread entry on empty channel, but clears soft_stale.
+        // RefreshExistingOnly creates no unread entry on an empty channel.
         sync_headless_outbound_cockpit(
             &RouteSurfaceSpec::PrivateSolo,
-            false,
+            P::RefreshExistingOnly,
+            "bot-a",
+            ch_refresh_empty,
+            Id::new(1501),
+            "internal handback with no prior unread",
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_refresh_empty),
+            0
+        );
+
+        // InsertOrRefresh inserts on an empty channel (escalate / local notify).
+        sync_headless_outbound_cockpit(
+            &RouteSurfaceSpec::PrivateSolo,
+            P::InsertOrRefresh,
+            "bot-a",
+            ch_refresh_empty,
+            Id::new(1502),
+            "owner escalation",
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(ch_refresh_empty),
+            1
+        );
+
+        // 2. ClearStaleOnly creates no unread entry on empty channel, but clears soft_stale.
+        sync_headless_outbound_cockpit(
+            &RouteSurfaceSpec::PrivateSolo,
+            P::ClearStaleOnly,
             "bot-a",
             ch_non_term,
             Id::new(2001),
@@ -4223,7 +4304,7 @@ for raw in sys.stdin:
         );
         sync_headless_outbound_cockpit(
             &RouteSurfaceSpec::PrivateSolo,
-            false,
+            P::ClearStaleOnly,
             "bot-a",
             ch_non_term,
             Id::new(2002),
@@ -4251,7 +4332,7 @@ for raw in sys.stdin:
         ] {
             sync_headless_outbound_cockpit(
                 &surface,
-                true,
+                P::InsertOrRefresh,
                 "bot-a",
                 ch_shared,
                 Id::new(3001),
@@ -4263,7 +4344,7 @@ for raw in sys.stdin:
             0
         );
 
-        for ch in [ch_solo, ch_non_term, ch_shared] {
+        for ch in [ch_solo, ch_non_term, ch_shared, ch_refresh_empty] {
             let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(ch);
         }
     }

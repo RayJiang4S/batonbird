@@ -53,7 +53,6 @@ pub(crate) enum ScopeFetchError {
     Transient,
 }
 
-#[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ScopeCheckFailure {
     InvalidInput,
@@ -61,7 +60,6 @@ pub(crate) enum ScopeCheckFailure {
     Audience(crate::gateway::audience::ScopeDenyReason),
 }
 
-#[cfg(unix)]
 impl ScopeCheckFailure {
     pub(crate) fn to_diagnostic_json(&self) -> Value {
         match self {
@@ -83,7 +81,7 @@ pub struct PreviewHttp {
 }
 
 impl PreviewHttp {
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn fixture(middleware: impl ureq::middleware::Middleware + 'static) -> Self {
         Self {
             agent: Agent::config_builder()
@@ -143,7 +141,6 @@ impl PreviewHttp {
     /// Read-only GET helper dedicated to Discord scope checks.
     /// Retries up to 3 times with backoff (`1x`, `3x`, `8x`) on transport/timeout/5xx/malformed-200.
     /// Never retries `4xx` or `429`, and is never used for write operations.
-    #[cfg(unix)]
     fn send_scope_get(&self, path: &str, retry_backoff: Duration) -> ScopeGetOutcome {
         const BACKOFF_MULTIPLIERS: [u32; 3] = [1, 3, 8];
         let agent = self.scope_agent.as_ref().unwrap_or(&self.agent);
@@ -432,7 +429,6 @@ impl DiscordPreview {
         root["bot"] == self.bot.to_string()
     }
 
-    #[cfg(unix)]
     pub(crate) fn gateway_after(&self, channel: u64, through: u64) -> Option<Value> {
         success(&self.guarded(|| {
             self.http.send(
@@ -475,7 +471,6 @@ impl DiscordPreview {
         matches!(resp["status"].as_u64(), Some(204 | 404))
     }
 
-    #[cfg(unix)]
     pub(crate) fn gateway_head(&self, channel: u64) -> Option<Value> {
         success(&self.guarded(|| {
             self.http.send(
@@ -486,7 +481,6 @@ impl DiscordPreview {
         }))
     }
 
-    #[cfg(unix)]
     pub fn channel_head_id(&self, channel: NonZeroU64) -> Option<u64> {
         let rows = self.gateway_head(channel.get())?;
         rows.as_array()?.first()?["id"].as_str()?.parse().ok()
@@ -2091,7 +2085,6 @@ impl DiscordPreview {
         )
     }
 
-    #[cfg(unix)]
     pub(crate) fn gateway_scope_checked(
         &self,
         guild: u64,
@@ -2161,12 +2154,10 @@ impl DiscordPreview {
     /// Read-only permission check with a bounded safe TTL cache and single
     /// transient retry on read-only scope GETs. Any denial or audit mismatch
     /// clears cached entries for `(guild, channel)` and fails closed.
-    #[cfg(unix)]
     pub fn check_gateway_scope(&self, guild: u64, channel: u64, owner: u64, bot: u64) -> bool {
         self.check_gateway_scope_with_guild_owner(guild, channel, owner, owner, bot)
     }
 
-    #[cfg(unix)]
     pub fn check_gateway_scope_with_guild_owner(
         &self,
         guild: u64,
@@ -2185,7 +2176,6 @@ impl DiscordPreview {
         .is_ok()
     }
 
-    #[cfg(unix)]
     pub(crate) fn check_gateway_scope_with_policy(
         &self,
         guild: u64,
@@ -2234,7 +2224,6 @@ impl DiscordPreview {
     /// Read-only fail-closed check for a multi-bot private collaboration channel.
     /// Requires `owner` and every bot in `allowed_bots` (>= 2, containing `self_bot`)
     /// to match fresh guild/member/channel responses with zero extra grants.
-    #[cfg(unix)]
     pub fn check_collab_scope(
         &self,
         guild: u64,
@@ -2253,7 +2242,6 @@ impl DiscordPreview {
         )
     }
 
-    #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     pub fn check_collab_scope_with_guild_owner(
         &self,
@@ -2275,7 +2263,6 @@ impl DiscordPreview {
         .is_ok()
     }
 
-    #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn check_collab_scope_with_policy(
         &self,
@@ -2784,12 +2771,10 @@ mod tests {
         middleware::{Middleware, MiddlewareNext},
     };
 
-    #[cfg(unix)]
     struct Route {
         requests: Arc<Mutex<Vec<String>>>,
         reject_once: bool,
     }
-    #[cfg(unix)]
     impl Middleware for Route {
         fn handle(
             &self,
@@ -2815,7 +2800,6 @@ mod tests {
                 .body(Body::builder().data(data.to_string().into_bytes()))?)
         }
     }
-    #[cfg(unix)]
     fn receiver(log: &Arc<Mutex<Vec<String>>>, reject_once: bool) -> DiscordPreview {
         DiscordPreview {
             http: PreviewHttp::fixture(Route {
@@ -2833,7 +2817,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn mandatory_read_only_retries_a_short_explicit_limit_and_checks_the_anchor() {
         let log = Arc::default();
         let api = receiver(&log, true);
@@ -2847,7 +2830,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn optional_read_never_retries_or_outlives_its_budget() {
         let log = Arc::default();
         let api = receiver(&log, true);
@@ -2860,7 +2842,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn final_target_mentions_and_nonce_are_checked_before_any_attempt() {
         let log = Arc::default();
         let mut request = crate::discord_projection::post(22, 42, "Ready", false);
@@ -2887,9 +2868,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     struct RichRoute(Arc<Mutex<Vec<String>>>);
-    #[cfg(unix)]
     impl Middleware for RichRoute {
         fn handle(
             &self,
@@ -2933,7 +2912,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn typing_progress_rich_fetch_and_followup_work_offline() {
         let log = Arc::default();
         let api = DiscordPreview {
@@ -2967,7 +2945,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn trace_post_and_patch_enforce_limits_and_silent_flags() {
         let log = Arc::default();
         let api = DiscordPreview {
@@ -3059,7 +3036,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn add_reaction_and_send_standalone_segment_work_offline() {
         struct ReactionRoute(Arc<Mutex<Vec<(String, String, String)>>>);
         impl Middleware for ReactionRoute {
@@ -3144,7 +3120,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
     fn interactive_components_and_callbacks_work_offline() {
         struct CompRoute(Arc<Mutex<Vec<(String, String, Value)>>>);
         impl Middleware for CompRoute {
@@ -3282,7 +3257,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod scope_tests {
     use super::*;
     use std::{

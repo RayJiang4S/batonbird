@@ -2,9 +2,11 @@
 use crate::lane_runtime::{Result, ensure_private_dir};
 use crate::platform::fs::{open_private_write, replace_file_atomic};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::fs::File;
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{self, File},
+    fs,
     io::Write,
     path::{Path, PathBuf},
 };

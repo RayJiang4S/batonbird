@@ -15,10 +15,12 @@ use crate::{
     live_trace::now_epoch_secs,
     preview::DiscordPreview,
 };
+#[cfg(unix)]
+use std::io;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Seek, SeekFrom},
+    io::{Seek, SeekFrom},
     num::NonZeroU64 as Id,
     path::Path,
     path::PathBuf,

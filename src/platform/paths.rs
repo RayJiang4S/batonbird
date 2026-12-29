@@ -201,10 +201,7 @@ pub(crate) fn is_valid_windows_codex_cli_path(path: &Path) -> bool {
         .and_then(|p| p.file_name())
         .and_then(|s| s.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case("app"));
-    if parent_is_app {
-        return false;
-    }
-    true
+    !parent_is_app
 }
 
 /// Locate the official OpenAI Store `codex.exe` inside `WindowsApps\OpenAI.Codex_*\app\resources\`.

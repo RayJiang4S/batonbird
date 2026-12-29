@@ -9,7 +9,6 @@ use std::{
     fs::{self, OpenOptions},
     io::{Read, Write},
     num::NonZeroU64 as Id,
-    os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
@@ -595,7 +594,8 @@ fn ipc_server_times_out_stalled_client_without_blocking_next_request() {
     .unwrap();
 
     // Connect and send nothing; server must close after read_timeout and release the slot.
-    let mut stalled = UnixStream::connect(&sock).unwrap();
+    let mut stalled =
+        crate::platform::ipc::connect_ipc(&sock, Some(Duration::from_secs(2))).unwrap();
     stalled
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();

@@ -217,6 +217,19 @@ pub enum DesktopIpcRequest {
         model: Option<String>,
         #[serde(default)]
         effort: Option<String>,
+        #[serde(default)]
+        handoff: Option<String>,
+        #[serde(default)]
+        handoff_summary: bool,
+    },
+    HandoffExport {
+        target: String,
+        #[serde(default)]
+        engine: Option<String>,
+        #[serde(default)]
+        search: Option<String>,
+        #[serde(default)]
+        last: Option<usize>,
     },
     CloneRename {
         clone_id: String,

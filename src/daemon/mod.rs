@@ -213,7 +213,18 @@ fn start() -> Result<()> {
         "clone" => {
             let (socket, req, as_json) = cli::parse_cli_clone_command(&args)?;
             let is_list = matches!(req, DesktopIpcRequest::CloneList { .. });
-            let resp = ipc_call_with_timeout(&socket, &req, Duration::from_secs(45))?;
+            let timeout = if matches!(
+                req,
+                DesktopIpcRequest::CloneSwitch {
+                    handoff_summary: true,
+                    ..
+                }
+            ) {
+                Duration::from_secs(75)
+            } else {
+                Duration::from_secs(45)
+            };
+            let resp = ipc_call_with_timeout(&socket, &req, timeout)?;
             if is_list && !as_json {
                 let mut out = io::stdout().lock();
                 writeln!(out, "{}", cli::format_clone_list_human(&resp))
@@ -354,6 +365,23 @@ fn start() -> Result<()> {
                 Ok(())
             } else {
                 Err("delivery_set_failed")
+            }
+        }
+        "handoff" => {
+            let (socket, req, as_json) = cli::parse_cli_handoff_args(&args)?;
+            let resp = ipc_call_with_timeout(&socket, &req, Duration::from_secs(30))?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_handoff_export_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("handoff_export_failed")
             }
         }
         "cockpit" => {

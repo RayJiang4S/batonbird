@@ -85,7 +85,8 @@ When the user asks to set up or initialize BatonBird (e.g., "Help me initialize 
     - `Leave Thread`: hides into Active tray; `batonbird ask`, `--mention owner`, errors, and escalations pop it back into Joined.
     - `Close Thread` / auto-archive (`archived: true, locked: false`): cold standby — `clones.json` stays `Active`, send a message to wake.
     - `Lock Thread` (`locked: true`): auto-archives in `clones.json`, adds completion title prefix, clears bilateral links, and posts a 0-token L3 silent receipt to the parent channel (`v0.13.0`, no owner LLM wakeup; `lifecycle_hooks` still patch it). `Unlock` / reopen auto-revives and strips the prefix.
-  - Switch engine (preserves all engine sessions): `batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]`
+  - Switch engine (preserves all engine sessions): `batonbird clone switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>] [--handoff <text|->] [--handoff-summary]`
+  - Read-only cross-engine transcript IR export (`v0.16.2`, non-restricted/non-sandbox): `batonbird handoff export <target> [--engine <agy|codex>] [--search <kw>] [--last <n>] [--json]`
   - List / Link / Unlink: `batonbird clone list [--owner <bot>] [--all]`, `link <a> <b>`, `unlink <a> <b>`
   - Archive (sends summary auto-handback, locks Thread, preserves disk sessions; mid-turn self-archive suppresses follow-up replies/error posts and uses delete-only trace cleanup so Discord never re-opens the thread): `batonbird clone archive <clone_id> --stdin`
   - Revive losslessly: `batonbird clone revive <clone_id>`

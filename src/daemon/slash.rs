@@ -2969,6 +2969,7 @@ pub(crate) mod tests {
                 mirror_scope: crate::daemon_config::MirrorScope::default(),
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: None,
             })
             .unwrap();
         let overrides = Arc::new(RuntimeOverridesStore::open(&dir.join("state")));

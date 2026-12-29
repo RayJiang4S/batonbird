@@ -196,6 +196,7 @@ fn unix_socket_ipc_wait_replace_and_progress_work_offline() {
             DesktopIpcRequest::SidecarStateReport { .. } => json!({"ok": true}),
             DesktopIpcRequest::SidecarCommandResult { .. } => json!({"ok": true}),
             DesktopIpcRequest::SidecarMetadata { .. } => json!({"ok": true}),
+            DesktopIpcRequest::HandoffExport { .. } => json!({"ok": true}),
         }),
     )
     .unwrap();

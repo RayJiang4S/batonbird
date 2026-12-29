@@ -2,6 +2,15 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.16.2`
+
+- Upgrade cross-engine handoff (`src/daemon/engines/handoff.rs`) to a 4-layer ephemeral, lifecycle-safe design:
+  - L0: Persist optional clone `initial_brief` (`<= 1500` chars, backward-compatible with existing `clones.json`) and inject once on fresh session start as `[CLONE_BRIEF]`.
+  - L1: Expand rolling overwrite buffer from `6` turns / `2400` chars to `60` turns (compacting turns before the trailing `10` to `120`/`140` chars, keeping trailing `10` high-fidelity at `500`/`600` chars and `6000`-char recent budget + `2500`-char timeline index), condense prompts by stripping transport/attachment boilerplate and compressing quotes after `[current message]`, capture an in-memory 1s-bounded workspace Git snapshot (`[WORKSPACE_GIT_SNAPSHOT]`), use neutral engine-switch wording (no hardcoded `/model`), and auto-clean `handoff/<clone_id>-*` on `clone archive`, native Thread Lock, and daemon startup (`prune_stale`).
+  - L2: Include `from`, `target`, `source_session`, and (for non-restricted, non-sandboxed targets) `source_transcript` pointers plus automatic 0-token IR backfill from Codex `rollout-*.jsonl` / AGY `transcript.jsonl` when `recent.json` is sparse, and add read-only `batonbird handoff export <target> [--engine <agy|codex>] [--search <kw>] [--last <n>] [--json]`.
+  - L3: Support optional one-shot `handoff/<actor>-summary.md` via `clone switch --handoff <text|->` or fail-open bounded `--handoff-summary` (`45s`, strictly consume-on-success after the target engine's first reply and auto-expired after `24h`).
+- Expose top-level `"version"` in `batonbird status --json` so callers and upgrade scripts can directly inspect the running in-memory daemon version.
+
 ## `v0.16.1`
 
 - Fix a `desktop_reply_mode: "auto"` silent-swallow bug where natural-language `toolSummary` text (or `grep`/`echo`/comment/heredoc arguments mentioning `batonbird reply` or `batonbird send`) triggered `self_sent_in_turn` and dropped the final assistant reply without emitting any diagnostic log.

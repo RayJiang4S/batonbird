@@ -204,6 +204,8 @@ pub struct CloneRecord {
     pub desktop_delivery: crate::daemon_config::DesktopDeliveryMode,
     #[serde(default)]
     pub desktop_reply_mode: crate::daemon_config::DesktopReplyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_brief: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1714,7 +1716,14 @@ pub(crate) fn execute_clone_turn(
     let agy_persistent_fresh = active_engine == ActiveEngine::Agy
         && is_fresh
         && agy_transport == crate::daemon_config::TransportMode::Persistent;
-    let effective_prompt = engines::build_handoff_prompt(
+    let source_session_id = last_active.and_then(|prev| {
+        ov.as_ref()
+            .and_then(|o| o.engine_sessions.get(prev.as_str()).map(String::as_str))
+            .or_else(|| rec.engine_sessions.get(prev.as_str()).map(String::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let effective_prompt = engines::build_handoff_prompt_with_context(
         &daemon.config.state_dir,
         clone_id,
         active_engine,
@@ -1726,6 +1735,14 @@ pub(crate) fn execute_clone_turn(
             rec.system_prompt_file.as_deref()
         },
         &base_prompt,
+        &engines::HandoffContext {
+            initial_brief: rec.initial_brief.as_deref(),
+            source_session_id,
+            codex_home: None,
+            cwd: Some(&rec.cwd),
+            restricted_or_sandbox: rec.sandbox
+                || crate::collab::is_restricted_shared_domain(&rec.trust_domain),
+        },
     )?;
 
     let progress = ProgressHandle::start_standalone_with_stop(
@@ -2051,6 +2068,7 @@ pub(crate) fn execute_clone_turn(
         prompt,
         &out.text,
     );
+    engines::consume_handoff_summary(&daemon.config.state_dir, clone_id);
 
     let trimmed = out.text.trim();
     if trimmed.is_empty()
@@ -2570,6 +2588,11 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
             let q_dir = ctx.daemon.config.state_dir.join("queues").join(&clone_id);
             hub.ensure_queue(&clone_id, &q_dir)?;
 
+            let initial_brief = Some(crate::live_trace::redact_and_clip(
+                brief,
+                Some(&inherited.cwd),
+                1500,
+            ));
             let rec = CloneRecord {
                 clone_id: clone_id.clone(),
                 owner_bot: owner.to_owned(),
@@ -2603,6 +2626,7 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
                 mirror_scope,
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Push,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief,
             };
             ctx.clones.insert(rec.clone())?;
             sync_push_actor_state(ctx, &clone_id);
@@ -2681,6 +2705,11 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
                 ),
             ),
         };
+        let initial_brief = Some(crate::live_trace::redact_and_clip(
+            brief,
+            Some(&inherited.cwd),
+            1500,
+        ));
         let rec = CloneRecord {
             clone_id: clone_id.clone(),
             owner_bot: owner.to_owned(),
@@ -2714,6 +2743,7 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief,
         };
         ctx.clones.insert(rec.clone())?;
         let _ = ctx.overrides.set_for_lanes(
@@ -3055,6 +3085,10 @@ pub(crate) fn handle_thread_update_sync(
             ctx.session_pool.evict_scope(&archived_rec.clone_id);
             ctx.wakes
                 .cancel_wakes_for_target(&archived_rec.clone_id, "clone_archived");
+            engines::HandoffMemoryStore::cleanup_actor(
+                &ctx.daemon.config.state_dir,
+                &archived_rec.clone_id,
+            );
             if let Some(ref ledger_arc) = ctx.collab_ledger
                 && let Ok(mut ledger) = ledger_arc.lock()
             {
@@ -3143,6 +3177,7 @@ pub(crate) fn handle_clone_archive_core(
         ctx.session_pool.evict_scope(&rec.clone_id);
         ctx.wakes
             .cancel_wakes_for_target(&rec.clone_id, "clone_archived");
+        engines::HandoffMemoryStore::cleanup_actor(&ctx.daemon.config.state_dir, &rec.clone_id);
         if let Some(ref ledger_arc) = ctx.collab_ledger
             && let Ok(mut ledger) = ledger_arc.lock()
         {
@@ -3657,6 +3692,7 @@ pub(crate) fn handle_clone_adopt(
             mirror_scope,
             desktop_delivery,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
         };
         ctx.clones.insert(rec.clone())?;
         if let Some(ref actor) = desktop_actor {
@@ -3771,12 +3807,156 @@ pub(crate) fn handle_clone_mirror(
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
 }
 
+fn generate_handoff_summary_best_effort(
+    ctx: &DesktopIpcContext,
+    rec: &CloneRecord,
+    prev_engine: ActiveEngine,
+    seeded: &LaneRuntimeOverride,
+) -> Option<String> {
+    let sid = seeded
+        .engine_sessions
+        .get(prev_engine.as_str())
+        .or_else(|| rec.engine_sessions.get(prev_engine.as_str()))
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let state_dir = clone_state_dir(&ctx.daemon, &rec.clone_id);
+    if ensure_private_dir(&state_dir).is_err() {
+        return None;
+    }
+    let prompt = "Produce a concise one-shot handoff summary (<= 2500 chars) for the next AI engine taking over this task. \
+                  Cover strictly: (1) Goal & constraints, (2) Completed work & verified evidence, \
+                  (3) Key decisions & dead ends avoided, (4) Modified files / current state, (5) Immediate next steps. \
+                  Read-only: do NOT edit files or run mutating commands.";
+    let running = Arc::new(AtomicBool::new(true));
+    let running_wd = Arc::clone(&running);
+    let _ = thread::Builder::new()
+        .name("bb-handoff-sum-wd".to_owned())
+        .spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while running_wd.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(200));
+            }
+            running_wd.store(false, Ordering::Release);
+        });
+    let check_running = || running.load(Ordering::Acquire);
+    let out = match prev_engine {
+        ActiveEngine::Codex => {
+            let exe = engines::resolve_codex_executable(None);
+            let model = seeded
+                .model
+                .as_deref()
+                .or(rec.model.as_deref())
+                .unwrap_or(DEFAULT_CODEX_MODEL);
+            let effort = seeded
+                .effort
+                .as_deref()
+                .or(rec.effort.as_deref())
+                .unwrap_or(DEFAULT_CODEX_EFFORT);
+            let spec = CodexTurnSpec {
+                executable: &exe,
+                cwd: &rec.cwd,
+                state_dir: &state_dir,
+                add_dirs: &rec.add_dirs,
+                codex_home: None,
+                model,
+                effort,
+                fast: false,
+                sandbox: true,
+                restricted: false,
+                session_id: Some(sid),
+                fork_session: false,
+            };
+            engines::run_codex_turn(&spec, prompt, None, &check_running, || {})
+                .ok()
+                .map(|o| o.text)
+        }
+        ActiveEngine::Agy => {
+            let route = synthesize_compiled_route(&ctx.daemon, rec)?;
+            let bot_id = route.bot.bot;
+            let (profile, worker, models) = fallback_agy_ids(&ctx.daemon, bot_id);
+            let agy_exe = fallback_agy_executable(&ctx.daemon);
+            let dynamic_models = ctx.model_catalog.all_agy_raw_ids();
+            let thread_ch = Id::new(rec.thread_id)?;
+            let synth_id = Id::new(now_epoch_secs().max(1) as u64)?;
+            let spec = AgyTurnSpec {
+                guild: ctx.daemon.config.guild,
+                owner: ctx.daemon.config.owner,
+                bot: bot_id,
+                channel: thread_ch,
+                profile,
+                worker,
+                conversation: sid,
+                models: &models,
+                executable: &agy_exe,
+                cwd: &rec.cwd,
+                state_dir: &state_dir,
+                add_dirs: &rec.add_dirs,
+                system_prompt_file: None,
+                sandbox: true,
+                model_override: seeded.model.as_deref().or(rec.model.as_deref()),
+                planner_override: seeded.planner.as_deref().or(rec.planner.as_deref()),
+                effort_override: seeded.effort.as_deref().or(rec.effort.as_deref()),
+                dynamic_models: &dynamic_models,
+            };
+            run_agy_turn_with_session(&spec, synth_id, prompt, false, None, &check_running, || {})
+                .ok()
+                .map(|(t, _)| t)
+        }
+        ActiveEngine::Grok => {
+            let exe = engines::resolve_grok_executable(None);
+            let model = seeded
+                .model
+                .as_deref()
+                .or(rec.model.as_deref())
+                .unwrap_or(DEFAULT_GROK_MODEL);
+            let effort = seeded
+                .effort
+                .as_deref()
+                .or(rec.effort.as_deref())
+                .unwrap_or(DEFAULT_GROK_EFFORT);
+            let spec = GrokTurnSpec {
+                executable: &exe,
+                cwd: &rec.cwd,
+                state_dir: &state_dir,
+                add_dirs: &rec.add_dirs,
+                model,
+                effort,
+                sandbox: true,
+                restricted: false,
+                session_id: Some(sid),
+                fork_session: false,
+            };
+            engines::run_grok_turn(&spec, prompt, None, &check_running, || {})
+                .ok()
+                .map(|o| o.text)
+        }
+    };
+    running.store(false, Ordering::Release);
+    out.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty())
+}
+
+#[cfg(test)]
 pub(crate) fn handle_clone_switch(
     ctx: &DesktopIpcContext,
     clone_id: &str,
     engine_raw: &str,
     model_opt: Option<&str>,
     effort_opt: Option<&str>,
+) -> Value {
+    handle_clone_switch_ex(
+        ctx, clone_id, engine_raw, model_opt, effort_opt, None, false,
+    )
+}
+
+pub(crate) fn handle_clone_switch_ex(
+    ctx: &DesktopIpcContext,
+    clone_id: &str,
+    engine_raw: &str,
+    model_opt: Option<&str>,
+    effort_opt: Option<&str>,
+    handoff_text: Option<&str>,
+    handoff_summary: bool,
 ) -> Value {
     let res: Result<Value> = (|| {
         let cid = clone_id.trim();
@@ -3839,6 +4019,26 @@ pub(crate) fn handle_clone_switch(
         let prev_model = seeded.model.clone().or_else(|| rec.model.clone());
         let prev_effort = seeded.effort.clone().or_else(|| rec.effort.clone());
         let in_flight = ctx.clones.is_in_flight(cid);
+        let mut handoff_summary_saved = false;
+        let mut handoff_summary_generated = false;
+        if let Some(txt) = handoff_text.map(str::trim).filter(|s| !s.is_empty()) {
+            engines::HandoffMemoryStore::save_summary(&ctx.daemon.config.state_dir, cid, txt)?;
+            handoff_summary_saved = true;
+        } else if handoff_summary
+            && prev_engine != new_engine
+            && !in_flight
+            && let Some(summary) =
+                generate_handoff_summary_best_effort(ctx, &rec, prev_engine, &seeded)
+            && engines::HandoffMemoryStore::save_summary(
+                &ctx.daemon.config.state_dir,
+                cid,
+                &summary,
+            )
+            .is_ok()
+        {
+            handoff_summary_saved = true;
+            handoff_summary_generated = true;
+        }
         let mut notices = Vec::new();
         if prev_engine != new_engine {
             ctx.session_pool.evict_scope_if_idle(cid);
@@ -3886,6 +4086,8 @@ pub(crate) fn handle_clone_switch(
             "engine_sessions": updated.engine_sessions,
             "in_flight": in_flight,
             "effective_on": if in_flight { "next_turn" } else { "immediate" },
+            "handoff_summary_saved": handoff_summary_saved,
+            "handoff_summary_generated": handoff_summary_generated,
             "notice": notices.join("\n"),
         }))
     })();
@@ -4056,6 +4258,7 @@ mod tests {
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
         };
         reg.insert(make_rec(&id_a, "lead-main", 1001, "personal"))
             .unwrap();
@@ -4148,6 +4351,7 @@ mod tests {
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
         })
         .unwrap();
 
@@ -5312,6 +5516,7 @@ mod tests {
             mirror_scope: crate::daemon_config::MirrorScope::default(),
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
         };
         let en = build_clone_identity_prompt(&rec, "Owner", crate::i18n::Locale::En);
         assert!(en.contains("independent Clone Thread"));
@@ -5643,6 +5848,7 @@ mod tests {
                 mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: None,
             })
             .unwrap();
         let ctx = Arc::new(DesktopIpcContext {
@@ -5948,6 +6154,7 @@ mod tests {
             mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
         };
         clones.insert(rec).unwrap();
 
@@ -6105,6 +6312,7 @@ mod tests {
             mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
         };
         clones
             .insert(mk_clone("c-dyn", 8001, "dyn-actor-1", "personal"))

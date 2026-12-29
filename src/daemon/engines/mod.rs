@@ -14,7 +14,11 @@ pub use grok::{
     DEFAULT_GROK_EFFORT, DEFAULT_GROK_MODEL, GrokTurnSpec, build_grok_args, parse_grok_stream,
     resolve_grok_executable, run_grok_turn,
 };
-pub use handoff::{HandoffMemoryStore, HandoffTurn, build_handoff_prompt, record_handoff_turn};
+pub use handoff::{
+    HandoffContext, HandoffMemoryStore, HandoffTurn, build_handoff_prompt,
+    build_handoff_prompt_with_context, consume_handoff_summary, extract_transcript_ir,
+    format_exported_ir_markdown, record_handoff_turn, resolve_source_transcript_path,
+};
 
 use crate::presentation::RenderEngine;
 use ring::rand::{SecureRandom, SystemRandom};

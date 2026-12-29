@@ -471,7 +471,20 @@ fn run_headless_engine_turn(
                 ..
             }
         );
-    let effective_prompt = engines::build_handoff_prompt(
+    let codex_home_opt = match &ctx.route.spec.runtime {
+        DaemonRuntimeSpec::Codex { codex_home, .. } => Some(codex_home.as_path()),
+        _ => None,
+    };
+    let source_session_id = last_active.and_then(|prev| {
+        ov.as_ref()
+            .and_then(|o| o.engine_sessions.get(prev.as_str()).map(String::as_str))
+            .and_then(clean_session_id)
+            .or_else(|| {
+                prev.adapter()
+                    .configured_session_id(&ctx.route.spec.runtime)
+            })
+    });
+    let effective_prompt = engines::build_handoff_prompt_with_context(
         &ctx.daemon.config.state_dir,
         &ctx.route.bot.actor_key,
         active_engine,
@@ -483,6 +496,13 @@ fn run_headless_engine_turn(
             system_prompt_file
         },
         prompt,
+        &engines::HandoffContext {
+            initial_brief: None,
+            source_session_id,
+            codex_home: codex_home_opt,
+            cwd: Some(cwd),
+            restricted_or_sandbox: restricted || sandbox,
+        },
     )?;
 
     let out = match active_engine {
@@ -685,6 +705,7 @@ fn run_headless_engine_turn(
         prompt,
         &out.text,
     );
+    engines::consume_handoff_summary(&ctx.daemon.config.state_dir, &ctx.route.bot.actor_key);
     Ok((out, active_engine.render_engine()))
 }
 

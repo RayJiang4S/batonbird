@@ -216,6 +216,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 })
                 .unwrap_or_default();
             if let Some(obj) = snap.as_object_mut() {
+                obj.insert("version".to_owned(), json!(env!("CARGO_PKG_VERSION")));
                 obj.insert("open_peer_chains".to_owned(), json!(open_peer_chains));
                 obj.insert(
                     "in_flight_details".to_owned(),
@@ -492,13 +493,23 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             engine,
             model,
             effort,
-        } => super::clone::handle_clone_switch(
+            handoff,
+            handoff_summary,
+        } => super::clone::handle_clone_switch_ex(
             ctx,
             &clone_id,
             &engine,
             model.as_deref(),
             effort.as_deref(),
+            handoff.as_deref(),
+            handoff_summary,
         ),
+        DesktopIpcRequest::HandoffExport {
+            target,
+            engine,
+            search,
+            last,
+        } => handle_handoff_export(ctx, &target, engine.as_deref(), search.as_deref(), last),
         DesktopIpcRequest::CloneRename { clone_id, name } => {
             super::clone::handle_clone_rename(ctx, &clone_id, &name)
         }
@@ -556,6 +567,135 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             .unwrap_or_else(|e| json!({"ok": false, "error": e}))
         }
     }
+}
+
+fn handle_handoff_export(
+    ctx: &DesktopIpcContext,
+    target: &str,
+    engine_opt: Option<&str>,
+    search: Option<&str>,
+    last: Option<usize>,
+) -> Value {
+    let key = target.trim();
+    if key.is_empty() {
+        return json!({"ok": false, "error": "missing_target"});
+    }
+    let explicit_engine = match engine_opt {
+        Some(raw) => match super::engines::ActiveEngine::parse(raw) {
+            Some(e) => Some(e),
+            None => return json!({"ok": false, "error": "bad_engine"}),
+        },
+        None => None,
+    };
+
+    let (eff_engine, session_id, codex_home, fallback_actor) =
+        if let Some(rec) = ctx.clones.get(key) {
+            if rec.sandbox || crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+                return json!({"ok": false, "error": "handoff_export_forbidden"});
+            }
+            let ov = ctx.overrides.get(&rec.clone_id);
+            let eng = explicit_engine
+                .or_else(|| ov.as_ref().and_then(|o| o.last_active_engine))
+                .or(rec.last_active_engine)
+                .or_else(|| ov.as_ref().and_then(|o| o.engine))
+                .unwrap_or(rec.engine);
+            let sid = ov
+                .as_ref()
+                .and_then(|o| o.engine_sessions.get(eng.as_str()).cloned())
+                .or_else(|| rec.engine_sessions.get(eng.as_str()).cloned())
+                .or_else(|| {
+                    (eng == super::engines::ActiveEngine::Agy)
+                        .then(|| rec.desktop_conversation.clone())
+                        .flatten()
+                });
+            (eng, sid, None, rec.clone_id)
+        } else if let Some(route) = ctx
+            .daemon
+            .routes
+            .iter()
+            .find(|r| r.bot.actor_key == key || r.spec.lane_key == key)
+        {
+            let sandbox = matches!(
+                route.spec.runtime,
+                DaemonRuntimeSpec::Agy { sandbox: true, .. }
+            );
+            if sandbox
+                || crate::collab::is_restricted_shared_domain(&route.spec.trust_domain)
+                || matches!(
+                    route.spec.surface,
+                    crate::daemon_config::RouteSurfaceSpec::SharedLocked { .. }
+                )
+            {
+                return json!({"ok": false, "error": "handoff_export_forbidden"});
+            }
+            let ov = ctx.overrides.get(&route.spec.lane_key);
+            let default_eng = match &route.spec.runtime {
+                DaemonRuntimeSpec::Codex { .. } => super::engines::ActiveEngine::Codex,
+                _ => super::engines::ActiveEngine::Agy,
+            };
+            let eng = explicit_engine
+                .or_else(|| ov.as_ref().and_then(|o| o.last_active_engine))
+                .or_else(|| ov.as_ref().and_then(|o| o.engine))
+                .unwrap_or(default_eng);
+            let sid = ov
+                .as_ref()
+                .and_then(|o| o.engine_sessions.get(eng.as_str()).cloned())
+                .or_else(|| {
+                    eng.adapter()
+                        .configured_session_id(&route.spec.runtime)
+                        .map(str::to_owned)
+                });
+            let codex_home = match &route.spec.runtime {
+                DaemonRuntimeSpec::Codex { codex_home, .. } => Some(codex_home.clone()),
+                _ => None,
+            };
+            (eng, sid, codex_home, route.bot.actor_key.clone())
+        } else {
+            return json!({"ok": false, "error": "target_not_found"});
+        };
+
+    let transcript_path = session_id.as_deref().and_then(|sid| {
+        super::engines::resolve_source_transcript_path(eff_engine, sid, codex_home.as_deref())
+    });
+    let mut turns = if let Some(ref tp) = transcript_path {
+        super::engines::extract_transcript_ir(eff_engine, tp, 200)
+    } else {
+        super::engines::HandoffMemoryStore::load(&ctx.daemon.config.state_dir, &fallback_actor)
+            .into_iter()
+            .filter(|t| explicit_engine.is_none_or(|e| t.engine == e))
+            .collect()
+    };
+
+    if let Some(kw) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = kw.to_ascii_lowercase();
+        turns.retain(|t| {
+            t.user_excerpt.to_ascii_lowercase().contains(&needle)
+                || t.reply_excerpt.to_ascii_lowercase().contains(&needle)
+        });
+    }
+    let total_matched = turns.len();
+    let keep = last.unwrap_or(20).clamp(1, 100);
+    if turns.len() > keep {
+        let drain = turns.len() - keep;
+        turns.drain(..drain);
+    }
+    let markdown = super::engines::format_exported_ir_markdown(
+        key,
+        eff_engine,
+        session_id.as_deref(),
+        &turns,
+        search,
+    );
+    json!({
+        "ok": true,
+        "target": key,
+        "engine": eff_engine.as_str(),
+        "session_id": session_id,
+        "transcript_path": transcript_path,
+        "total_matched": total_matched,
+        "turns": turns,
+        "markdown": markdown,
+    })
 }
 
 fn resolve_desktop_clone_target<'a>(
@@ -2934,6 +3074,7 @@ mod tests {
                 mirror_scope: crate::daemon_config::MirrorScope::default(),
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: None,
             })
             .unwrap();
         let ok_clone = handle_session_rotate(&ctx, "c-1", None, None, None, None, false);
@@ -3656,6 +3797,7 @@ mod tests {
                 mirror_scope: crate::daemon_config::MirrorScope::default(),
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: None,
             })
             .unwrap();
         let _ = ctx_val.clones.archive(archived_id).unwrap();
@@ -4290,6 +4432,7 @@ mod tests {
                     mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
                     desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                     desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                    initial_brief: None,
                 })
                 .unwrap();
         }
@@ -4645,6 +4788,7 @@ mod tests {
                     mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
                     desktop_delivery: delivery,
                     desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                    initial_brief: None,
                 }
             };
 
@@ -5891,6 +6035,163 @@ mod tests {
             .find(|d| d["kind"] == "desktop")
             .expect("desktop in_flight");
         assert_eq!(desk["current_step"], "latest active header");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_includes_top_level_version_and_handoff_export_respects_filters_and_restrictions() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-status-ver-handoff-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let codex_home = dir.join("codex");
+        let day_dir = codex_home.join("sessions/2026/12/29");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let rollout = day_dir.join("rollout-2026-12-29T10-00-00-sess-exp-1.jsonl");
+        let lines = [
+            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Check ticket BR111"}]}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Ticket BR111 done."}}"#,
+            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"Check ticket BR222"}]}}}"#,
+            r#"{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"Ticket BR222 done."}}"#,
+        ];
+        std::fs::write(&rollout, lines.join("\n")).unwrap();
+
+        let daemon = Arc::new(
+            crate::daemon_config::ValidatedDaemon::compile(
+                crate::daemon_config::DaemonConfig::from_json_bytes(
+                    &serde_json::to_vec(&json!({
+                        "version": 1,
+                        "guild": 10,
+                        "owner": 20,
+                        "state_dir": state_dir,
+                        "bots": [{"actor_key": "ops", "bot": 30, "keychain_service": "s", "keychain_account": "a"}],
+                        "routes": [{
+                            "lane_key": "ops-solo",
+                            "bot_actor": "ops",
+                            "channel": 40,
+                            "surface": {"kind": "private_solo"},
+                            "runtime": {
+                                "kind": "codex",
+                                "cwd": dir,
+                                "executable": "/bin/echo",
+                                "codex_home": codex_home,
+                                "session_id": "sess-exp-1",
+                                "model": "gpt-5.4",
+                                "effort": "medium"
+                            }
+                        }]
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+        clones
+            .insert(super::super::clone::CloneRecord {
+                clone_id: "c-restricted".to_owned(),
+                owner_bot: "ops".to_owned(),
+                parent_channel: 40,
+                thread_id: 50,
+                name: "Restricted".to_owned(),
+                engine: super::super::engines::ActiveEngine::Codex,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "family_restricted".to_owned(),
+                status: super::super::clone::CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: std::collections::BTreeSet::new(),
+                linked_roots: std::collections::BTreeSet::new(),
+                created_epoch: 100,
+                archived_epoch: None,
+                watermark: 50,
+                desktop_actor: None,
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                transport: None,
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::default(),
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: None,
+            })
+            .unwrap();
+        let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        ));
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: None,
+            telemetry: Arc::new(DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("s.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones,
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides,
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::open(&state_dir).unwrap()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::default()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        let status = handle_desktop_ipc(&ctx, DesktopIpcRequest::Status);
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+
+        let exp = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::HandoffExport {
+                target: "ops".to_owned(),
+                engine: Some("codex".to_owned()),
+                search: Some("BR222".to_owned()),
+                last: Some(5),
+            },
+        );
+        assert_eq!(exp["ok"], true);
+        assert_eq!(exp["total_matched"], 1);
+        assert!(
+            exp["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("Ticket BR222 done.")
+        );
+
+        let denied = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::HandoffExport {
+                target: "c-restricted".to_owned(),
+                engine: None,
+                search: None,
+                last: None,
+            },
+        );
+        assert_eq!(denied["ok"], false);
+        assert_eq!(denied["error"], "handoff_export_forbidden");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

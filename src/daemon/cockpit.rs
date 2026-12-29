@@ -3701,6 +3701,7 @@ mod tests {
                 mirror_scope: crate::daemon_config::MirrorScope::All,
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: None,
             };
         clones
             .insert(make_clone("ops-hl", "ops", 100, 501, None))
@@ -4227,6 +4228,7 @@ mod tests {
             mirror_scope: crate::daemon_config::MirrorScope::All,
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+            initial_brief: None,
         };
 
         // Real Discord snowflake for 2024-01-01T00:00:00Z (~1704067200).

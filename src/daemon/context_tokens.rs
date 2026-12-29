@@ -223,6 +223,17 @@ pub fn parse_codex_token_count_line(line: &str) -> Option<ContextTokenUsage> {
     })
 }
 
+pub(crate) fn find_codex_rollout_path(sessions_dir: &Path, thread_id: &str) -> Option<PathBuf> {
+    let tid = thread_id.trim();
+    if !is_safe_thread_id(tid) || !sessions_dir.is_dir() {
+        return None;
+    }
+    let mut files = Vec::new();
+    collect_matching_rollouts(sessions_dir, tid, 4, &mut files);
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    files.into_iter().next().map(|(_, path)| path)
+}
+
 pub fn read_codex_session_tokens(
     sessions_dir: &Path,
     thread_id: &str,

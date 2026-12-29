@@ -242,6 +242,21 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     }
 
     let clones = Arc::new(super::clone::CloneRegistry::open(&daemon.config.state_dir)?);
+    {
+        let archived_ids: std::collections::BTreeSet<String> = clones
+            .list(None, true)
+            .into_iter()
+            .filter(|c| c.status == super::clone::CloneStatus::Archived)
+            .map(|c| c.clone_id)
+            .collect();
+        let pruned = super::engines::HandoffMemoryStore::prune_stale(
+            &daemon.config.state_dir,
+            &archived_ids,
+        );
+        if pruned > 0 {
+            let _ = super::emit(json!({"handoff_stale_pruned": pruned}));
+        }
+    }
     let mut desktop_queues: BTreeMap<String, DesktopQueue> = BTreeMap::new();
     for route in &daemon.routes {
         if route.spec.mode != LaneMode::Active {

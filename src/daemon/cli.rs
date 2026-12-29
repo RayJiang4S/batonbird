@@ -1264,6 +1264,9 @@ pub(crate) fn parse_cli_clone_command(
             let mut engine = None;
             let mut model = None;
             let mut effort = None;
+            let mut handoff = None;
+            let mut handoff_summary = false;
+            let mut read_handoff_stdin = false;
             let mut i = 3usize;
             while i < args.len() {
                 match args[i].as_str() {
@@ -1279,6 +1282,16 @@ pub(crate) fn parse_cli_clone_command(
                         i += 1;
                         effort = Some(args.get(i).ok_or("bad_arg")?.clone());
                     }
+                    "--handoff" => {
+                        i += 1;
+                        let val = args.get(i).ok_or("bad_arg")?;
+                        if val == "-" {
+                            read_handoff_stdin = true;
+                        } else {
+                            handoff = Some(val.clone());
+                        }
+                    }
+                    "--handoff-summary" => handoff_summary = true,
                     "--json" => {}
                     "--socket" => {
                         i += 1;
@@ -1287,6 +1300,16 @@ pub(crate) fn parse_cli_clone_command(
                     _ => return Err("unknown_flag"),
                 }
                 i += 1;
+            }
+            if read_handoff_stdin {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|_| "stdin_read")?;
+                if buf.trim().is_empty() {
+                    return Err("empty_handoff");
+                }
+                handoff = Some(buf);
             }
             let engine = engine
                 .filter(|s| !s.trim().is_empty())
@@ -1312,6 +1335,8 @@ pub(crate) fn parse_cli_clone_command(
                     engine: engine.to_ascii_lowercase(),
                     model,
                     effort,
+                    handoff,
+                    handoff_summary,
                 },
                 true,
             ))
@@ -1614,6 +1639,86 @@ pub(crate) fn format_session_rotate_human(resp: &Value) -> String {
             "session rotated: {target} [engine={engine}] previous={prev} (preserved read-only; next turn starts fresh)"
         )
     }
+}
+
+pub(crate) fn parse_cli_handoff_args(
+    args: &[String],
+) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
+    if args.get(1).map(String::as_str) != Some("export") {
+        return Err("usage");
+    }
+    let target = args
+        .get(2)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or("missing_target")?
+        .to_owned();
+    let mut socket = default_desktop_socket_path();
+    let mut engine: Option<String> = None;
+    let mut search: Option<String> = None;
+    let mut last: Option<usize> = None;
+    let mut as_json = false;
+    let mut i = 3usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--engine" => {
+                i += 1;
+                let e = args.get(i).ok_or("bad_arg")?.trim().to_ascii_lowercase();
+                if !matches!(e.as_str(), "agy" | "codex" | "grok") {
+                    return Err("bad_engine");
+                }
+                engine = Some(e);
+            }
+            "--search" => {
+                i += 1;
+                search = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--last" => {
+                i += 1;
+                let n = args
+                    .get(i)
+                    .ok_or("bad_arg")?
+                    .parse::<usize>()
+                    .map_err(|_| "bad_arg")?;
+                if n == 0 {
+                    return Err("bad_arg");
+                }
+                last = Some(n);
+            }
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((
+        socket,
+        DesktopIpcRequest::HandoffExport {
+            target,
+            engine,
+            search,
+            last,
+        },
+        as_json,
+    ))
+}
+
+pub(crate) fn format_handoff_export_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "handoff export: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    resp["markdown"]
+        .as_str()
+        .unwrap_or("")
+        .trim_end()
+        .to_owned()
 }
 
 pub(crate) fn parse_cli_wake_command(
@@ -2612,6 +2717,7 @@ mod tests {
                 ref engine,
                 ref model,
                 ref effort,
+                ..
             } if clone_id == "clone-lead-main-abc123"
                 && engine == "codex"
                 && model.as_deref() == Some("gpt-5.4")
@@ -3657,5 +3763,54 @@ mod tests {
             format_wake_cancel_human(&json!({"ok": true, "id": "w-1", "status": "cancelled"}))
                 .contains("cancelled")
         );
+    }
+
+    #[test]
+    fn handoff_export_and_clone_switch_handoff_flags_parse() {
+        let a = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, req_exp, as_json) = parse_cli_handoff_args(&a(&[
+            "handoff", "export", "clone-1", "--engine", "codex", "--search", "BR100", "--last",
+            "15", "--json",
+        ]))
+        .unwrap();
+        assert!(as_json);
+        assert!(matches!(
+            req_exp,
+            DesktopIpcRequest::HandoffExport {
+                ref target,
+                ref engine,
+                ref search,
+                last: Some(15),
+            } if target == "clone-1" && engine.as_deref() == Some("codex") && search.as_deref() == Some("BR100")
+        ));
+        assert_eq!(
+            parse_cli_handoff_args(&a(&["handoff", "bad", "c1"])).unwrap_err(),
+            "usage"
+        );
+        assert_eq!(
+            parse_cli_handoff_args(&a(&["handoff", "export", "c1", "--last", "0"])).unwrap_err(),
+            "bad_arg"
+        );
+
+        let (_, req_sw, _) = parse_cli_clone_command(&a(&[
+            "clone",
+            "switch",
+            "c1",
+            "--engine",
+            "agy",
+            "--handoff",
+            "Done step 1",
+            "--handoff-summary",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_sw,
+            DesktopIpcRequest::CloneSwitch {
+                ref clone_id,
+                ref handoff,
+                handoff_summary: true,
+                ..
+            } if clone_id == "c1" && handoff.as_deref() == Some("Done step 1")
+        ));
     }
 }

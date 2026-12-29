@@ -738,6 +738,7 @@ pub fn build_model_panel_in(
     let caps = active_engine.capabilities(transport);
     let row1 = build_engine_row_in(target, active_engine, override_active, locale);
     let placeholder = adapter.model_placeholder(locale);
+    let mut single_effort_buf: Vec<String> = Vec::new();
     let (cur_eff, options, catalog_supported_efforts, fast_state) = match active_engine {
         ActiveEngine::Agy => {
             let cur_cli = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
@@ -754,10 +755,20 @@ pub fn build_model_panel_in(
                 (b, e.unwrap_or("high"))
             };
             let options = build_catalog_select_options(&catalog.groups, cur_base, quota);
-            let supported = catalog
-                .find_group(cur_base)
-                .map(|g| g.efforts.as_slice())
-                .unwrap_or(&[]);
+            let supported = if transport == crate::daemon_config::TransportMode::Persistent
+                && crate::neon::is_agy_orchestrator(cur_base)
+            {
+                let def_eff = default_planner_for_agy_model(cur_base)
+                    .and_then(|p| super::model_catalog::split_model_effort_suffix(p).1)
+                    .unwrap_or("high");
+                single_effort_buf.push(def_eff.to_owned());
+                single_effort_buf.as_slice()
+            } else {
+                catalog
+                    .find_group(cur_base)
+                    .map(|g| g.efforts.as_slice())
+                    .unwrap_or(&[])
+            };
             (cur_eff.to_owned(), options, supported, None)
         }
         ActiveEngine::Codex => {
@@ -1063,6 +1074,21 @@ pub fn apply_model_command(
                 Ok(r) => r,
                 Err(msg) => return msg,
             };
+            let agy_transport = ActiveEngine::Agy
+                .adapter()
+                .configured_transport(&target.spec.runtime);
+            if agy_transport == crate::daemon_config::TransportMode::Persistent
+                && crate::neon::is_agy_orchestrator(&resolved.cli_model)
+                && resolved.planner.as_deref() != default_planner_for_agy_model(&resolved.cli_model)
+            {
+                return daemon
+                    .default_locale
+                    .pick(
+                        "Persistent AGY ACP orchestrators only support their default planner effort; switch to one-shot mode or pick a direct model (e.g. `gemini-4-neon`) to choose another effort.",
+                        "持久 AGY ACP 编排器仅支持默认 planner 档位；如需自选其他思考强度，请切至 one-shot 模式或改选直连模型（如 `gemini-4-neon`）。",
+                    )
+                    .to_owned();
+            }
             let preserved_engine = current.as_ref().and_then(|o| o.engine);
             let preserved_sessions = current
                 .as_ref()

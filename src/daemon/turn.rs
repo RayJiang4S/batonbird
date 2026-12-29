@@ -578,9 +578,13 @@ fn run_headless_engine_turn(
                         running,
                         on_first_step,
                     )?;
+                    let observed_model = crate::lane_runtime::resolve_agy_acp_selection(&spec)
+                        .ok()
+                        .map(|r| r.model);
                     EngineTurnOutput {
                         text,
                         session_id: Some(conv_id),
+                        observed_model,
                     }
                 }
             }
@@ -695,6 +699,9 @@ fn run_headless_engine_turn(
         }
     };
 
+    if let Some(ref vm) = out.observed_model {
+        super::telemetry::record_global_lane_verified_model(&ctx.route.spec.lane_key, vm);
+    }
     let _ =
         ctx.overrides
             .record_engine_session(&siblings, active_engine, out.session_id.as_deref());

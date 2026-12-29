@@ -85,6 +85,9 @@ pub fn build_codex_args(spec: &CodexTurnSpec<'_>, output_file: &Path) -> Result<
             args.push("service_tier=\"fast\"".to_owned());
             args.push("--enable".to_owned());
             args.push("fast_mode".to_owned());
+        } else {
+            args.push("-c".to_owned());
+            args.push("service_tier=\"default\"".to_owned());
         }
         args.push("--skip-git-repo-check".to_owned());
         args.push("--json".to_owned());
@@ -110,6 +113,9 @@ pub fn build_codex_args(spec: &CodexTurnSpec<'_>, output_file: &Path) -> Result<
             args.push("service_tier=\"fast\"".to_owned());
             args.push("--enable".to_owned());
             args.push("fast_mode".to_owned());
+        } else {
+            args.push("-c".to_owned());
+            args.push("service_tier=\"default\"".to_owned());
         }
         args.push("--skip-git-repo-check".to_owned());
         args.push("--json".to_owned());
@@ -197,6 +203,13 @@ pub fn parse_codex_stream<R: BufRead>(
                 {
                     out.session_id = Some(tid.to_owned());
                 }
+                if let Some(m) = ev["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.observed_model = Some(m.to_owned());
+                }
                 let idx = next_step;
                 next_step += 1;
                 on_obs(Observation::Step {
@@ -208,6 +221,13 @@ pub fn parse_codex_stream<R: BufRead>(
                 });
             }
             "turn.started" => {
+                if let Some(m) = ev["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.observed_model = Some(m.to_owned());
+                }
                 if !first_fired {
                     first_fired = true;
                     on_first_step();
@@ -395,6 +415,7 @@ pub fn run_codex_turn(
         running,
     );
     let mut parsed_sid: Option<String> = spec.session_id.map(str::to_owned);
+    let mut observed_model: Option<String> = None;
     let result = watch::execute(&mut cmd, prompt.as_bytes(), &clock, |output| {
         let parsed = parse_codex_stream(
             BufReader::new(output),
@@ -408,6 +429,13 @@ pub fn run_codex_turn(
             },
             &mut on_first_step,
         )?;
+        super::verify_observed_engine_model(
+            "codex",
+            spec.session_id.unwrap_or("fresh"),
+            spec.model,
+            parsed.observed_model.as_deref(),
+        )?;
+        observed_model = parsed.observed_model;
         if parsed.session_id.is_some() {
             parsed_sid = parsed.session_id;
         }
@@ -419,6 +447,7 @@ pub fn run_codex_turn(
     Ok(EngineTurnOutput {
         text: result,
         session_id: parsed_sid,
+        observed_model: observed_model.or_else(|| Some(spec.model.trim().to_owned())),
     })
 }
 
@@ -462,7 +491,22 @@ mod tests {
         assert!(!ra.contains(&"-C".to_owned()));
         assert!(!ra.contains(&"--add-dir".to_owned()));
         assert!(!ra.contains(&"fast_mode".to_owned()));
+        assert!(
+            ra.windows(2)
+                .any(|w| w == ["-c", "service_tier=\"default\""])
+        );
         assert_eq!(&ra[ra.len() - 2..], &["sess-123", "-"]);
+
+        let fresh_default = CodexTurnSpec {
+            fast: false,
+            ..fresh
+        };
+        let fda = build_codex_args(&fresh_default, out_file).unwrap();
+        assert!(!fda.contains(&"fast_mode".to_owned()));
+        assert!(
+            fda.windows(2)
+                .any(|w| w == ["-c", "service_tier=\"default\""])
+        );
 
         let forked = CodexTurnSpec {
             session_id: Some("sess-123"),

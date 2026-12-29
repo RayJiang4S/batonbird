@@ -2329,6 +2329,9 @@ fn failure_status_label(locale: Locale, reason: Option<&str>, silent: Duration) 
         Some("rpc_error") => locale
             .pick("⚠️ Engine RPC error", "⚠️ 引擎接口调用失败（rpc_error）")
             .to_owned(),
+        Some("model_mismatch") => locale
+            .pick("⚠️ Model mismatch", "⚠️ 模型不一致已熔断（model_mismatch）")
+            .to_owned(),
         Some("compact_timeout") => locale
             .pick("⚠️ Compaction timeout", "⚠️ 压缩超时")
             .to_owned(),
@@ -3734,6 +3737,14 @@ second line";
         assert!(
             failure_status_label(Locale::ZhCn, Some("rpc_error"), Duration::ZERO)
                 .contains("rpc_error")
+        );
+        assert_eq!(
+            failure_status_label(Locale::En, Some("model_mismatch"), Duration::ZERO),
+            "⚠️ Model mismatch"
+        );
+        assert!(
+            failure_status_label(Locale::ZhCn, Some("model_mismatch"), Duration::ZERO)
+                .contains("model_mismatch")
         );
     }
 }

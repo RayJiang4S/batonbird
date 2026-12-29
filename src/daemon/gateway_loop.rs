@@ -243,15 +243,28 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
 
     let clones = Arc::new(super::clone::CloneRegistry::open(&daemon.config.state_dir)?);
     {
-        let archived_ids: std::collections::BTreeSet<String> = clones
-            .list(None, true)
-            .into_iter()
-            .filter(|c| c.status == super::clone::CloneStatus::Archived)
-            .map(|c| c.clone_id)
-            .collect();
+        let mut archived_ids = std::collections::BTreeSet::new();
+        let mut known_active_actors = std::collections::BTreeSet::new();
+        for c in clones.list(None, true) {
+            if c.status == super::clone::CloneStatus::Archived {
+                archived_ids.insert(c.clone_id);
+            } else {
+                known_active_actors.insert(c.clone_id);
+            }
+        }
+        for k in daemon.bots.keys() {
+            known_active_actors.insert(k.clone());
+        }
+        for r in &daemon.routes {
+            known_active_actors.insert(r.bot.actor_key.clone());
+        }
+        for lp in daemon.enabled_local_peers() {
+            known_active_actors.insert(lp.actor_key.clone());
+        }
         let pruned = super::engines::HandoffMemoryStore::prune_stale(
             &daemon.config.state_dir,
             &archived_ids,
+            &known_active_actors,
         );
         if pruned > 0 {
             let _ = super::emit(json!({"handoff_stale_pruned": pruned}));

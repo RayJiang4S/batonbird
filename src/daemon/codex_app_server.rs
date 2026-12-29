@@ -167,6 +167,8 @@ pub(crate) struct CodexAppServerHandle {
     next_id: AtomicU64,
     pending_rpc: Mutex<HashMap<u64, RpcSlot>>,
     loaded_thread_id: Mutex<Option<String>>,
+    loaded_model: Mutex<Option<String>>,
+    loaded_service_tier: Mutex<Option<String>>,
     last_turn_was_plan: AtomicBool,
     active_turn: Mutex<Option<ActiveTurnState>>,
     pub(crate) in_flight: AtomicBool,
@@ -305,6 +307,8 @@ impl CodexAppServerHandle {
             next_id: AtomicU64::new(1),
             pending_rpc: Mutex::new(HashMap::new()),
             loaded_thread_id: Mutex::new(None),
+            loaded_model: Mutex::new(None),
+            loaded_service_tier: Mutex::new(None),
             last_turn_was_plan: AtomicBool::new(false),
             active_turn: Mutex::new(None),
             in_flight: AtomicBool::new(false),
@@ -579,12 +583,48 @@ fn extract_agent_text(item: &Value) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn verify_codex_thread_response(
+    scope_id: &str,
+    expected_model: &str,
+    expected_service_tier: &str,
+    v: &Value,
+) -> Result<String> {
+    super::engines::verify_observed_engine_model(
+        "codex",
+        scope_id,
+        expected_model,
+        v["model"].as_str(),
+    )?;
+    if let Some(obs_tier) = v["serviceTier"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && obs_tier != expected_service_tier
+    {
+        let _ = super::emit(json!({
+            "engine_model_mismatch": true,
+            "engine": "codex",
+            "scope": scope_id,
+            "expected_service_tier": expected_service_tier,
+            "observed_service_tier": obs_tier,
+        }));
+        return Err("model_mismatch");
+    }
+    Ok(v["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| expected_model.trim())
+        .to_owned())
+}
+
 fn ensure_loaded_thread(
     handle: &CodexAppServerHandle,
+    scope_id: &str,
     spec: &CodexTurnSpec<'_>,
     developer_instructions: Option<&str>,
     require_existing: bool,
-) -> Result<String> {
+) -> Result<(String, String)> {
     let sandbox_mode = if spec.sandbox || spec.restricted {
         "read-only"
     } else {
@@ -595,10 +635,17 @@ fn ensure_loaded_thread(
     } else {
         "default"
     };
+    let target_model = spec.model.trim();
     let existing_sid = spec.session_id.map(str::trim).filter(|s| !s.is_empty());
     let loaded = handle.loaded_thread_id.lock().ok().and_then(|g| g.clone());
+    let loaded_model = handle.loaded_model.lock().ok().and_then(|g| g.clone());
+    let loaded_tier = handle
+        .loaded_service_tier
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
 
-    let thread_id = if spec.fork_session
+    let (thread_id, verified_model) = if spec.fork_session
         && let Some(sid) = existing_sid
     {
         let params = json!({
@@ -606,17 +653,22 @@ fn ensure_loaded_thread(
             "cwd": spec.cwd.to_string_lossy(),
             "sandbox": sandbox_mode,
             "approvalPolicy": "never",
-            "model": spec.model.trim(),
+            "model": target_model,
             "serviceTier": service_tier,
         });
         let v = handle.rpc_call("thread/fork", params, RPC_HANDSHAKE_TIMEOUT)?;
-        v["thread"]["id"]
+        let vm = verify_codex_thread_response(scope_id, target_model, service_tier, &v)?;
+        let tid = v["thread"]["id"]
             .as_str()
             .map(str::to_owned)
-            .ok_or("codex_thread_missing")?
+            .ok_or("codex_thread_missing")?;
+        (tid, vm)
     } else if let Some(sid) = existing_sid {
-        if loaded.as_deref() == Some(sid) {
-            sid.to_owned()
+        if loaded.as_deref() == Some(sid)
+            && loaded_model.as_deref() == Some(target_model)
+            && loaded_tier.as_deref() == Some(service_tier)
+        {
+            (sid.to_owned(), target_model.to_owned())
         } else {
             let params = json!({
                 "threadId": sid,
@@ -624,14 +676,16 @@ fn ensure_loaded_thread(
                 "cwd": spec.cwd.to_string_lossy(),
                 "sandbox": sandbox_mode,
                 "approvalPolicy": "never",
-                "model": spec.model.trim(),
+                "model": target_model,
                 "serviceTier": service_tier,
             });
             let v = handle.rpc_call("thread/resume", params, RPC_HANDSHAKE_TIMEOUT)?;
-            v["thread"]["id"]
+            let vm = verify_codex_thread_response(scope_id, target_model, service_tier, &v)?;
+            let tid = v["thread"]["id"]
                 .as_str()
                 .map(str::to_owned)
-                .unwrap_or_else(|| sid.to_owned())
+                .unwrap_or_else(|| sid.to_owned());
+            (tid, vm)
         }
     } else if require_existing {
         return Err("codex_session_missing");
@@ -640,7 +694,7 @@ fn ensure_loaded_thread(
             "cwd": spec.cwd.to_string_lossy(),
             "sandbox": sandbox_mode,
             "approvalPolicy": "never",
-            "model": spec.model.trim(),
+            "model": target_model,
             "serviceTier": service_tier,
         });
         if let Some(dev) = developer_instructions
@@ -650,15 +704,23 @@ fn ensure_loaded_thread(
             params["developerInstructions"] = json!(dev);
         }
         let v = handle.rpc_call("thread/start", params, RPC_HANDSHAKE_TIMEOUT)?;
-        v["thread"]["id"]
+        let vm = verify_codex_thread_response(scope_id, target_model, service_tier, &v)?;
+        let tid = v["thread"]["id"]
             .as_str()
             .map(str::to_owned)
-            .ok_or("codex_thread_missing")?
+            .ok_or("codex_thread_missing")?;
+        (tid, vm)
     };
     if let Ok(mut g) = handle.loaded_thread_id.lock() {
         *g = Some(thread_id.clone());
     }
-    Ok(thread_id)
+    if let Ok(mut g) = handle.loaded_model.lock() {
+        *g = Some(verified_model.clone());
+    }
+    if let Ok(mut g) = handle.loaded_service_tier.lock() {
+        *g = Some(service_tier.to_owned());
+    }
+    Ok((thread_id, verified_model))
 }
 
 pub(crate) fn codex_handle_has_active_turn(handle: &CodexAppServerHandle) -> bool {
@@ -754,14 +816,15 @@ pub(crate) fn run_codex_turn_on_pool(
     } else {
         "default"
     };
-    let thread_id = match ensure_loaded_thread(&handle, spec, developer_instructions, false) {
-        Ok(id) => id,
-        Err(e) => {
-            drop(_inflight);
-            pool.evict_scope(scope_id);
-            return Err(e);
-        }
-    };
+    let (thread_id, verified_model) =
+        match ensure_loaded_thread(&handle, scope_id, spec, developer_instructions, false) {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(_inflight);
+                pool.evict_scope(scope_id);
+                return Err(e);
+            }
+        };
 
     // Register turn event channel BEFORE `turn/start` so zero notifications are missed.
     let (event_tx, event_rx) = mpsc::channel();
@@ -808,6 +871,12 @@ pub(crate) fn run_codex_turn_on_pool(
     handle
         .last_turn_was_plan
         .store(mode == CodexTurnMode::Plan, Ordering::Release);
+    if let Ok(mut g) = handle.loaded_model.lock() {
+        *g = Some(spec.model.trim().to_owned());
+    }
+    if let Ok(mut g) = handle.loaded_service_tier.lock() {
+        *g = Some(service_tier.to_owned());
+    }
     let Some(active_turn_id) = start_res["turn"]["id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1070,6 +1139,7 @@ pub(crate) fn run_codex_turn_on_pool(
                                 Ok(EngineTurnOutput {
                                     text,
                                     session_id: Some(thread_id),
+                                    observed_model: Some(verified_model),
                                 })
                             }
                         };
@@ -1115,14 +1185,15 @@ pub(crate) fn run_codex_compact_on_pool(
     }
     let _inflight = InFlightReset(&handle);
 
-    let thread_id = match ensure_loaded_thread(&handle, spec, None, true) {
-        Ok(id) => id,
-        Err(e) => {
-            drop(_inflight);
-            pool.evict_scope(scope_id);
-            return Err(e);
-        }
-    };
+    let (thread_id, _verified_model) =
+        match ensure_loaded_thread(&handle, scope_id, spec, None, true) {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(_inflight);
+                pool.evict_scope(scope_id);
+                return Err(e);
+            }
+        };
 
     // Register channel BEFORE `thread/compact/start` (`turn_id` stays `None` so compaction is non-steerable).
     let (event_tx, event_rx) = mpsc::channel();
@@ -1383,14 +1454,15 @@ pub(crate) fn run_codex_review_on_pool(
     }
     let _inflight = InFlightReset(&handle);
 
-    let thread_id = match ensure_loaded_thread(&handle, spec, developer_instructions, false) {
-        Ok(id) => id,
-        Err(e) => {
-            drop(_inflight);
-            pool.evict_scope(scope_id);
-            return Err(e);
-        }
-    };
+    let (thread_id, verified_model) =
+        match ensure_loaded_thread(&handle, scope_id, spec, developer_instructions, false) {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(_inflight);
+                pool.evict_scope(scope_id);
+                return Err(e);
+            }
+        };
 
     // Keep `active_turn.turn_id = None` so ordinary chat steer cannot inject into a review turn.
     let (event_tx, event_rx) = mpsc::channel();
@@ -1677,6 +1749,7 @@ pub(crate) fn run_codex_review_on_pool(
                                 Ok(EngineTurnOutput {
                                     text,
                                     session_id: Some(thread_id),
+                                    observed_model: Some(verified_model),
                                 })
                             }
                         };
@@ -2755,5 +2828,123 @@ for raw in sys.stdin:
             ),
             Err("active_wall_limit")
         );
+    }
+
+    #[test]
+    fn codex_ensure_loaded_thread_verifies_model_and_tier_and_resumes_on_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-codex-verify-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("mock_codex_verify.py");
+        let log_file = dir.join("calls.log");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log_path:?}
+for raw in sys.stdin:
+    req = json.loads(raw)
+    m = req.get("method")
+    rid = req.get("id")
+    params = req.get("params") or {{}}
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": m, "params": params}}) + "\n")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"serverInfo": {{"name": "mock"}}}}}}) + "\n")
+    elif m == "thread/start":
+        model = params.get("model")
+        tier = params.get("serviceTier")
+        if model == "wrong-model-case":
+            sys.stdout.write(json.dumps({{"id": rid, "result": {{"thread": {{"id": "t1"}}, "model": "other-model", "serviceTier": tier}}}}) + "\n")
+        elif tier == "fast":
+            sys.stdout.write(json.dumps({{"id": rid, "result": {{"thread": {{"id": "t2"}}, "model": model, "serviceTier": "default"}}}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({{"id": rid, "result": {{"thread": {{"id": "t3"}}, "model": model, "serviceTier": tier}}}}) + "\n")
+    elif m == "thread/resume":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"thread": {{"id": params.get("threadId")}}, "model": params.get("model"), "serviceTier": params.get("serviceTier")}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            log_path = log_file.to_string_lossy()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let base = CodexTurnSpec {
+            executable: &exe,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            codex_home: None,
+            model: "gpt-6.3-astra",
+            effort: "medium",
+            fast: false,
+            sandbox: true,
+            restricted: false,
+            session_id: None,
+            fork_session: false,
+        };
+        let handle = CodexAppServerHandle::spawn(&base).unwrap();
+
+        // 1. Model mismatch on thread/start fails closed.
+        let bad_model = CodexTurnSpec {
+            model: "wrong-model-case",
+            ..base
+        };
+        assert_eq!(
+            ensure_loaded_thread(&handle, "s", &bad_model, None, false).unwrap_err(),
+            "model_mismatch"
+        );
+
+        // 2. ServiceTier mismatch on thread/start fails closed.
+        let bad_tier = CodexTurnSpec { fast: true, ..base };
+        assert_eq!(
+            ensure_loaded_thread(&handle, "s", &bad_tier, None, false).unwrap_err(),
+            "model_mismatch"
+        );
+
+        // 3. Valid thread/start caches loaded thread + model + tier; same config skips resume.
+        let (tid, vm) = ensure_loaded_thread(&handle, "s", &base, None, false).unwrap();
+        assert_eq!(tid, "t3");
+        assert_eq!(vm, "gpt-6.3-astra");
+        let resumed_same = CodexTurnSpec {
+            session_id: Some("t3"),
+            ..base
+        };
+        let _ = ensure_loaded_thread(&handle, "s", &resumed_same, None, false).unwrap();
+
+        // 4. Changing model or fast forces thread/resume before reuse.
+        let changed_model = CodexTurnSpec {
+            session_id: Some("t3"),
+            model: "gpt-6.4-astra",
+            ..base
+        };
+        let (_, vm2) = ensure_loaded_thread(&handle, "s", &changed_model, None, false).unwrap();
+        assert_eq!(vm2, "gpt-6.4-astra");
+
+        let changed_fast = CodexTurnSpec {
+            session_id: Some("t3"),
+            model: "gpt-6.4-astra",
+            fast: true,
+            ..base
+        };
+        let _ = ensure_loaded_thread(&handle, "s", &changed_fast, None, false).unwrap();
+
+        let logged = fs::read_to_string(&log_file).unwrap();
+        let resumes: Vec<Value> = logged
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(|v| v["method"] == "thread/resume")
+            .collect();
+        assert_eq!(resumes.len(), 2);
+        assert_eq!(resumes[0]["params"]["model"], "gpt-6.4-astra");
+        assert_eq!(resumes[1]["params"]["serviceTier"], "fast");
+
+        shutdown_handle(handle, Duration::from_secs(2));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2,6 +2,19 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.16.4`
+
+- Harden model, effort, and service-tier consistency fail-closed across all five headless transports (`src/daemon/engines/mod.rs`, `src/daemon/agy_acp.rs`, `src/daemon/codex_app_server.rs`, `src/daemon/engines/codex.rs`, `src/daemon/engines/grok.rs`, `src/daemon/slash_model.rs`, `src/daemon/clone.rs`, `src/daemon/turn.rs`, `src/daemon/slash_exec.rs`):
+  - Add shared `verify_observed_engine_model` and `verify_agy_transcript_model` helpers plus bilingual `model_mismatch` failure labels and notices (`src/lane_runtime.rs`, `src/live_trace.rs`).
+  - `agy acp`: verify echoed `models.currentModelId` / `configOptions` on `session/set_model` and `session/set_config_option`; stop silently swallowing `thought_level` RPC errors or poisoning the cached thought level; reject non-default custom orchestrator planners on persistent ACP (and hide un-honorable orchestrator effort buttons in `/model` for persistent AGY routes); verify post-turn CLI `transcript.jsonl` `PLANNER_RESPONSE.model` (allowing orchestrator, planner, and `gemini-flash-worker-*` entries).
+  - `codex app-server`: track `loaded_model` and `loaded_service_tier` alongside `loaded_thread_id`, verify `model` and `serviceTier` on `thread/start`, `thread/resume`, and `thread/fork`, and re-issue `thread/resume` when `model` or `fast` changes (covering `/cmd review` and `/cmd compact`).
+  - `codex exec`: explicitly emit `-c service_tier="default"` when `!fast || restricted` on both fresh and `resume`/`fork` turns so config defaults or prior fast sessions cannot leak, and verify any echoed `model` field.
+  - `grok`: capture `system/init` `model` in `ParsedStreamOutcome.observed_model` and fail closed on mismatch against the requested model.
+  - Guard clone fallback `model`/`planner`/`effort`/`fast` lookups by `rec.engine == active_engine` so cross-engine switches never leak parameters from a clone's original engine.
+- Record backend-verified models in `DaemonTelemetry` (`last_verified_model` per lane and `verified_clone_models` in `batonbird status --json`, `src/daemon/telemetry.rs`).
+- Upgrade `HandoffMemoryStore::prune_stale` (`src/daemon/engines/handoff.rs`, `src/daemon/gateway_loop.rs`) to also remove orphaned `handoff/clone-*` files whose clone IDs are no longer active or registered.
+- Move `.github/workflows/macos.yml` push triggers from `branches: [main]` to `tags: ['v*']` (keeping `pull_request` and `workflow_dispatch`) to avoid GitHub Actions `macos-15` arm64 runner capacity queue-timeout noise on routine `main` pushes.
+
 ## `v0.16.3`
 
 - Prevent silent Antigravity Desktop model drift on Sidecar `agentapi send-message --as-user` pushes (`src/neon.rs`, `src/daemon/sidecar.rs`, `src/desktop_pull/hub.rs`, `src/daemon/desktop_ipc.rs`):

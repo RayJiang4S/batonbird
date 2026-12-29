@@ -154,6 +154,7 @@ pub fn parse_grok_stream<R: BufRead>(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
+                    out.observed_model = Some(model.to_owned());
                     on_live(LiveEvent::ModelInfo {
                         model: model.to_owned(),
                     });
@@ -448,6 +449,7 @@ pub fn run_grok_turn(
         .session_id
         .map(str::to_owned)
         .or_else(|| fresh_uuid.clone());
+    let mut observed_model: Option<String> = None;
     let result = watch::execute(&mut cmd, b"", &clock, |output| {
         let parsed = parse_grok_stream(
             BufReader::new(output),
@@ -461,6 +463,13 @@ pub fn run_grok_turn(
             },
             &mut on_first_step,
         )?;
+        super::verify_observed_engine_model(
+            "grok",
+            spec.session_id.unwrap_or("fresh"),
+            spec.model,
+            parsed.observed_model.as_deref(),
+        )?;
+        observed_model = parsed.observed_model;
         if parsed.session_id.is_some() {
             resolved_sid = parsed.session_id;
         }
@@ -469,6 +478,7 @@ pub fn run_grok_turn(
     Ok(EngineTurnOutput {
         text: result,
         session_id: resolved_sid,
+        observed_model: observed_model.or_else(|| Some(spec.model.trim().to_owned())),
     })
 }
 
@@ -549,7 +559,18 @@ mod tests {
         let out =
             parse_grok_stream(Cursor::new(sample), |_| {}, |ev| live.push(ev), || {}).unwrap();
         assert_eq!(out.session_id.as_deref(), Some("g-sess-1"));
+        assert_eq!(out.observed_model.as_deref(), Some("grok-4.7"));
         assert_eq!(out.last_message.as_deref(), Some("Done on Grok!"));
+        assert_eq!(
+            super::super::verify_observed_engine_model(
+                "grok",
+                "g-sess-1",
+                "grok-4.8",
+                out.observed_model.as_deref()
+            )
+            .unwrap_err(),
+            "model_mismatch"
+        );
         assert!(out.turn_completed);
         assert!(live.iter().any(|e| matches!(
             e,

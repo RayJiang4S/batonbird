@@ -1679,6 +1679,10 @@ pub fn failure_notice_in(reason: &str, locale: crate::i18n::Locale) -> &'static 
             "The AI engine returned an RPC error during session initialization or execution (often a transient upstream/network EOF). Stopped safely without replaying side effects; please retry shortly.",
             "AI 引擎在会话握手或调用阶段返回了 RPC 错误（常见于上游接口或代理瞬时 EOF 抖动），已安全停止且未重放有副作用的操作，请稍后重试。",
         ),
+        "model_mismatch" => locale.pick(
+            "The backend engine reported a different model, effort, or service tier than requested; stopped fail-closed without silently using the wrong model. Check logs (`engine_model_mismatch`) or re-verify `/model`.",
+            "后端引擎实际回报的模型、思考强度或服务档位与预期不一致，已安全熔断且未静默放行错误模型。请检查 `engine_model_mismatch` 日志或核对 `/model` 配置。",
+        ),
         "kernel_io_hang" => locale.pick(
             "The worker entered an uninterruptible kernel wait (possibly an external volume or driver hang); stopped this turn without auto-retry. Check mount/permissions first.",
             "子进程陷入内核不可中断等待（疑为外置卷或驱动挂起），我已停止本轮且未自动重试。请先检查权限或挂载状态。",
@@ -3960,6 +3964,13 @@ let ignored = 1;
         assert!(zh.contains("batonbird wake add"));
         assert!(failure_notice_in("rpc_error", crate::i18n::Locale::En).contains("RPC error"));
         assert!(failure_notice_in("rpc_error", crate::i18n::Locale::ZhCn).contains("RPC 错误"));
+        assert!(
+            failure_notice_in("model_mismatch", crate::i18n::Locale::En)
+                .contains("different model")
+        );
+        assert!(
+            failure_notice_in("model_mismatch", crate::i18n::Locale::ZhCn).contains("安全熔断")
+        );
     }
 
     #[test]

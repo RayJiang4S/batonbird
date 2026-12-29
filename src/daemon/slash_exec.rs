@@ -704,7 +704,7 @@ fn run_agy_for_slash(
     let agy_ov = ov
         .as_ref()
         .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy));
-    let clone_rec = target.as_clone();
+    let clone_rec = target.as_clone().filter(|c| c.engine == ActiveEngine::Agy);
     let model_override = agy_ov
         .and_then(|o| o.model.as_deref())
         .or_else(|| clone_rec.and_then(|c| c.model.as_deref()));
@@ -775,9 +775,13 @@ fn run_agy_for_slash(
                 || {},
                 allow_empty,
             )?;
+            let observed_model = crate::lane_runtime::resolve_agy_acp_selection(&spec)
+                .ok()
+                .map(|r| r.model);
             Ok(EngineTurnOutput {
                 text,
                 session_id: Some(conv_id),
+                observed_model,
             })
         }
     }
@@ -798,7 +802,9 @@ fn build_codex_spec_for_slash<'a>(
 ) -> (String, String, bool, CodexTurnSpec<'a>) {
     let _ = daemon;
     let ov = overrides.get(target.lane_key());
-    let clone_rec = target.as_clone();
+    let clone_rec = target
+        .as_clone()
+        .filter(|c| c.engine == ActiveEngine::Codex);
     let (def_m, def_e, def_f) = match target {
         ExactSlashTarget::Route(r) => match &r.spec.runtime {
             DaemonRuntimeSpec::Codex {

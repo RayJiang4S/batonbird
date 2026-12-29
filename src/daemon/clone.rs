@@ -1791,17 +1791,29 @@ pub(crate) fn execute_clone_turn(
                 .as_ref()
                 .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
                 .and_then(|o| o.model.as_deref())
-                .or(rec.model.as_deref());
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Agy)
+                        .then_some(rec.model.as_deref())
+                        .flatten()
+                });
             let planner_ov = ov
                 .as_ref()
                 .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
                 .and_then(|o| o.planner.as_deref())
-                .or(rec.planner.as_deref());
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Agy)
+                        .then_some(rec.planner.as_deref())
+                        .flatten()
+                });
             let effort_ov = ov
                 .as_ref()
                 .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
                 .and_then(|o| o.effort.as_deref())
-                .or(rec.effort.as_deref());
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Agy)
+                        .then_some(rec.effort.as_deref())
+                        .flatten()
+                });
             let conv_str = existing_sid.as_deref().unwrap_or(PLACEHOLDER_AGY_CONV_ID);
             let spec = AgyTurnSpec {
                 guild: daemon.config.guild,
@@ -1870,9 +1882,13 @@ pub(crate) fn execute_clone_turn(
                             );
                         },
                     )?;
+                    let observed_model = crate::lane_runtime::resolve_agy_acp_selection(&spec)
+                        .ok()
+                        .map(|r| r.model);
                     Ok(EngineTurnOutput {
                         text,
                         session_id: Some(conv_id),
+                        observed_model,
                     })
                 }
             }
@@ -1882,17 +1898,29 @@ pub(crate) fn execute_clone_turn(
             let model = ov
                 .as_ref()
                 .and_then(|o| o.model.as_deref())
-                .or(rec.model.as_deref())
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Codex)
+                        .then_some(rec.model.as_deref())
+                        .flatten()
+                })
                 .unwrap_or(DEFAULT_CODEX_MODEL);
             let effort = ov
                 .as_ref()
                 .and_then(|o| o.effort.as_deref())
-                .or(rec.effort.as_deref())
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Codex)
+                        .then_some(rec.effort.as_deref())
+                        .flatten()
+                })
                 .unwrap_or(DEFAULT_CODEX_EFFORT);
             let fast = ov
                 .as_ref()
                 .and_then(|o| o.fast)
-                .or(rec.fast)
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Codex)
+                        .then_some(rec.fast)
+                        .flatten()
+                })
                 .unwrap_or(false);
             let spec = CodexTurnSpec {
                 executable: &exe,
@@ -1946,12 +1974,20 @@ pub(crate) fn execute_clone_turn(
             let model = ov
                 .as_ref()
                 .and_then(|o| o.model.as_deref())
-                .or(rec.model.as_deref())
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Grok)
+                        .then_some(rec.model.as_deref())
+                        .flatten()
+                })
                 .unwrap_or(DEFAULT_GROK_MODEL);
             let effort = ov
                 .as_ref()
                 .and_then(|o| o.effort.as_deref())
-                .or(rec.effort.as_deref())
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Grok)
+                        .then_some(rec.effort.as_deref())
+                        .flatten()
+                })
                 .unwrap_or(DEFAULT_GROK_EFFORT);
             let spec = GrokTurnSpec {
                 executable: &exe,
@@ -2019,7 +2055,12 @@ pub(crate) fn execute_clone_turn(
         }
     }
     let out = match run_result {
-        Ok(o) => o,
+        Ok(o) => {
+            if let Some(ref vm) = o.observed_model {
+                super::telemetry::record_global_clone_verified_model(clone_id, vm);
+            }
+            o
+        }
         Err(reason) => {
             if interrupted_by_restart {
                 return Err("restarting");
@@ -3989,6 +4030,43 @@ pub(crate) fn handle_clone_switch_ex(
             && !crate::neon::is_allowed_grok_model(m.trim())
         {
             return Err("grok_model_not_allowed");
+        }
+        if new_engine == ActiveEngine::Agy
+            && rec.transport == Some(crate::daemon_config::TransportMode::Persistent)
+            && (model_opt.is_some() || effort_opt.is_some())
+        {
+            let catalog = ctx.model_catalog.cached_agy();
+            let cur_ov = ctx.overrides.get(cid);
+            let cur_m = cur_ov
+                .as_ref()
+                .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
+                .and_then(|o| o.model.as_deref())
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Agy)
+                        .then_some(rec.model.as_deref())
+                        .flatten()
+                });
+            let cur_p = cur_ov
+                .as_ref()
+                .filter(|o| o.engine.is_none_or(|e| e == ActiveEngine::Agy))
+                .and_then(|o| o.planner.as_deref())
+                .or_else(|| {
+                    (rec.engine == ActiveEngine::Agy)
+                        .then_some(rec.planner.as_deref())
+                        .flatten()
+                });
+            if let Ok(resolved) = catalog.resolve_selection_in(
+                model_opt,
+                effort_opt,
+                cur_m,
+                cur_p,
+                ctx.daemon.default_locale,
+            ) && crate::neon::is_agy_orchestrator(&resolved.cli_model)
+                && resolved.planner.as_deref()
+                    != crate::neon::default_planner_for_agy_model(&resolved.cli_model)
+            {
+                return Err("acp_custom_orchestrator_planner_unsupported");
+            }
         }
         let target = synthesize_compiled_route(&ctx.daemon, &rec).ok_or("clone_route_invalid")?;
 

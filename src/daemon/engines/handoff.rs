@@ -346,14 +346,22 @@ impl HandoffMemoryStore {
         let _ = fs::remove_file(Self::summary_path(state_dir, bot_actor));
     }
 
-    /// Remove handoff files for archived clones and expire any `*-summary.md`
-    /// older than `HANDOFF_SUMMARY_TTL_SECS` (`24h`).
-    pub fn prune_stale(state_dir: &Path, archived_clone_ids: &BTreeSet<String>) -> usize {
+    /// Remove handoff files for archived or orphaned clones and expire any
+    /// `*-summary.md` older than `HANDOFF_SUMMARY_TTL_SECS` (`24h`).
+    pub fn prune_stale(
+        state_dir: &Path,
+        archived_clone_ids: &BTreeSet<String>,
+        known_active_actors: &BTreeSet<String>,
+    ) -> usize {
         let dir = Self::dir(state_dir);
         let Ok(entries) = fs::read_dir(&dir) else {
             return 0;
         };
         let archived_safe: BTreeSet<String> = archived_clone_ids
+            .iter()
+            .map(|id| sanitize_actor_name(id))
+            .collect();
+        let active_safe: BTreeSet<String> = known_active_actors
             .iter()
             .map(|id| sanitize_actor_name(id))
             .collect();
@@ -369,13 +377,17 @@ impl HandoffMemoryStore {
                 continue;
             };
             if let Some(stem) = fname.strip_suffix("-recent.json") {
-                if archived_safe.contains(stem) && fs::remove_file(&path).is_ok() {
+                let is_orphan_clone = stem.starts_with("clone-") && !active_safe.contains(stem);
+                if (archived_safe.contains(stem) || is_orphan_clone)
+                    && fs::remove_file(&path).is_ok()
+                {
                     removed += 1;
                 }
                 continue;
             }
             if let Some(stem) = fname.strip_suffix("-summary.md") {
                 let is_archived = archived_safe.contains(stem);
+                let is_orphan_clone = stem.starts_with("clone-") && !active_safe.contains(stem);
                 let is_expired = entry
                     .metadata()
                     .ok()
@@ -384,7 +396,8 @@ impl HandoffMemoryStore {
                     .is_some_and(|d| {
                         now_secs.saturating_sub(d.as_secs() as i64) > HANDOFF_SUMMARY_TTL_SECS
                     });
-                if (is_archived || is_expired) && fs::remove_file(&path).is_ok() {
+                if (is_archived || is_orphan_clone || is_expired) && fs::remove_file(&path).is_ok()
+                {
                     removed += 1;
                 }
             }
@@ -1141,11 +1154,24 @@ The current local time is: 2026-12-29T10:00:00+08:00.
         assert!(HandoffMemoryStore::load_valid_summary(&dir, "clone-live").is_none());
 
         HandoffMemoryStore::save_summary(&dir, "clone-arch", "Archived summary").unwrap();
+        HandoffMemoryStore::record_turn(
+            &dir,
+            "clone-aiaa-deadbeef",
+            ActiveEngine::Codex,
+            "q3",
+            "a3",
+        )
+        .unwrap();
+        HandoffMemoryStore::save_summary(&dir, "clone-aiaa-deadbeef", "Orphan summary").unwrap();
+        HandoffMemoryStore::record_turn(&dir, "batonbird", ActiveEngine::Agy, "q4", "a4").unwrap();
         let archived = BTreeSet::from(["clone-arch".to_owned()]);
-        let removed = HandoffMemoryStore::prune_stale(&dir, &archived);
-        assert_eq!(removed, 2);
+        let active = BTreeSet::from(["clone-live".to_owned()]);
+        let removed = HandoffMemoryStore::prune_stale(&dir, &archived, &active);
+        assert_eq!(removed, 4);
         assert!(HandoffMemoryStore::load(&dir, "clone-arch").is_empty());
+        assert!(HandoffMemoryStore::load(&dir, "clone-aiaa-deadbeef").is_empty());
         assert_eq!(HandoffMemoryStore::load(&dir, "clone-live").len(), 1);
+        assert_eq!(HandoffMemoryStore::load(&dir, "batonbird").len(), 1);
 
         // cleanup_actor clears live clone files on archive.
         HandoffMemoryStore::cleanup_actor(&dir, "clone-live");

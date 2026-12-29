@@ -90,14 +90,75 @@ impl ActiveEngine {
 pub struct EngineTurnOutput {
     pub text: String,
     pub session_id: Option<String>,
+    pub observed_model: Option<String>,
 }
 
 #[derive(Debug, Default)]
 pub struct ParsedStreamOutcome {
     pub session_id: Option<String>,
     pub last_message: Option<String>,
+    pub observed_model: Option<String>,
     pub failed: bool,
     pub turn_completed: bool,
+}
+
+/// Fail closed when a backend reports a model that differs from the requested model.
+pub fn verify_observed_engine_model(
+    engine: &str,
+    scope: &str,
+    expected: &str,
+    observed: Option<&str>,
+) -> crate::lane_runtime::Result<()> {
+    let exp = expected.trim();
+    if let Some(raw) = observed {
+        let obs = raw.trim();
+        if !obs.is_empty() && obs != exp {
+            let _ = crate::daemon::emit(serde_json::json!({
+                "engine_model_mismatch": true,
+                "engine": engine,
+                "scope": scope,
+                "expected": exp,
+                "observed": obs,
+            }));
+            return Err("model_mismatch");
+        }
+    }
+    Ok(())
+}
+
+/// Verify a post-turn AGY `transcript.jsonl` `PLANNER_RESPONSE.model` against the
+/// requested model/planner pair (allowing planner or worker models for orchestrators).
+pub fn verify_agy_transcript_model(
+    scope: &str,
+    expected: &str,
+    planner: Option<&str>,
+    observed: &str,
+) -> crate::lane_runtime::Result<()> {
+    let exp = expected.trim();
+    let obs = observed.trim();
+    if obs.is_empty() {
+        return Ok(());
+    }
+    let ok = if crate::neon::is_agy_orchestrator(exp) {
+        obs == exp
+            || planner.map(str::trim) == Some(obs)
+            || crate::neon::default_planner_for_agy_model(exp) == Some(obs)
+            || obs.starts_with("gemini-flash-worker-")
+    } else {
+        obs == exp
+    };
+    if !ok {
+        let _ = crate::daemon::emit(serde_json::json!({
+            "engine_model_mismatch": true,
+            "engine": "agy",
+            "scope": scope,
+            "expected": exp,
+            "observed": obs,
+            "source": "transcript",
+        }));
+        return Err("model_mismatch");
+    }
+    Ok(())
 }
 
 pub(super) struct TempFileGuard(pub(super) PathBuf);
@@ -167,4 +228,84 @@ pub(super) fn extract_text_from_item(item: &Value) -> Option<String> {
         .collect();
     let trimmed = joined.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_observed_engine_model_rejects_explicit_mismatch_and_allows_absent_or_exact() {
+        assert!(verify_observed_engine_model("grok", "s1", "grok-4.7", None).is_ok());
+        assert!(verify_observed_engine_model("grok", "s1", "grok-4.7", Some("")).is_ok());
+        assert!(verify_observed_engine_model("grok", "s1", "grok-4.7", Some(" grok-4.7 ")).is_ok());
+        assert_eq!(
+            verify_observed_engine_model("grok", "s1", "grok-4.7", Some("grok-4.6")).unwrap_err(),
+            "model_mismatch"
+        );
+    }
+
+    #[test]
+    fn verify_agy_transcript_model_allows_orchestrator_planner_and_worker_and_rejects_drift() {
+        assert!(
+            verify_agy_transcript_model("s1", "gemini-4-neon-high", None, "gemini-4-neon-high")
+                .is_ok()
+        );
+        assert_eq!(
+            verify_agy_transcript_model(
+                "s1",
+                "gemini-4-neon-high",
+                None,
+                "gemini-4-hydrogen-tiered-xhigh"
+            )
+            .unwrap_err(),
+            "model_mismatch"
+        );
+        assert!(
+            verify_agy_transcript_model(
+                "s1",
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-low"),
+                "gemini-pro-orchestrator-neon"
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_agy_transcript_model(
+                "s1",
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-low"),
+                "gemini-4-neon-low"
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_agy_transcript_model(
+                "s1",
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-low"),
+                "gemini-4-neon-high"
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_agy_transcript_model(
+                "s1",
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-low"),
+                "gemini-flash-worker-agy"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            verify_agy_transcript_model(
+                "s1",
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-low"),
+                "gemini-helium-high"
+            )
+            .unwrap_err(),
+            "model_mismatch"
+        );
+    }
 }

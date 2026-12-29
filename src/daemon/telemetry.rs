@@ -159,6 +159,33 @@ pub(crate) fn runtime_counters_snapshot() -> Value {
     })
 }
 
+type VerifiedModelsMap = (BTreeMap<String, String>, BTreeMap<String, String>);
+
+fn global_verified_models() -> &'static Mutex<VerifiedModelsMap> {
+    static GLOBAL_VERIFIED_MODELS: OnceLock<Mutex<VerifiedModelsMap>> = OnceLock::new();
+    GLOBAL_VERIFIED_MODELS.get_or_init(|| Mutex::new((BTreeMap::new(), BTreeMap::new())))
+}
+
+pub(crate) fn record_global_lane_verified_model(lane_key: &str, model: &str) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = global_verified_models().lock() {
+        g.0.insert(lane_key.to_owned(), trimmed.to_owned());
+    }
+}
+
+pub(crate) fn record_global_clone_verified_model(clone_id: &str, model: &str) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Ok(mut g) = global_verified_models().lock() {
+        g.1.insert(clone_id.to_owned(), trimmed.to_owned());
+    }
+}
+
 pub(crate) struct BotTelemetry {
     online: AtomicBool,
     reconnects: AtomicU64,
@@ -172,6 +199,7 @@ pub(crate) struct LaneTelemetry {
     turns_ok: AtomicU64,
     turns_err: AtomicU64,
     consecutive_err: AtomicU64,
+    last_verified_model: Mutex<Option<String>>,
 }
 
 impl LaneTelemetry {
@@ -207,6 +235,7 @@ pub(crate) struct DaemonTelemetry {
     resume_catchup_gen: AtomicU64,
     bots: BTreeMap<String, BotTelemetry>,
     pub(crate) lanes: BTreeMap<String, LaneTelemetry>,
+    clone_verified_models: Mutex<BTreeMap<String, String>>,
 }
 
 impl DaemonTelemetry {
@@ -233,6 +262,7 @@ impl DaemonTelemetry {
                     turns_ok: AtomicU64::new(0),
                     turns_err: AtomicU64::new(0),
                     consecutive_err: AtomicU64::new(0),
+                    last_verified_model: Mutex::new(None),
                 },
             );
         }
@@ -245,6 +275,31 @@ impl DaemonTelemetry {
             resume_catchup_gen: AtomicU64::new(0),
             bots,
             lanes,
+            clone_verified_models: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_lane_verified_model(&self, lane_key: &str, model: &str) {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(l) = self.lanes.get(lane_key)
+            && let Ok(mut g) = l.last_verified_model.lock()
+        {
+            *g = Some(trimmed.to_owned());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_clone_verified_model(&self, clone_id: &str, model: &str) {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.clone_verified_models.lock() {
+            g.insert(clone_id.to_owned(), trimmed.to_owned());
         }
     }
 
@@ -456,6 +511,16 @@ impl DaemonTelemetry {
                 "last_online_epoch": last_online_epoch,
             }));
         }
+        let (global_lanes, global_clones) = global_verified_models()
+            .lock()
+            .map(|g| (g.0.clone(), g.1.clone()))
+            .unwrap_or_default();
+        let mut verified_clone_models = global_clones;
+        if let Ok(local_clones) = self.clone_verified_models.lock() {
+            for (k, v) in local_clones.iter() {
+                verified_clone_models.insert(k.clone(), v.clone());
+            }
+        }
         let mut total_queued = 0usize;
         let mut in_flight_lanes = Vec::new();
         let mut lanes_json = Vec::new();
@@ -466,6 +531,9 @@ impl DaemonTelemetry {
             let turns_ok = lt.map(|l| l.turns_ok.load(Ordering::Acquire)).unwrap_or(0);
             let turns_err = lt.map(|l| l.turns_err.load(Ordering::Acquire)).unwrap_or(0);
             let consecutive_err = lt.map(LaneTelemetry::consecutive_errors).unwrap_or(0);
+            let last_verified_model = lt
+                .and_then(|l| l.last_verified_model.lock().ok().and_then(|g| g.clone()))
+                .or_else(|| global_lanes.get(&route.spec.lane_key).cloned());
             total_queued = total_queued.saturating_add(queued);
             if in_flight {
                 in_flight_lanes.push(route.spec.lane_key.clone());
@@ -501,6 +569,7 @@ impl DaemonTelemetry {
                 "turns_ok": turns_ok,
                 "turns_err": turns_err,
                 "consecutive_err": consecutive_err,
+                "last_verified_model": last_verified_model,
             }));
         }
         let desktop_in_flight = desktop.iter().any(|d| !d["in_flight"].is_null());
@@ -523,6 +592,7 @@ impl DaemonTelemetry {
             "any_in_flight": any_in_flight,
             "in_flight_lanes": in_flight_lanes,
             "in_flight_clones": in_flight_clones,
+            "verified_clone_models": verified_clone_models,
             "legacy_guard_ok": legacy_guard_ok,
             "trusted_admin_bot_count": trusted_admin_bots.len(),
             "trusted_admin_bots": trusted_admin_bots,
@@ -752,5 +822,48 @@ mod tests {
             let a = after[key].as_u64().unwrap();
             assert!(a > b, "counter {key} did not increment: {b} -> {a}");
         }
+    }
+
+    #[test]
+    fn snapshot_with_clones_exposes_verified_lane_and_clone_models() {
+        let dir =
+            std::env::temp_dir().join(format!("batonbird-telemetry-models-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [{"actor_key": "lead", "bot": 20, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "lead-model-test",
+                "channel": 200,
+                "bot_actor": "lead",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            }]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let tel = DaemonTelemetry::new(&daemon);
+        tel.record_lane_verified_model("lead-model-test", "gemini-4-neon-high");
+        tel.record_clone_verified_model("clone-test-1", "gpt-6.3-astra");
+        let snap = tel.snapshot_with_clones(&daemon, None, &[], &dir.join("d.sock"));
+        assert_eq!(
+            snap["lanes"][0]["last_verified_model"],
+            json!("gemini-4-neon-high")
+        );
+        assert_eq!(
+            snap["verified_clone_models"]["clone-test-1"],
+            json!("gpt-6.3-astra")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

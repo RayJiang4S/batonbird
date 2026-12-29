@@ -708,6 +708,7 @@ impl AgyAcpHandle {
 
     fn sync_model_and_effort(
         &self,
+        scope_id: &str,
         session_id: &str,
         model: &str,
         effort: Option<&str>,
@@ -725,12 +726,44 @@ impl AgyAcpHandle {
                 json!({"sessionId": session_id, "modelId": model}),
                 RPC_HANDSHAKE_TIMEOUT,
             );
-            if primary.is_err() {
-                self.rpc_call(
+            let res_val = match primary {
+                Ok(v) => v,
+                Err(_) => self.rpc_call(
                     "session/set_config_option",
                     json!({"sessionId": session_id, "configId": "model", "value": model}),
                     RPC_HANDSHAKE_TIMEOUT,
-                )?;
+                )?,
+            };
+            if let Some(cur) = res_val
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+            {
+                super::engines::verify_observed_engine_model("agy", scope_id, model, Some(cur))?;
+            }
+            if let Some(opts) = res_val.get("configOptions").and_then(Value::as_array)
+                && let Some(cur_base) = opts
+                    .iter()
+                    .find(|c| c["id"].as_str() == Some("model"))
+                    .and_then(|c| c["currentValue"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let expected_base = if is_agy_orchestrator(model) {
+                    model
+                } else {
+                    super::model_catalog::split_model_effort_suffix(model).0
+                };
+                if cur_base != expected_base {
+                    let _ = super::emit(json!({
+                        "engine_model_mismatch": true,
+                        "engine": "agy",
+                        "scope": scope_id,
+                        "expected": expected_base,
+                        "observed": cur_base,
+                        "config_id": "model",
+                    }));
+                    return Err("model_mismatch");
+                }
             }
             if let Ok(mut g) = self.current_model_id.lock() {
                 *g = Some(model.to_owned());
@@ -751,11 +784,42 @@ impl AgyAcpHandle {
                 .as_deref()
                 != Some(eff);
             if eff_changed {
-                let _ = self.rpc_call(
+                let tl_res = self.rpc_call(
                     "session/set_config_option",
                     json!({"sessionId": session_id, "configId": "thought_level", "value": eff}),
                     RPC_HANDSHAKE_TIMEOUT,
                 );
+                let val = match tl_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = super::emit(json!({
+                            "agy_thought_level_failed": true,
+                            "scope": scope_id,
+                            "model": model,
+                            "effort": eff,
+                            "reason": e,
+                        }));
+                        return Err(e);
+                    }
+                };
+                if let Some(opts) = val.get("configOptions").and_then(Value::as_array)
+                    && let Some(actual) = opts
+                        .iter()
+                        .find(|c| c["id"].as_str() == Some("thought_level"))
+                        .and_then(|c| c["currentValue"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && actual != eff
+                {
+                    let _ = super::emit(json!({
+                        "engine_model_mismatch": true,
+                        "engine": "agy",
+                        "scope": scope_id,
+                        "expected_effort": eff,
+                        "observed_effort": actual,
+                    }));
+                    return Err("model_mismatch");
+                }
                 if let Ok(mut g) = self.current_thought_level.lock() {
                     *g = Some(eff.to_owned());
                 }
@@ -968,6 +1032,45 @@ fn is_agy_substantive_update(update: &Value) -> bool {
     )
 }
 
+fn read_last_agy_planner_model_after(path: &std::path::Path, start_offset: u64) -> Option<String> {
+    use std::io::{BufRead, Seek, SeekFrom};
+    const MAX_SCAN_BYTES: u64 = 256 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len <= start_offset {
+        return None;
+    }
+    let seek_to = if len.saturating_sub(start_offset) > MAX_SCAN_BYTES {
+        len.saturating_sub(MAX_SCAN_BYTES)
+    } else {
+        start_offset
+    };
+    file.seek(SeekFrom::Start(seek_to)).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut last_model: Option<String> = None;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if !trimmed.contains("\"PLANNER_RESPONSE\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if v["type"].as_str() == Some("PLANNER_RESPONSE")
+            && let Some(m) = v["model"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            last_model = Some(m.to_owned());
+        }
+    }
+    last_model
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_agy_turn_on_pool(
     pool: &EngineSessionPool,
@@ -984,6 +1087,22 @@ pub(crate) fn run_agy_turn_on_pool(
     max_wall: Option<Duration>,
 ) -> Result<EngineTurnOutput> {
     let resolved = resolve_agy_acp_selection(spec)?;
+    if is_agy_orchestrator(&resolved.model)
+        && resolved
+            .planner
+            .as_deref()
+            .is_some_and(|p| crate::neon::default_planner_for_agy_model(&resolved.model) != Some(p))
+    {
+        let _ = super::emit(json!({
+            "engine_model_mismatch": true,
+            "engine": "agy",
+            "scope": scope_id,
+            "expected": resolved.model,
+            "expected_planner": resolved.planner,
+            "reason": "acp_custom_orchestrator_planner_unsupported",
+        }));
+        return Err("model_mismatch");
+    }
     if !running() {
         return Err("inactive");
     }
@@ -1111,6 +1230,7 @@ pub(crate) fn run_agy_turn_on_pool(
                 *g = initial_model;
             }
             handle.sync_model_and_effort(
+                scope_id,
                 &session_id,
                 &resolved.model,
                 resolved.effort.as_deref(),
@@ -1215,10 +1335,15 @@ pub(crate) fn run_agy_turn_on_pool(
     let transcript_path = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|h| super::context_tokens::agy_headless_transcript_path(&h, &session_id));
+    let pre_turn_transcript_len = transcript_path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .unwrap_or(0);
     let acp_log_path = std::env::var_os("HOME")
         .map(PathBuf::from)
         .and_then(|h| discover_agy_acp_log_path(&h, handle.pgid));
-    let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), transcript_path)
+    let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), transcript_path.clone())
         .with_retry_log(acp_log_path, parse_acp_log_retry_line);
     if let Some(mw) = max_wall {
         watchdog = watchdog.with_max_wall(mw);
@@ -1428,10 +1553,28 @@ pub(crate) fn run_agy_turn_on_pool(
                 return match stop_reason {
                     "cancelled" => Err("cancelled"),
                     "error" | "failed" => Err("agy_turn_failed"),
-                    _ => Ok(EngineTurnOutput {
-                        text: output_acc.finish(),
-                        session_id: Some(session_id),
-                    }),
+                    _ => {
+                        let observed_model = transcript_path.as_deref().and_then(|p| {
+                            read_last_agy_planner_model_after(p, pre_turn_transcript_len)
+                        });
+                        if let Some(ref actual) = observed_model
+                            && let Err(e) = super::engines::verify_agy_transcript_model(
+                                scope_id,
+                                &resolved.model,
+                                resolved.planner.as_deref(),
+                                actual,
+                            )
+                        {
+                            drop(_inflight);
+                            pool.evict_scope(scope_id);
+                            return Err(e);
+                        }
+                        Ok(EngineTurnOutput {
+                            text: output_acc.finish(),
+                            session_id: Some(session_id),
+                            observed_model: observed_model.or_else(|| Some(resolved.model.clone())),
+                        })
+                    }
                 };
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2601,6 +2744,159 @@ for raw in sys.stdin:
             .unwrap();
         assert_eq!(out2.text, "Complete final reply.");
         pool2.shutdown_all();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acp_sync_model_and_effort_fails_closed_without_poisoning_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-agy-sync-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("mock_agy_sync.py");
+        let log_file = dir.join("calls.log");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+LOG = {log_path:?}
+tl_calls = 0
+for raw in sys.stdin:
+    req = json.loads(raw)
+    m = req.get("method")
+    rid = req.get("id")
+    params = req.get("params") or {{}}
+    with open(LOG, "a") as f:
+        f.write(json.dumps({{"method": m, "params": params}}) + "\n")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"protocolVersion": 1}}}}) + "\n")
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({{"id": rid, "result": {{"sessionId": "11111111-2222-3333-4444-555555555555", "models": {{"currentModelId": "gemini-4-neon-high"}}}}}}) + "\n")
+    elif m == "session/set_model":
+        mid = params.get("modelId")
+        if mid == "gemini-4-hydrogen-high":
+            sys.stdout.write(json.dumps({{"id": rid, "result": {{"models": {{"currentModelId": "gemini-4-neon-high"}}}}}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({{"id": rid, "result": {{}}}}) + "\n")
+    elif m == "session/set_config_option":
+        if params.get("configId") == "thought_level":
+            tl_calls += 1
+            if tl_calls == 1:
+                sys.stdout.write(json.dumps({{"id": rid, "error": {{"code": -32602, "message": "unsupported"}}}}) + "\n")
+            else:
+                sys.stdout.write(json.dumps({{"id": rid, "result": {{"configOptions": [{{"id": "thought_level", "currentValue": "low"}}]}}}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({{"id": rid, "result": {{"configOptions": [{{"id": "model", "currentValue": "wrong-base"}}]}}}}) + "\n")
+    sys.stdout.flush()
+"#,
+            log_path = log_file.to_string_lossy()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let spec = AgyTurnSpec {
+            guild: Id::new(1).unwrap(),
+            owner: Id::new(2).unwrap(),
+            bot: Id::new(3).unwrap(),
+            channel: Id::new(4).unwrap(),
+            profile: Id::new(7).unwrap(),
+            worker: Id::new(6).unwrap(),
+            conversation: "11111111-2222-3333-4444-555555555555",
+            models: &[MODEL.to_owned(), PLANNER.to_owned()],
+            executable: &exe,
+            cwd: &dir,
+            state_dir: &dir,
+            add_dirs: &[],
+            system_prompt_file: None,
+            sandbox: true,
+            model_override: Some("gemini-4-neon-high"),
+            planner_override: None,
+            effort_override: None,
+            dynamic_models: &[],
+        };
+        let handle = AgyAcpHandle::spawn(&spec, false).unwrap();
+        // 1. Model mismatch echoed by session/set_model fails closed.
+        assert_eq!(
+            handle
+                .sync_model_and_effort("s", "sid", "gemini-4-hydrogen-high", None)
+                .unwrap_err(),
+            "model_mismatch"
+        );
+        assert!(handle.current_model_id.lock().unwrap().is_none());
+
+        // 2. Valid model succeeds, then thought_level error fails closed without poisoning cache.
+        assert!(
+            handle
+                .sync_model_and_effort("s", "sid", "gemini-4-neon-high", Some("low"))
+                .is_err()
+        );
+        assert!(handle.current_thought_level.lock().unwrap().is_none());
+        // Retry with same effort runs RPC again and succeeds when server returns matching currentValue.
+        assert!(
+            handle
+                .sync_model_and_effort("s", "sid", "gemini-4-neon-high", Some("low"))
+                .is_ok()
+        );
+        assert_eq!(
+            handle.current_thought_level.lock().unwrap().as_deref(),
+            Some("low")
+        );
+        // Mismatching thought_level echoed by server fails closed.
+        assert_eq!(
+            handle
+                .sync_model_and_effort("s", "sid", "gemini-4-neon-high", Some("medium"))
+                .unwrap_err(),
+            "model_mismatch"
+        );
+        assert_eq!(
+            handle.current_thought_level.lock().unwrap().as_deref(),
+            Some("low")
+        );
+        shutdown_agy_handle(handle, Duration::from_secs(2));
+
+        // 3. Custom non-default orchestrator planner fails closed on ACP.
+        let pool = EngineSessionPool::new();
+        let bad_orch = AgyTurnSpec {
+            model_override: Some(MODEL),
+            planner_override: Some("gemini-4-neon-low"),
+            ..spec
+        };
+        assert_eq!(
+            pool.run_agy_turn(
+                "bad-orch",
+                &bad_orch,
+                false,
+                "hi",
+                None,
+                false,
+                None,
+                None,
+                &|| true,
+                || {}
+            )
+            .unwrap_err(),
+            "model_mismatch"
+        );
+        pool.shutdown_all();
+
+        // 4. Transcript tail reader ignores pre-turn lines and reads latest PLANNER_RESPONSE model.
+        let tr = dir.join("transcript.jsonl");
+        let before = "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-neon-high\"}\n";
+        fs::write(&tr, before).unwrap();
+        let off = before.len() as u64;
+        assert_eq!(read_last_agy_planner_model_after(&tr, off), None);
+        let after = format!(
+            "{before}{{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-tiered-xhigh\"}}\n"
+        );
+        fs::write(&tr, after).unwrap();
+        assert_eq!(
+            read_last_agy_planner_model_after(&tr, off).as_deref(),
+            Some("gemini-4-hydrogen-tiered-xhigh")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

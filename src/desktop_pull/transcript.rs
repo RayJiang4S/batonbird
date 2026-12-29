@@ -191,63 +191,238 @@ pub(crate) fn arg_is_true(val: &Value) -> bool {
             .is_some_and(|s| unquote_json_string(s).eq_ignore_ascii_case("true"))
 }
 
-pub(super) fn batonbird_subcommand(raw: &str) -> Option<&'static str> {
-    let s = raw.to_ascii_lowercase();
-    let tokens: Vec<&str> = s
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
-        .map(|t| t.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')')))
-        .filter(|t| !t.is_empty())
-        .collect();
-    for (idx, tok) in tokens.iter().enumerate() {
-        let base = tok.rsplit('/').next().unwrap_or(tok);
-        let is_batonbird = matches!(base, "batonbird-daemon" | "batonbird");
-        let is_generic_relay = base == "relay" || base.ends_with("-relay");
-        if !is_batonbird && !is_generic_relay {
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn segment_batonbird_subcommand(seg: &str) -> Option<&'static str> {
+    let tokens = tokenize_shell_words(seg);
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let raw_tok = tokens[idx].as_str();
+        if matches!(
+            raw_tok,
+            "(" | "{" | "!" | "then" | "do" | "else" | "if" | "elif" | "while" | "until"
+        ) {
+            idx += 1;
             continue;
         }
-        let mut j = idx + 1;
-        let mut skipped = 0;
-        while j < tokens.len() && skipped < 3 {
-            let arg = tokens[j];
-            if matches!(arg, "--socket" | "-s") {
-                j += 2;
-                skipped += 1;
-                continue;
-            }
-            if arg.starts_with("--") {
-                j += 1;
-                skipped += 1;
-                continue;
-            }
-            match arg {
-                "wait" => return Some("wait"),
-                "reply" if is_batonbird => return Some("reply"),
-                "send" if is_batonbird => return Some("send"),
-                "progress" if is_batonbird => return Some("progress"),
-                _ => break,
-            }
+        if is_env_assignment(raw_tok) {
+            idx += 1;
+            continue;
         }
+        let cleaned = raw_tok
+            .trim_start_matches(['(', '{', '!'])
+            .trim_end_matches([')', '}']);
+        let head = cleaned
+            .rsplit('/')
+            .next()
+            .unwrap_or(cleaned)
+            .to_ascii_lowercase();
+        match head.as_str() {
+            "env" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-u" | "-C") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') || is_env_assignment(arg) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "nohup" => {
+                idx += 1;
+            }
+            "exec" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-a" {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "command" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(arg, "-v" | "-V") {
+                        return None;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "time" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "nice" => {
+                idx += 1;
+                if let Some(arg) = tokens.get(idx).map(String::as_str) {
+                    if arg == "-n" {
+                        idx += 2;
+                    } else if arg.starts_with('-') {
+                        idx += 1;
+                    }
+                }
+            }
+            "caffeinate" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if matches!(arg, "-w" | "-t") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if matches!(arg, "-i" | "-o" | "-e") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "timeout" | "gtimeout" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    let arg = tokens[idx].as_str();
+                    if matches!(arg, "-s" | "-k" | "--signal" | "--kill-after") {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+                if idx < tokens.len() {
+                    idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    let tok = tokens.get(idx)?.as_str();
+    let cleaned = tok
+        .trim_start_matches(['(', '{', '!'])
+        .trim_end_matches([')', '}']);
+    let base = cleaned
+        .rsplit('/')
+        .next()
+        .unwrap_or(cleaned)
+        .to_ascii_lowercase();
+    let is_batonbird = matches!(base.as_str(), "batonbird" | "batonbird-daemon");
+    let is_generic_relay = base == "relay" || base.ends_with("-relay");
+    if !is_batonbird && !is_generic_relay {
+        return None;
+    }
+    let mut j = idx + 1;
+    let mut skipped = 0;
+    while j < tokens.len() && skipped < 3 {
+        let arg = tokens[j].trim_end_matches([')', '}']).to_ascii_lowercase();
+        if matches!(arg.as_str(), "--socket" | "-s") {
+            j += 2;
+            skipped += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            j += 1;
+            skipped += 1;
+            continue;
+        }
+        return match arg.as_str() {
+            "wait" => Some("wait"),
+            "reply" if is_batonbird => Some("reply"),
+            "send" if is_batonbird => Some("send"),
+            "progress" if is_batonbird => Some("progress"),
+            _ => None,
+        };
     }
     None
 }
 
+fn batonbird_subcommands(raw: &str) -> Vec<&'static str> {
+    split_shell_segments_pre_heredoc(raw)
+        .into_iter()
+        .filter_map(|seg| segment_batonbird_subcommand(&seg))
+        .collect()
+}
+
 pub(crate) fn is_self_relay_command_str(raw: &str) -> bool {
-    batonbird_subcommand(raw).is_some()
+    !batonbird_subcommands(raw).is_empty()
 }
 
 pub(crate) fn is_self_wait_command_str(raw: &str) -> bool {
-    matches!(batonbird_subcommand(raw), Some("wait"))
+    batonbird_subcommands(raw).contains(&"wait")
 }
 
 pub(crate) fn is_self_reply_or_send_command_str(raw: &str) -> bool {
-    matches!(batonbird_subcommand(raw), Some("reply" | "send"))
+    batonbird_subcommands(raw)
+        .iter()
+        .any(|s| matches!(*s, "reply" | "send"))
 }
 
-fn is_self_relay_call(name: &str, detail: &str, cmdline: &str) -> bool {
+fn is_self_relay_call(name: &str, cmdline: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    is_self_relay_command_str(cmdline)
-        || is_self_relay_command_str(detail)
-        || (n.contains("relay") && n.contains("wait"))
+    is_self_relay_command_str(cmdline) || (n.contains("relay") && n.contains("wait"))
 }
 
 pub type ActorDisplayResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
@@ -306,9 +481,49 @@ pub(super) fn extract_one_shot_schedule_secs(args: &Value) -> Option<u64> {
 fn split_shell_segments_pre_heredoc(cmdline: &str) -> Vec<String> {
     let mut header = String::new();
     for line in cmdline.lines() {
-        let trimmed_end = line.trim_end();
-        if let Some((before, _)) = trimmed_end.split_once("<<") {
-            header.push_str(before);
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut prev: Option<char> = None;
+        let mut hit_heredoc = false;
+        let mut cut_at = line.len();
+        let mut iter = line.char_indices().peekable();
+        while let Some((idx, ch)) = iter.next() {
+            if escaped {
+                escaped = false;
+                prev = Some(ch);
+                continue;
+            }
+            match ch {
+                '\\' if !in_single => {
+                    escaped = true;
+                    prev = Some(ch);
+                    continue;
+                }
+                '\'' if !in_double => in_single = !in_single,
+                '"' if !in_single => in_double = !in_double,
+                '#' if !in_single
+                    && !in_double
+                    && (prev.is_none()
+                        || prev.is_some_and(|p| {
+                            p.is_whitespace() || matches!(p, ';' | '&' | '|')
+                        })) =>
+                {
+                    cut_at = idx;
+                    break;
+                }
+                '<' if !in_single && !in_double && iter.peek().is_some_and(|&(_, n)| n == '<') => {
+                    cut_at = idx;
+                    hit_heredoc = true;
+                    break;
+                }
+                _ => {}
+            }
+            prev = Some(ch);
+        }
+        let trimmed_end = line[..cut_at].trim_end();
+        if hit_heredoc {
+            header.push_str(trimmed_end);
             break;
         }
         if let Some(cont) = trimmed_end.strip_suffix('\\') {
@@ -323,9 +538,21 @@ fn split_shell_segments_pre_heredoc(cmdline: &str) -> Vec<String> {
     let mut cur = String::new();
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
+    let mut prev: Option<char> = None;
     let mut chars = header.chars().peekable();
     while let Some(ch) = chars.next() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            prev = Some(ch);
+            continue;
+        }
         match ch {
+            '\\' if !in_single => {
+                cur.push(ch);
+                escaped = true;
+            }
             '\'' if !in_double => {
                 in_single = !in_single;
                 cur.push(ch);
@@ -339,10 +566,20 @@ fn split_shell_segments_pre_heredoc(cmdline: &str) -> Vec<String> {
                     segments.push(std::mem::take(&mut cur));
                 }
             }
-            '&' if !in_single && !in_double && chars.peek() == Some(&'&') => {
-                let _ = chars.next();
-                if !cur.trim().is_empty() {
-                    segments.push(std::mem::take(&mut cur));
+            '&' if !in_single && !in_double => {
+                if chars.peek() == Some(&'&') {
+                    let _ = chars.next();
+                    if !cur.trim().is_empty() {
+                        segments.push(std::mem::take(&mut cur));
+                    }
+                    prev = Some('&');
+                    continue;
+                } else if !matches!(prev, Some('>' | '<')) && chars.peek() != Some(&'>') {
+                    if !cur.trim().is_empty() {
+                        segments.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(ch);
                 }
             }
             '|' if !in_single && !in_double => {
@@ -355,6 +592,7 @@ fn split_shell_segments_pre_heredoc(cmdline: &str) -> Vec<String> {
             }
             _ => cur.push(ch),
         }
+        prev = Some(ch);
     }
     if !cur.trim().is_empty() {
         segments.push(cur);
@@ -704,7 +942,15 @@ pub(crate) fn classify_generic_background_task(val: &Value) -> (bool, bool) {
     {
         return (false, false);
     }
-    if content.lines().any(|l| is_self_wait_command_str(l.trim())) {
+    if content.lines().any(|l| {
+        let t = l.trim();
+        let cand = t
+            .strip_prefix("Task Description:")
+            .or_else(|| t.strip_prefix("CommandLine:"))
+            .unwrap_or(t)
+            .trim();
+        is_self_wait_command_str(cand)
+    }) {
         return (false, false);
     }
     (true, has_bg_marker)
@@ -832,15 +1078,15 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
             } else {
                 detail
             };
-            if is_self_wait_command_str(&cmdline) || is_self_wait_command_str(&effective_detail) {
-                has_self_wait = true;
+            if name == "run_command" || !cmdline.is_empty() {
+                if is_self_wait_command_str(&cmdline) {
+                    has_self_wait = true;
+                }
+                if is_self_reply_or_send_command_str(&cmdline) {
+                    has_self_reply_or_send = true;
+                }
             }
-            if is_self_reply_or_send_command_str(&cmdline)
-                || is_self_reply_or_send_command_str(&effective_detail)
-            {
-                has_self_reply_or_send = true;
-            }
-            if is_self_relay_call(name, &effective_detail, &cmdline) {
+            if is_self_relay_call(name, &cmdline) {
                 continue;
             }
             if name == "run_command" {
@@ -867,11 +1113,12 @@ pub fn parse_transcript_record(line: &str) -> TranscriptRecord {
     let raw_count = raw_calls.map_or(0, Vec::len);
     let has_self_call = raw_calls.is_some_and(|calls| {
         calls.iter().any(|c| {
-            let cmdline = c["args"]["CommandLine"].as_str().unwrap_or("");
-            let summary = c["args"]["toolSummary"].as_str().unwrap_or("");
+            let cmdline = c["args"]["CommandLine"]
+                .as_str()
+                .map(unquote_json_string)
+                .unwrap_or_default();
             c["name"].as_str() == Some("schedule")
-                || is_self_relay_command_str(cmdline)
-                || is_self_relay_command_str(summary)
+                || is_self_relay_command_str(&cmdline)
                 || arg_is_true(&c["args"]["IsDaemon"])
         })
     });

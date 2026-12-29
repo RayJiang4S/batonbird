@@ -3235,3 +3235,59 @@ fn hub_rehydrates_unmatched_auto_reply_push_and_resumes_in_flight_trace_preservi
     assert!(!hub.has_active_trace("lead"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn self_command_classifiers_require_shell_head_and_ignore_summaries() {
+    // False positives that MUST return false:
+    let false_positives = [
+        "Inspect batonbird reply mode, ray-jobs, and rd_assistant state",
+        r#"grep "batonbird reply" src/daemon/desktop_mirror.rs"#,
+        "rg -n 'batonbird send' src/",
+        r#"echo "use batonbird reply instead""#,
+        r#"git commit -m "fix batonbird reply bug""#,
+        "# batonbird reply helper --stdin\ncargo test",
+        "cat <<'EOF'\nbatonbird reply helper --stdin\nEOF",
+        "batonbird clone show worker-a",
+        "batonbird peer send --from a --to b --stdin <<'EOF'\nbatonbird reply a\nEOF",
+        "command -v batonbird reply",
+    ];
+    for sample in false_positives {
+        assert!(
+            !is_self_reply_or_send_command_str(sample),
+            "unexpected reply/send match for: {sample}"
+        );
+    }
+    assert!(!is_self_wait_command_str(
+        "Inspect batonbird wait listener health"
+    ));
+
+    // True positives that MUST return true:
+    assert!(is_self_reply_or_send_command_str(
+        "batonbird reply lead --stdin"
+    ));
+    assert!(is_self_reply_or_send_command_str(
+        "/usr/local/bin/batonbird --socket /tmp/d.sock send lead --stdin"
+    ));
+    assert!(is_self_reply_or_send_command_str(
+        "batonbird progress a --text working && batonbird reply a --stdin"
+    ));
+    assert!(is_self_wait_command_str(
+        "env FOO=1 nohup batonbird wait a --replace &"
+    ));
+    assert!(is_self_reply_or_send_command_str(
+        "(cd /tmp && batonbird reply a --stdin)"
+    ));
+    assert!(is_self_reply_or_send_command_str(
+        "timeout 30 batonbird send lead --stdin"
+    ));
+
+    // `parse_transcript_record` ignores natural-language `toolSummary` and keeps the step.
+    let rec = parse_transcript_record(
+        r#"{"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird clone show worker-a","toolSummary":"Inspect batonbird reply mode and state"}}]}"#,
+    );
+    assert!(!rec.has_self_reply_or_send);
+    assert!(!rec.has_self_wait);
+    assert_eq!(rec.tool_calls.len(), 1);
+    assert_eq!(rec.tool_calls[0].0, "run_command");
+    assert!(!rec.turn_finished);
+}

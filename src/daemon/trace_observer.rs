@@ -562,11 +562,12 @@ impl TranscriptParser for AgyTranscriptParser {
                 let raw_count = raw_calls.map_or(0, Vec::len);
                 let has_self_call = raw_calls.is_some_and(|calls| {
                     calls.iter().any(|c| {
-                        let cmdline = c["args"]["CommandLine"].as_str().unwrap_or("");
-                        let summary = c["args"]["toolSummary"].as_str().unwrap_or("");
+                        let cmdline = c["args"]["CommandLine"]
+                            .as_str()
+                            .map(crate::desktop_pull::unquote_json_string)
+                            .unwrap_or_default();
                         c["name"].as_str() == Some("schedule")
-                            || is_self_relay_command_str(cmdline)
-                            || is_self_relay_command_str(summary)
+                            || is_self_relay_command_str(&cmdline)
                             || crate::desktop_pull::arg_is_true(&c["args"]["IsDaemon"])
                     })
                 });

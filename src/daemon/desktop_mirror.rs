@@ -1668,18 +1668,14 @@ impl DesktopMirrorState {
                                         });
                                     }
                                 }
-                                let cmdline = args["CommandLine"]
-                                    .as_str()
-                                    .map(unquote_json_string)
-                                    .unwrap_or_default();
-                                let summary = args["toolSummary"]
-                                    .as_str()
-                                    .map(unquote_json_string)
-                                    .unwrap_or_default();
-                                if is_self_reply_or_send_command_str(&cmdline)
-                                    || is_self_reply_or_send_command_str(&summary)
-                                {
-                                    saw_self_sent = true;
+                                if name == "run_command" {
+                                    let cmdline = args["CommandLine"]
+                                        .as_str()
+                                        .map(unquote_json_string)
+                                        .unwrap_or_default();
+                                    if is_self_reply_or_send_command_str(&cmdline) {
+                                        saw_self_sent = true;
+                                    }
                                 }
                             }
                             continue;
@@ -1721,6 +1717,12 @@ impl DesktopMirrorState {
         self.last_subagent_role = last_subagent_role;
 
         if saw_self_sent {
+            let _ = super::emit(serde_json::json!({
+                "desktop_auto_reply_recovery_skipped": item.msg_id,
+                "actor": actor,
+                "channel": item.channel,
+                "reason": "self_sent_command",
+            }));
             let _ = hub.complete_turn(&actor, Some(item.msg_id), true);
             hub.clear_unreplied_human_turn(&actor, Some(item.channel), Some(item.msg_id));
             return StartupAutoReplyRecovery::SettledWithoutSend {
@@ -2503,18 +2505,14 @@ impl DesktopMirrorState {
                                 self.has_async_delegation = true;
                             }
                             let args = &call["args"];
-                            let cmdline = args["CommandLine"]
-                                .as_str()
-                                .map(unquote_json_string)
-                                .unwrap_or_default();
-                            let summary = args["toolSummary"]
-                                .as_str()
-                                .map(unquote_json_string)
-                                .unwrap_or_default();
-                            if is_self_reply_or_send_command_str(&cmdline)
-                                || is_self_reply_or_send_command_str(&summary)
-                            {
-                                self.self_sent_in_turn = true;
+                            if name == "run_command" {
+                                let cmdline = args["CommandLine"]
+                                    .as_str()
+                                    .map(unquote_json_string)
+                                    .unwrap_or_default();
+                                if is_self_reply_or_send_command_str(&cmdline) {
+                                    self.self_sent_in_turn = true;
+                                }
                             }
                         }
                         continue;
@@ -2592,11 +2590,27 @@ impl DesktopMirrorState {
                     );
                     if self.self_sent_in_turn || current_reply_gen > self.turn_start_reply_gen {
                         super::telemetry::record_mirror_skipped();
-                        if let MirrorTurnKind::DiscordAutoReply { msg_id, channel } = kind
-                            && let (Some(h), Some(actor)) = (hub, self.actor_key.as_deref())
-                        {
-                            let _ = h.complete_turn(actor, Some(msg_id), true);
-                            h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
+                        if let MirrorTurnKind::DiscordAutoReply { msg_id, channel } = kind {
+                            let skip_reason = if current_reply_gen > self.turn_start_reply_gen
+                                && self.self_sent_in_turn
+                            {
+                                "reply_gen_and_self_sent"
+                            } else if current_reply_gen > self.turn_start_reply_gen {
+                                "reply_gen_advanced"
+                            } else {
+                                "self_sent_command"
+                            };
+                            let _ = super::emit(serde_json::json!({
+                                "desktop_auto_reply_skipped": msg_id,
+                                "actor": self.actor_key,
+                                "channel": channel,
+                                "reason": skip_reason,
+                                "step": val["step_index"].as_u64(),
+                            }));
+                            if let (Some(h), Some(actor)) = (hub, self.actor_key.as_deref()) {
+                                let _ = h.complete_turn(actor, Some(msg_id), true);
+                                h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
+                            }
                         }
                         self.reset_active_turn();
                         if tracks_async && self.has_pending_async_work() {
@@ -4887,5 +4901,103 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         assert!(calls.lock().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn auto_reply_ignores_tool_summary_and_non_head_grep_mentions() {
+        use crate::desktop_pull::{DesktopHub, DesktopQueue, DesktopQueueItem, SidecarWatchTarget};
+        use std::sync::atomic::AtomicBool;
+        let dir = temp_dir("mirror-auto-reply-summary");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir.join("state")).unwrap();
+
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "worker".to_owned(),
+            DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = DesktopHub::new(queues);
+        hub.set_push_actor("worker", true);
+
+        let human = DesktopQueueItem {
+            seq: 1,
+            bot: "worker".to_owned(),
+            lane_key: "worker-lane".to_owned(),
+            guild: 1,
+            channel: 333,
+            channel_alias: None,
+            msg_id: 9001,
+            reference_id: None,
+            sender_id: 99,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "Check status".to_owned(),
+            prompt: "Check status".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 9001,
+            hop: 0,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: 100,
+            trace_channel: 333,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_local_notify(human).unwrap();
+        let _ = hub.sidecar_poll(
+            &[SidecarWatchTarget {
+                actor: "worker".to_owned(),
+                conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+                delivery: "push".to_owned(),
+                as_user_human: true,
+            }],
+            Locale::ZhCn,
+            Duration::from_millis(0),
+            Some("0.16.1"),
+            &AtomicBool::new(false),
+        );
+
+        let mut mirror = DesktopMirrorState::new(
+            "route:worker".to_owned(),
+            Id::new(333).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("worker".to_owned()), None, Some(99))
+        .with_mirror_enabled(false)
+        .with_auto_reply_enabled(true);
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+
+        append_line(
+            &tp,
+            r#"{"step_index":10,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nCheck status\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":11,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"batonbird clone show worker-a","toolSummary":"Inspect batonbird reply mode and state"}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"grep \"batonbird reply\" src/","toolSummary":"Search references"}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":13,"type":"PLANNER_RESPONSE","status":"DONE","content":"All healthy."}"#,
+        );
+
+        mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+        assert!(!mirror.self_sent_in_turn);
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "reply must not be swallowed");
+        assert_eq!(recorded[0].2["content"], "All healthy.");
+        assert_eq!(recorded[0].2["message_reference"]["message_id"], "9001");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

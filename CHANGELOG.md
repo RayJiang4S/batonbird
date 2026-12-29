@@ -2,6 +2,12 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.16.1`
+
+- Fix a `desktop_reply_mode: "auto"` silent-swallow bug where natural-language `toolSummary` text (or `grep`/`echo`/comment/heredoc arguments mentioning `batonbird reply` or `batonbird send`) triggered `self_sent_in_turn` and dropped the final assistant reply without emitting any diagnostic log.
+- Restrict `self_sent` and `self_wait` detection in `src/desktop_pull/transcript.rs`, `src/daemon/desktop_mirror.rs`, and `src/daemon/trace_observer.rs` strictly to `run_command` `CommandLine` values parsed at shell command-head position (reusing `split_shell_segments_pre_heredoc` with quote-aware comment/background splitting and transparent wrapper skipping such as `env`/`nohup`/`exec`/`command`/`time`/`nice`/`caffeinate`/`stdbuf`/`timeout`).
+- Emit structured observability events (`desktop_auto_reply_skipped` with `reason: "self_sent_command" | "reply_gen_advanced" | "reply_gen_and_self_sent"`, and `desktop_auto_reply_recovery_skipped`) whenever an auto-reply turn is suppressed.
+
 ## `v0.16.0`
 
 - Add pure-Rust, 100% offline PNG diagram rendering (`src/diagram_render.rs`) backed by `mermaid-svg` (native SVG `<text>`/`<tspan>`, dark theme, CJK width metrics, zero `<foreignObject>`) and `resvg` (with cached `FontdbResolver::system()` and macOS/Linux CJK font fallback chains).

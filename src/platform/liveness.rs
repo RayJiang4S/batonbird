@@ -1,5 +1,7 @@
 //! Platform-native process-group CPU & hang sampling (macOS libproc / Windows GetProcessTimes).
-use crate::liveness::{GroupSnapshot, ProcessSample};
+use crate::liveness::GroupSnapshot;
+#[cfg(any(target_os = "macos", windows))]
+use crate::liveness::ProcessSample;
 
 #[cfg(target_os = "macos")]
 mod macos_proc {

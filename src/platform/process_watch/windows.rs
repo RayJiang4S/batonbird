@@ -141,7 +141,8 @@ impl Read for ChannelReader<'_> {
         loop {
             self.watch.check_liveness();
             let left = self.watch.remaining().map_err(io::Error::other)?;
-            let step = left.min(Duration::from_millis(250));
+            let poll_cap = self.watch.sample_interval().min(Duration::from_millis(250));
+            let step = left.min(poll_cap);
             match self.rx.recv_timeout(step) {
                 Ok(Ok(chunk)) if chunk.is_empty() => {
                     self.eof = true;

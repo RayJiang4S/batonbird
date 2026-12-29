@@ -1,4 +1,5 @@
 //! Cross-platform in-place stdout log rotation helpers.
+#[cfg(any(unix, test))]
 use std::{
     fs,
     io::{Seek, SeekFrom},
@@ -8,6 +9,7 @@ use std::{
 /// Safely rotate an append-mode log file in place (preserving its open inode)
 /// once it reaches `max_bytes`: copies to `<path>.1` atomically, truncates to 0,
 /// and rewinds the fd offset.
+#[cfg(any(unix, test))]
 pub(crate) fn rotate_file_in_place(
     file: &fs::File,
     path: Option<&Path>,

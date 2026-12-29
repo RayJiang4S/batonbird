@@ -211,6 +211,7 @@ pub fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::{
         fs,
         io::{self, BufReader},

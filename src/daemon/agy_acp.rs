@@ -1586,7 +1586,9 @@ pub(crate) fn run_agy_turn_on_pool(
 mod tests {
     use super::*;
     use crate::neon::{MODEL, PLANNER};
-    use std::{fs, num::NonZeroU64 as Id};
+    use std::fs;
+    #[cfg(unix)]
+    use std::num::NonZeroU64 as Id;
 
     #[cfg(unix)]
     fn write_mock_agy(dir: &std::path::Path, mode: &str) -> PathBuf {

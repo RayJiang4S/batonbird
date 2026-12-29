@@ -1771,6 +1771,7 @@ pub(crate) fn run_codex_review_on_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::i18n::Locale;
     use std::fs;
 

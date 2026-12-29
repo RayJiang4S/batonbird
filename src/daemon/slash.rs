@@ -2331,9 +2331,10 @@ pub(crate) mod tests {
         daemon_config::{DaemonConfig, default_slash_commands},
         neon::MODEL,
     };
+    use std::{fs, io::Read};
+    #[cfg(unix)]
     use std::{
-        fs,
-        io::{BufRead, BufReader, Read, Write},
+        io::{BufRead, BufReader, Write},
         path::PathBuf,
     };
 

@@ -2152,6 +2152,7 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
 mod tests {
     use super::*;
     use serde_json::json;
+    #[cfg(unix)]
     use std::fs;
 
     #[cfg(unix)]

@@ -707,9 +707,14 @@ mod tests {
         let mut client = connect_ipc(&sock_client, Some(Duration::from_secs(3))).unwrap();
         client.write_all(b"{\"op\":\"status\"}\n").unwrap();
         client.flush().unwrap();
-        let mut resp = Vec::new();
-        client.read_to_end(&mut resp).unwrap();
-        assert_eq!(resp, b"{\"ok\":false,\"error\":\"ipc_busy\"}\n");
+        let mut resp = String::new();
+        {
+            use std::io::BufRead;
+            std::io::BufReader::new(&mut client)
+                .read_line(&mut resp)
+                .unwrap();
+        }
+        assert_eq!(resp, "{\"ok\":false,\"error\":\"ipc_busy\"}\n");
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

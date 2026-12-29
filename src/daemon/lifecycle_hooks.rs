@@ -260,17 +260,17 @@ impl LifecycleHookRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        daemon::clone::CloneStatus, daemon::engines::ActiveEngine, i18n::Locale,
-        preview::PreviewHttp,
-    };
+    use crate::{daemon::clone::CloneStatus, daemon::engines::ActiveEngine};
+    #[cfg(unix)]
+    use crate::{i18n::Locale, preview::PreviewHttp};
     use std::{
         collections::BTreeSet,
         fs,
-        io::Read,
-        sync::mpsc,
-        time::{Duration, SystemTime, UNIX_EPOCH},
+        time::{SystemTime, UNIX_EPOCH},
     };
+    #[cfg(unix)]
+    use std::{io::Read, sync::mpsc, time::Duration};
+    #[cfg(unix)]
     use ureq::{
         Body, SendBody,
         http::Response,

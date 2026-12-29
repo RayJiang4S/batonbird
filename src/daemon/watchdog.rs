@@ -763,6 +763,7 @@ mod tests {
         let empty_ipc = dir.join("batonbird-desktop-ipc-timeout-123");
         let nonempty_tmp = dir.join(".tmpKEEP");
         let other_dir = dir.join("unrelated-empty");
+        #[cfg(unix)]
         let link_tmp = dir.join(".tmpLINK");
         fs::create_dir(&empty_tmp).unwrap();
         fs::create_dir(&empty_ipc).unwrap();

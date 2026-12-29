@@ -28,7 +28,7 @@ use std::{
     io::{self, BufReader, Write},
     num::NonZeroU64 as Id,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -434,10 +434,7 @@ pub fn save_watermark(state_dir: &Path, floor: u64) -> Result<()> {
         let _ = fs::remove_file(&temp);
         return Err("watermark");
     }
-    #[cfg(unix)]
-    if let Ok(dir) = File::open(state_dir) {
-        let _ = dir.sync_all();
-    }
+    let _ = crate::platform::fs::sync_dir(state_dir);
     Ok(())
 }
 
@@ -449,8 +446,7 @@ pub fn reserve_turn_phase(dir: &Path, id: Id, phase: &str) -> io::Result<bool> {
     match File::create_new(file) {
         Ok(f) => {
             f.sync_all()?;
-            #[cfg(unix)]
-            File::open(dir)?.sync_all()?;
+            crate::platform::fs::sync_dir(dir)?;
             Ok(true)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
@@ -576,54 +572,11 @@ pub fn resolve_tmpdir(state_dir: Option<&Path>) -> PathBuf {
 }
 
 pub fn probe_command_bounded(cmd: &mut Command, timeout: Duration) -> Result<()> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "external_volume_unavailable")?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err("external_volume_unavailable")
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err("external_volume_tcc_blocked");
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("external_volume_unavailable");
-            }
-        }
-    }
+    crate::platform::fs::probe_command_bounded(cmd, timeout)
 }
 
 pub fn probe_external_volume_dir(path: &Path, timeout: Duration) -> Result<()> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, timeout);
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if !path.is_absolute() || !path.starts_with("/Volumes") {
-            return Err("external_volume_path");
-        }
-        let mut cmd = Command::new("/bin/ls");
-        cmd.env_clear().args(["-A"]).arg(path);
-        probe_command_bounded(&mut cmd, timeout)
-    }
+    crate::platform::fs::probe_external_volume(path, timeout)
 }
 
 pub fn valid_discord_cdn_url(url: &str) -> bool {
@@ -2766,7 +2719,7 @@ impl ProgressHandle {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3402,7 +3355,7 @@ let ignored = 1;
             worker: Id::new(9).unwrap(),
             conversation: "22222222-3333-4444-5555-666666666666",
             models: &models,
-            executable: Path::new("/usr/bin/true"),
+            executable: &crate::platform::paths::test_dummy_executable(),
             cwd: &dir,
             state_dir: &dir,
             add_dirs: &[],

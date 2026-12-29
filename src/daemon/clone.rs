@@ -4181,7 +4181,7 @@ pub(crate) fn handle_clone_transport(
 #[allow(dead_code)]
 fn _keep_lane_ctx(_: &LaneContext) {}
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon_config::DaemonConfig;
@@ -4234,7 +4234,7 @@ mod tests {
                     "runtime": {
                         "kind": "agy",
                         "cwd": dir,
-                        "executable": "/usr/bin/true",
+                        "executable": crate::platform::paths::test_dummy_executable(),
                         "conversation": "22222222-2222-3333-4444-555555555555",
                         "profile": 7,
                         "worker": 6,
@@ -4360,13 +4360,16 @@ mod tests {
         assert_eq!(synth.spec.channel.get(), 1001);
 
         // Reopen from disk confirms persistence & 0600 permissions.
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(dir.join("state").join(CLONES_FILE))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join("state").join(CLONES_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let reopened = CloneRegistry::open(&dir.join("state")).unwrap();
         assert_eq!(reopened.list(None, true).len(), 3);
         let _ = fs::remove_dir_all(&dir);
@@ -5818,6 +5821,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn thread_cold_sleep_skips_lifecycle_hook_while_lock_and_unlock_fire() {
         use std::os::unix::fs::PermissionsExt;
@@ -6050,6 +6054,7 @@ mod tests {
         assert_eq!(bg_spawn.failure_flags(), 0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn mid_turn_archived_clone_suppresses_posts_patches_and_recent_completion() {
         use std::os::unix::fs::PermissionsExt;

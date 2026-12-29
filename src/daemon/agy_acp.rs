@@ -1582,13 +1582,15 @@ pub(crate) fn run_agy_turn_on_pool(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::neon::{MODEL, PLANNER};
-    use std::{fs, num::NonZeroU64 as Id, os::unix::fs::PermissionsExt};
+    use std::{fs, num::NonZeroU64 as Id};
 
+    #[cfg(unix)]
     fn write_mock_agy(dir: &std::path::Path, mode: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let script = dir.join(format!("mock-agy-{mode}.py"));
         let log_file = dir.join(format!("mock-agy-{mode}.log"));
         let pid_file = dir.join(format!("mock-agy-child-{mode}.pid"));
@@ -1805,6 +1807,7 @@ for raw in sys.stdin:
         vec![MODEL.to_owned(), PLANNER.to_owned()]
     }
 
+    #[cfg(unix)]
     #[test]
     fn persistent_agy_resume_double_steer_and_live_trace() {
         let dir = base_dir("double-steer");
@@ -1912,6 +1915,7 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn persistent_agy_new_meta_fork_dynamic_model_and_fingerprint_rebuild() {
         let dir = base_dir("meta-fork");
@@ -2065,6 +2069,7 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn persistent_agy_reject_steer_cancel_eof_and_pgid_reap() {
         let dir = base_dir("edge");
@@ -2361,6 +2366,7 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn handshake_retries_once_pre_prompt_and_never_retries_post_prompt() {
         let dir = base_dir("handshake-retry");
@@ -2657,6 +2663,7 @@ for raw in sys.stdin:
         assert_eq!(a5.finish(), "Hello world");
     }
 
+    #[cfg(unix)]
     #[test]
     fn persistent_agy_deferred_segment_flip_e2e_strips_chatter_and_keeps_trailing_tool_answer() {
         let dir = base_dir("deferred-flip");
@@ -2742,8 +2749,10 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn acp_sync_model_and_effort_fails_closed_without_poisoning_cache() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "batonbird-agy-sync-test-{}",
             std::time::SystemTime::now()

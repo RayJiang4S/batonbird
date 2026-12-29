@@ -3058,7 +3058,7 @@ pub(crate) fn handle_session_rotate(
     json!({"ok": false, "error": "session_target_unknown"})
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon_config::{DaemonConfig, ValidatedDaemon};
@@ -3082,7 +3082,7 @@ mod tests {
                     "runtime": {
                         "kind": "agy",
                         "cwd": dir,
-                        "executable": "/usr/bin/true",
+                        "executable": crate::platform::paths::test_dummy_executable(),
                         "conversation": "11111111-2222-3333-4444-555555555555",
                         "profile": 7,
                         "worker": 6,
@@ -6242,7 +6242,7 @@ mod tests {
                             "runtime": {
                                 "kind": "codex",
                                 "cwd": dir,
-                                "executable": "/bin/echo",
+                                "executable": crate::platform::paths::test_dummy_executable(),
                                 "codex_home": codex_home,
                                 "session_id": "sess-exp-1",
                                 "model": "gpt-5.4",

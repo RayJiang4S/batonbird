@@ -2095,7 +2095,7 @@ pub(crate) fn wake_federation_server(addr: SocketAddr) {
 // Dual-node loopback attack/defense integration tests
 // ---------------------------------------------------------------------------
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -2103,7 +2103,6 @@ mod tests {
         daemon_config::{DaemonConfig, ValidatedDaemon},
         desktop_pull::{DesktopHub, DesktopQueue},
     };
-    use std::os::unix::fs::PermissionsExt;
 
     struct TestNode {
         dir: PathBuf,
@@ -2490,14 +2489,20 @@ mod tests {
         // Leases persisted 0600 with SHA-256 only (never plaintext reply_token).
         let leases_path = a.dir.join("state/federation/leases.json");
         let inbound_path = b.dir.join("state/federation/inbound_replies.json");
-        assert_eq!(
-            fs::metadata(&leases_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(&inbound_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        assert!(leases_path.exists());
+        assert!(inbound_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&leases_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&inbound_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
         let grant_token = b
             .fed
             .inbound_replies

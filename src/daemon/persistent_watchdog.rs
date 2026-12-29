@@ -588,7 +588,7 @@ impl PersistentTurnWatchdog {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(target_os = "macos")]

@@ -204,10 +204,7 @@ mod imp {
     };
     use std::{
         ptr::{null, null_mut},
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::Arc,
         time::Instant,
     };
     use windows_sys::Win32::{
@@ -218,14 +215,14 @@ mod imp {
             INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
-            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers,
-            OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+            CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+            PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+                ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
             },
             Threading::{CreateEventW, GetCurrentProcess, INFINITE, WaitForSingleObject},
         },
@@ -236,8 +233,6 @@ mod imp {
 
     struct RawPipeHandle {
         handle: HANDLE,
-        is_server: bool,
-        connected: AtomicBool,
     }
 
     // SAFETY: Windows pipe handles may be transferred and duplicated across threads.
@@ -248,12 +243,11 @@ mod imp {
     impl Drop for RawPipeHandle {
         fn drop(&mut self) {
             if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
-                // SAFETY: handle is exclusively owned by this `Arc`.
+                // SAFETY: each accepted connection owns a unique pipe instance handle.
+                // Closing without `FlushFileBuffers`/`DisconnectNamedPipe` avoids
+                // symmetric deadlocks when a peer has unread bytes and lets the client
+                // drain any queued response before observing EOF (`ERROR_BROKEN_PIPE`).
                 unsafe {
-                    if self.is_server && self.connected.load(Ordering::Acquire) {
-                        FlushFileBuffers(self.handle);
-                        DisconnectNamedPipe(self.handle);
-                    }
                     CloseHandle(self.handle);
                 }
             }
@@ -355,11 +349,7 @@ mod imp {
                 }));
             }
             Ok(Self {
-                inner: Arc::new(RawPipeHandle {
-                    handle: dup,
-                    is_server: false,
-                    connected: AtomicBool::new(self.inner.connected.load(Ordering::Acquire)),
-                }),
+                inner: Arc::new(RawPipeHandle { handle: dup }),
                 read_timeout: self.read_timeout,
                 write_timeout: self.write_timeout,
             })
@@ -384,14 +374,8 @@ mod imp {
         }
 
         pub fn shutdown_write(&self) -> io::Result<()> {
-            // SAFETY: flushes buffered bytes to peer.
-            let ok = unsafe { FlushFileBuffers(self.inner.handle) };
-            if ok == 0 {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_BROKEN_PIPE && err != ERROR_NO_DATA {
-                    return Err(io::Error::from_raw_os_error(err as i32));
-                }
-            }
+            // `WriteFile` writes directly to the kernel pipe buffer; avoid
+            // `FlushFileBuffers` because it blocks until the peer drains reads.
             Ok(())
         }
 
@@ -491,7 +475,8 @@ mod imp {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.shutdown_write()
+            // Kernel pipe writes need no blocking `FlushFileBuffers` roundtrip.
+            Ok(())
         }
     }
 
@@ -546,8 +531,6 @@ mod imp {
                 pipe_w,
                 next_handle: Some(RawPipeHandle {
                     handle: first_handle,
-                    is_server: true,
-                    connected: AtomicBool::new(false),
                 }),
             })
         }
@@ -557,8 +540,6 @@ mod imp {
                 Some(h) => h,
                 None => RawPipeHandle {
                     handle: create_server_pipe_instance(&self.pipe_w, false)?,
-                    is_server: true,
-                    connected: AtomicBool::new(false),
                 },
             };
             let event = create_manual_event()?;
@@ -574,14 +555,9 @@ mod imp {
                     return Err(io::Error::from_raw_os_error(err as i32));
                 }
             }
-            current.connected.store(true, Ordering::Release);
             // Pre-create next instance before returning so concurrent clients never hit ENOENT.
             if let Ok(next) = create_server_pipe_instance(&self.pipe_w, false) {
-                self.next_handle = Some(RawPipeHandle {
-                    handle: next,
-                    is_server: true,
-                    connected: AtomicBool::new(false),
-                });
+                self.next_handle = Some(RawPipeHandle { handle: next });
             }
             Ok(IpcStream {
                 inner: Arc::new(current),
@@ -610,11 +586,7 @@ mod imp {
             };
             if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
                 return Ok(IpcStream {
-                    inner: Arc::new(RawPipeHandle {
-                        handle,
-                        is_server: false,
-                        connected: AtomicBool::new(true),
-                    }),
+                    inner: Arc::new(RawPipeHandle { handle }),
                     read_timeout: timeout,
                     write_timeout: timeout,
                 });
@@ -707,6 +679,37 @@ mod tests {
         let mut resp = [0u8; 32];
         let n = client.read(&mut resp).unwrap();
         assert_eq!(&resp[..n], b"pong\n");
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_busy_write_without_reading_request_never_deadlocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-pal-ipc-busy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let sock = dir.join("desktop.sock");
+        let mut listener = IpcListener::bind(&sock).unwrap();
+        let sock_client = sock.clone();
+        let server = thread::spawn(move || {
+            let mut conn = listener.accept().unwrap();
+            // Intentionally do not read the client's request before replying and closing.
+            conn.write_all(b"{\"ok\":false,\"error\":\"ipc_busy\"}\n")
+                .unwrap();
+            conn.flush().unwrap();
+            let _ = conn.shutdown_write();
+        });
+        let mut client = connect_ipc(&sock_client, Some(Duration::from_secs(3))).unwrap();
+        client.write_all(b"{\"op\":\"status\"}\n").unwrap();
+        client.flush().unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).unwrap();
+        assert_eq!(resp, b"{\"ok\":false,\"error\":\"ipc_busy\"}\n");
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

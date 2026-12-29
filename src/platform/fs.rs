@@ -4,6 +4,9 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::Path,
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -519,6 +522,72 @@ pub fn read_private_proof_file(
             return Err("proof_file_changed");
         }
         Ok((bytes, (meta.len(), mod_before)))
+    }
+}
+
+/// Flush directory metadata to durable storage on Unix; no-op on non-Unix platforms.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Run a short probe command with a strict wall-clock deadline.
+pub fn probe_command_bounded(cmd: &mut Command, timeout: Duration) -> Result<()> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "external_volume_unavailable")?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err("external_volume_unavailable")
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("external_volume_tcc_blocked");
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("external_volume_unavailable");
+            }
+        }
+    }
+}
+
+/// Probe macOS external volumes (`/Volumes/*`) with a bounded `/bin/ls -A` call.
+pub fn probe_external_volume(path: &Path, timeout: Duration) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, timeout);
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if !path.is_absolute() || !path.starts_with("/Volumes") {
+            return Err("external_volume_path");
+        }
+        let mut cmd = Command::new("/bin/ls");
+        cmd.env_clear().args(["-A"]).arg(path);
+        probe_command_bounded(&mut cmd, timeout)
     }
 }
 

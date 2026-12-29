@@ -2324,7 +2324,7 @@ pub(crate) fn handle_component_interaction(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::{
@@ -2353,14 +2353,14 @@ pub(crate) mod tests {
                     "channel":100,
                     "bot_actor":"batonbird",
                     "surface":{"kind":"private_solo"},
-                    "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
+                    "runtime":{"kind":"agy","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
                 },
                 {
                     "lane_key":"batonbird-collab",
                     "channel":500,
                     "bot_actor":"batonbird",
                     "surface":{"kind":"private_collab","peers":["lead-main"]},
-                    "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
+                    "runtime":{"kind":"agy","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
                 },
                 {
                     "lane_key":"lead-main-solo",
@@ -2375,7 +2375,7 @@ pub(crate) mod tests {
                     "bot_actor":"batonbird",
                     "trust_domain":"family_restricted",
                     "surface":{"kind":"shared_locked","allowed_senders":[1]},
-                    "runtime":{"kind":"codex","cwd":dir,"executable":"/usr/bin/true","codex_home":dir.join("cx"),"model":"gpt-5-codex","effort":"medium","fast":false}
+                    "runtime":{"kind":"codex","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"codex_home":dir.join("cx"),"model":"gpt-5-codex","effort":"medium","fast":false}
                 }
             ]
         });
@@ -2732,6 +2732,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn jobs_dispatch_component_sends_notify_and_replies_ephemeral() {
         let unique = format!(

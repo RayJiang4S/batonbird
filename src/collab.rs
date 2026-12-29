@@ -955,10 +955,7 @@ impl CollabLedger {
             let _ = fs::remove_file(&temp);
             return Err(err);
         }
-        #[cfg(unix)]
-        if let Ok(dir) = File::open(&self.dir) {
-            let _ = dir.sync_all();
-        }
+        let _ = crate::platform::fs::sync_dir(&self.dir);
         Ok(())
     }
 

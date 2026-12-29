@@ -2788,7 +2788,7 @@ impl DesktopMirrorState {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::desktop_pull::{SidecarConvState, SidecarWatchTarget};
@@ -3107,15 +3107,18 @@ mod tests {
 
         let reopened = MirrorCursorStore::open(&state).unwrap();
         assert_eq!(reopened.get("route:bf"), 50);
-        let mode = {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(state.join(MIRROR_CURSORS_FILE))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777
-        };
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                fs::metadata(state.join(MIRROR_CURSORS_FILE))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

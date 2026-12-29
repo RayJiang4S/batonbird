@@ -1681,11 +1681,11 @@ fn run_bot_gateway(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::desktop_pull::{DesktopIpcRequest, ipc_call};
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
     #[test]
     fn dual_bot_lane_pool_runs_concurrently_without_slow_lane_blocking_fast_lane() {
@@ -1791,7 +1791,7 @@ mod tests {
                         "runtime": {
                             "kind": "agy",
                             "cwd": dir,
-                            "executable": "/usr/bin/true",
+                            "executable": crate::platform::paths::test_dummy_executable(),
                             "conversation": "33333333-4444-5555-6666-777777777777",
                             "profile": 10,
                             "worker": 11,
@@ -1856,8 +1856,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn offline_check_accepts_active_codex_runtime_route() {
+        use std::os::unix::fs::PermissionsExt;
         let dir =
             std::env::temp_dir().join(format!("batonbird-daemon-slot-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1877,7 +1879,7 @@ mod tests {
                 "runtime": {
                     "kind": "codex",
                     "cwd": dir,
-                    "executable": "/usr/bin/true",
+                    "executable": crate::platform::paths::test_dummy_executable(),
                     "codex_home": dir,
                     "model": "gpt-6.3-astra",
                     "effort": "high",
@@ -1892,8 +1894,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn offline_check_accepts_active_agy_persistent_runtime_route() {
+        use std::os::unix::fs::PermissionsExt;
         let dir =
             std::env::temp_dir().join(format!("batonbird-daemon-agy-acp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1913,7 +1917,7 @@ mod tests {
                 "runtime": {
                     "kind": "agy",
                     "cwd": dir,
-                    "executable": "/usr/bin/true",
+                    "executable": crate::platform::paths::test_dummy_executable(),
                     "conversation": "11111111-2222-3333-4444-555555555555",
                     "profile": 1,
                     "worker": 2,

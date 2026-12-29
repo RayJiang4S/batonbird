@@ -1085,10 +1085,9 @@ pub(crate) fn spawn_wake_scanner(
 #[allow(dead_code)]
 fn _keep_id_import(_: Id) {}
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn rfc3339_parser_handles_offsets_leap_years_and_rejects_invalid() {
@@ -1307,12 +1306,16 @@ mod tests {
             Some("wake_actor_cap_reached")
         );
 
-        let mode = fs::metadata(dir.join(WAKES_STATE_FILE))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(WAKES_STATE_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         // Global cap of 64 across actors
         for a in 1..8 {

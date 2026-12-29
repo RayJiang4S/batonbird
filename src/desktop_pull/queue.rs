@@ -2,8 +2,6 @@
 use crate::lane_runtime::{Result, ensure_private_dir};
 use crate::platform::fs::{open_private_write, replace_file_atomic};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::fs::File;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
@@ -123,10 +121,7 @@ impl DesktopQueue {
             let _ = fs::remove_file(&temp);
             "desktop_queue_write"
         })?;
-        #[cfg(unix)]
-        if let Ok(d) = File::open(&self.dir) {
-            let _ = d.sync_all();
-        }
+        let _ = crate::platform::fs::sync_dir(&self.dir);
         Ok(())
     }
 

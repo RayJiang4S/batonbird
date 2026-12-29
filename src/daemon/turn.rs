@@ -3077,7 +3077,7 @@ fn deliver_inline_turn(
     }))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::lane_runtime::{build_agy_resume_args, load_system_prompt_prefix};
@@ -3249,14 +3249,14 @@ mod tests {
                         "channel":100,
                         "bot_actor":"batonbird",
                         "surface":{"kind":"private_solo"},
-                        "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
+                        "runtime":{"kind":"agy","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
                     },
                     {
                         "lane_key":"batonbird-collab",
                         "channel":500,
                         "bot_actor":"batonbird",
                         "surface":{"kind":"private_collab","peers":["lead-main"]},
-                        "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
+                        "runtime":{"kind":"agy","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-pro-orchestrator-neon","gemini-4-neon-high"]}
                     }
                 ]
             }))
@@ -3738,6 +3738,7 @@ mod tests {
         assert!(locks.try_lock("bot", "a").is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn headless_agy_persistent_handles_empty_conversation_and_rotation_without_policy_error() {
         use std::os::unix::fs::PermissionsExt;
@@ -4019,7 +4020,7 @@ for raw in sys.stdin:
                 "runtime": {
                     "kind": "agy",
                     "cwd": dir,
-                    "executable": "/usr/bin/true",
+                    "executable": crate::platform::paths::test_dummy_executable(),
                     "conversation": "11111111-2222-3333-4444-555555555555",
                     "profile": 7,
                     "worker": 6,
@@ -4297,7 +4298,7 @@ for raw in sys.stdin:
                     "runtime": {
                         "kind": "agy",
                         "cwd": dir,
-                        "executable": "/usr/bin/true",
+                        "executable": crate::platform::paths::test_dummy_executable(),
                         "conversation": "11111111-2222-3333-4444-555555555555",
                         "profile": 7,
                         "worker": 6,
@@ -4313,7 +4314,7 @@ for raw in sys.stdin:
                     "runtime": {
                         "kind": "codex",
                         "cwd": dir,
-                        "executable": "/usr/bin/true",
+                        "executable": crate::platform::paths::test_dummy_executable(),
                         "codex_home": dir.join("codex"),
                         "model": "gpt-6.3-astra",
                         "effort": "medium"
@@ -4345,7 +4346,7 @@ for raw in sys.stdin:
             .unwrap();
         let (exe, profile, worker, models, transport) =
             resolve_agy_runtime_for_route(&daemon, agy_route).unwrap();
-        assert_eq!(exe, PathBuf::from("/usr/bin/true"));
+        assert_eq!(exe, crate::platform::paths::test_dummy_executable());
         assert_eq!(profile, Id::new(7).unwrap());
         assert_eq!(worker, Id::new(6).unwrap());
         assert_eq!(models.len(), 2);
@@ -4358,7 +4359,7 @@ for raw in sys.stdin:
             .unwrap();
         let (fb_exe, fb_profile, fb_worker, fb_models, fb_transport) =
             resolve_agy_runtime_for_route(&daemon, codex_route).unwrap();
-        assert_eq!(fb_exe, PathBuf::from("/usr/bin/true"));
+        assert_eq!(fb_exe, crate::platform::paths::test_dummy_executable());
         assert_eq!(fb_profile, Id::new(7).unwrap());
         assert_eq!(fb_worker, Id::new(6).unwrap());
         assert_eq!(fb_models, models);

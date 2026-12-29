@@ -991,7 +991,7 @@ pub(crate) fn handle_ask_interaction(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1204,8 +1204,6 @@ mod tests {
 
     #[test]
     fn ask_store_persists_0600_recovers_unexpired_prunes_expired_and_preserves_antireplay() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = std::env::temp_dir().join(format!(
             "batonbird-asks-persist-{}-{}",
             std::process::id(),
@@ -1271,8 +1269,12 @@ mod tests {
 
         let asks_path = dir.join(ASKS_STATE_FILE);
         assert!(asks_path.exists());
-        let mode = fs::metadata(&asks_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&asks_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         // Simulate restart 60s later: short prompt expired & pruned; pending + resolved survive.
         let now_ep = now_epoch_secs();

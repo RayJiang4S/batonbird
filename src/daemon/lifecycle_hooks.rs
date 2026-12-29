@@ -257,7 +257,7 @@ impl LifecycleHookRunner {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -268,7 +268,6 @@ mod tests {
         collections::BTreeSet,
         fs,
         io::Read,
-        os::unix::fs::PermissionsExt,
         sync::mpsc,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
@@ -329,7 +328,9 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn write_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
         let p = dir.join(name);
         fs::write(&p, body).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
@@ -382,6 +383,7 @@ mod tests {
         assert_eq!(clipped.chars().count(), 80);
     }
 
+    #[cfg(unix)]
     #[test]
     fn lifecycle_hook_runner_async_nonblocking_timeout_dedupe_and_receipt_patch() {
         let dir = temp_dir("runner");

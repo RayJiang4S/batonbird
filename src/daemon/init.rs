@@ -334,12 +334,11 @@ pub fn format_init_human(resp: &Value) -> String {
     lines.join("\n")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon_config::{DaemonConfig, ValidatedDaemon};
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn init_arg_parser_handles_flags_and_rejects_unknown() {
@@ -404,8 +403,12 @@ mod tests {
         .unwrap();
         assert_eq!(r_write["written"], true);
         assert_eq!(r_write["skipped_existing"], false);
-        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let raw = fs::read(&cfg_path).unwrap();
         let parsed = DaemonConfig::from_json_bytes(&raw).unwrap();
         assert!(ValidatedDaemon::compile(parsed).is_ok());

@@ -2148,14 +2148,16 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
     lines.join("\n")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
+    #[cfg(unix)]
     #[test]
     fn three_bot_config_with_desktop_pull_validates_and_parses_cli_commands() {
+        use std::os::unix::fs::PermissionsExt;
         let dir =
             std::env::temp_dir().join(format!("batonbird-daemon-3bot-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

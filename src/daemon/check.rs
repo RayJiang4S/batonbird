@@ -322,13 +322,14 @@ pub(crate) fn live_check(config_path: &Path) -> Result<Value> {
     Ok(summary)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     #[test]
     fn offline_check_validates_private_multi_bot_config_and_rejects_loose_mode() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("batonbird-daemon-cli-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -417,8 +418,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn offline_check_accepts_dual_agy_bots_and_single_route_rollback_to_legacy() {
+        use std::os::unix::fs::PermissionsExt;
         let dir =
             std::env::temp_dir().join(format!("batonbird-daemon-dual-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -513,8 +516,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn offline_check_accepts_shared_locked_require_mention_and_agy_sandbox() {
+        use std::os::unix::fs::PermissionsExt;
         let dir =
             std::env::temp_dir().join(format!("batonbird-daemon-shared-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

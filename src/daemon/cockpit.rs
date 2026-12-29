@@ -2539,7 +2539,7 @@ pub(crate) fn spawn_cockpit(
     Some((controller, handle))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{daemon_config::DaemonConfig, preview::PreviewHttp};
@@ -3097,8 +3097,6 @@ mod tests {
 
     #[test]
     fn recent_completions_inbox_persists_auto_reads_caps_at_12_and_preserves_zero_patch() {
-        use std::os::unix::fs::PermissionsExt;
-
         let mut ring = VecDeque::new();
         let t0 = 1_700_000_000i64;
         // Same channel pushed twice -> deduped to latest only.
@@ -3440,12 +3438,16 @@ mod tests {
             }])
             .unwrap();
         store.set_message_and_change_epoch(None, t0 + 50).unwrap();
-        let mode = fs::metadata(state_dir.join(COCKPIT_STATE_FILE))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(state_dir.join(COCKPIT_STATE_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let reopened = CockpitStateStore::open(&state_dir, 900).unwrap();
         assert_eq!(reopened.last_change_epoch(), t0 + 50);
         assert_eq!(reopened.recent_completions().len(), 1);

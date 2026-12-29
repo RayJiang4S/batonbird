@@ -7,8 +7,11 @@
 pub mod fs;
 pub mod instance;
 pub mod ipc;
+pub mod liveness;
+pub mod log_rotate;
 pub mod paths;
 pub mod process;
+pub mod process_watch;
 pub mod secrets;
 pub mod signals;
 pub mod time;

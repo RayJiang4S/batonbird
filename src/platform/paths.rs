@@ -317,6 +317,99 @@ pub fn find_grok_binary() -> Option<PathBuf> {
     }
 }
 
+/// Locate the Antigravity `agentapi` launcher (or Windows `language_server.exe`).
+pub fn find_agentapi_binary() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("BATONBIRD_AGENTAPI_BINARY")
+        && !raw.is_empty()
+    {
+        let cand = PathBuf::from(raw);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for name in ["agentapi.exe", "agentapi.bat"] {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        if let Some(home) = user_home_dir() {
+            for rel in [
+                r".gemini\antigravity\bin\agentapi.exe",
+                r".gemini\antigravity\bin\agentapi.bat",
+            ] {
+                let cand = home.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            let ls = PathBuf::from(local)
+                .join("Programs")
+                .join("antigravity")
+                .join("resources")
+                .join("bin")
+                .join("language_server.exe");
+            if ls.is_file() {
+                return Some(ls);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join("agentapi");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        let home = user_home_dir()?;
+        let fallback = home.join(".gemini/antigravity/bin/agentapi");
+        fallback.is_file().then_some(fallback)
+    }
+}
+
+/// Platform-appropriate dummy executable path for unit-test fixtures.
+#[cfg(test)]
+pub(crate) fn test_dummy_executable() -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(r"C:\Windows\System32\cmd.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from("/usr/bin/true")
+    }
+}
+
+/// Convert a synthetic POSIX relative/absolute test path into an absolute path on the host OS.
+#[cfg(test)]
+pub(crate) fn test_abs_path(unix_path: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let rel = unix_path.trim_start_matches('/').replace('/', "\\");
+        PathBuf::from(format!(r"C:\{rel}"))
+    }
+    #[cfg(not(windows))]
+    {
+        if unix_path.starts_with('/') {
+            PathBuf::from(unix_path)
+        } else {
+            PathBuf::from(format!("/{unix_path}"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

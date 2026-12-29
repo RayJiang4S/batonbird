@@ -1768,13 +1768,15 @@ pub(crate) fn run_codex_review_on_pool(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::i18n::Locale;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
+    #[cfg(unix)]
     fn write_mock_codex(dir: &std::path::Path, mode: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let script = dir.join(format!("mock-codex-{mode}.py"));
         let log_file = dir.join(format!("mock-codex-{mode}.log"));
         let pid_file = dir.join(format!("mock-child-{mode}.pid"));
@@ -1953,6 +1955,7 @@ for raw in sys.stdin:
         dir
     }
 
+    #[cfg(unix)]
     #[test]
     fn persistent_resume_start_double_steer_reject_and_fences() {
         let dir = base_dir("steer");
@@ -2133,6 +2136,7 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn reject_steer_eof_fail_closed_and_interrupt_recovery() {
         let dir = base_dir("edge");
@@ -2267,6 +2271,7 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn filters_internal_trace_items_and_passes_explicit_service_tier() {
         let dir = base_dir("trace-tier");
@@ -2403,6 +2408,7 @@ for raw in sys.stdin:
         assert_eq!(IDLE_TURN_TIMEOUT, Duration::from_secs(600));
     }
 
+    #[cfg(unix)]
     #[test]
     fn experimental_api_compact_review_and_plan_auto_reset() {
         let dir = base_dir("v31-ops");
@@ -2541,6 +2547,7 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn codex_error_notification_emits_retry_recovers_and_trips_loop_breaker() {
         let dir = base_dir("codex-retry");
@@ -2617,8 +2624,10 @@ for raw in sys.stdin:
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn thread_resume_requests_exclude_turns_handles_large_line_and_fails_fast_on_overflow() {
+        use std::os::unix::fs::PermissionsExt;
         let dir =
             std::env::temp_dir().join(format!("batonbird-codex-resume-big-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2831,8 +2840,10 @@ for raw in sys.stdin:
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn codex_ensure_loaded_thread_verifies_model_and_tier_and_resumes_on_change() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "batonbird-codex-verify-test-{}",
             std::time::SystemTime::now()

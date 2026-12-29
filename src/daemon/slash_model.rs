@@ -1349,7 +1349,7 @@ pub(crate) fn respond_model_panel_with_swr_in(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::{
@@ -1357,7 +1357,7 @@ mod tests {
         quota::{QuotaBucket, format_quota_card},
         slash::{find_route_by_lane_key, tests::sample_daemon},
     };
-    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+    use std::{fs, time::Duration};
 
     #[test]
     fn runtime_overrides_persist_0600_and_model_switch_rules_enforce_guardrails() {
@@ -1389,8 +1389,13 @@ mod tests {
         assert!(msg.contains("同步 2 条共享会话车道"));
 
         let ov_path = daemon.config.state_dir.join(OVERRIDES_FILE);
-        let mode = fs::metadata(&ov_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert!(ov_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&ov_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let reloaded = RuntimeOverridesStore::open(&daemon.config.state_dir);
         let solo_ov = reloaded.get("batonbird-solo").unwrap();

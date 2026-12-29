@@ -46,8 +46,6 @@ const STATE_IPC_TIMEOUT: Duration = Duration::from_secs(3);
 const COMMAND_RESULT_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AGENTAPI_TIMEOUT: Duration = Duration::from_secs(20);
 const AGENTAPI_MAX_STDOUT_BYTES: usize = 64 * 1024;
-#[cfg(windows)]
-const AGENTAPI_MAX_UTF16_UNITS: usize = 24_000;
 const DISCONNECT_BACKOFF_STEPS_MS: [u64; 4] = [500, 1000, 2000, 5000];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,7 +146,6 @@ fn build_agentapi_command(agentapi_bin: &Path) -> std::result::Result<Command, S
     Ok(cmd)
 }
 
-#[cfg(any(windows, test))]
 pub(crate) fn spill_agentapi_content_if_needed(
     content: &str,
     inbox_dir: &Path,
@@ -839,64 +836,7 @@ pub(crate) fn push_via_agentapi_with_mode(
 }
 
 fn find_agentapi_binary() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("BATONBIRD_AGENTAPI_BINARY")
-        && !raw.is_empty()
-    {
-        let cand = PathBuf::from(raw);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                for name in ["agentapi.exe", "agentapi.bat"] {
-                    let cand = dir.join(name);
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-        }
-        if let Some(home) = crate::platform::paths::user_home_dir() {
-            for rel in [
-                r".gemini\antigravity\bin\agentapi.exe",
-                r".gemini\antigravity\bin\agentapi.bat",
-            ] {
-                let cand = home.join(rel);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
-            let ls = PathBuf::from(local)
-                .join("Programs")
-                .join("antigravity")
-                .join("resources")
-                .join("bin")
-                .join("language_server.exe");
-            if ls.is_file() {
-                return Some(ls);
-            }
-        }
-        None
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(path_var) = std::env::var("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let cand = dir.join("agentapi");
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-        let home = crate::platform::paths::user_home_dir()?;
-        let fallback = home.join(".gemini/antigravity/bin/agentapi");
-        fallback.is_file().then_some(fallback)
-    }
+    crate::platform::paths::find_agentapi_binary()
 }
 
 fn write_atomic_file(path: &Path, bytes: &[u8], _mode: u32) -> Result<()> {
@@ -1112,17 +1052,16 @@ pub(crate) fn run_sidecar_loop(
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                #[cfg(windows)]
-                let content_owned = spill_agentapi_content_if_needed(
-                    content,
-                    &crate::platform::paths::default_inbox_dir(None),
-                    msg_id,
-                    AGENTAPI_MAX_UTF16_UNITS,
-                );
-                #[cfg(windows)]
-                let content_to_send = content_owned.as_str();
-                #[cfg(not(windows))]
-                let content_to_send = content;
+                let content_owned =
+                    crate::platform::process::MAX_CMDLINE_UTF16_UNITS.map(|limit| {
+                        spill_agentapi_content_if_needed(
+                            content,
+                            &crate::platform::paths::default_inbox_dir(None),
+                            msg_id,
+                            limit,
+                        )
+                    });
+                let content_to_send = content_owned.as_deref().unwrap_or(content);
                 let (ok, error) = match push_via_agentapi_with_mode(
                     &agentapi_bin,
                     conv_id,
@@ -1290,12 +1229,11 @@ pub(crate) fn run_sidecar_command(cmd: SidecarCommand, stopping: &AtomicBool) ->
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn parse_cli_sidecar_args_validates_subcommands_and_names() {
@@ -1443,14 +1381,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let res = install_sidecar(
-            &dir,
-            Path::new("/usr/local/bin/batonbird"),
-            "batonbird-bridge",
-            Some(Path::new("/tmp/bb.sock")),
-            true,
-        )
-        .unwrap();
+        let bin_path = crate::platform::paths::test_abs_path("/usr/local/bin/batonbird");
+        let sock_path = crate::platform::paths::test_abs_path("/tmp/bb.sock");
+        let res =
+            install_sidecar(&dir, &bin_path, "batonbird-bridge", Some(&sock_path), true).unwrap();
         assert_eq!(res["ok"], true);
         assert_eq!(res["enabled"], true);
 
@@ -1458,11 +1392,11 @@ mod tests {
             &fs::read(dir.join("sidecars/batonbird-bridge/sidecar.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(manifest["command"], "/usr/local/bin/batonbird");
+        assert_eq!(manifest["command"], bin_path.to_string_lossy().as_ref());
         assert_eq!(manifest["restart_policy"], "always");
         assert_eq!(
             manifest["args"],
-            json!(["sidecar", "run", "--socket", "/tmp/bb.sock"])
+            json!(["sidecar", "run", "--socket", sock_path.to_string_lossy()])
         );
 
         let updated: Value = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
@@ -1470,13 +1404,19 @@ mod tests {
         assert_eq!(updated["userSettings"]["theme"], "dark");
         assert_eq!(updated["sidecars"]["other/sidecar"]["projectId"], "p1");
         assert_eq!(updated["sidecars"]["batonbird-bridge"]["enabled"], true);
-        let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn push_via_agentapi_never_passes_as_user() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "batonbird-sidecar-agentapi-{}-{}",
             std::process::id(),
@@ -1551,8 +1491,10 @@ mod tests {
         assert_eq!(bad.run_state, "UNREACHABLE");
     }
 
+    #[cfg(unix)]
     #[test]
     fn parse_cli_sidecar_metadata_and_ls_command_helpers() {
+        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             parse_cli_sidecar_args(&[
                 "sidecar".to_owned(),
@@ -1704,8 +1646,10 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn as_user_mode_requires_valid_model_and_omits_title_flag() {
+        use std::os::unix::fs::PermissionsExt;
         let human = DesktopQueueItem {
             seq: 1,
             bot: "perf".to_owned(),

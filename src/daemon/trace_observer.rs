@@ -2238,7 +2238,7 @@ pub(crate) fn spawn_passive_observers(
     handles
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::preview::PreviewHttp;
@@ -2493,7 +2493,7 @@ mod tests {
                     "channel": 200,
                     "bot_actor": "batonbird",
                     "surface": {"kind": "private_solo"},
-                    "runtime": {"kind": "agy", "cwd": dir, "executable": "/usr/bin/true", "conversation": "22222222-2222-3333-4444-555555555555", "profile": 7, "worker": 6, "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"]}
+                    "runtime": {"kind": "agy", "cwd": dir, "executable": crate::platform::paths::test_dummy_executable(), "conversation": "22222222-2222-3333-4444-555555555555", "profile": 7, "worker": 6, "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"]}
                 }
             ]
         });

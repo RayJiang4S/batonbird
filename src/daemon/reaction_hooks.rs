@@ -929,13 +929,15 @@ impl ReactionHookRunner {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::fs;
 
+    #[cfg(unix)]
     #[test]
     fn owner_filter_dedupe_and_stdin_json_hook_execution() {
+        use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
             "batonbird-rhook-{}-{}",
             std::process::id(),
@@ -1375,7 +1377,11 @@ mod tests {
 
         let ok_hook = ReactionHookSpec {
             emoji: "⭐".to_owned(),
-            command: vec!["/usr/bin/true".to_owned()],
+            command: vec![
+                crate::platform::paths::test_dummy_executable()
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
             ack_emoji: Some("✅".to_owned()),
             fail_emoji: Some("❌".to_owned()),
             timeout_sec: 5,

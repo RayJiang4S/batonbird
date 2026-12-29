@@ -71,13 +71,16 @@ impl Reader {
             .poll_guarded(deadline, |end| connect(end).map(Some), verify)
     }
 }
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::net::UnixStream, time::Duration};
+    use std::time::Duration;
+    #[cfg(unix)]
     use tungstenite::{Message, protocol::Role};
+    #[cfg(unix)]
     #[test]
     fn hello_only_never_identifies() {
+        use std::os::unix::net::UnixStream;
         let future = Instant::now() + Duration::from_secs(2);
         for (msg, ok) in [
             (r#"{"op":10,"d":{"heartbeat_interval":41250}}"#, true),

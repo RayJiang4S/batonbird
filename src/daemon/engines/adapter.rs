@@ -285,7 +285,7 @@ pub fn all_engine_adapters() -> &'static [&'static dyn EngineAdapter] {
     &ALL_ADAPTERS
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{

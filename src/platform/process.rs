@@ -9,6 +9,12 @@ use std::{
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Safe command-line UTF-16 budget before spilling payload text to an inbox file.
+#[cfg(windows)]
+pub const MAX_CMDLINE_UTF16_UNITS: Option<usize> = Some(24_000);
+#[cfg(not(windows))]
+pub const MAX_CMDLINE_UTF16_UNITS: Option<usize> = None;
+
 #[cfg(windows)]
 const WINDOWS_ESSENTIAL_ENV_VARS: &[&str] = &[
     "SYSTEMROOT",

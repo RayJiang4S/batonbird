@@ -2081,8 +2081,18 @@ impl<T: Send + 'static> Drop for LanePool<T> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    fn tp(raw: &str) -> String {
+        crate::platform::paths::test_abs_path(raw)
+            .to_string_lossy()
+            .into_owned()
+    }
+    fn te() -> String {
+        crate::platform::paths::test_dummy_executable()
+            .to_string_lossy()
+            .into_owned()
+    }
     use super::*;
     use serde_json::json;
     use std::{
@@ -2095,8 +2105,8 @@ mod tests {
             "version": 1,
             "guild": 3,
             "owner": 1,
-            "state_dir": "/private/tmp/bb-daemon-state",
-            "legacy_config": "/private/tmp/bb-legacy.json",
+            "state_dir": tp("/private/tmp/bb-daemon-state"),
+            "legacy_config": tp("/private/tmp/bb-legacy.json"),
             "bots": [
                 {
                     "actor_key": "batonbird",
@@ -2125,8 +2135,8 @@ mod tests {
                     "surface": { "kind": "private_solo" },
                     "runtime": {
                         "kind": "agy",
-                        "cwd": "/private/tmp/cwd-bb",
-                        "executable": "/usr/bin/true",
+                        "cwd": tp("/private/tmp/cwd-bb"),
+                        "executable": te(),
                         "conversation": "11111111-2222-3333-4444-555555555555",
                         "profile": 7,
                         "worker": 6,
@@ -2140,9 +2150,9 @@ mod tests {
                     "surface": { "kind": "private_solo" },
                     "runtime": {
                         "kind": "codex",
-                        "cwd": "/private/tmp/cwd-lead-ops",
-                        "executable": "/usr/bin/true",
-                        "codex_home": "/private/tmp/codex-lead-ops",
+                        "cwd": tp("/private/tmp/cwd-lead-ops"),
+                        "executable": te(),
+                        "codex_home": tp("/private/tmp/codex-lead-ops"),
                         "model": "codex-model",
                         "effort": "high",
                         "fast": true
@@ -2156,7 +2166,7 @@ mod tests {
                     "surface": { "kind": "private_solo" },
                     "runtime": {
                         "kind": "desktop_pull",
-                        "queue_dir": "/private/tmp/lead-main-q",
+                        "queue_dir": tp("/private/tmp/lead-main-q"),
                         "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
                     }
                 },
@@ -2170,8 +2180,8 @@ mod tests {
                     },
                     "runtime": {
                         "kind": "agy",
-                        "cwd": "/private/tmp/cwd-bb",
-                        "executable": "/usr/bin/true",
+                        "cwd": tp("/private/tmp/cwd-bb"),
+                        "executable": te(),
                         "conversation": "11111111-2222-3333-4444-555555555555",
                         "profile": 7,
                         "worker": 6,
@@ -2223,9 +2233,9 @@ mod tests {
                 "surface": { "kind": "private_collab", "peers": ["batonbird"] },
                 "runtime": {
                     "kind": "codex",
-                    "cwd": "/private/tmp/cwd-f",
-                    "executable": "/usr/bin/true",
-                    "codex_home": "/private/tmp/codex-f",
+                    "cwd": tp("/private/tmp/cwd-f"),
+                    "executable": te(),
+                    "codex_home": tp("/private/tmp/codex-f"),
                     "model": "m",
                     "effort": "medium",
                     "fast": false
@@ -2246,9 +2256,9 @@ mod tests {
                 "surface": { "kind": "shared_locked", "allowed_senders": [1, 99] },
                 "runtime": {
                     "kind": "codex",
-                    "cwd": "/private/tmp/cwd-f",
-                    "executable": "/usr/bin/true",
-                    "codex_home": "/private/tmp/codex-f",
+                    "cwd": tp("/private/tmp/cwd-f"),
+                    "executable": te(),
+                    "codex_home": tp("/private/tmp/codex-f"),
                     "model": "m",
                     "effort": "medium",
                     "fast": true
@@ -2274,9 +2284,9 @@ mod tests {
                     "surface": { "kind": "shared_locked", "allowed_senders": [1, 20] },
                     "runtime": {
                         "kind": "codex",
-                        "cwd": "/private/tmp/cwd-f",
-                        "executable": "/usr/bin/true",
-                        "codex_home": "/private/tmp/codex-f",
+                        "cwd": tp("/private/tmp/cwd-f"),
+                        "executable": te(),
+                        "codex_home": tp("/private/tmp/codex-f"),
                         "model": "m",
                         "effort": "medium",
                         "fast": false
@@ -2300,9 +2310,9 @@ mod tests {
                 "surface": { "kind": "shared_locked", "allowed_senders": [1, 99] },
                 "runtime": {
                     "kind": "codex",
-                    "cwd": "/private/tmp/cwd-f",
-                    "executable": "/usr/bin/true",
-                    "codex_home": "/private/tmp/codex-f",
+                    "cwd": tp("/private/tmp/cwd-f"),
+                    "executable": te(),
+                    "codex_home": tp("/private/tmp/codex-f"),
                     "model": "m",
                     "effort": "medium",
                     "fast": false
@@ -2373,7 +2383,7 @@ mod tests {
             "surface": { "kind": "private_collab", "peers": ["batonbird"] },
             "runtime": {
                 "kind": "desktop_pull",
-                "queue_dir": "/private/tmp/lead-main-q",
+                "queue_dir": tp("/private/tmp/lead-main-q"),
                 "conversation": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
             }
         }));
@@ -2434,9 +2444,9 @@ mod tests {
     fn agy_add_dirs_and_system_prompt_validation_and_volume_probes() {
         let mut doc = synthetic_multi_bot_json();
         doc["routes"][0]["runtime"]["add_dirs"] =
-            json!(["/private/tmp/obsidian", "/Volumes/external-disk/shared"]);
+            json!([tp("/private/tmp/obsidian"), "/Volumes/external-disk/shared"]);
         doc["routes"][0]["runtime"]["system_prompt_file"] =
-            json!("/private/tmp/lead-ops/SYSTEM_RULES.md");
+            json!(tp("/private/tmp/lead-ops/SYSTEM_RULES.md"));
         let compiled = ValidatedDaemon::compile(
             DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
         )
@@ -2456,7 +2466,7 @@ mod tests {
         );
         let mut bad_parent = doc;
         bad_parent["routes"][0]["runtime"]["system_prompt_file"] =
-            json!("/private/tmp/../etc/passwd");
+            json!(tp("/private/tmp/../etc/passwd"));
         assert_eq!(
             ValidatedDaemon::compile(
                 DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_parent).unwrap()).unwrap()
@@ -2481,8 +2491,8 @@ mod tests {
             },
             "runtime": {
                 "kind": "agy",
-                "cwd": "/private/tmp/family-cwd",
-                "executable": "/usr/bin/true",
+                "cwd": tp("/private/tmp/family-cwd"),
+                "executable": te(),
                 "conversation": "33333333-4444-5555-6666-777777777777",
                 "profile": 10,
                 "worker": 11,
@@ -2501,8 +2511,8 @@ mod tests {
             },
             "runtime": {
                 "kind": "agy",
-                "cwd": "/private/tmp/family-cwd",
-                "executable": "/usr/bin/true",
+                "cwd": tp("/private/tmp/family-cwd"),
+                "executable": te(),
                 "conversation": "44444444-5555-6666-7777-888888888888",
                 "profile": 12,
                 "worker": 13,
@@ -2557,8 +2567,8 @@ mod tests {
             "surface": { "kind": "shared_locked", "allowed_senders": [], "require_mention": true },
             "runtime": {
                 "kind": "agy",
-                "cwd": "/private/tmp/family-cwd",
-                "executable": "/usr/bin/true",
+                "cwd": tp("/private/tmp/family-cwd"),
+                "executable": te(),
                 "conversation": "55555555-6666-7777-8888-999999999999",
                 "profile": 14,
                 "worker": 15,
@@ -2676,9 +2686,9 @@ mod tests {
         custom["bots"][0]["slash_commands"] = json!(["status", "stop"]);
         custom["bots"][1]["slash_commands"] = json!([]);
         custom["quota"] = json!({
-            "agy_executable": "/Users/demo/.local/bin/agy",
-            "grok_cache_path": "/Users/demo/.local/state/batonbird/quota/grok.json",
-            "codex_cache_path": "/Users/demo/.local/state/batonbird/quota/codex.json",
+            "agy_executable": tp("/Users/demo/.local/bin/agy"),
+            "grok_cache_path": tp("/Users/demo/.local/state/batonbird/quota/grok.json"),
+            "codex_cache_path": tp("/Users/demo/.local/state/batonbird/quota/codex.json"),
             "cache_ttl_secs": 45
         });
         let compiled_custom = ValidatedDaemon::compile(
@@ -2730,7 +2740,7 @@ mod tests {
         );
 
         // Relative or parent-traversal quota.jobs_dir rejected.
-        for bad_jobs in ["jobs/sub", "/tmp/../etc"] {
+        for bad_jobs in ["jobs/sub".to_owned(), tp("/tmp/../etc")] {
             let mut bad = synthetic_multi_bot_json();
             bad["quota"] = json!({ "jobs_dir": bad_jobs });
             assert_eq!(
@@ -2754,7 +2764,7 @@ mod tests {
 
         // None -> Some
         let mut with_jobs = base_doc.clone();
-        with_jobs["quota"] = json!({ "jobs_dir": "/tmp/bb-jobs" });
+        with_jobs["quota"] = json!({ "jobs_dir": tp("/tmp/bb-jobs") });
         let fresh_with = ValidatedDaemon::compile(
             DaemonConfig::from_json_bytes(&serde_json::to_vec(&with_jobs).unwrap()).unwrap(),
         )
@@ -2764,7 +2774,7 @@ mod tests {
         assert!(r1.restart_required.is_empty());
         assert_eq!(
             compiled.effective_jobs_dir(),
-            Some(PathBuf::from("/tmp/bb-jobs"))
+            Some(PathBuf::from(tp("/tmp/bb-jobs")))
         );
 
         // Some -> None
@@ -2804,18 +2814,18 @@ mod tests {
                 "actor_key": "sub-agcs",
                 "display_name": "AGCS 专项",
                 "trust_domain": "company",
-                "queue_dir": "/private/tmp/q-agcs"
+                "queue_dir": tp("/private/tmp/q-agcs")
             },
             {
                 "actor_key": "sub-home",
                 "display_name": "家庭助手",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-home"
+                "queue_dir": tp("/private/tmp/q-home")
             },
             {
                 "actor_key": "sub-off",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-off",
+                "queue_dir": tp("/private/tmp/q-off"),
                 "enabled": false
             }
         ]);
@@ -2842,7 +2852,7 @@ mod tests {
             .push(json!({
                 "actor_key": "bad-fam",
                 "trust_domain": "family_restricted",
-                "queue_dir": "/private/tmp/q-bad"
+                "queue_dir": tp("/private/tmp/q-bad")
             }));
         assert_eq!(
             ValidatedDaemon::compile(
@@ -2857,7 +2867,7 @@ mod tests {
         collide["local_peers"].as_array_mut().unwrap().push(json!({
             "actor_key": "lead-main",
             "trust_domain": "personal",
-            "queue_dir": "/private/tmp/q-col"
+            "queue_dir": tp("/private/tmp/q-col")
         }));
         assert_eq!(
             ValidatedDaemon::compile(
@@ -2877,22 +2887,22 @@ mod tests {
             {
                 "actor_key": "lp-explicit",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-exp",
+                "queue_dir": tp("/private/tmp/q-exp"),
                 "conversation": explicit_id,
-                "transcript_path": format!("/private/tmp/.gemini/antigravity/brain/{path_id}/.system_generated/logs/transcript.jsonl"),
+                "transcript_path": tp(&format!("/private/tmp/.gemini/antigravity/brain/{path_id}/.system_generated/logs/transcript.jsonl")),
                 "delivery": "push"
             },
             {
                 "actor_key": "lp-from-path",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-path",
-                "transcript_path": format!("/private/tmp/.gemini/antigravity/brain/{}/.system_generated/logs/transcript.jsonl", path_id.to_ascii_uppercase()),
+                "queue_dir": tp("/private/tmp/q-path"),
+                "transcript_path": tp(&format!("/private/tmp/.gemini/antigravity/brain/{}/.system_generated/logs/transcript.jsonl", path_id.to_ascii_uppercase())),
                 "delivery": "push"
             },
             {
                 "actor_key": "lp-disabled-push",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-dis",
+                "queue_dir": tp("/private/tmp/q-dis"),
                 "delivery": "push",
                 "enabled": false
             }
@@ -2925,7 +2935,7 @@ mod tests {
             .push(json!({
                 "actor_key": "lp-no-conv",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-missing",
+                "queue_dir": tp("/private/tmp/q-missing"),
                 "delivery": "push"
             }));
         assert_eq!(
@@ -2940,7 +2950,7 @@ mod tests {
         bad_conv["local_peers"].as_array_mut().unwrap().push(json!({
             "actor_key": "lp-bad-conv",
             "trust_domain": "personal",
-            "queue_dir": "/private/tmp/q-badconv",
+            "queue_dir": tp("/private/tmp/q-badconv"),
             "conversation": "not-a-uuid"
         }));
         assert_eq!(
@@ -3022,21 +3032,21 @@ mod tests {
             "version": 1,
             "guild": 3,
             "owner": 1,
-            "state_dir": "/tmp/bb-rh-state",
+            "state_dir": tp("/tmp/bb-rh-state"),
             "bots": [{"actor_key": "assistant", "bot": 20, "keychain_service": "s", "keychain_account": "a"}],
             "routes": [{
                 "lane_key": "assistant-solo",
                 "channel": 200,
                 "bot_actor": "assistant",
                 "surface": {"kind": "private_solo"},
-                "runtime": {"kind": "desktop_pull", "queue_dir": "/tmp/bb-rh-q", "conversation": "11111111-2222-3333-4444-555555555555"}
+                "runtime": {"kind": "desktop_pull", "queue_dir": tp("/tmp/bb-rh-q"), "conversation": "11111111-2222-3333-4444-555555555555"}
             }]
         });
 
         let mut ok_doc = base.clone();
         ok_doc["reaction_hooks"] = json!([{
             "emoji": "📌",
-            "command": ["/usr/bin/true"],
+            "command": [te()],
             "ack_emoji": "✅",
             "fail_emoji": "❌",
             "timeout_sec": 15
@@ -3055,7 +3065,7 @@ mod tests {
             let mut bad_fail_doc = base.clone();
             bad_fail_doc["reaction_hooks"] = json!([{
                 "emoji": "📌",
-                "command": ["/usr/bin/true"],
+                "command": [te()],
                 "fail_emoji": bad_fail
             }]);
             assert_eq!(
@@ -3094,8 +3104,8 @@ mod tests {
 
         let mut dup_doc = base.clone();
         dup_doc["reaction_hooks"] = json!([
-            {"emoji": "📌", "command": ["/usr/bin/true"]},
-            {"emoji": "📌", "command": ["/usr/bin/true"]}
+            {"emoji": "📌", "command": [te()]},
+            {"emoji": "📌", "command": [te()]}
         ]);
         assert_eq!(
             ValidatedDaemon::compile(
@@ -3106,8 +3116,7 @@ mod tests {
         );
 
         let mut bad_to = base;
-        bad_to["reaction_hooks"] =
-            json!([{"emoji": "📌", "command": ["/usr/bin/true"], "timeout_sec": 999}]);
+        bad_to["reaction_hooks"] = json!([{"emoji": "📌", "command": [te()], "timeout_sec": 999}]);
         assert_eq!(
             ValidatedDaemon::compile(
                 DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_to).unwrap()).unwrap()
@@ -3123,7 +3132,7 @@ mod tests {
             "version": 1,
             "guild": 3,
             "owner": 1,
-            "state_dir": "/private/tmp/bb-state",
+            "state_dir": tp("/private/tmp/bb-state"),
             "bots": [{"actor_key": "bot-a", "bot": 2, "keychain_service": "s", "keychain_account": "a"}],
             "routes": [{
                 "lane_key": "bot-a-solo",
@@ -3132,7 +3141,7 @@ mod tests {
                 "surface": {"kind": "private_solo"},
                 "runtime": {
                     "kind": "desktop_pull",
-                    "queue_dir": "/private/tmp/bb-q",
+                    "queue_dir": tp("/private/tmp/bb-q"),
                     "conversation": "11111111-2222-3333-4444-555555555555"
                 }
             }]
@@ -3140,8 +3149,8 @@ mod tests {
 
         let mut ok_doc = base.clone();
         ok_doc["lifecycle_hooks"] = json!([
-            {"event": "clone_archive", "command": ["/usr/bin/true"]},
-            {"event": "clone_revive", "command": ["/usr/bin/true", "--revive"], "timeout_sec": 30}
+            {"event": "clone_archive", "command": [te()]},
+            {"event": "clone_revive", "command": [te(), "--revive"], "timeout_sec": 30}
         ]);
         let compiled = ValidatedDaemon::compile(
             DaemonConfig::from_json_bytes(&serde_json::to_vec(&ok_doc).unwrap()).unwrap(),
@@ -3153,14 +3162,14 @@ mod tests {
 
         for bad in [
             json!([{"event": "clone_archive", "command": ["scripts/hook.sh"]}]),
-            json!([{"event": "clone_archive", "command": ["/tmp/../bin/hook.sh"]}]),
-            json!([{"event": "clone_archive", "command": ["/usr/bin/true", "bad\narg"]}]),
+            json!([{"event": "clone_archive", "command": [tp("/tmp/../bin/hook.sh")]}]),
+            json!([{"event": "clone_archive", "command": [te(), "bad\narg"]}]),
             json!([{"event": "clone_archive", "command": []}]),
-            json!([{"event": "clone_archive", "command": ["/usr/bin/true"], "timeout_sec": 0}]),
-            json!([{"event": "clone_archive", "command": ["/usr/bin/true"], "timeout_sec": 61}]),
+            json!([{"event": "clone_archive", "command": [te()], "timeout_sec": 0}]),
+            json!([{"event": "clone_archive", "command": [te()], "timeout_sec": 61}]),
             json!([
-                {"event": "clone_archive", "command": ["/usr/bin/true"]},
-                {"event": "clone_archive", "command": ["/usr/bin/true"]}
+                {"event": "clone_archive", "command": [te()]},
+                {"event": "clone_archive", "command": [te()]}
             ]),
         ] {
             let mut bad_doc = base.clone();
@@ -3181,7 +3190,7 @@ mod tests {
             "version": 1,
             "guild": 3,
             "owner": 1,
-            "state_dir": "/private/tmp/bb-state",
+            "state_dir": tp("/private/tmp/bb-state"),
             "bots": [{"actor_key": "bot-a", "bot": 2, "keychain_service": "s", "keychain_account": "a"}],
             "routes": [{
                 "lane_key": "bot-a-solo",
@@ -3190,8 +3199,8 @@ mod tests {
                 "surface": {"kind": "private_solo"},
                 "runtime": {
                     "kind": "agy",
-                    "cwd": "/private/tmp/bb-cwd",
-                    "executable": "/usr/bin/true",
+                    "cwd": tp("/private/tmp/bb-cwd"),
+                    "executable": te(),
                     "conversation": "",
                     "profile": 7,
                     "worker": 6,
@@ -3222,7 +3231,7 @@ mod tests {
             "version": 1,
             "guild": 3,
             "owner": 1,
-            "state_dir": "/private/tmp/bb-state",
+            "state_dir": tp("/private/tmp/bb-state"),
             "bots": [{"actor_key": "bot-a", "bot": 2, "keychain_service": "s", "keychain_account": "a"}],
             "routes": [{
                 "lane_key": "bot-a-solo",
@@ -3231,8 +3240,8 @@ mod tests {
                 "surface": {"kind": "private_solo"},
                 "runtime": {
                     "kind": "agy",
-                    "cwd": "/private/tmp/bb-cwd",
-                    "executable": "/usr/bin/true",
+                    "cwd": tp("/private/tmp/bb-cwd"),
+                    "executable": te(),
                     "profile": 7,
                     "worker": 6,
                     "models": ["neon"]
@@ -3523,7 +3532,7 @@ mod tests {
                 "guild": 3,
                 "owner": 1,
                 "guild_owner": 9,
-                "state_dir": "/tmp/batonbird-admin-cfg",
+                "state_dir": tp("/tmp/batonbird-admin-cfg"),
                 "bots": [
                     {"actor_key": "lead", "bot": 2, "keychain_service": "s", "keychain_account": "a"}
                 ],
@@ -3534,7 +3543,7 @@ mod tests {
                     "surface": {"kind": "private_solo"},
                     "runtime": {
                         "kind": "desktop_pull",
-                        "queue_dir": "/tmp/batonbird-admin-q",
+                        "queue_dir": tp("/tmp/batonbird-admin-q"),
                         "conversation": "11111111-2222-3333-4444-555555555555"
                     }
                 }]
@@ -3607,7 +3616,7 @@ mod tests {
                 "version": 1,
                 "guild": 3,
                 "owner": 1,
-                "state_dir": "/tmp/batonbird-p2r-cfg",
+                "state_dir": tp("/tmp/batonbird-p2r-cfg"),
                 "bots": [
                     {"actor_key": "lead", "bot": 2, "keychain_service": "s", "keychain_account": "a"},
                     {"actor_key": "helper", "bot": 4, "keychain_service": "s", "keychain_account": "b"},
@@ -3621,7 +3630,7 @@ mod tests {
                         "surface": {"kind": "private_solo"},
                         "runtime": {
                             "kind": "desktop_pull",
-                            "queue_dir": "/tmp/batonbird-p2r-q1",
+                            "queue_dir": tp("/tmp/batonbird-p2r-q1"),
                             "conversation": "11111111-2222-3333-4444-555555555555"
                         }
                     },
@@ -3632,7 +3641,7 @@ mod tests {
                         "surface": {"kind": "private_solo"},
                         "runtime": {
                             "kind": "desktop_pull",
-                            "queue_dir": "/tmp/batonbird-p2r-q2",
+                            "queue_dir": tp("/tmp/batonbird-p2r-q2"),
                             "conversation": "22222222-2222-3333-4444-555555555555"
                         }
                     },
@@ -3644,7 +3653,7 @@ mod tests {
                         "surface": {"kind": "shared_locked", "allowed_senders": [1], "require_mention": true},
                         "runtime": {
                             "kind": "desktop_pull",
-                            "queue_dir": "/tmp/batonbird-p2r-q3",
+                            "queue_dir": tp("/tmp/batonbird-p2r-q3"),
                             "conversation": "33333333-2222-3333-4444-555555555555"
                         }
                     }
@@ -3721,7 +3730,7 @@ mod tests {
             {
                 "actor_key": "sub-home",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-home"
+                "queue_dir": tp("/private/tmp/q-home")
             }
         ]);
         let d = ValidatedDaemon::compile(
@@ -3746,13 +3755,13 @@ mod tests {
             {
                 "actor_key": "sub-home",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-home"
+                "queue_dir": tp("/private/tmp/q-home")
             },
             {
                 "actor_key": "sub-new",
                 "trust_domain": "company",
-                "queue_dir": "/private/tmp/q-new",
-                "transcript_path": "/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl",
+                "queue_dir": tp("/private/tmp/q-new"),
+                "transcript_path": tp("/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl"),
                 "delivery": "push"
             }
         ]);
@@ -3793,8 +3802,8 @@ mod tests {
             {
                 "actor_key": "sub-auto",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-auto",
-                "transcript_path": "/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl",
+                "queue_dir": tp("/private/tmp/q-auto"),
+                "transcript_path": tp("/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl"),
                 "delivery": "push",
                 "desktop_reply_mode": "auto"
             }
@@ -3871,8 +3880,8 @@ mod tests {
             {
                 "actor_key": "sub-model",
                 "trust_domain": "personal",
-                "queue_dir": "/private/tmp/q-model",
-                "transcript_path": "/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl",
+                "queue_dir": tp("/private/tmp/q-model"),
+                "transcript_path": tp("/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl"),
                 "delivery": "push",
                 "desktop_reply_mode": "auto",
                 "desktop_model": "gemini-pro-orchestrator-neon"

@@ -1995,7 +1995,7 @@ pub fn format_quota_card_at(snap: &QuotaSnapshot, now_epoch: i64) -> String {
     lines.join("\n")
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2263,6 +2263,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn quota_auto_visibility_for_agy_only_codex_only_all_three_and_empty_host() {
         use std::os::unix::fs::PermissionsExt;
@@ -2512,6 +2513,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[test]
     fn grok_pty_probe_false_skips_binary_and_uses_cache() {
         let base =

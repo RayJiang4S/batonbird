@@ -3,117 +3,14 @@
 use crate::{
     liveness::{LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_group},
     neon::stream::Observation,
+    platform::process_watch as backend,
 };
-#[cfg(unix)]
-use std::os::unix::{io::AsRawFd, process::CommandExt};
 use std::{
     cell::{Cell, RefCell},
-    io::{self, Read, Write},
-    process::{Child, Command, Stdio},
-    thread,
+    io::Read,
+    process::Command,
     time::{Duration, Instant},
 };
-
-#[cfg(unix)]
-#[path = "process_watch/diagnostic.rs"]
-mod diagnostic;
-
-#[cfg(windows)]
-mod diagnostic {
-    use std::io::Read;
-    use std::process::ChildStderr;
-    use std::sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-    };
-    use std::thread::{self, JoinHandle};
-
-    const LIMIT: usize = 4096;
-
-    #[derive(Default)]
-    pub(super) struct Capture {
-        bytes: Arc<AtomicU64>,
-        before_cleanup: u64,
-        prefix: Arc<Mutex<Vec<u8>>>,
-        incomplete: Arc<AtomicBool>,
-        join: Option<JoinHandle<()>>,
-    }
-
-    impl Capture {
-        pub fn attach(&mut self, mut pipe: ChildStderr) -> super::Result<()> {
-            let bytes = Arc::clone(&self.bytes);
-            let prefix = Arc::clone(&self.prefix);
-            let incomplete = Arc::clone(&self.incomplete);
-            let jh = thread::Builder::new()
-                .name("bb-stderr-cap".to_owned())
-                .spawn(move || {
-                    let mut buf = [0u8; 8192];
-                    loop {
-                        match pipe.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                bytes.fetch_add(n as u64, Ordering::Relaxed);
-                                if let Ok(mut p) = prefix.lock()
-                                    && p.len() < LIMIT
-                                {
-                                    let take = n.min(LIMIT - p.len());
-                                    p.extend_from_slice(&buf[..take]);
-                                }
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => {
-                                incomplete.store(true, Ordering::Relaxed);
-                                break;
-                            }
-                        }
-                    }
-                })
-                .map_err(|_| "stderr")?;
-            self.join = Some(jh);
-            Ok(())
-        }
-
-        pub fn total_bytes(&self) -> u64 {
-            self.bytes.load(Ordering::Relaxed)
-        }
-
-        pub fn before_cleanup(&mut self) {
-            self.before_cleanup = self.total_bytes();
-        }
-
-        pub fn finish(&mut self) {
-            if let Some(jh) = self.join.take() {
-                let _ = jh.join();
-            }
-        }
-
-        pub fn summary(&self) -> serde_json::Value {
-            let total = self.total_bytes();
-            let prefix = self.prefix.lock().map(|g| g.clone()).unwrap_or_default();
-            let text = String::from_utf8_lossy(&prefix).to_ascii_lowercase();
-            let kind = if total == 0 {
-                "empty"
-            } else if text.contains("authentication required") || text.contains("not logged in") {
-                "auth"
-            } else if text.contains("permission denied") || text.contains("access is denied") {
-                "permission"
-            } else if text.contains("connection refused") || text.contains("network is unreachable")
-            {
-                "network"
-            } else if text.contains("interrupted") {
-                "interrupted"
-            } else {
-                "other"
-            };
-            serde_json::json!({
-                "bytes": total,
-                "before_cleanup": self.before_cleanup,
-                "class": kind,
-                "limited": total > LIMIT as u64 || self.incomplete.load(Ordering::Relaxed),
-            })
-        }
-    }
-}
 
 pub type Result<T> = std::result::Result<T, &'static str>;
 
@@ -133,7 +30,7 @@ pub const LIVE: Limits = Limits {
 type AliveCallback<'a> = &'a dyn Fn(&str, bool);
 
 pub struct Watch<'a> {
-    capture: RefCell<diagnostic::Capture>,
+    capture: RefCell<backend::Capture>,
     stdout_seen: Cell<bool>,
     stdout_bytes: Cell<u64>,
     limits: Limits,
@@ -177,7 +74,7 @@ impl<'a> Watch<'a> {
         }
     }
 
-    fn check_liveness(&self) {
+    pub(crate) fn check_liveness(&self) {
         if self.expiry.get().1 != "idle_timeout" {
             return;
         }
@@ -223,7 +120,7 @@ impl<'a> Watch<'a> {
         }
     }
 
-    fn remaining(&self) -> Result<Duration> {
+    pub(crate) fn remaining(&self) -> Result<Duration> {
         if !(self.running)() {
             return Err("inactive");
         }
@@ -283,369 +180,42 @@ impl<'a> Watch<'a> {
         })
     }
 
-    #[cfg(unix)]
-    fn ready(&self, pipe: &impl AsRawFd, events: libc::c_short) -> io::Result<()> {
-        loop {
-            let mut fds = [
-                libc::pollfd {
-                    fd: pipe.as_raw_fd(),
-                    events,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: self.capture.borrow().fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
-            self.check_liveness();
-            let left = self.remaining().map_err(io::Error::other)?;
-            let poll_cap = self
-                .liveness
-                .borrow()
-                .policy()
-                .sample_interval
-                .min(Duration::from_millis(250));
-            let ms = left.min(poll_cap).as_millis().clamp(1, 250) as i32;
-            // SAFETY: two live descriptors or a negative (ignored) stderr fd.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) };
-            if rc > 0 {
-                self.remaining().map_err(io::Error::other)?;
-                if fds[1].revents != 0 {
-                    self.capture.borrow_mut().drain();
-                }
-                if fds[0].revents != 0 {
-                    return Ok(());
-                }
-                continue;
-            }
-            if rc < 0 {
-                let e = io::Error::last_os_error();
-                if e.kind() != io::ErrorKind::Interrupted {
-                    return Err(e);
-                }
-            }
-        }
+    pub(crate) fn sample_interval(&self) -> Duration {
+        self.liveness.borrow().policy().sample_interval
+    }
+
+    pub(crate) fn capture(&self) -> &RefCell<backend::Capture> {
+        &self.capture
+    }
+
+    pub(crate) fn record_stdout_bytes(&self, n: u64) {
+        self.stdout_seen.set(true);
+        self.stdout_bytes
+            .set(self.stdout_bytes.get().saturating_add(n));
+    }
+
+    pub(crate) fn set_pgid(&self, pgid: Option<i32>) {
+        self.pgid.set(pgid);
     }
 }
 
-#[cfg(unix)]
-struct Reader<'a> {
-    pipe: std::process::ChildStdout,
-    watch: &'a Watch<'a>,
-}
-#[cfg(unix)]
-impl Read for Reader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // Single consumer. A read after POLLIN or HUP returns available bytes or EOF.
-        self.watch.ready(&self.pipe, libc::POLLIN)?;
-        let n = self.pipe.read(buf)?;
-        if n > 0 {
-            self.watch.stdout_seen.set(true);
-            self.watch
-                .stdout_bytes
-                .set(self.watch.stdout_bytes.get().saturating_add(n as u64));
-        }
-        Ok(n)
-    }
-}
-
-#[cfg(unix)]
-struct Owned(Child, bool);
-#[cfg(unix)]
-impl Drop for Owned {
-    fn drop(&mut self) {
-        if self.1 {
-            return;
-        }
-        // This invocation created its own group. Never signal after wait has
-        // released the leader's PID. Descendants can hold the stdout pipe open.
-        let pg = self.0.id() as libc::pid_t;
-        if pg > 1 {
-            // SAFETY: child is the unreaped leader of the dedicated process group.
-            unsafe { libc::killpg(pg, libc::SIGTERM) };
-            thread::sleep(Duration::from_millis(500));
-            // SAFETY: the leader is still unreaped, even if TERM succeeded.
-            unsafe { libc::killpg(pg, libc::SIGKILL) };
-        }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-#[cfg(unix)]
 pub fn execute(
     cmd: &mut Command,
     payload: &[u8],
     watch: &Watch<'_>,
     decode: impl FnOnce(&mut dyn Read) -> Result<String>,
 ) -> Result<String> {
-    watch.remaining()?;
-    let mut child = Owned(
-        cmd.process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| "start")?,
-        false,
-    );
-    watch
-        .capture
-        .borrow_mut()
-        .attach(child.0.stderr.take().ok_or("stderr")?)?;
-    watch.pgid.set(Some(child.0.id() as i32));
-    let answer = communicate(&mut child, payload, watch, decode);
-    watch.pgid.set(None);
-    watch.capture.borrow_mut().before_cleanup();
-    drop(child);
-    watch.capture.borrow_mut().finish();
-    answer
+    backend::execute(cmd, payload, watch, decode)
 }
 
-#[cfg(unix)]
-fn communicate(
-    child: &mut Owned,
-    payload: &[u8],
-    watch: &Watch<'_>,
-    decode: impl FnOnce(&mut dyn Read) -> Result<String>,
-) -> Result<String> {
-    let mut input = child.0.stdin.take().ok_or("stdin")?;
-    let pipe = child.0.stdout.take().ok_or("stdout")?;
-    let fd = input.as_raw_fd();
-    // SAFETY: input owns this descriptor until the write loop completes.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    // SAFETY: only this writer uses the descriptor.
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err("stdin");
-    }
-    let mut rest = payload;
-    while !rest.is_empty() {
-        if watch.ready(&input, libc::POLLOUT).is_err() {
-            watch.remaining()?;
-            return Err("write");
-        }
-        match input.write(rest) {
-            Ok(0) => return Err("write"),
-            Ok(n) => rest = &rest[n..],
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return Err("write"),
-        }
-    }
-    drop(input);
-    let answer = decode(&mut Reader { pipe, watch });
-    watch.remaining()?;
-    let answer = answer?;
-    loop {
-        let left = watch.remaining()?;
-        watch.capture.borrow_mut().drain();
-        if let Some(status) = child.0.try_wait().map_err(|_| "exit")? {
-            child.1 = true;
-            return if status.success() {
-                Ok(answer)
-            } else {
-                Err("exit")
-            };
-        }
-        thread::sleep(left.min(Duration::from_millis(10)));
-    }
-}
-
-#[cfg(windows)]
-struct WinOwned {
-    child: Child,
-    tree: Option<crate::platform::process::ProcessTreeHandle>,
-    exited: bool,
-}
-
-#[cfg(windows)]
-impl Drop for WinOwned {
-    fn drop(&mut self) {
-        if self.exited {
-            return;
-        }
-        if let Some(ref tree) = self.tree {
-            tree.force_kill_tree();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[cfg(windows)]
-struct ChannelReader<'a> {
-    rx: std::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
-    pending: Vec<u8>,
-    offset: usize,
-    eof: bool,
-    watch: &'a Watch<'a>,
-}
-
-#[cfg(windows)]
-impl Read for ChannelReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.offset < self.pending.len() {
-            let n = buf.len().min(self.pending.len() - self.offset);
-            buf[..n].copy_from_slice(&self.pending[self.offset..self.offset + n]);
-            self.offset += n;
-            return Ok(n);
-        }
-        if self.eof {
-            return Ok(0);
-        }
-        loop {
-            self.watch.check_liveness();
-            let left = self.watch.remaining().map_err(io::Error::other)?;
-            let step = left.min(Duration::from_millis(250));
-            match self.rx.recv_timeout(step) {
-                Ok(Ok(chunk)) if chunk.is_empty() => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-                Ok(Ok(chunk)) => {
-                    self.watch.stdout_seen.set(true);
-                    self.watch.stdout_bytes.set(
-                        self.watch
-                            .stdout_bytes
-                            .get()
-                            .saturating_add(chunk.len() as u64),
-                    );
-                    let n = buf.len().min(chunk.len());
-                    buf[..n].copy_from_slice(&chunk[..n]);
-                    self.pending = chunk;
-                    self.offset = n;
-                    return Ok(n);
-                }
-                Ok(Err(e)) => return Err(e),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    self.eof = true;
-                    return Ok(0);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-pub fn execute(
-    cmd: &mut Command,
-    payload: &[u8],
-    watch: &Watch<'_>,
-    decode: impl FnOnce(&mut dyn Read) -> Result<String>,
-) -> Result<String> {
-    use std::sync::mpsc;
-
-    watch.remaining()?;
-    crate::platform::process::configure_background_command(cmd);
-    let raw_child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|_| "start")?;
-    let tree = crate::platform::process::ProcessTreeHandle::attach(&raw_child).ok();
-    let mut child = WinOwned {
-        child: raw_child,
-        tree,
-        exited: false,
-    };
-    watch
-        .capture
-        .borrow_mut()
-        .attach(child.child.stderr.take().ok_or("stderr")?)?;
-    watch.pgid.set(Some(child.child.id() as i32));
-
-    let answer = (|| {
-        let mut input = child.child.stdin.take().ok_or("stdin")?;
-        let mut stdout = child.child.stdout.take().ok_or("stdout")?;
-        let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
-        let stdout_thread = thread::Builder::new()
-            .name("bb-stdout-cap".to_owned())
-            .spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match stdout.read(&mut buf) {
-                        Ok(0) => {
-                            let _ = tx.send(Ok(Vec::new()));
-                            break;
-                        }
-                        Ok(n) => {
-                            if tx.send(Ok(buf[..n].to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                            break;
-                        }
-                    }
-                }
-            })
-            .map_err(|_| "stdout")?;
-
-        let (write_tx, write_rx) = mpsc::sync_channel::<Result<()>>(1);
-        let payload_owned = payload.to_vec();
-        let writer_thread = thread::Builder::new()
-            .name("bb-stdin-wr".to_owned())
-            .spawn(move || {
-                let res = input.write_all(&payload_owned).map_err(|_| "write");
-                drop(input);
-                let _ = write_tx.send(res);
-            })
-            .map_err(|_| "stdin")?;
-
-        let mut reader = ChannelReader {
-            rx,
-            pending: Vec::new(),
-            offset: 0,
-            eof: false,
-            watch,
-        };
-        let decoded = decode(&mut reader);
-        drop(reader);
-        watch.remaining()?;
-        let answer = decoded?;
-        let _ = write_rx.recv_timeout(Duration::from_millis(200));
-        let _ = writer_thread.join();
-        let _ = stdout_thread.join();
-        loop {
-            let left = watch.remaining()?;
-            if let Some(status) = child.child.try_wait().map_err(|_| "exit")? {
-                child.exited = true;
-                return if status.success() {
-                    Ok(answer)
-                } else {
-                    Err("exit")
-                };
-            }
-            thread::sleep(left.min(Duration::from_millis(10)));
-        }
-    })();
-
-    watch.pgid.set(None);
-    watch.capture.borrow_mut().before_cleanup();
-    drop(child);
-    watch.capture.borrow_mut().finish();
-    answer
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::io::BufReader;
+    use std::{
+        fs,
+        io::{self, BufReader},
+        thread,
+    };
     fn step(kind: &str, index: u64, delta: bool) -> Observation<'_> {
         Observation::Step {
             kind,
@@ -682,6 +252,7 @@ mod tests {
         assert_eq!(w.remaining(), Err("idle_timeout"));
     }
 
+    #[cfg(unix)]
     fn shell(script: &str) -> Command {
         let mut cmd = Command::new("/bin/sh");
         cmd.env_clear()
@@ -691,12 +262,14 @@ mod tests {
         cmd
     }
 
+    #[cfg(unix)]
     fn consume(r: &mut dyn Read) -> Result<String> {
         let mut s = String::new();
         r.read_to_string(&mut s).map_err(|_| "stream")?;
         Ok(s)
     }
 
+    #[cfg(unix)]
     #[test]
     fn stderr_flood_does_not_block_and_is_never_logged_verbatim() {
         let mut cmd = shell(
@@ -712,6 +285,7 @@ mod tests {
         assert!(!d.to_string().contains("secret"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn stderr_is_not_progress_or_a_result() {
         let mut cmd = shell(
@@ -732,6 +306,7 @@ mod tests {
         assert!(!d.to_string().contains("private-fixture"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn nonzero_exit_with_silent_stderr_cannot_look_successful() {
         let mut cmd = shell("exec 2>&-; printf incomplete; exit 2");
@@ -740,6 +315,7 @@ mod tests {
         assert_eq!(w.diagnostic()["stderr"]["class"], "empty");
     }
 
+    #[cfg(unix)]
     #[test]
     fn no_reader_on_large_stdin_times_out() {
         let w = Watch::new(
@@ -758,6 +334,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn shutdown_while_pipe_is_open_reaps_owned_group_only() {
         let file = std::env::temp_dir().join(format!("neon-{}-owned", std::process::id()));
@@ -792,6 +369,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn partial_output_cannot_renew_deadline() {
         let w = Watch::new(
@@ -813,6 +391,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn active_cpu_child_renews_past_idle_deadline_while_sleeping_child_times_out() {
         let short = Limits {

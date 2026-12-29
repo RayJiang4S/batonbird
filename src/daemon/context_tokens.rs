@@ -355,7 +355,7 @@ pub fn resolve_target_context_tokens(
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon_config::{DaemonConfig, ValidatedDaemon};
@@ -504,7 +504,7 @@ mod tests {
                 "channel": 100,
                 "bot_actor": "bot1",
                 "surface": {"kind": "private_solo"},
-                "runtime": {"kind": "agy", "cwd": dir, "executable": "/usr/bin/true", "conversation": "00000000-0000-4000-8000-000000009999", "profile": 7, "worker": 6, "models": ["gemini-4-neon-high"]}
+                "runtime": {"kind": "agy", "cwd": dir, "executable": crate::platform::paths::test_dummy_executable(), "conversation": "00000000-0000-4000-8000-000000009999", "profile": 7, "worker": 6, "models": ["gemini-4-neon-high"]}
             }]
         });
         let daemon = ValidatedDaemon::compile(

@@ -15,8 +15,6 @@ use crate::{
     live_trace::now_epoch_secs,
     preview::DiscordPreview,
 };
-#[cfg(unix)]
-use std::io::{self, Seek, SeekFrom};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -494,98 +492,14 @@ fn cleanup_daemon_tmpdirs(state_dir: &Path) -> usize {
         .sum()
 }
 
-/// Safely rotate an append-mode log file in place (preserving its open inode)
-/// once it reaches `max_bytes`: copies to `<path>.1` atomically, truncates to 0,
-/// and rewinds the fd offset.
-#[cfg(unix)]
-pub(crate) fn rotate_file_in_place(
-    file: &fs::File,
-    path: Option<&Path>,
-    max_bytes: u64,
-) -> Option<u64> {
-    if max_bytes == 0 {
-        return None;
-    }
-    let prev_len = file.metadata().ok()?.len();
-    if prev_len < max_bytes {
-        return None;
-    }
-    if let Some(p) = path
-        && let Some(parent) = p.parent()
-    {
-        let mut backup_name = p.file_name()?.to_os_string();
-        backup_name.push(".1");
-        let backup_path = parent.join(&backup_name);
-        let mut tmp_name = backup_name;
-        tmp_name.push(format!(".tmp.{}", std::process::id()));
-        let tmp_path = parent.join(tmp_name);
-        if fs::copy(p, &tmp_path).is_ok() {
-            let _ = crate::platform::fs::replace_file_atomic(&tmp_path, &backup_path);
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-        }
-    }
-    file.set_len(0).ok()?;
-    let mut handle = file;
-    let _ = handle.seek(SeekFrom::Start(0));
-    Some(prev_len)
-}
-
-#[cfg(unix)]
-fn resolve_fd_path(fd: libc::c_int) -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let mut buf = vec![0u8; libc::PATH_MAX as usize];
-        // SAFETY: `buf` is a writable buffer of `PATH_MAX` bytes required by `F_GETPATH`.
-        if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
-            return None;
-        }
-        let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let s = std::str::from_utf8(&buf[..nul]).ok()?;
-        (!s.is_empty()).then(|| std::path::PathBuf::from(s))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        fs::read_link(format!("/proc/self/fd/{fd}")).ok()
-    }
-}
-
-#[cfg(unix)]
-fn maybe_rotate_stdout_log(max_bytes: u64) -> Option<u64> {
-    use std::os::unix::io::FromRawFd;
-    let rotated = {
-        let _guard = io::stdout().lock();
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `st` is a valid out-pointer for `fstat`.
-        if unsafe { libc::fstat(libc::STDOUT_FILENO, &mut st) } != 0 {
-            return None;
-        }
-        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || (st.st_size as u64) < max_bytes {
-            return None;
-        }
-        let path = resolve_fd_path(libc::STDOUT_FILENO);
-        // SAFETY: `dup` yields an owned descriptor distinct from stdout fd 1.
-        let dup_fd = unsafe { libc::dup(libc::STDOUT_FILENO) };
-        if dup_fd < 0 {
-            return None;
-        }
-        // SAFETY: `dup_fd` is newly created and exclusively owned by `dup_file`.
-        let dup_file = unsafe { fs::File::from_raw_fd(dup_fd) };
-        rotate_file_in_place(&dup_file, path.as_deref(), max_bytes)
-    };
-    if let Some(prev_bytes) = rotated {
+fn maybe_rotate_stdout_log(max_bytes: u64) {
+    if let Some(prev_bytes) = crate::platform::log_rotate::maybe_rotate_stdout_log(max_bytes) {
         super::telemetry::record_stdout_rotation();
         let _ = super::emit(serde_json::json!({
             "stdout_log_rotated": true,
             "prev_bytes": prev_bytes,
         }));
     }
-    rotated
-}
-
-#[cfg(not(unix))]
-fn maybe_rotate_stdout_log(_max_bytes: u64) -> Option<u64> {
-    None
 }
 
 pub(crate) fn spawn_watchdog(ctx: WatchdogContext) -> Option<JoinHandle<()>> {
@@ -604,7 +518,7 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
     let mut remote_tracker = RemoteHealthTracker::default();
     let mut last_quota_keepalive: Option<Instant> = None;
     let _ = cleanup_daemon_tmpdirs(&ctx.daemon.config.state_dir);
-    let _ = maybe_rotate_stdout_log(STDOUT_ROTATE_MAX_BYTES);
+    maybe_rotate_stdout_log(STDOUT_ROTATE_MAX_BYTES);
     let mut last_tmp_cleanup = Instant::now();
 
     while !ctx.stopping.load(Ordering::Acquire) {
@@ -622,7 +536,7 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
         let now = now_epoch_secs();
         if last_tmp_cleanup.elapsed() >= TMP_CLEANUP_INTERVAL {
             let _ = cleanup_daemon_tmpdirs(&ctx.daemon.config.state_dir);
-            let _ = maybe_rotate_stdout_log(STDOUT_ROTATE_MAX_BYTES);
+            maybe_rotate_stdout_log(STDOUT_ROTATE_MAX_BYTES);
             last_tmp_cleanup = Instant::now();
         }
         let (infra_target, strategy_target) = resolve_alert_targets(&ctx.daemon, &ctx.clients);
@@ -770,10 +684,9 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
     use std::time::SystemTime;
 
     #[test]
@@ -856,7 +769,8 @@ mod tests {
         fs::create_dir(&nonempty_tmp).unwrap();
         fs::write(nonempty_tmp.join("file.txt"), b"busy").unwrap();
         fs::create_dir(&other_dir).unwrap();
-        symlink(&other_dir, &link_tmp).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other_dir, &link_tmp).unwrap();
 
         // With high max_age, nothing is stale yet (protects fresh dirs).
         assert_eq!(cleanup_stale_tmp_dirs(&dir, Duration::from_secs(600)), 0);
@@ -869,6 +783,7 @@ mod tests {
         assert!(!empty_ipc.exists());
         assert!(nonempty_tmp.exists());
         assert!(other_dir.exists());
+        #[cfg(unix)]
         assert!(link_tmp.symlink_metadata().is_ok());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1087,47 +1002,6 @@ mod tests {
         assert_eq!(sub_rec.len(), 2);
         assert!(sub_rec.iter().any(|m| m.contains("远端桌面监听已恢复")));
         assert!(sub_rec.iter().any(|m| m.contains("远端车道已恢复")));
-    }
-
-    #[test]
-    fn rotate_file_in_place_copies_backup_and_truncates_over_threshold() {
-        use std::io::Write;
-        let dir = std::env::temp_dir().join(format!(
-            "batonbird-wd-rotate-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let log_path = dir.join("daemon.stdout.log");
-        let mut f = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&log_path)
-            .unwrap();
-        f.write_all(b"short\n").unwrap();
-        assert_eq!(rotate_file_in_place(&f, Some(&log_path), 64), None);
-        assert!(!dir.join("daemon.stdout.log.1").exists());
-
-        let payload = "x".repeat(80);
-        f.write_all(payload.as_bytes()).unwrap();
-        let prev = rotate_file_in_place(&f, Some(&log_path), 64).unwrap();
-        assert_eq!(prev, 6 + 80);
-        assert_eq!(
-            fs::read_to_string(dir.join("daemon.stdout.log.1"))
-                .unwrap()
-                .len(),
-            86
-        );
-        assert_eq!(fs::metadata(&log_path).unwrap().len(), 0);
-        // Subsequent writes continue appending cleanly on the same open fd/inode.
-        f.write_all(b"after\n").unwrap();
-        assert_eq!(fs::read_to_string(&log_path).unwrap(), "after\n");
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

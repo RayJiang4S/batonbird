@@ -1698,7 +1698,7 @@ pub(crate) fn handle_cmd_slash(
         });
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -1723,22 +1723,22 @@ mod tests {
                 {
                     "lane_key":"agy-solo","channel":101,"bot_actor":"agybot",
                     "surface":{"kind":"private_solo"},
-                    "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-4-neon-high"],"transport":"persistent"}
+                    "runtime":{"kind":"agy","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-4-neon-high"],"transport":"persistent"}
                 },
                 {
                     "lane_key":"agy-collab","channel":102,"bot_actor":"agybot",
                     "surface":{"kind":"private_collab","peers":["cxp"]},
-                    "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-4-neon-high"]}
+                    "runtime":{"kind":"agy","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-4-neon-high"]}
                 },
                 {
                     "lane_key":"cxp-solo","channel":201,"bot_actor":"cxp",
                     "surface":{"kind":"private_solo"},
-                    "runtime":{"kind":"codex","cwd":dir,"executable":"/usr/bin/true","codex_home":dir.join("cxp"),"session_id":"tid-123","model":"gpt-6.3-astra","effort":"low","transport":"persistent"}
+                    "runtime":{"kind":"codex","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"codex_home":dir.join("cxp"),"session_id":"tid-123","model":"gpt-6.3-astra","effort":"low","transport":"persistent"}
                 },
                 {
                     "lane_key":"cxo-solo","channel":202,"bot_actor":"cxo",
                     "surface":{"kind":"private_solo"},
-                    "runtime":{"kind":"codex","cwd":dir,"executable":"/usr/bin/true","codex_home":dir.join("cxo"),"session_id":"tid-456","model":"gpt-6.3-astra","effort":"low","transport":"one_shot"}
+                    "runtime":{"kind":"codex","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"codex_home":dir.join("cxo"),"session_id":"tid-456","model":"gpt-6.3-astra","effort":"low","transport":"one_shot"}
                 },
                 {
                     "lane_key":"desk-solo","channel":301,"bot_actor":"desk",
@@ -1749,7 +1749,7 @@ mod tests {
                     "lane_key":"fam-solo","channel":401,"bot_actor":"agybot",
                     "trust_domain":"family_restricted",
                     "surface":{"kind":"shared_locked","allowed_senders":[1]},
-                    "runtime":{"kind":"agy","cwd":dir,"executable":"/usr/bin/true","conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-4-neon-high"]}
+                    "runtime":{"kind":"agy","cwd":dir,"executable":crate::platform::paths::test_dummy_executable(),"conversation":"11111111-2222-3333-4444-555555555555","profile":7,"worker":6,"models":["gemini-4-neon-high"]}
                 }
             ]
         });

@@ -265,7 +265,13 @@ pub fn parse_codex_stream<R: BufRead>(
                 if item_type == "agent_message" {
                     if is_completed && let Some(text) = extract_text_from_item(item) {
                         on_live(LiveEvent::StreamPreview { text: text.clone() });
-                        out.last_message = Some(text);
+                        let keep_prev = super::is_silent_reply_sentinel(&text)
+                            && out.last_message.as_deref().is_some_and(|p| {
+                                !p.trim().is_empty() && !super::is_silent_reply_sentinel(p)
+                            });
+                        if !keep_prev {
+                            out.last_message = Some(text);
+                        }
                     }
                     on_obs(Observation::Step {
                         kind: "agent_message",
@@ -439,9 +445,19 @@ pub fn run_codex_turn(
         if parsed.session_id.is_some() {
             parsed_sid = parsed.session_id;
         }
-        let text = read_nonempty_output_file(&out_path)
-            .or(parsed.last_message)
-            .ok_or("empty")?;
+        let file_text = read_nonempty_output_file(&out_path);
+        let text = match (file_text, parsed.last_message) {
+            (Some(ft), Some(pm))
+                if super::is_silent_reply_sentinel(&ft)
+                    && !pm.trim().is_empty()
+                    && !super::is_silent_reply_sentinel(&pm) =>
+            {
+                pm
+            }
+            (Some(ft), _) => ft,
+            (None, Some(pm)) => pm,
+            (None, None) => return Err("empty"),
+        };
         Ok(text)
     })?;
     Ok(EngineTurnOutput {
@@ -581,5 +597,27 @@ mod tests {
 
         let failed = r#"{"type":"turn.failed","error":{"message":"boom"}}"#;
         assert!(parse_codex_stream(Cursor::new(failed), |_| {}, |_| {}, || {}).is_err());
+
+        let trailing_silent = [
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Substantive answer."}}"#,
+            r#"{"type":"item.completed","item":{"id":"m2","type":"agent_message","text":"NO_REPLY"}}"#,
+            r#"{"type":"turn.completed"}"#,
+        ]
+        .join("\n");
+        let preserved =
+            parse_codex_stream(Cursor::new(trailing_silent), |_| {}, |_| {}, || {}).unwrap();
+        assert_eq!(
+            preserved.last_message.as_deref(),
+            Some("Substantive answer.")
+        );
+
+        let pure_silent = [
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"NO_REPLY"}}"#,
+            r#"{"type":"turn.completed"}"#,
+        ]
+        .join("\n");
+        let kept_silent =
+            parse_codex_stream(Cursor::new(pure_silent), |_| {}, |_| {}, || {}).unwrap();
+        assert_eq!(kept_silent.last_message.as_deref(), Some("NO_REPLY"));
     }
 }

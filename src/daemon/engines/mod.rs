@@ -102,6 +102,12 @@ pub struct ParsedStreamOutcome {
     pub turn_completed: bool,
 }
 
+/// Return true when a reply segment is strictly a silent-suppression sentinel.
+pub fn is_silent_reply_sentinel(text: &str) -> bool {
+    let t = text.trim();
+    t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
+}
+
 /// Fail closed when a backend reports a model that differs from the requested model.
 pub fn verify_observed_engine_model(
     engine: &str,

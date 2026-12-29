@@ -1095,10 +1095,15 @@ pub(crate) fn run_codex_turn_on_pool(
                                     .filter(|s| !s.is_empty())
                             });
                             if let Some(m) = msg {
-                                if item["phase"].as_str() == Some("final_answer") {
+                                let is_silent = super::engines::is_silent_reply_sentinel(&m);
+                                if item["phase"].as_str() == Some("final_answer")
+                                    && (!is_silent || last_final_agent_message.is_none())
+                                {
                                     last_final_agent_message = Some(m.clone());
                                 }
-                                last_agent_message = Some(m);
+                                if !is_silent || last_agent_message.is_none() {
+                                    last_agent_message = Some(m);
+                                }
                             }
                         } else if let Some(idx) = step_map.get(item_id).copied() {
                             let status_str = item["status"].as_str().unwrap_or("");
@@ -1706,10 +1711,15 @@ pub(crate) fn run_codex_review_on_pool(
                                     .filter(|s| !s.is_empty())
                             });
                             if let Some(m) = msg {
-                                if item["phase"].as_str() == Some("final_answer") {
+                                let is_silent = super::engines::is_silent_reply_sentinel(&m);
+                                if item["phase"].as_str() == Some("final_answer")
+                                    && (!is_silent || last_final_agent_message.is_none())
+                                {
                                     last_final_agent_message = Some(m.clone());
                                 }
-                                last_agent_message = Some(m);
+                                if !is_silent || last_agent_message.is_none() {
+                                    last_agent_message = Some(m);
+                                }
                             }
                         } else if let Some(idx) = step_map.get(item_id).copied() {
                             let status_str = item["status"].as_str().unwrap_or("");

@@ -2,6 +2,11 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.16.6`
+
+- Prevent trailing silent markers (`NO_REPLY` / `SILENT`) from overwriting earlier substantive replies inside the same turn across all four headless engine accumulators (`src/daemon/engines/mod.rs`, `src/daemon/agy_acp.rs`, `src/daemon/codex_app_server.rs`, `src/daemon/engines/codex.rs`, `src/daemon/engines/grok.rs`), while preserving pure `NO_REPLY` turns for silent wakeups.
+- Add typed `SplitReplyError::{Empty, NoReply, Oversize, Invalid}` plus `split_reply_typed` / `split_reply_typed_with_first_limit` (`src/discord_projection.rs`, keeping `split_reply_owned*` backward-compatible), and update delivery rejection paths (`src/daemon/turn.rs`, `src/lane_runtime.rs`, `src/daemon/desktop_ipc.rs`) so `NO_REPLY` and empty outputs report `no_reply` / `empty_reply` accurately instead of falsely claiming the reply was oversize.
+
 ## `v0.16.5`
 
 - Allow native `codex` routes switched to `ActiveEngine::Agy` via `/model` to fall back to `fallback_agy_ids` / `fallback_agy_executable` in `one_shot` mode instead of returning `runtime_unsupported` (`src/daemon/turn.rs`).

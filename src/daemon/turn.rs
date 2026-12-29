@@ -18,9 +18,9 @@ use crate::{
     desktop_pull::{DEFAULT_OFFLINE_NOTICE_DELAY, DesktopHub, DesktopQueueItem},
     discord::{ReservedFollowup, ReservedHomeSegment, ReservedReply},
     discord_projection::{
-        FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, post_collab_with_flags,
-        post_collab_with_options, post_followup_with_flags, post_with_options, split_reply_owned,
-        split_reply_owned_with_first_limit,
+        FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, SplitReplyError, post_collab_with_flags,
+        post_collab_with_options, post_followup_with_flags, post_with_options,
+        split_reply_owned_with_first_limit, split_reply_typed,
     },
     lane_runtime::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, TURN_MARKER_MAX_KEEP,
@@ -2029,6 +2029,23 @@ fn enqueue_desktop_pull_turn(
     Err("runtime_unsupported")
 }
 
+fn split_error_fallback_notice(err: SplitReplyError, locale: crate::i18n::Locale) -> &'static str {
+    match err {
+        SplitReplyError::Oversize => locale.pick(
+            "Reply exceeded the auto-split limit. Please ask me for a shorter summary (no need to re-run the task).",
+            "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。",
+        ),
+        SplitReplyError::NoReply => locale.pick(
+            "The model returned only a silent marker (`NO_REPLY`) with no visible reply; please follow up if you expected an answer.",
+            "本轮模型仅返回了静默标记（`NO_REPLY`），未输出可见正文；若预期应有答复请直接追问。",
+        ),
+        SplitReplyError::Empty | SplitReplyError::Invalid => locale.pick(
+            "No deliverable text was produced for this turn; please retry or ask me to restate.",
+            "本轮未产生可投递的有效文本，请重试或让我重述。",
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn deliver_collab_to_home(
     ctx: &LaneContext,
@@ -2179,17 +2196,19 @@ fn deliver_collab_to_home(
                     if sum_home.encode_utf16().count() <= 2000 {
                         (vec![sum_home], vec![pkg.attachment])
                     } else {
-                        match split_reply_owned(wire_text(&full_home)) {
+                        match split_reply_typed(wire_text(&full_home)) {
                             Ok(p) => (p, plan.inline.attachments),
-                            Err(_) => {
-                                mark("oversize")?;
+                            Err(err) => {
+                                mark(err.as_code())?;
+                                let _ = super::emit(json!({
+                                    "reply_split_rejected": msg.id,
+                                    "lane": ctx.route.spec.lane_key,
+                                    "reason": err.as_code(),
+                                }));
                                 (
                                     vec![format!(
                                         "{home_header}\n\n{}",
-                                        ctx.daemon.default_locale.pick(
-                                            "Reply exceeded the auto-split limit. Please ask me for a shorter summary (no need to re-run the task).",
-                                            "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
-                                        )
+                                        split_error_fallback_notice(err, ctx.daemon.default_locale)
                                     )],
                                     Vec::new(),
                                 )
@@ -2197,17 +2216,19 @@ fn deliver_collab_to_home(
                         }
                     }
                 }
-                None => match split_reply_owned(wire_text(&full_home)) {
+                None => match split_reply_typed(wire_text(&full_home)) {
                     Ok(parts) => (parts, plan.inline.attachments),
-                    Err(_) => {
-                        mark("oversize")?;
+                    Err(err) => {
+                        mark(err.as_code())?;
+                        let _ = super::emit(json!({
+                            "reply_split_rejected": msg.id,
+                            "lane": ctx.route.spec.lane_key,
+                            "reason": err.as_code(),
+                        }));
                         (
                             vec![format!(
                                 "{home_header}\n\n{}",
-                                ctx.daemon.default_locale.pick(
-                                    "Reply exceeded the auto-split limit. Please ask me for a shorter summary (no need to re-run the task).",
-                                    "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。"
-                                )
+                                split_error_fallback_notice(err, ctx.daemon.default_locale)
                             )],
                             Vec::new(),
                         )
@@ -2641,18 +2662,18 @@ fn deliver_inline_turn(
                 overflow_fallback_text = Some(final_text);
                 (vec![pkg.summary_text], vec![pkg.attachment])
             } else {
-                match split_reply_owned(wire_text(&final_text)) {
+                match split_reply_typed(wire_text(&final_text)) {
                     Ok(parts) => (parts, plan.inline.attachments),
-                    Err(_) => {
-                        mark("oversize")?;
+                    Err(err) => {
+                        mark(err.as_code())?;
+                        let _ = super::emit(json!({
+                            "reply_split_rejected": msg.id,
+                            "lane": ctx.route.spec.lane_key,
+                            "reason": err.as_code(),
+                        }));
                         (
                             vec![
-                                ctx.daemon
-                                    .default_locale
-                                    .pick(
-                                        "Reply exceeded the auto-split limit. Please ask me for a shorter summary (no need to re-run the task).",
-                                        "本轮回复过长（超过自动分段上限），请让我精简复述。无需重新执行任务。",
-                                    )
+                                split_error_fallback_notice(err, ctx.daemon.default_locale)
                                     .to_owned(),
                             ],
                             Vec::new(),
@@ -2894,7 +2915,7 @@ fn deliver_inline_turn(
                 {
                     // Overflow attachment upload never landed on Discord; degrade cleanly
                     // to standard segmented plain-text delivery without dropping the reply.
-                    if let Ok(fb_parts) = split_reply_owned(wire_text(&fb_text)) {
+                    if let Ok(fb_parts) = split_reply_typed(wire_text(&fb_text)) {
                         let mut fb_prev: Option<Id> = None;
                         for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
                             let fb_flags = segment_flags(base_flags, fb_idx, fb_part);
@@ -4353,5 +4374,23 @@ for raw in sys.stdin:
             "runtime_unsupported"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_error_fallback_notice_never_reports_no_reply_or_empty_as_oversize() {
+        use crate::i18n::Locale;
+        let nr_zh = split_error_fallback_notice(SplitReplyError::NoReply, Locale::ZhCn);
+        let nr_en = split_error_fallback_notice(SplitReplyError::NoReply, Locale::En);
+        assert!(nr_zh.contains("NO_REPLY") && !nr_zh.contains("过长"));
+        assert!(nr_en.contains("NO_REPLY") && !nr_en.contains("auto-split"));
+
+        let em_zh = split_error_fallback_notice(SplitReplyError::Empty, Locale::ZhCn);
+        let em_en = split_error_fallback_notice(SplitReplyError::Empty, Locale::En);
+        assert!(!em_zh.contains("过长"));
+        assert!(!em_en.contains("auto-split"));
+
+        assert!(
+            split_error_fallback_notice(SplitReplyError::Oversize, Locale::ZhCn).contains("过长")
+        );
     }
 }

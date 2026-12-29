@@ -6,9 +6,9 @@ use crate::{
     desktop_pull::{DesktopHub, DesktopIpcRequest, DesktopQueueItem},
     discord::{ReservedFollowup, ReservedHomeSegment, ReservedReply},
     discord_projection::{
-        FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, post_collab_with_flags,
-        post_collab_with_options, post_followup_with_flags, post_with_options, split_reply_owned,
-        split_reply_owned_with_first_limit,
+        FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, SplitReplyError, post_collab_with_flags,
+        post_collab_with_options, post_followup_with_flags, post_with_options, split_reply_typed,
+        split_reply_typed_with_first_limit,
     },
     lane_runtime::{
         Result, append_owner_subtext_mention, append_owner_subtext_to_first_segment,
@@ -934,7 +934,7 @@ pub(crate) fn handle_desktop_send_ex(
         let home_header = format_home_collab_header(&item.sender_label, &bridge_url, hop_badge);
         let safe_body = strip_peer_bot_mentions(&formatted, cr);
         let full_home = format!("{home_header}\n\n{}", safe_body.trim());
-        let parts = split_reply_owned(wire_text(&full_home)).map_err(|_| "oversize")?;
+        let parts = split_reply_typed(wire_text(&full_home)).map_err(SplitReplyError::as_code)?;
         let mut prev_home = orig;
         for (idx, part) in parts.iter().enumerate() {
             let seg_flags = super::turn::segment_flags(home_base_flags, idx, part);
@@ -1100,11 +1100,11 @@ pub(crate) fn handle_desktop_send_ex(
                 overflow_fallback_text = Some(prepared_text.clone());
                 (vec![sum_text], vec![pkg.attachment.clone()])
             } else {
-                let raw_parts = split_reply_owned_with_first_limit(
+                let raw_parts = split_reply_typed_with_first_limit(
                     wire_text(&prepared_text),
                     2000usize.saturating_sub(suffix_utf16),
                 )
-                .map_err(|_| "oversize")?;
+                .map_err(SplitReplyError::as_code)?;
                 let segs = if use_l2_owner_reply {
                     append_owner_subtext_to_first_segment(raw_parts, Some(owner_uid))
                 } else {
@@ -1113,11 +1113,11 @@ pub(crate) fn handle_desktop_send_ex(
                 (segs, attachments.clone())
             }
         } else {
-            let raw_parts = split_reply_owned_with_first_limit(
+            let raw_parts = split_reply_typed_with_first_limit(
                 wire_text(&prepared_text),
                 2000usize.saturating_sub(suffix_utf16),
             )
-            .map_err(|_| "oversize")?;
+            .map_err(SplitReplyError::as_code)?;
             let segs = if use_l2_owner_reply {
                 append_owner_subtext_to_first_segment(raw_parts, Some(owner_uid))
             } else {
@@ -1216,11 +1216,11 @@ pub(crate) fn handle_desktop_send_ex(
                         && matches!(reason, "receipt_no_pair" | "preflight")
                         && let Some(fb_text) = overflow_fallback_text.take()
                     {
-                        let raw_fb = split_reply_owned_with_first_limit(
+                        let raw_fb = split_reply_typed_with_first_limit(
                             wire_text(&fb_text),
                             2000usize.saturating_sub(suffix_utf16),
                         )
-                        .map_err(|_| "oversize")?;
+                        .map_err(SplitReplyError::as_code)?;
                         let fb_parts = if use_l2_owner_reply {
                             append_owner_subtext_to_first_segment(raw_fb, Some(owner_uid))
                         } else {

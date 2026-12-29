@@ -863,7 +863,10 @@ impl AgyOutputAccumulator {
             if chunk.trim().is_empty() {
                 return;
             }
-            self.fallback_segment = Some(std::mem::take(&mut self.current_segment));
+            let prev = std::mem::take(&mut self.current_segment);
+            if !super::engines::is_silent_reply_sentinel(&prev) {
+                self.fallback_segment = Some(prev);
+            }
             self.saw_tool_after_text = false;
         }
         let budget = self.max_chars.saturating_sub(self.committed_len);
@@ -873,10 +876,16 @@ impl AgyOutputAccumulator {
     }
 
     fn on_prompt_superseded(&mut self) {
-        let seg = if !self.current_segment.trim().is_empty() {
-            std::mem::take(&mut self.current_segment)
+        let cur = std::mem::take(&mut self.current_segment);
+        let fb = self.fallback_segment.take().unwrap_or_default();
+        let seg = if !cur.trim().is_empty() && !super::engines::is_silent_reply_sentinel(&cur) {
+            cur
+        } else if !fb.trim().is_empty() && !super::engines::is_silent_reply_sentinel(&fb) {
+            fb
+        } else if !cur.trim().is_empty() {
+            cur
         } else {
-            self.fallback_segment.take().unwrap_or_default()
+            fb
         };
         let trimmed = seg.trim();
         if !trimmed.is_empty() {
@@ -2898,5 +2907,36 @@ for raw in sys.stdin:
             Some("gemini-4-hydrogen-tiered-xhigh")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_output_accumulator_preserves_substantive_reply_over_trailing_silent_sentinels() {
+        // 1. Substantive reply -> tool -> NO_REPLY preserves substantive reply.
+        let mut acc1 = AgyOutputAccumulator::new(1024);
+        acc1.push_chunk("Complete travel guide.");
+        acc1.on_tool_or_plan();
+        acc1.push_chunk("NO_REPLY");
+        assert_eq!(acc1.finish(), "Complete travel guide.");
+
+        // 2. Substantive reply -> tool -> NO_REPLY -> tool -> SILENT keeps substantive reply.
+        let mut acc2 = AgyOutputAccumulator::new(1024);
+        acc2.push_chunk("Complete travel guide.");
+        acc2.on_tool_or_plan();
+        acc2.push_chunk("NO_REPLY");
+        acc2.on_tool_or_plan();
+        acc2.push_chunk("SILENT");
+        assert_eq!(acc2.finish(), "Complete travel guide.");
+
+        // 3. Pure NO_REPLY turn remains NO_REPLY.
+        let mut acc3 = AgyOutputAccumulator::new(1024);
+        acc3.push_chunk("NO_REPLY");
+        assert_eq!(acc3.finish(), "NO_REPLY");
+
+        // 4. Transition narration -> tool -> real final reply keeps only the final reply.
+        let mut acc4 = AgyOutputAccumulator::new(1024);
+        acc4.push_chunk("Running command...");
+        acc4.on_tool_or_plan();
+        acc4.push_chunk("All checks passed.");
+        assert_eq!(acc4.finish(), "All checks passed.");
     }
 }

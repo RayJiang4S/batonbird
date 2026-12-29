@@ -113,6 +113,43 @@ fn grok_tool_detail(input: &Value) -> Option<String> {
     None
 }
 
+fn select_grok_final_message(
+    saw_tool: bool,
+    post_tool_texts: &[String],
+    all_assistant_texts: &[String],
+    result_text: Option<String>,
+) -> Option<String> {
+    let last_non_silent = |texts: &[String]| {
+        texts
+            .iter()
+            .rev()
+            .find(|t| !t.trim().is_empty() && !super::is_silent_reply_sentinel(t))
+            .cloned()
+    };
+    if saw_tool && !post_tool_texts.is_empty() {
+        if post_tool_texts
+            .iter()
+            .all(|t| super::is_silent_reply_sentinel(t))
+            && let Some(prev) = last_non_silent(all_assistant_texts)
+        {
+            return Some(prev);
+        }
+        return Some(post_tool_texts.join("\n\n"));
+    }
+    if !saw_tool && all_assistant_texts.len() >= 2 {
+        return Some(all_assistant_texts.join("\n\n"));
+    }
+    if let Some(txt) = result_text {
+        if super::is_silent_reply_sentinel(&txt)
+            && let Some(prev) = last_non_silent(all_assistant_texts)
+        {
+            return Some(prev);
+        }
+        return Some(txt);
+    }
+    (!all_assistant_texts.is_empty()).then(|| all_assistant_texts.join("\n\n"))
+}
+
 pub fn parse_grok_stream<R: BufRead>(
     mut reader: R,
     mut on_obs: impl FnMut(Observation<'_>),
@@ -347,15 +384,12 @@ pub fn parse_grok_stream<R: BufRead>(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                if saw_tool && !post_tool_texts.is_empty() {
-                    out.last_message = Some(post_tool_texts.join("\n\n"));
-                } else if !saw_tool && all_assistant_texts.len() >= 2 {
-                    out.last_message = Some(all_assistant_texts.join("\n\n"));
-                } else if let Some(txt) = result_text {
-                    out.last_message = Some(txt);
-                } else if !all_assistant_texts.is_empty() {
-                    out.last_message = Some(all_assistant_texts.join("\n\n"));
-                }
+                out.last_message = select_grok_final_message(
+                    saw_tool,
+                    &post_tool_texts,
+                    &all_assistant_texts,
+                    result_text,
+                );
                 out.turn_completed = true;
                 on_obs(Observation::Finished);
             }
@@ -619,5 +653,31 @@ mod tests {
             parsed_plain.last_message.as_deref(),
             Some("第一段。\n\n第二段。")
         );
+
+        // Trailing NO_REPLY after a background tool call preserves earlier substantive text.
+        let trailing_silent = [
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Substantive Grok answer."}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u2","name":"run_command","input":{"command":"true"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u2","is_error":false}]}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"NO_REPLY"}]}}"#,
+            r#"{"type":"result","session_id":"g-sess-4","is_error":false,"result":"NO_REPLY"}"#,
+        ]
+        .join("\n");
+        let parsed_silent =
+            parse_grok_stream(Cursor::new(trailing_silent), |_| {}, |_| {}, || {}).unwrap();
+        assert_eq!(
+            parsed_silent.last_message.as_deref(),
+            Some("Substantive Grok answer.")
+        );
+
+        // Pure NO_REPLY turn stays NO_REPLY.
+        let pure_silent = [
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"NO_REPLY"}]}}"#,
+            r#"{"type":"result","session_id":"g-sess-5","is_error":false,"result":"NO_REPLY"}"#,
+        ]
+        .join("\n");
+        let parsed_pure =
+            parse_grok_stream(Cursor::new(pure_silent), |_| {}, |_| {}, || {}).unwrap();
+        assert_eq!(parsed_pure.last_message.as_deref(), Some("NO_REPLY"));
     }
 }

@@ -6,7 +6,7 @@ use crate::{
         CollabSurface, DEFAULT_MAX_AUTO_TURNS, DEFAULT_MAX_HOPS, EscalationReason, InboundActor,
         OutboundDirective, is_restricted_shared_domain, select_collab_sender,
     },
-    discord_projection::split_reply_owned,
+    discord_projection::{SplitReplyError, split_reply_typed},
     live_trace::{LiveEvent, LiveTraceCard, now_epoch_secs},
     liveness::LivenessPolicy,
     neon::{
@@ -1736,7 +1736,7 @@ pub fn prepare_reply_segments(
             home_dir,
         },
     );
-    split_reply_owned(wire_text(&formatted)).map_err(|_| "oversize")
+    split_reply_typed(wire_text(&formatted)).map_err(SplitReplyError::as_code)
 }
 
 pub fn discord_jump_url(guild: Id, channel: Id, message: Id) -> String {

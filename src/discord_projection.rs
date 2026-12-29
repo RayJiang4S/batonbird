@@ -375,12 +375,36 @@ fn split_fence_close(line: &str, ch: char, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitReplyError {
+    Empty,
+    NoReply,
+    Oversize,
+    Invalid,
+}
+
+impl SplitReplyError {
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Empty => "empty_reply",
+            Self::NoReply => "no_reply",
+            Self::Oversize => "oversize",
+            Self::Invalid => "invalid_reply",
+        }
+    }
+}
+
 /// Fence-aware variant of `split_reply`. Produces owned segments (`<= 2000`
 /// UTF-16 units, `<= 12` parts), automatically closing `\n\`\`\`` (or `\n~~~`)
 /// when splitting inside an open fenced code block and reopening the fence with
 /// its original language tag at the start of the next segment.
 pub fn split_reply_owned(text: &str) -> io::Result<Vec<String>> {
-    split_reply_owned_with_first_limit(text, 2000)
+    split_reply_typed(text).map_err(|_| invalid())
+}
+
+/// Typed variant of `split_reply_owned` preserving why splitting was rejected.
+pub fn split_reply_typed(text: &str) -> std::result::Result<Vec<String>, SplitReplyError> {
+    split_reply_typed_with_first_limit(text, 2000)
 }
 
 /// Same as `split_reply_owned`, allowing segment 0 to reserve trailing UTF-16
@@ -389,17 +413,36 @@ pub fn split_reply_owned_with_first_limit(
     text: &str,
     first_max_utf16: usize,
 ) -> io::Result<Vec<String>> {
+    split_reply_typed_with_first_limit(text, first_max_utf16).map_err(|_| invalid())
+}
+
+/// Typed variant of `split_reply_owned_with_first_limit`.
+pub fn split_reply_typed_with_first_limit(
+    text: &str,
+    first_max_utf16: usize,
+) -> std::result::Result<Vec<String>, SplitReplyError> {
     let first_limit = first_max_utf16.clamp(1, 2000);
     let text = text.trim();
-    if text.len() > MAX_REPLY_BYTES || text.is_empty() || text.contains('\0') || text == "NO_REPLY"
-    {
-        return Err(invalid());
+    if text.is_empty() {
+        return Err(SplitReplyError::Empty);
+    }
+    if text == "NO_REPLY" {
+        return Err(SplitReplyError::NoReply);
+    }
+    if text.contains('\0') {
+        return Err(SplitReplyError::Invalid);
+    }
+    if text.len() > MAX_REPLY_BYTES {
+        return Err(SplitReplyError::Oversize);
     }
     let mut rest = text.to_owned();
     let mut parts = Vec::new();
     loop {
-        if parts.len() == MAX_REPLY_PARTS || rest.trim().is_empty() {
-            return Err(invalid());
+        if parts.len() == MAX_REPLY_PARTS {
+            return Err(SplitReplyError::Oversize);
+        }
+        if rest.trim().is_empty() {
+            return Err(SplitReplyError::Invalid);
         }
         let seg_limit = if parts.is_empty() { first_limit } else { 2000 };
         if rest.encode_utf16().count() <= seg_limit {
@@ -505,7 +548,7 @@ pub fn split_reply_owned_with_first_limit(
                 }
             })
             .or(best_cut)
-            .ok_or_else(invalid)?;
+            .ok_or(SplitReplyError::Invalid)?;
 
         let (raw_post, raw_tail) = rest.split_at(split_at);
         let (post, next_rest) = match active_fence {
@@ -531,7 +574,7 @@ pub fn split_reply_owned_with_first_limit(
         };
 
         if post.is_empty() || post.encode_utf16().count() > 2000 {
-            return Err(invalid());
+            return Err(SplitReplyError::Invalid);
         }
         parts.push(post);
         if next_rest.trim().is_empty() {
@@ -1050,5 +1093,39 @@ mod tests {
         let parts = split_reply_owned_with_first_limit(&long, 1980).unwrap();
         assert_eq!(parts.len(), 2);
         assert!(parts[0].encode_utf16().count() <= 1980);
+    }
+
+    #[test]
+    fn split_reply_typed_distinguishes_empty_no_reply_oversize_and_invalid() {
+        assert_eq!(split_reply_typed(""), Err(SplitReplyError::Empty));
+        assert_eq!(split_reply_typed("   \n "), Err(SplitReplyError::Empty));
+        assert_eq!(split_reply_typed("NO_REPLY"), Err(SplitReplyError::NoReply));
+        assert_eq!(
+            split_reply_typed(" NO_REPLY "),
+            Err(SplitReplyError::NoReply)
+        );
+        assert_eq!(split_reply_typed("a\0b"), Err(SplitReplyError::Invalid));
+        let too_many_bytes = "x".repeat(MAX_REPLY_BYTES + 1);
+        assert_eq!(
+            split_reply_typed(&too_many_bytes),
+            Err(SplitReplyError::Oversize)
+        );
+        let too_many_parts = std::iter::repeat_n("word ".repeat(390), MAX_REPLY_PARTS + 2)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(too_many_parts.len() <= MAX_REPLY_BYTES);
+        assert_eq!(
+            split_reply_typed(&too_many_parts),
+            Err(SplitReplyError::Oversize)
+        );
+        let unsplittable = format!("a{}", "\u{0301}".repeat(2100));
+        assert_eq!(
+            split_reply_typed(&unsplittable),
+            Err(SplitReplyError::Invalid)
+        );
+        assert_eq!(SplitReplyError::Empty.as_code(), "empty_reply");
+        assert_eq!(SplitReplyError::NoReply.as_code(), "no_reply");
+        assert_eq!(SplitReplyError::Oversize.as_code(), "oversize");
+        assert_eq!(SplitReplyError::Invalid.as_code(), "invalid_reply");
     }
 }

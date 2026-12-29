@@ -210,7 +210,7 @@ pub(crate) fn effective_lane_model_and_pool(
     locale: Locale,
 ) -> (String, String, Option<String>, QuotaPool, Option<bool>) {
     match &route.spec.runtime {
-        DaemonRuntimeSpec::DesktopPull { .. } => {
+        DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => {
             let eff_tp = super::overrides::effective_route_desktop_transcript_path(route, ov);
             let eff_conv = super::overrides::effective_route_desktop_conversation(route, ov)
                 .unwrap_or_default();
@@ -225,10 +225,21 @@ pub(crate) fn effective_lane_model_and_pool(
                         pool,
                     )
                 }
-                None => (
-                    locale.pick("Syncing session…", "等待会话同步").to_owned(),
-                    QuotaPool::Gemini,
-                ),
+                None => {
+                    if let Some(m) = desktop_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    {
+                        let pool = pool_for_model(m, "desktop_pull");
+                        (catalog.format_effective_label(m, None, None), pool)
+                    } else {
+                        (
+                            locale.pick("Syncing session…", "等待会话同步").to_owned(),
+                            QuotaPool::Gemini,
+                        )
+                    }
+                }
             };
             (
                 locale.pick("Desktop sync", "桌面协同").to_owned(),

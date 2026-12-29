@@ -1385,6 +1385,17 @@ pub fn synthesize_compiled_route(
             mirror_scope: rec.mirror_scope,
             delivery: rec.desktop_delivery,
             desktop_reply_mode: rec.desktop_reply_mode,
+            desktop_model: rec
+                .model
+                .as_deref()
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .map(str::to_owned)
+                .or_else(|| {
+                    daemon
+                        .hot_local_peer(actor)
+                        .and_then(|lp| lp.desktop_model)
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                }),
         }
     } else {
         let (profile, worker, models) = fallback_agy_ids(daemon, bot.bot);

@@ -387,6 +387,8 @@ fn sidecar_poll_ack_requeue_backoff_and_state_report() {
         conversation_id: "conv-1".to_owned(),
         delivery: "push".to_owned(),
         as_user_human: false,
+        as_user_model: None,
+        as_user_model_source: None,
     };
     let item = DesktopQueueItem {
         seq: 1,
@@ -493,6 +495,8 @@ fn inbound_fingerprint_ledger_matches_at_claim_time_clears_on_nack_and_skips_one
         conversation_id: "conv-p".to_owned(),
         delivery: "push".to_owned(),
         as_user_human: true,
+        as_user_model: Some("gemini-4-neon-high".to_owned()),
+        as_user_model_source: Some("config".to_owned()),
     };
     let mut item = sample_item("perf", 801);
     item.prompt = "Check OKR".to_owned();
@@ -506,6 +510,7 @@ fn inbound_fingerprint_ledger_matches_at_claim_time_clears_on_nack_and_skips_one
         &stop,
     );
     assert_eq!(poll["items"][0]["as_user"], true);
+    assert_eq!(poll["items"][0]["model"], "gemini-4-neon-high");
     let fp = normalize_inbound_fingerprint("📱 Discord\nCheck OKR");
     // Failed ACK removes unmatched claim-time entry.
     let nack = hub.sidecar_ack("perf", 801, false, Some("exit_1"));
@@ -525,6 +530,8 @@ fn inbound_fingerprint_ledger_matches_at_claim_time_clears_on_nack_and_skips_one
         conversation_id: "conv-p2".to_owned(),
         delivery: "push".to_owned(),
         as_user_human: true,
+        as_user_model: Some("gemini-4-neon-high".to_owned()),
+        as_user_model_source: Some("config".to_owned()),
     };
     let mut peer = sample_item("p2", 802);
     peer.one_way_wakeup = true;
@@ -538,6 +545,7 @@ fn inbound_fingerprint_ledger_matches_at_claim_time_clears_on_nack_and_skips_one
         &stop,
     );
     assert_eq!(p_peer["items"][0]["as_user"], false);
+    assert!(p_peer["items"][0].get("model").is_none());
     let _ = hub2.sidecar_ack("p2", 802, true, None);
 
     let mut human = sample_item("p2", 803);
@@ -1164,6 +1172,192 @@ fn transcript_recently_active_detects_fresh_file_and_rejects_missing() {
         Some(&path),
         Duration::from_secs(60)
     ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn annotation_plan_execute_and_tiered_fallback_recovery_and_cache_invalidation() {
+    // Quoted/nested tokens must not spoof top-level plan_execute:true.
+    assert!(!parse_annotation_plan_execute_str(
+        r#"title:"plan_execute:true" meta:{plan_execute:true}"#
+    ));
+    assert!(parse_annotation_plan_execute_str(
+        r#"title:"foo" plan_execute: true pinned:true"#
+    ));
+    assert!(!parse_annotation_plan_execute_str(
+        r#"title:"foo" plan_execute:false"#
+    ));
+    assert!(!parse_annotation_plan_execute_str(
+        r#"title:"foo" plan_execute:trueish"#
+    ));
+
+    let root = temp_dir("ann-model-resolve");
+    let cid = "29b4090c-db1c-4d43-9fff-873501204f2d";
+    let logs = root.join("brain").join(cid).join(".system_generated/logs");
+    let ann_dir = root.join("annotations");
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(&ann_dir).unwrap();
+    let tr = logs.join("transcript.jsonl");
+    let ann = ann_dir.join(format!("{cid}.pbtxt"));
+
+    // 1. aiaa exact regression: annotation exists WITHOUT plan_execute:true,
+    // older Plan mode message exists, and PLANNER_RESPONSE drifted to tiered fallback.
+    let content_aiaa = concat!(
+        r#"{"type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini Neon (High).</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"Plan mode is off: this turn runs on the execution model."}"#,
+        "\n",
+        r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-tiered-xhigh","tool_calls":[]}"#,
+        "\n",
+    );
+    fs::write(&tr, content_aiaa).unwrap();
+    fs::write(&ann, r#"title:"aiaa" pinned:true"#).unwrap();
+    assert_eq!(
+        read_latest_transcript_model_info(&tr),
+        Some(TranscriptModelInfo {
+            model: "gemini-4-neon-high".to_owned(),
+            effort: Some("high".to_owned()),
+        })
+    );
+
+    // 2. Switching annotation to plan_execute:true upgrades Gemini Neon (High) to Orchestrator (Neon)
+    // even when transcript has zero Plan mode messages.
+    let content_no_plan_msg = concat!(
+        r#"{"type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini Neon (High).</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#,
+        "\n",
+    );
+    fs::write(&tr, content_no_plan_msg).unwrap();
+    fs::write(&ann, r#"title:"perf" plan_execute:true"#).unwrap();
+    assert_eq!(
+        read_latest_transcript_model_info(&tr),
+        Some(TranscriptModelInfo {
+            model: crate::neon::MODEL.to_owned(),
+            effort: Some("high".to_owned()),
+        })
+    );
+
+    // 3. Claude Opus 5.5 (High) drifted to gemini-4-hydrogen-tiered-xhigh recovers cleanly.
+    let content_claude = concat!(
+        r#"{"type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Claude Opus 5.5 (High).</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-tiered-xhigh","tool_calls":[]}"#,
+        "\n",
+    );
+    fs::write(&tr, content_claude).unwrap();
+    fs::write(&ann, r#"title:"claude""#).unwrap();
+    assert_eq!(
+        read_latest_transcript_model_info(&tr),
+        Some(TranscriptModelInfo {
+            model: "claude-opus-5-5-high".to_owned(),
+            effort: Some("high".to_owned()),
+        })
+    );
+
+    // 4. Large transcript cache invalidates when annotations/<cid>.pbtxt changes plan_execute.
+    let mut big = String::from(
+        r#"{"type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini Neon (High).</USER_SETTINGS_CHANGE>"}"#,
+    );
+    big.push('\n');
+    let pad = format!(
+        "{}\n",
+        json!({"type": "GENERIC", "content": "p".repeat(1024)})
+    );
+    while big.len() < (MODEL_TAIL_WINDOW_BYTES as usize) + 4096 {
+        big.push_str(&pad);
+    }
+    big.push_str(
+        r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-tiered-xhigh","tool_calls":[]}"#,
+    );
+    big.push('\n');
+    fs::write(&tr, &big).unwrap();
+    fs::write(&ann, r#"title:"big""#).unwrap();
+    assert_eq!(
+        read_latest_transcript_model_info(&tr).map(|i| i.model),
+        Some("gemini-4-neon-high".to_owned())
+    );
+    // Change annotation content & length so ann_sig definitely changes without touching transcript.
+    fs::write(&ann, r#"title:"big" plan_execute:true pinned:true"#).unwrap();
+    assert_eq!(
+        read_latest_transcript_model_info(&tr).map(|i| i.model),
+        Some(crate::neon::MODEL.to_owned())
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sidecar_poll_fails_closed_when_as_user_model_missing_or_invalid() {
+    let dir = temp_dir("sidecar-as-user-fail-closed");
+    let mut queues = BTreeMap::new();
+    queues.insert(
+        "u1".to_owned(),
+        DesktopQueue::open(&dir.join("u1")).unwrap(),
+    );
+    queues.insert(
+        "u2".to_owned(),
+        DesktopQueue::open(&dir.join("u2")).unwrap(),
+    );
+    let hub = DesktopHub::new(queues);
+    hub.set_push_actor("u1", true);
+    hub.set_push_actor("u2", true);
+    let stop = AtomicBool::new(false);
+
+    // u1 has no resolved model; u2 has a disallowed tiered fallback ID.
+    let targets = vec![
+        SidecarWatchTarget {
+            actor: "u1".to_owned(),
+            conversation_id: "conv-u1".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+            as_user_model: None,
+            as_user_model_source: Some("unresolved".to_owned()),
+        },
+        SidecarWatchTarget {
+            actor: "u2".to_owned(),
+            conversation_id: "conv-u2".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+            as_user_model: Some("gemini-4-hydrogen-tiered-xhigh".to_owned()),
+            as_user_model_source: Some("transcript".to_owned()),
+        },
+    ];
+    let mut m1 = sample_item("u1", 9001);
+    m1.prompt = "Hello U1".to_owned();
+    let mut m2 = sample_item("u2", 9002);
+    m2.prompt = "Hello U2".to_owned();
+    hub.enqueue_local_notify(m1).unwrap();
+    hub.enqueue_local_notify(m2).unwrap();
+
+    let poll = hub.sidecar_poll(
+        &targets,
+        crate::i18n::Locale::En,
+        Duration::ZERO,
+        Some("0.16.3"),
+        &stop,
+    );
+    let items = poll["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for it in items {
+        assert_eq!(it["as_user"], false);
+        assert!(it.get("model").is_none());
+        assert_eq!(it["title"], "BatonBird Discord");
+        assert!(it["content"].as_str().unwrap().contains("batonbird reply"));
+    }
+    let fp1 = normalize_inbound_fingerprint("📱 Discord\nHello U1");
+    let fp2 = normalize_inbound_fingerprint("📱 Discord\nHello U2");
+    assert!(hub.match_pushed_inbound_user_input("u1", 1, fp1).is_none());
+    assert!(hub.match_pushed_inbound_user_input("u2", 1, fp2).is_none());
+
+    let st = hub.sidecar_status_json();
+    assert_eq!(st["as_user_models"]["u1"]["source"], "unresolved");
+    assert!(st["as_user_models"]["u1"]["model"].is_null());
+    assert_eq!(
+        st["as_user_models"]["u2"]["model"],
+        "gemini-4-hydrogen-tiered-xhigh"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2596,6 +2790,8 @@ fn sidecar_busy_gating_defers_one_way_while_running_without_blocking_human_or_de
         conversation_id: "conv-ops".to_owned(),
         delivery: "push".to_owned(),
         as_user_human: true,
+        as_user_model: Some("gemini-4-neon-high".to_owned()),
+        as_user_model_source: Some("config".to_owned()),
     }];
     let stop = AtomicBool::new(false);
 
@@ -2737,6 +2933,8 @@ fn one_way_wakeup_skipped_for_passive_observed_actor_and_cleans_trace_configs() 
         conversation_id: "conv-lead".to_owned(),
         delivery: "push".to_owned(),
         as_user_human: true,
+        as_user_model: Some("gemini-4-neon-high".to_owned()),
+        as_user_model_source: Some("config".to_owned()),
     }];
     let stop = AtomicBool::new(false);
     let p = hub.sidecar_poll(
@@ -2777,6 +2975,8 @@ fn one_way_wakeup_on_non_passive_actor_settles_via_sidecar_idle_and_grace() {
         conversation_id: "conv-c".to_owned(),
         delivery: "push".to_owned(),
         as_user_human: false,
+        as_user_model: None,
+        as_user_model_source: None,
     }];
     let stop = AtomicBool::new(false);
 

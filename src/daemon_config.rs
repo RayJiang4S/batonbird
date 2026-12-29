@@ -222,6 +222,8 @@ pub enum DaemonRuntimeSpec {
         delivery: DesktopDeliveryMode,
         #[serde(default)]
         desktop_reply_mode: DesktopReplyMode,
+        #[serde(default)]
+        desktop_model: Option<String>,
     },
 }
 
@@ -333,6 +335,8 @@ pub struct LocalPeerSpec {
     pub delivery: DesktopDeliveryMode,
     #[serde(default)]
     pub desktop_reply_mode: DesktopReplyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_model: Option<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -773,6 +777,7 @@ pub struct CompiledRoute {
 pub(crate) struct HotDaemonState {
     pub(crate) route_deliveries: BTreeMap<String, DesktopDeliveryMode>,
     pub(crate) route_reply_modes: BTreeMap<String, DesktopReplyMode>,
+    pub(crate) route_desktop_models: BTreeMap<String, Option<String>>,
     pub(crate) ephemeral_deliveries: BTreeMap<String, DesktopDeliveryMode>,
     pub(crate) local_peers: BTreeMap<String, LocalPeerSpec>,
     pub(crate) lifecycle_hooks: Vec<LifecycleHookSpec>,
@@ -933,6 +938,13 @@ impl ValidatedDaemon {
             {
                 return Err("daemon_desktop_reply_mode_forbidden");
             }
+            if lp
+                .desktop_model
+                .as_deref()
+                .is_some_and(|m| !crate::neon::is_valid_desktop_model(m))
+            {
+                return Err("daemon_desktop_model_invalid");
+            }
             if local_peers
                 .insert(lp.actor_key.clone(), lp.clone())
                 .is_some()
@@ -1069,6 +1081,7 @@ impl ValidatedDaemon {
                 conversation,
                 transcript_path,
                 workspace_root,
+                desktop_model,
                 ..
             } = &spec.runtime
             {
@@ -1084,6 +1097,12 @@ impl ValidatedDaemon {
                     && !valid_abs_no_parent(ws)
                 {
                     return Err("daemon_workspace_root_invalid");
+                }
+                if desktop_model
+                    .as_deref()
+                    .is_some_and(|m| !crate::neon::is_valid_desktop_model(m))
+                {
+                    return Err("daemon_desktop_model_invalid");
                 }
             }
 
@@ -1354,20 +1373,29 @@ impl ValidatedDaemon {
 
         let mut route_deliveries = BTreeMap::new();
         let mut route_reply_modes = BTreeMap::new();
+        let mut route_desktop_models = BTreeMap::new();
         for route in &routes {
             if let DaemonRuntimeSpec::DesktopPull {
                 delivery,
                 desktop_reply_mode,
+                desktop_model,
                 ..
             } = &route.spec.runtime
             {
                 route_deliveries.insert(route.spec.lane_key.clone(), *delivery);
                 route_reply_modes.insert(route.spec.lane_key.clone(), *desktop_reply_mode);
+                let norm_model = desktop_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                route_desktop_models.insert(route.spec.lane_key.clone(), norm_model);
             }
         }
         let hot = Arc::new(RwLock::new(HotDaemonState {
             route_deliveries,
             route_reply_modes,
+            route_desktop_models,
             ephemeral_deliveries: BTreeMap::new(),
             local_peers: local_peers.clone(),
             lifecycle_hooks: cfg.lifecycle_hooks.clone(),
@@ -1499,6 +1527,43 @@ impl ValidatedDaemon {
         fallback
     }
 
+    pub(crate) fn effective_route_desktop_model(
+        &self,
+        lane_key: &str,
+        fallback: Option<&str>,
+    ) -> Option<String> {
+        if let Ok(hot) = self.hot.read()
+            && let Some(m) = hot.route_desktop_models.get(lane_key)
+        {
+            return m.clone();
+        }
+        fallback
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn effective_local_peer_desktop_model(
+        &self,
+        actor_key: &str,
+        fallback: Option<&str>,
+    ) -> Option<String> {
+        if let Ok(hot) = self.hot.read()
+            && let Some(lp) = hot.local_peers.get(actor_key)
+        {
+            return lp
+                .desktop_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        fallback
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
     pub(crate) fn hot_local_peer(&self, actor_key: &str) -> Option<LocalPeerSpec> {
         self.hot.read().ok()?.local_peers.get(actor_key).cloned()
     }
@@ -1578,11 +1643,13 @@ impl ValidatedDaemon {
                     if let DaemonRuntimeSpec::DesktopPull {
                         delivery,
                         desktop_reply_mode,
+                        desktop_model,
                         ..
                     } = &mut copy.runtime
                     {
                         *delivery = DesktopDeliveryMode::Pull;
                         *desktop_reply_mode = DesktopReplyMode::Manual;
+                        *desktop_model = None;
                     }
                     copy
                 })
@@ -1613,15 +1680,23 @@ impl ValidatedDaemon {
 
         let mut fresh_route_deliveries = BTreeMap::new();
         let mut fresh_route_reply_modes = BTreeMap::new();
+        let mut fresh_route_desktop_models = BTreeMap::new();
         for route in &fresh.routes {
             if let DaemonRuntimeSpec::DesktopPull {
                 delivery,
                 desktop_reply_mode,
+                desktop_model,
                 ..
             } = &route.spec.runtime
             {
                 fresh_route_deliveries.insert(route.spec.lane_key.clone(), *delivery);
                 fresh_route_reply_modes.insert(route.spec.lane_key.clone(), *desktop_reply_mode);
+                let norm_model = desktop_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                fresh_route_desktop_models.insert(route.spec.lane_key.clone(), norm_model);
             }
         }
         let mut touched: BTreeSet<String> = BTreeSet::new();
@@ -1655,6 +1730,9 @@ impl ValidatedDaemon {
             if hot.route_reply_modes != fresh_route_reply_modes {
                 reloaded_fields.push("routes.desktop_reply_mode".to_owned());
             }
+            if hot.route_desktop_models != fresh_route_desktop_models {
+                reloaded_fields.push("routes.desktop_model".to_owned());
+            }
             if hot.local_peers != fresh.local_peers {
                 reloaded_fields.push("local_peers".to_owned());
             }
@@ -1672,6 +1750,7 @@ impl ValidatedDaemon {
             }
             hot.route_deliveries = fresh_route_deliveries;
             hot.route_reply_modes = fresh_route_reply_modes;
+            hot.route_desktop_models = fresh_route_desktop_models;
             hot.ephemeral_deliveries.clear();
             hot.local_peers = fresh.local_peers.clone();
             hot.lifecycle_hooks = fresh.config.lifecycle_hooks.clone();
@@ -3779,5 +3858,99 @@ mod tests {
             .unwrap_err(),
             "daemon_desktop_reply_mode_forbidden"
         );
+    }
+
+    #[test]
+    fn desktop_model_validates_strict_allowlist_and_hot_reloads() {
+        let mut doc = synthetic_multi_bot_json();
+        doc["routes"][2]["mode"] = json!("active");
+        doc["routes"][2]["runtime"]["delivery"] = json!("push");
+        doc["routes"][2]["runtime"]["desktop_reply_mode"] = json!("auto");
+        doc["routes"][2]["runtime"]["desktop_model"] = json!("gemini-4-neon-high");
+        doc["local_peers"] = json!([
+            {
+                "actor_key": "sub-model",
+                "trust_domain": "personal",
+                "queue_dir": "/private/tmp/q-model",
+                "transcript_path": "/private/tmp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl",
+                "delivery": "push",
+                "desktop_reply_mode": "auto",
+                "desktop_model": "gemini-pro-orchestrator-neon"
+            }
+        ]);
+        let compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            compiled
+                .effective_route_desktop_model("lead-main-solo", None)
+                .as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            compiled
+                .effective_local_peer_desktop_model("sub-model", None)
+                .as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+
+        let mut next = doc.clone();
+        next["routes"][2]["runtime"]["desktop_model"] = json!("gemini-4-carbon-high");
+        next["local_peers"][0]["desktop_model"] = json!("gemini-helium-high");
+        let fresh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&next).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = compiled.apply_hot_reload(&fresh);
+        assert!(
+            report
+                .reloaded_fields
+                .iter()
+                .any(|f| f == "routes.desktop_model")
+        );
+        assert!(report.reloaded_fields.iter().any(|f| f == "local_peers"));
+        assert!(!report.restart_required.iter().any(|f| f == "routes"));
+        assert_eq!(
+            compiled
+                .effective_route_desktop_model("lead-main-solo", None)
+                .as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+        assert_eq!(
+            compiled
+                .effective_local_peer_desktop_model("sub-model", None)
+                .as_deref(),
+            Some("gemini-helium-high")
+        );
+
+        for bad_model in [
+            "pro",
+            "flash",
+            "gemini-4-hydrogen-tiered-xhigh",
+            "bad-model",
+        ] {
+            let mut bad_route = doc.clone();
+            bad_route["routes"][2]["runtime"]["desktop_model"] = json!(bad_model);
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_route).unwrap())
+                        .unwrap()
+                )
+                .unwrap_err(),
+                "daemon_desktop_model_invalid",
+                "route model={bad_model}"
+            );
+            let mut bad_lp = doc.clone();
+            bad_lp["local_peers"][0]["desktop_model"] = json!(bad_model);
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_lp).unwrap()).unwrap()
+                )
+                .unwrap_err(),
+                "daemon_desktop_model_invalid",
+                "lp model={bad_model}"
+            );
+        }
     }
 }

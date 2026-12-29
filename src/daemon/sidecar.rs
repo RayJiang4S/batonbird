@@ -7,8 +7,11 @@
 //! - Never logs `ANTIGRAVITY_CSRF_TOKEN`.
 //! - Opt-in `--as-user` strictly for human Discord messages when a route,
 //!   clone, or local peer enables `desktop_reply_mode: "auto"` (Single-Write
-//!   Bridge). Never passes `--as-user` for `peer_bus` / one-way wakeups, and
-//!   never combines `--as-user` with `--title` or `--model`.
+//!   Bridge). Always pairs `--as-user` with a validated exact `--model=<id>`
+//!   (rejecting aliases and tiered fallback IDs) because omitting `--model`
+//!   reverts Antigravity Desktop to the conversation's creation/default model.
+//!   Never passes `--as-user` for `peer_bus` / one-way wakeups, and never
+//!   combines `--as-user` with `--title`.
 //! - Exits cleanly (`Ok(())`) when `daemon_version` diverges from the sidecar
 //!   binary's version so Antigravity App's `restart_policy: "always"` restarts
 //!   the sidecar on the upgraded binary automatically.
@@ -638,8 +641,9 @@ pub(crate) fn execute_sidecar_command_job(
 
 /// Push a single message to a desktop Antigravity conversation via official
 /// `agentapi send-message`. When `as_user` is true, omits `--title` and
-/// `--model` (Antigravity rejects `--title` alongside `--as-user`, and
-/// omitting `--model` preserves the conversation's existing model).
+/// strictly requires a validated exact `--model=<id>` (Antigravity rejects
+/// `--title` alongside `--as-user`, reverts to the creation/default model if
+/// `--model` is omitted, and silently downgrades unknown IDs or tier aliases).
 #[cfg(test)]
 pub(crate) fn push_via_agentapi(
     agentapi_bin: &Path,
@@ -647,7 +651,7 @@ pub(crate) fn push_via_agentapi(
     title: &str,
     content: &str,
 ) -> std::result::Result<(), String> {
-    push_via_agentapi_with_mode(agentapi_bin, conv_id, title, content, false)
+    push_via_agentapi_with_mode(agentapi_bin, conv_id, title, content, false, None)
 }
 
 pub(crate) fn push_via_agentapi_with_mode(
@@ -656,6 +660,7 @@ pub(crate) fn push_via_agentapi_with_mode(
     title: &str,
     content: &str,
     as_user: bool,
+    model: Option<&str>,
 ) -> std::result::Result<(), String> {
     let cid = conv_id.trim();
     if cid.is_empty() || cid.starts_with('-') || cid.chars().any(char::is_control) {
@@ -664,7 +669,14 @@ pub(crate) fn push_via_agentapi_with_mode(
     let mut cmd = Command::new(agentapi_bin);
     cmd.arg("send-message");
     if as_user {
+        let Some(m) = model
+            .map(str::trim)
+            .filter(|m| crate::neon::is_valid_desktop_model(m))
+        else {
+            return Err("as_user_missing_valid_model".to_owned());
+        };
         cmd.arg("--as-user");
+        cmd.arg(format!("--model={m}"));
     } else {
         cmd.arg(format!("--title={title}"));
     }
@@ -944,12 +956,17 @@ pub(crate) fn run_sidecar_loop(
                 let title = item["title"].as_str().unwrap_or("");
                 let as_user = item["as_user"].as_bool().unwrap_or(false)
                     && !item["one_way_wakeup"].as_bool().unwrap_or(false);
+                let model = item["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let (ok, error) = match push_via_agentapi_with_mode(
                     &agentapi_bin,
                     conv_id,
                     title,
                     content,
                     as_user,
+                    model,
                 ) {
                     Ok(()) => (true, None),
                     Err(e) => (false, Some(e)),
@@ -1357,6 +1374,8 @@ mod tests {
             conversation_id: "conv-1".to_owned(),
             delivery: "push".to_owned(),
             as_user_human: false,
+            as_user_model: None,
+            as_user_model_source: None,
         };
         let st = fetch_conversation_state(&addr, "secret-token", &target);
         assert!(st.reachable);
@@ -1523,7 +1542,7 @@ mod tests {
     }
 
     #[test]
-    fn as_user_mode_formats_clean_prompt_and_omits_title_and_model_flags() {
+    fn as_user_mode_requires_valid_model_and_omits_title_flag() {
         let human = DesktopQueueItem {
             seq: 1,
             bot: "perf".to_owned(),
@@ -1562,7 +1581,7 @@ mod tests {
         assert_eq!(title_p, "BatonBird Peer");
         assert!(body_p.starts_with("[PEER_BUS | from=aiaa | intent=notify]"));
 
-        // Mock agentapi records argv to prove `--as-user` omits `--title` and `--model`.
+        // Mock agentapi records argv to prove `--as-user` passes exact `--model=<id>` and omits `--title`.
         let dir = std::env::temp_dir().join(format!(
             "batonbird-sidecar-as-user-{}-{}",
             std::process::id(),
@@ -1585,15 +1604,85 @@ mod tests {
         let mut perms = fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).unwrap();
-        push_via_agentapi_with_mode(&script, "conv-1", "Ignored Title", "📱 Discord\nhi", true)
-            .unwrap();
+
+        // Missing, alias, or tiered fallback models must fail closed before spawning agentapi.
+        for bad_model in [
+            None,
+            Some("pro"),
+            Some("flash"),
+            Some("gemini-4-hydrogen-tiered-xhigh"),
+            Some("nonexistent"),
+        ] {
+            let err = push_via_agentapi_with_mode(
+                &script,
+                "conv-1",
+                "Ignored Title",
+                "📱 Discord\nhi",
+                true,
+                bad_model,
+            )
+            .unwrap_err();
+            assert_eq!(err, "as_user_missing_valid_model", "model={bad_model:?}");
+            assert!(
+                !argv_file.exists(),
+                "must not spawn agentapi for bad model={bad_model:?}"
+            );
+        }
+
+        // Exact pure model.
+        push_via_agentapi_with_mode(
+            &script,
+            "conv-1",
+            "Ignored Title",
+            "📱 Discord\nhi",
+            true,
+            Some("gemini-4-neon-high"),
+        )
+        .unwrap();
         let recorded = fs::read_to_string(&argv_file).unwrap();
         let args: Vec<&str> = recorded.lines().collect();
         assert_eq!(args[0], "send-message");
         assert_eq!(args[1], "--as-user");
-        assert_eq!(args[2], "conv-1");
+        assert_eq!(args[2], "--model=gemini-4-neon-high");
+        assert_eq!(args[3], "conv-1");
         assert!(!recorded.contains("--title"));
-        assert!(!recorded.contains("--model"));
+
+        // Exact orchestrator model.
+        push_via_agentapi_with_mode(
+            &script,
+            "conv-1",
+            "Ignored Title",
+            "📱 Discord\nhi",
+            true,
+            Some("gemini-pro-orchestrator-neon"),
+        )
+        .unwrap();
+        let recorded_orch = fs::read_to_string(&argv_file).unwrap();
+        let args_orch: Vec<&str> = recorded_orch.lines().collect();
+        assert_eq!(args_orch[0], "send-message");
+        assert_eq!(args_orch[1], "--as-user");
+        assert_eq!(args_orch[2], "--model=gemini-pro-orchestrator-neon");
+        assert_eq!(args_orch[3], "conv-1");
+        assert!(!recorded_orch.contains("--title"));
+
+        // Non-`--as-user` ignores any model and passes `--title=...` only.
+        push_via_agentapi_with_mode(
+            &script,
+            "conv-1",
+            "BatonBird Peer",
+            "hello",
+            false,
+            Some("gemini-4-neon-high"),
+        )
+        .unwrap();
+        let recorded_peer = fs::read_to_string(&argv_file).unwrap();
+        let args_peer: Vec<&str> = recorded_peer.lines().collect();
+        assert_eq!(
+            args_peer,
+            vec!["send-message", "--title=BatonBird Peer", "conv-1", "hello"]
+        );
+        assert!(!recorded_peer.contains("--as-user"));
+        assert!(!recorded_peer.contains("--model"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

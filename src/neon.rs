@@ -43,6 +43,17 @@ pub fn is_allowed_agy_model(model: &str) -> bool {
     AGY_ALLOWED_MODELS.contains(&model)
 }
 
+/// Strict allowlist check for Antigravity Desktop `--as-user --model=<id>`.
+/// Rejects tier aliases (`pro`/`flash`/`flash_lite`), internal tiered IDs
+/// (`*-tiered-*`), control/whitespace characters, and unknown model IDs
+/// (which `agentapi` would otherwise accept with rc=0 and silently downgrade).
+pub fn is_valid_desktop_model(model: &str) -> bool {
+    !model.is_empty()
+        && !model.starts_with('-')
+        && !model.chars().any(|c| c.is_control() || c.is_whitespace())
+        && is_allowed_agy_model(model)
+}
+
 pub fn resolve_agy_model_alias(input: &str) -> Option<&'static str> {
     let trimmed = input.trim();
     match trimmed {
@@ -775,6 +786,32 @@ mod tests {
         assert!(!is_allowed_grok_model("gpt-5"));
         assert!(!is_allowed_grok_model("grok-"));
         assert!(!is_allowed_grok_model("grok-4;rm"));
+    }
+
+    #[test]
+    fn is_valid_desktop_model_accepts_exact_allowlist_and_rejects_aliases_or_tiered() {
+        for ok in [
+            "gemini-4-neon-high",
+            "gemini-pro-orchestrator-neon",
+            "gemini-4-carbon-high",
+            "gemini-helium-high",
+            "claude-opus-5-5-high",
+        ] {
+            assert!(is_valid_desktop_model(ok), "should accept {ok}");
+        }
+        for bad in [
+            "pro",
+            "flash",
+            "flash_lite",
+            "gemini-4-hydrogen-tiered-xhigh",
+            "gemini-helium-tiered-xhigh",
+            "nonexistent",
+            "-bad",
+            "",
+            "gemini-4-neon-high\n",
+        ] {
+            assert!(!is_valid_desktop_model(bad), "should reject {bad:?}");
+        }
     }
 
     #[test]

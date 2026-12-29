@@ -258,10 +258,9 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             let Some(hub) = ctx.hub.as_ref() else {
                 return json!({"ok": false, "error": "desktop_hub_missing"});
             };
-            let targets = collect_sidecar_watch_targets(ctx);
             let dur = Duration::from_secs(timeout_secs.unwrap_or(20).clamp(1, 60));
-            hub.sidecar_poll(
-                &targets,
+            hub.sidecar_poll_with_resolver(
+                || collect_sidecar_watch_targets(ctx),
                 ctx.daemon.default_locale,
                 dur,
                 version.as_deref(),
@@ -1455,23 +1454,74 @@ pub(crate) fn handle_desktop_send_ex(
     }
 }
 
+fn resolve_desktop_as_user_model(
+    explicit: Option<String>,
+    transcript_path: Option<&std::path::Path>,
+    conversation_id: &str,
+) -> (Option<String>, String) {
+    if let Some(m) = explicit
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| crate::neon::is_valid_desktop_model(m))
+        .map(str::to_owned)
+    {
+        return (Some(m), "config".to_owned());
+    }
+    let derived_tp = transcript_path
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("HOME").and_then(|h| {
+                super::context_tokens::agy_desktop_transcript_path(
+                    std::path::Path::new(&h),
+                    conversation_id,
+                )
+            })
+        });
+    if let Some(tp) = derived_tp
+        && tp.exists()
+        && let Some(info) = crate::desktop_pull::read_latest_transcript_model_info(&tp)
+        && crate::neon::is_valid_desktop_model(&info.model)
+    {
+        return (Some(info.model), "transcript".to_owned());
+    }
+    (None, "unresolved".to_owned())
+}
+
 fn collect_sidecar_watch_targets(
     ctx: &DesktopIpcContext,
 ) -> Vec<crate::desktop_pull::SidecarWatchTarget> {
     use crate::daemon_config::DesktopDeliveryMode;
-    let mut merged: BTreeMap<(String, String), (DesktopDeliveryMode, bool)> = BTreeMap::new();
-    let mut record = |actor: String, conv: String, delivery: DesktopDeliveryMode, as_user: bool| {
+    type WatchMergeEntry = (DesktopDeliveryMode, bool, Option<String>, Option<PathBuf>);
+    let mut merged: BTreeMap<(String, String), WatchMergeEntry> = BTreeMap::new();
+    let mut record = |actor: String,
+                      conv: String,
+                      delivery: DesktopDeliveryMode,
+                      as_user: bool,
+                      explicit_model: Option<String>,
+                      transcript_path: Option<PathBuf>| {
         if conv.trim().is_empty() {
             return;
         }
-        let entry = merged
-            .entry((actor, conv))
-            .or_insert((DesktopDeliveryMode::Pull, false));
+        let clean_model = explicit_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| crate::neon::is_valid_desktop_model(m))
+            .map(str::to_owned);
+        let entry =
+            merged
+                .entry((actor, conv))
+                .or_insert((DesktopDeliveryMode::Pull, false, None, None));
         if delivery == DesktopDeliveryMode::Push {
             entry.0 = DesktopDeliveryMode::Push;
         }
         if as_user {
             entry.1 = true;
+        }
+        if entry.2.is_none() && clean_model.is_some() {
+            entry.2 = clean_model;
+        }
+        if entry.3.is_none() && transcript_path.is_some() {
+            entry.3 = transcript_path;
         }
     };
     for route in &ctx.daemon.routes {
@@ -1481,6 +1531,7 @@ fn collect_sidecar_watch_targets(
         if let DaemonRuntimeSpec::DesktopPull {
             delivery,
             desktop_reply_mode,
+            desktop_model,
             ..
         } = &route.spec.runtime
         {
@@ -1496,11 +1547,23 @@ fn collect_sidecar_watch_targets(
                 let eff_reply = ctx
                     .daemon
                     .effective_route_reply_mode(&route.spec.lane_key, *desktop_reply_mode);
+                let eff_model = ctx
+                    .daemon
+                    .effective_route_desktop_model(&route.spec.lane_key, desktop_model.as_deref());
+                let eff_tp =
+                    super::overrides::effective_route_desktop_transcript_path(route, ov.as_ref());
                 let as_user = eff == DesktopDeliveryMode::Push
                     && eff_reply == crate::daemon_config::DesktopReplyMode::Auto
                     && matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
                     && !crate::collab::is_restricted_shared_domain(&route.spec.trust_domain);
-                record(route.bot.actor_key.clone(), conv, eff, as_user);
+                record(
+                    route.bot.actor_key.clone(),
+                    conv,
+                    eff,
+                    as_user,
+                    eff_model,
+                    eff_tp,
+                );
             }
         }
     }
@@ -1517,10 +1580,15 @@ fn collect_sidecar_watch_targets(
             let eff_reply = ctx
                 .daemon
                 .effective_local_peer_reply_mode(&lp.actor_key, lp.desktop_reply_mode);
+            let eff_model = ctx
+                .daemon
+                .effective_local_peer_desktop_model(&lp.actor_key, lp.desktop_model.as_deref());
+            let eff_tp =
+                super::overrides::effective_local_peer_desktop_transcript_path(&lp, ov.as_ref());
             let as_user = eff == DesktopDeliveryMode::Push
                 && eff_reply == crate::daemon_config::DesktopReplyMode::Auto
                 && !crate::collab::is_restricted_shared_domain(&lp.trust_domain);
-            record(lp.actor_key, conv, eff, as_user);
+            record(lp.actor_key, conv, eff, as_user, eff_model, eff_tp);
         }
     }
     for rec in ctx.clones.list(None, false) {
@@ -1540,20 +1608,63 @@ fn collect_sidecar_watch_targets(
             let as_user = eff == DesktopDeliveryMode::Push
                 && eff_reply == crate::daemon_config::DesktopReplyMode::Auto
                 && !crate::collab::is_restricted_shared_domain(&rec.trust_domain);
-            record(actor.to_owned(), conv, eff, as_user);
+            let explicit_model = ctx
+                .overrides
+                .get(&rec.clone_id)
+                .and_then(|o| o.model)
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .or_else(|| {
+                    rec.model
+                        .as_deref()
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    ctx.daemon
+                        .hot_local_peer(actor)
+                        .and_then(|lp| lp.desktop_model)
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                });
+            let eff_tp = super::clone::resolve_clone_desktop_meta_with_overrides(
+                &ctx.daemon,
+                Some(&ctx.overrides),
+                &rec,
+            )
+            .and_then(|(_, tp, _)| tp)
+            .or_else(|| rec.desktop_transcript_path.clone());
+            record(actor.to_owned(), conv, eff, as_user, explicit_model, eff_tp);
         }
     }
     merged
         .into_iter()
-        .map(|((actor, conversation_id), (delivery, as_user_human))| {
-            let final_delivery = ctx.daemon.ephemeral_delivery(&actor).unwrap_or(delivery);
-            crate::desktop_pull::SidecarWatchTarget {
-                actor,
-                conversation_id,
-                delivery: final_delivery.as_str().to_owned(),
-                as_user_human: final_delivery == DesktopDeliveryMode::Push && as_user_human,
-            }
-        })
+        .map(
+            |(
+                (actor, conversation_id),
+                (delivery, as_user_human, explicit_model, transcript_path),
+            )| {
+                let final_delivery = ctx.daemon.ephemeral_delivery(&actor).unwrap_or(delivery);
+                let effective_as_user =
+                    final_delivery == DesktopDeliveryMode::Push && as_user_human;
+                let (as_user_model, as_user_model_source) = if effective_as_user {
+                    let (m, src) = resolve_desktop_as_user_model(
+                        explicit_model,
+                        transcript_path.as_deref(),
+                        &conversation_id,
+                    );
+                    (m, Some(src))
+                } else {
+                    (None, None)
+                };
+                crate::desktop_pull::SidecarWatchTarget {
+                    actor,
+                    conversation_id,
+                    delivery: final_delivery.as_str().to_owned(),
+                    as_user_human: effective_as_user,
+                    as_user_model,
+                    as_user_model_source,
+                }
+            },
+        )
         .collect()
 }
 
@@ -2357,6 +2468,7 @@ enum DesktopRotateTarget {
         display_name: String,
         old_conv: String,
         old_tp: Option<PathBuf>,
+        configured_model: Option<String>,
     },
     Clone {
         clone_id: String,
@@ -2364,12 +2476,14 @@ enum DesktopRotateTarget {
         display_name: String,
         old_conv: String,
         old_tp: Option<PathBuf>,
+        configured_model: Option<String>,
     },
     LocalPeer {
         actor: String,
         display_name: String,
         old_conv: String,
         old_tp: Option<PathBuf>,
+        configured_model: Option<String>,
     },
 }
 
@@ -2391,49 +2505,56 @@ fn rotate_desktop_target(
     if !hub.is_sidecar_healthy() {
         return json!({"ok": false, "error": "sidecar_offline"});
     }
-    let (lock_scope, lock_key, actor, display_name, old_conv, old_tp) = match &target {
-        DesktopRotateTarget::Route {
-            actor,
-            display_name,
-            old_conv,
-            old_tp,
-            ..
-        } => (
-            "bot",
-            actor.clone(),
-            actor.clone(),
-            display_name.clone(),
-            old_conv.clone(),
-            old_tp.clone(),
-        ),
-        DesktopRotateTarget::Clone {
-            clone_id,
-            actor,
-            display_name,
-            old_conv,
-            old_tp,
-        } => (
-            "clone",
-            clone_id.clone(),
-            actor.clone(),
-            display_name.clone(),
-            old_conv.clone(),
-            old_tp.clone(),
-        ),
-        DesktopRotateTarget::LocalPeer {
-            actor,
-            display_name,
-            old_conv,
-            old_tp,
-        } => (
-            "local_peer",
-            actor.clone(),
-            actor.clone(),
-            display_name.clone(),
-            old_conv.clone(),
-            old_tp.clone(),
-        ),
-    };
+    let (lock_scope, lock_key, actor, display_name, old_conv, old_tp, configured_model) =
+        match &target {
+            DesktopRotateTarget::Route {
+                actor,
+                display_name,
+                old_conv,
+                old_tp,
+                configured_model,
+                ..
+            } => (
+                "bot",
+                actor.clone(),
+                actor.clone(),
+                display_name.clone(),
+                old_conv.clone(),
+                old_tp.clone(),
+                configured_model.clone(),
+            ),
+            DesktopRotateTarget::Clone {
+                clone_id,
+                actor,
+                display_name,
+                old_conv,
+                old_tp,
+                configured_model,
+            } => (
+                "clone",
+                clone_id.clone(),
+                actor.clone(),
+                display_name.clone(),
+                old_conv.clone(),
+                old_tp.clone(),
+                configured_model.clone(),
+            ),
+            DesktopRotateTarget::LocalPeer {
+                actor,
+                display_name,
+                old_conv,
+                old_tp,
+                configured_model,
+            } => (
+                "local_peer",
+                actor.clone(),
+                actor.clone(),
+                display_name.clone(),
+                old_conv.clone(),
+                old_tp.clone(),
+                configured_model.clone(),
+            ),
+        };
     let Some(_lock_guard) = ctx.conv_locks.try_lock(lock_scope, &lock_key) else {
         return json!({"ok": false, "error": "session_busy"});
     };
@@ -2496,6 +2617,25 @@ Previous conversation `{old_conv}` is preserved read-only",
         "\nAcknowledge silently by replying `[SILENT]` and finish this turn directly without running `batonbird wait`.",
     );
 
+    let effective_create_model = model_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            configured_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            old_tp
+                .as_deref()
+                .and_then(crate::desktop_pull::read_latest_transcript_model_info)
+                .map(|i| i.model)
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+        });
+
     let created = match hub.execute_sidecar_command(
         crate::desktop_pull::SidecarCommandKind::CreateConversation {
             project_id,
@@ -2506,7 +2646,7 @@ Previous conversation `{old_conv}` is preserved read-only",
                 "rotated".to_owned(),
                 format!("actor:{actor}"),
             ],
-            model: model_opt.map(str::to_owned),
+            model: effective_create_model,
             prompt,
         },
         Duration::from_secs(25),
@@ -2687,7 +2827,7 @@ pub(crate) fn handle_session_rotate(
         });
 
     if let Some(route) = matched_route {
-        if matches!(route.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+        if let DaemonRuntimeSpec::DesktopPull { desktop_model, .. } = &route.spec.runtime {
             let ov = ctx.overrides.get(&route.spec.lane_key);
             let Some(old_conv) =
                 super::overrides::effective_route_desktop_conversation(route, ov.as_ref())
@@ -2698,6 +2838,9 @@ pub(crate) fn handle_session_rotate(
                 super::overrides::effective_route_desktop_transcript_path(route, ov.as_ref());
             let siblings = super::overrides::sibling_lane_keys(&ctx.daemon, route);
             let display_name = ctx.daemon.actor_display_name(&route.bot.actor_key);
+            let configured_model = ctx
+                .daemon
+                .effective_route_desktop_model(&route.spec.lane_key, desktop_model.as_deref());
             return rotate_desktop_target(
                 ctx,
                 DesktopRotateTarget::Route {
@@ -2707,6 +2850,7 @@ pub(crate) fn handle_session_rotate(
                     display_name,
                     old_conv,
                     old_tp,
+                    configured_model,
                 },
                 engine_arg,
                 model_opt,
@@ -2799,6 +2943,24 @@ pub(crate) fn handle_session_rotate(
                 &clone,
             )
             .and_then(|(_, tp, _)| tp);
+            let configured_model = ctx
+                .overrides
+                .get(&clone.clone_id)
+                .and_then(|o| o.model)
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .or_else(|| {
+                    clone
+                        .model
+                        .as_deref()
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    ctx.daemon
+                        .hot_local_peer(actor)
+                        .and_then(|lp| lp.desktop_model)
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                });
             return rotate_desktop_target(
                 ctx,
                 DesktopRotateTarget::Clone {
@@ -2807,6 +2969,7 @@ pub(crate) fn handle_session_rotate(
                     display_name: clone.name.clone(),
                     old_conv,
                     old_tp,
+                    configured_model,
                 },
                 engine_arg,
                 model_opt,
@@ -2876,6 +3039,9 @@ pub(crate) fn handle_session_rotate(
             .display_name
             .clone()
             .unwrap_or_else(|| lp.actor_key.clone());
+        let configured_model = ctx
+            .daemon
+            .effective_local_peer_desktop_model(&lp.actor_key, lp.desktop_model.as_deref());
         return rotate_desktop_target(
             ctx,
             DesktopRotateTarget::LocalPeer {
@@ -2883,6 +3049,7 @@ pub(crate) fn handle_session_rotate(
                 display_name,
                 old_conv,
                 old_tp,
+                configured_model,
             },
             engine_arg,
             model_opt,
@@ -6192,6 +6359,281 @@ mod tests {
         );
         assert_eq!(denied["ok"], false);
         assert_eq!(denied["error"], "handoff_export_forbidden");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_sidecar_watch_targets_and_rotate_resolve_desktop_model_priority() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-ipc-desktop-model-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c_route = "aaaaaaaa-bbbb-cccc-dddd-000000000001";
+        let c_lp = "aaaaaaaa-bbbb-cccc-dddd-000000000002";
+        let c_unres = "aaaaaaaa-bbbb-cccc-dddd-000000000003";
+        let c_clone = "aaaaaaaa-bbbb-cccc-dddd-000000000004";
+        let tp_route_logs = dir
+            .join("brain")
+            .join(c_route)
+            .join(".system_generated/logs");
+        let tp_lp_logs = dir.join("brain").join(c_lp).join(".system_generated/logs");
+        let ann_dir = dir.join("annotations");
+        std::fs::create_dir_all(&tp_route_logs).unwrap();
+        std::fs::create_dir_all(&tp_lp_logs).unwrap();
+        std::fs::create_dir_all(&ann_dir).unwrap();
+        let tp_route = tp_route_logs.join("transcript.jsonl");
+        let tp_lp = tp_lp_logs.join("transcript.jsonl");
+        std::fs::write(
+            &tp_route,
+            concat!(
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini Helium (High).</USER_SETTINGS_CHANGE>"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","model":"gemini-helium-high","tool_calls":[]}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &tp_lp,
+            concat!(
+                r#"{"type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini Neon (High).</USER_SETTINGS_CHANGE>"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-tiered-xhigh","tool_calls":[]}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            ann_dir.join(format!("{c_lp}.pbtxt")),
+            r#"plan_execute:true"#,
+        )
+        .unwrap();
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "bot-d", "bot": 20, "keychain_service": "s", "keychain_account": "d"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "bot-d-solo",
+                    "channel": 200,
+                    "bot_actor": "bot-d",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-d"),
+                        "conversation": c_route,
+                        "transcript_path": tp_route,
+                        "delivery": "push",
+                        "desktop_reply_mode": "auto",
+                        "desktop_model": "gemini-4-neon-high"
+                    }
+                }
+            ],
+            "local_peers": [
+                {
+                    "actor_key": "lp-tr",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-lp"),
+                    "transcript_path": tp_lp,
+                    "delivery": "push",
+                    "desktop_reply_mode": "auto"
+                },
+                {
+                    "actor_key": "lp-unres",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-u"),
+                    "conversation": c_unres,
+                    "transcript_path": dir.join("missing.jsonl"),
+                    "delivery": "push",
+                    "desktop_reply_mode": "auto"
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let clones = Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap());
+        clones
+            .insert(super::super::clone::CloneRecord {
+                clone_id: "c-desk".to_owned(),
+                owner_bot: "bot-d".to_owned(),
+                thread_id: 901,
+                name: "DeskClone".to_owned(),
+                engine: super::super::engines::ActiveEngine::Agy,
+                model: Some("gemini-4-carbon-high".to_owned()),
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: super::super::clone::CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: std::collections::BTreeSet::new(),
+                linked_roots: std::collections::BTreeSet::new(),
+                created_epoch: 1,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: Some("c-desk-actor".to_owned()),
+                desktop_conversation: Some(c_clone.to_owned()),
+                desktop_transcript_path: None,
+                pending_fork: false,
+                parent_channel: 200,
+                transport: None,
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::UserOnly,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Push,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Auto,
+                initial_brief: None,
+            })
+            .unwrap();
+        let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        ));
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "bot-d".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q-d")).unwrap(),
+        );
+        let hub = Arc::new(crate::desktop_pull::DesktopHub::new(queues));
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon,
+            hub: Some(Arc::clone(&hub)),
+            telemetry,
+            socket_path: dir.join("test.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones,
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides,
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                Duration::from_secs(60),
+                None,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        let targets = collect_sidecar_watch_targets(&ctx);
+        let find = |actor: &str| targets.iter().find(|t| t.actor == actor).unwrap();
+        // Config override beats transcript (gemini-helium-high).
+        assert_eq!(
+            find("bot-d").as_user_model.as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        assert_eq!(
+            find("bot-d").as_user_model_source.as_deref(),
+            Some("config")
+        );
+        // Transcript + annotations recovers Orchestrator (Neon) from tiered fallback.
+        assert_eq!(
+            find("lp-tr").as_user_model.as_deref(),
+            Some(crate::neon::MODEL)
+        );
+        assert_eq!(
+            find("lp-tr").as_user_model_source.as_deref(),
+            Some("transcript")
+        );
+        // Missing transcript yields None / unresolved.
+        assert!(find("lp-unres").as_user_model.is_none());
+        assert_eq!(
+            find("lp-unres").as_user_model_source.as_deref(),
+            Some("unresolved")
+        );
+        // Desktop clone resolves rec.model.
+        assert_eq!(
+            find("c-desk-actor").as_user_model.as_deref(),
+            Some("gemini-4-carbon-high")
+        );
+        assert_eq!(
+            find("c-desk-actor").as_user_model_source.as_deref(),
+            Some("config")
+        );
+
+        // Verify handle_session_rotate preserves configured desktop_model when CLI --model is omitted.
+        let stop = AtomicBool::new(false);
+        let _ = hub.sidecar_poll(
+            &[],
+            crate::i18n::Locale::En,
+            Duration::ZERO,
+            Some("0.16.3"),
+            &stop,
+        );
+        let hub_bg = Arc::clone(&hub);
+        let sidecar_sim = std::thread::spawn(move || {
+            let mut captured_create_model = None;
+            let mut got_create = false;
+            for _ in 0..40 {
+                let p = hub_bg.sidecar_poll(
+                    &[],
+                    crate::i18n::Locale::En,
+                    Duration::from_millis(50),
+                    Some("0.16.3"),
+                    &stop,
+                );
+                for cmd in p["commands"].as_array().into_iter().flatten() {
+                    let cmd_id = cmd["cmd_id"].as_u64().unwrap();
+                    let op = cmd["command"]["op"].as_str().unwrap_or("");
+                    if op == "get_conversation" {
+                        hub_bg.complete_sidecar_command(
+                            cmd_id,
+                            true,
+                            None,
+                            Some(json!({"title": "Bot D", "project_id": "p1"})),
+                        );
+                    } else if op == "create_conversation" {
+                        captured_create_model = cmd["command"]["model"].as_str().map(str::to_owned);
+                        got_create = true;
+                        hub_bg.complete_sidecar_command(
+                            cmd_id,
+                            true,
+                            None,
+                            Some(
+                                json!({"conversation_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"}),
+                            ),
+                        );
+                    }
+                }
+                if got_create {
+                    break;
+                }
+            }
+            captured_create_model
+        });
+        let rot = handle_session_rotate(&ctx, "bot-d", None, None, None, None, false);
+        assert_eq!(rot["ok"], true);
+        assert_eq!(
+            sidecar_sim.join().unwrap().as_deref(),
+            Some("gemini-4-neon-high")
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

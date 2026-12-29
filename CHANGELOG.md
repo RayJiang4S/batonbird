@@ -2,6 +2,16 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.16.3`
+
+- Prevent silent Antigravity Desktop model drift on Sidecar `agentapi send-message --as-user` pushes (`src/neon.rs`, `src/daemon/sidecar.rs`, `src/desktop_pull/hub.rs`, `src/daemon/desktop_ipc.rs`):
+  - Add strict `is_valid_desktop_model` allowlist validation rejecting tier aliases (`pro`/`flash`/`flash_lite`), internal tiered fallback IDs (`*-tiered-*`), whitespace/control chars, and unknown model IDs (which `agentapi` accepts with `rc=0` while silently downgrading to `gemini-4-hydrogen-tiered-high`).
+  - Always pair `--as-user` with a validated exact `--model=<id>` in `push_via_agentapi_with_mode` (never omitting `--model`, which reverts Antigravity Desktop to the conversation's creation/default model, and never passing `--title`).
+  - Fail closed to non-`--as-user` delivery (preserving the conversation's last model and emitting `sidecar_as_user_model_unresolved_fallback`) whenever a target's model cannot be safely resolved, without arming `PendingAutoReply`.
+  - Refresh Sidecar watch targets dynamically via `sidecar_poll_with_resolver` and expose `as_user_models` (`model` + `source`: `config` | `transcript` | `unresolved`) inside `sidecar_status_json()`.
+- Add optional hot-reloadable `desktop_model` configuration on `routes[].runtime` (`desktop_pull`) and `local_peers[]` (`src/daemon_config.rs`), validated against `is_valid_desktop_model` and reloaded without restart (`routes.desktop_model` / `local_peers`); fall back to configured `desktop_model` in `/status` before the first transcript line (`src/daemon/slash_model.rs`) and preserve configured or transcript desktop models during `handle_session_rotate` when `--model` is omitted.
+- Upgrade `read_latest_transcript_model_info` (`src/desktop_pull/transcript.rs`) to read sibling `annotations/<cid>.pbtxt` top-level `plan_execute:true` (ignoring quoted values and nested brace blocks), invalidate the large-transcript model cache on annotation changes, and recover from drifted `*-tiered-*` `PLANNER_RESPONSE` models back to the user's selected model (including Claude Opus/Sonnet selections).
+
 ## `v0.16.2`
 
 - Upgrade cross-engine handoff (`src/daemon/engines/handoff.rs`) to a 4-layer ephemeral, lifecycle-safe design:

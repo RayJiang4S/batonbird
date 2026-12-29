@@ -1351,11 +1351,126 @@ pub(super) const MODEL_TAIL_WINDOW_BYTES: u64 = 768 * 1024;
 const MODEL_BACKSCAN_CHUNK_BYTES: u64 = 512 * 1024;
 const MAX_MODEL_CACHE_ENTRIES: usize = 64;
 
+fn is_tiered_fallback_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("-tiered-")
+}
+
+fn sibling_annotation_path(transcript_path: &Path) -> Option<PathBuf> {
+    // Expected layout: <root>/brain/<cid>/.system_generated/logs/transcript.jsonl
+    let logs_dir = transcript_path.parent()?;
+    let sys_dir = logs_dir.parent()?;
+    let cid_dir = sys_dir.parent()?;
+    let cid = cid_dir.file_name()?.to_str()?.trim();
+    if !crate::neon::NeonRoot::valid_id(cid) {
+        return None;
+    }
+    let brain_dir = cid_dir.parent()?;
+    if brain_dir.file_name()?.to_str()? != "brain" {
+        return None;
+    }
+    let root_dir = brain_dir.parent()?;
+    Some(root_dir.join("annotations").join(format!("{cid}.pbtxt")))
+}
+
+/// Parse top-level `plan_execute:true` from Antigravity text-proto annotation
+/// files while skipping quoted string values and nested `{...}` blocks so
+/// `title:"plan_execute:true"` cannot spoof the flag.
+pub(super) fn parse_annotation_plan_execute_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b if brace_depth == 0 && (b.is_ascii_alphabetic() || b == b'_') => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &raw[start..i];
+                if ident == "plan_execute" {
+                    let mut j = i;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b':' {
+                        j += 1;
+                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                            j += 1;
+                        }
+                        if bytes[j..].starts_with(b"true") {
+                            let end = j + 4;
+                            let next_is_ident = bytes
+                                .get(end)
+                                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_');
+                            if !next_is_ident {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+const MAX_ANNOTATION_READ_BYTES: u64 = 64 * 1024;
+
+fn read_annotation_plan_execute_with_sig(
+    transcript_path: &Path,
+) -> (Option<bool>, Option<(u64, Option<SystemTime>)>) {
+    let Some(ann_path) = sibling_annotation_path(transcript_path) else {
+        return (None, None);
+    };
+    let Ok(meta) = fs::metadata(&ann_path) else {
+        return (None, None);
+    };
+    let sig = Some((meta.len(), meta.modified().ok()));
+    let Ok(file) = File::open(&ann_path) else {
+        return (None, None);
+    };
+    let mut buf = Vec::new();
+    if file
+        .take(MAX_ANNOTATION_READ_BYTES)
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return (None, None);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    (Some(parse_annotation_plan_execute_str(&text)), sig)
+}
+
 #[derive(Clone, Debug)]
 struct LargeTranscriptModelCacheEntry {
     len: u64,
     modified: Option<SystemTime>,
     head_64: [u8; 64],
+    ann_sig: Option<(u64, Option<SystemTime>)>,
     result: Option<TranscriptModelInfo>,
 }
 
@@ -1431,6 +1546,7 @@ pub(super) fn upgrade_desktop_orchestrator(
 /// `<USER_SETTINGS_CHANGE>`, while preserving exact single-model labels when
 /// no transition occurred.
 pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelInfo> {
+    let (ann_plan_exec, ann_sig) = read_annotation_plan_execute_with_sig(path);
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     let len = meta.len();
@@ -1444,6 +1560,7 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
             && entry.len == len
             && entry.modified == modified
             && entry.head_64 == h
+            && entry.ann_sig == ann_sig
         {
             return entry.result.clone();
         }
@@ -1536,7 +1653,9 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
         && latest_settings.is_none()
         && let Some(ref latest) = latest_planner_model
         && !crate::neon::is_agy_orchestrator(latest)
-        && (is_gemini_plan_exec_family(latest) || is_orchestrator_worker_model(latest))
+        && (is_gemini_plan_exec_family(latest)
+            || is_orchestrator_worker_model(latest)
+            || is_tiered_fallback_model(latest))
     {
         let mut cursor = start;
         while cursor > 0 && latest_settings.is_none() {
@@ -1600,8 +1719,13 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
         }
     }
 
+    let effective_plan_exec = ann_plan_exec.unwrap_or(saw_plan_exec_after_settings);
+
     let result = if let Some((sel, true)) = latest_settings {
-        Some(sel)
+        Some(upgrade_desktop_orchestrator(
+            sel,
+            ann_plan_exec.unwrap_or(false),
+        ))
     } else if let Some(latest) = latest_planner_model {
         if crate::neon::is_agy_orchestrator(&latest) {
             Some(TranscriptModelInfo {
@@ -1624,13 +1748,11 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
             && ((is_gemini_plan_exec_family(&latest)
                 && (is_gemini_plan_exec_family(&sel.model)
                     || crate::neon::is_agy_orchestrator(&sel.model)))
+                || is_tiered_fallback_model(&latest)
                 || same_model_family(&sel.model, &latest))
         {
-            Some(upgrade_desktop_orchestrator(
-                sel,
-                saw_plan_exec_after_settings,
-            ))
-        } else if saw_plan_exec_after_settings && is_gemini_plan_exec_family(&latest) {
+            Some(upgrade_desktop_orchestrator(sel, effective_plan_exec))
+        } else if effective_plan_exec && is_gemini_plan_exec_family(&latest) {
             let base = nearest_desktop_planner.unwrap_or(latest);
             let eff = extract_model_effort_suffix(&base.to_ascii_lowercase());
             Some(upgrade_desktop_orchestrator(
@@ -1662,6 +1784,7 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
                     len,
                     modified,
                     head_64: h,
+                    ann_sig,
                     result: result.clone(),
                 },
             );

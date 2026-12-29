@@ -202,6 +202,10 @@ pub struct SidecarWatchTarget {
     pub delivery: String,
     #[serde(default)]
     pub as_user_human: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_user_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_user_model_source: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,6 +230,8 @@ pub struct SidecarDeliveryItem {
     pub content: String,
     #[serde(default)]
     pub as_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 struct PendingSidecarPush {
@@ -300,6 +306,7 @@ pub(super) struct HubInner {
     sidecar_conv_states: BTreeMap<String, (SidecarConvState, Instant)>,
     pub(super) sidecar_idle_since: BTreeMap<String, Instant>,
     sidecar_inflight_pushes: BTreeMap<(String, u64), PendingSidecarPush>,
+    sidecar_target_models: BTreeMap<String, (Option<String>, String)>,
     pub(super) auto_reply_pushes: BTreeMap<String, VecDeque<PendingAutoReply>>,
     next_sidecar_cmd_id: u64,
     pending_sidecar_commands: VecDeque<SidecarCommandJob>,
@@ -416,6 +423,7 @@ impl DesktopHub {
             sidecar_conv_states: BTreeMap::new(),
             sidecar_idle_since: BTreeMap::new(),
             sidecar_inflight_pushes: BTreeMap::new(),
+            sidecar_target_models: BTreeMap::new(),
             auto_reply_pushes: BTreeMap::new(),
             next_sidecar_cmd_id: 1,
             pending_sidecar_commands: VecDeque::new(),
@@ -495,6 +503,16 @@ impl DesktopHub {
             .values()
             .filter(|(_, ts)| ts.elapsed() <= SIDECAR_CONV_STATE_TTL)
             .count();
+        let mut as_user_models = serde_json::Map::new();
+        for (actor, (model, source)) in &inner.sidecar_target_models {
+            as_user_models.insert(
+                actor.clone(),
+                json!({
+                    "model": model,
+                    "source": source,
+                }),
+            );
+        }
         json!({
             "connected": connected,
             "last_seen_secs": last_seen_secs,
@@ -502,7 +520,26 @@ impl DesktopHub {
             "push_actors": push_actors,
             "inflight_pushes": inner.sidecar_inflight_pushes.len(),
             "tracked_conversations": tracked,
+            "as_user_models": as_user_models,
         })
+    }
+
+    fn record_sidecar_target_models_locked(inner: &mut HubInner, targets: &[SidecarWatchTarget]) {
+        inner.sidecar_target_models.clear();
+        for t in targets {
+            if t.delivery == "push" && t.as_user_human {
+                let source = t.as_user_model_source.clone().unwrap_or_else(|| {
+                    if t.as_user_model.is_some() {
+                        "explicit".to_owned()
+                    } else {
+                        "unresolved".to_owned()
+                    }
+                });
+                inner
+                    .sidecar_target_models
+                    .insert(t.actor.clone(), (t.as_user_model.clone(), source));
+            }
+        }
     }
 
     fn sweep_stale_sidecar_pushes_locked(inner: &mut HubInner, now: Instant) {
@@ -592,7 +629,27 @@ impl DesktopHub {
                 if let Some(prev) = displaced {
                     record_recent_item_locked(inner, &prev);
                 }
-                let as_user = target.as_user_human && !item.one_way_wakeup;
+                let (as_user, model) = if target.as_user_human && !item.one_way_wakeup {
+                    let valid_model = target
+                        .as_user_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                        .map(str::to_owned);
+                    if let Some(m) = valid_model {
+                        (true, Some(m))
+                    } else {
+                        let _ = crate::daemon::emit(json!({
+                            "sidecar_as_user_model_unresolved_fallback": true,
+                            "actor": actor,
+                            "conversation_id": target.conversation_id,
+                            "msg_id": item.msg_id,
+                        }));
+                        (false, None)
+                    }
+                } else {
+                    (false, None)
+                };
                 let (title, content) =
                     crate::daemon::sidecar::format_push_payload_with_mode(&item, locale, as_user);
                 let msg_id = item.msg_id;
@@ -651,6 +708,7 @@ impl DesktopHub {
                     title,
                     content,
                     as_user,
+                    model,
                 });
             }
         }
@@ -665,15 +723,37 @@ impl DesktopHub {
         sidecar_version: Option<&str>,
         stopping: &AtomicBool,
     ) -> Value {
+        self.sidecar_poll_with_resolver(
+            || targets.to_vec(),
+            locale,
+            timeout,
+            sidecar_version,
+            stopping,
+        )
+    }
+
+    pub fn sidecar_poll_with_resolver<F>(
+        &self,
+        mut resolve_targets: F,
+        locale: crate::i18n::Locale,
+        timeout: Duration,
+        sidecar_version: Option<&str>,
+        stopping: &AtomicBool,
+    ) -> Value
+    where
+        F: FnMut() -> Vec<SidecarWatchTarget>,
+    {
         let now = Instant::now();
         let start_gen = self.sidecar_signal.0.lock().map(|g| *g).unwrap_or(0);
+        let initial_targets = resolve_targets();
         let (initial_items, initial_commands) = if let Ok(mut inner) = self.inner.lock() {
             inner.sidecar_last_seen = Some(now);
             if let Some(ver) = sidecar_version.map(str::trim).filter(|s| !s.is_empty()) {
                 inner.sidecar_version = Some(ver.to_owned());
             }
+            Self::record_sidecar_target_models_locked(&mut inner, &initial_targets);
             Self::sweep_stale_sidecar_pushes_locked(&mut inner, now);
-            let items = self.drain_sidecar_batch_locked(&mut inner, targets, locale, now);
+            let items = self.drain_sidecar_batch_locked(&mut inner, &initial_targets, locale, now);
             let mut cmds = Vec::new();
             while cmds.len() < SIDECAR_POLL_MAX_BATCH {
                 let Some(job) = inner.pending_sidecar_commands.pop_front() else {
@@ -685,12 +765,12 @@ impl DesktopHub {
         } else {
             (Vec::new(), Vec::new())
         };
-        let (items, commands) = if !initial_items.is_empty()
+        let (items, commands, watch_targets) = if !initial_items.is_empty()
             || !initial_commands.is_empty()
             || timeout.is_zero()
             || stopping.load(Ordering::Acquire)
         {
-            (initial_items, initial_commands)
+            (initial_items, initial_commands, initial_targets)
         } else {
             let (lock, cvar) = &*self.sidecar_signal;
             if let Ok(guard) = lock.lock() {
@@ -699,10 +779,13 @@ impl DesktopHub {
                 });
             }
             let wake_now = Instant::now();
+            let wake_targets = resolve_targets();
             if let Ok(mut inner) = self.inner.lock() {
                 inner.sidecar_last_seen = Some(wake_now);
+                Self::record_sidecar_target_models_locked(&mut inner, &wake_targets);
                 Self::sweep_stale_sidecar_pushes_locked(&mut inner, wake_now);
-                let items = self.drain_sidecar_batch_locked(&mut inner, targets, locale, wake_now);
+                let items =
+                    self.drain_sidecar_batch_locked(&mut inner, &wake_targets, locale, wake_now);
                 let mut cmds = Vec::new();
                 while cmds.len() < SIDECAR_POLL_MAX_BATCH {
                     let Some(job) = inner.pending_sidecar_commands.pop_front() else {
@@ -710,9 +793,9 @@ impl DesktopHub {
                     };
                     cmds.push(job);
                 }
-                (items, cmds)
+                (items, cmds, wake_targets)
             } else {
-                (Vec::new(), Vec::new())
+                (Vec::new(), Vec::new(), wake_targets)
             }
         };
         json!({
@@ -720,7 +803,7 @@ impl DesktopHub {
             "daemon_version": crate::daemon::VERSION,
             "items": items,
             "commands": commands,
-            "watch_targets": targets,
+            "watch_targets": watch_targets,
         })
     }
 

@@ -106,22 +106,8 @@ pub(crate) fn is_hard_stopping() -> bool {
     HARD_STOP.load(Ordering::Acquire)
 }
 
-pub(crate) extern "C" fn handle_stop_signal(_sig: libc::c_int) {
-    STOPPING.store(true, Ordering::Release);
-}
-
 pub(crate) fn install_signal_handlers() {
-    // SAFETY: `handle_stop_signal` only performs an atomic store, which is async-signal-safe.
-    unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            handle_stop_signal as *const () as libc::sighandler_t,
-        );
-        libc::signal(
-            libc::SIGINT,
-            handle_stop_signal as *const () as libc::sighandler_t,
-        );
-    }
+    crate::platform::signals::install_stop_handlers(&STOPPING);
 }
 
 pub(crate) fn sleep_interruptible(duration: Duration) {

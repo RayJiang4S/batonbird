@@ -11,9 +11,7 @@ use crate::{
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    fs::OpenOptions,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::mpsc,
 };
@@ -27,13 +25,7 @@ pub fn resolve_grok_executable(configured: Option<&Path>) -> PathBuf {
     {
         return p.to_owned();
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let local = home.join(".grok/bin/grok");
-        if local.is_file() {
-            return local;
-        }
-    }
-    PathBuf::from("grok")
+    crate::platform::paths::find_grok_binary().unwrap_or_else(|| PathBuf::from("grok"))
 }
 
 pub struct GrokTurnSpec<'a> {
@@ -430,12 +422,7 @@ pub fn run_grok_turn(
         now_epoch_secs()
     ));
     {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&prompt_path)
+        let mut f = crate::platform::fs::open_private_write(&prompt_path, false)
             .map_err(|_| "prompt_write")?;
         f.write_all(prompt.as_bytes()).map_err(|_| "prompt_write")?;
         f.sync_all().map_err(|_| "prompt_write")?;
@@ -450,12 +437,8 @@ pub fn run_grok_turn(
     let args = build_grok_args(spec, &prompt_path, fresh_uuid.as_deref())?;
 
     let mut cmd = build_sandboxed_command(spec.executable, true)?;
-    cmd.current_dir(spec.cwd).env_clear();
-    for name in ["HOME", "PATH", "LANG"] {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
+    cmd.current_dir(spec.cwd);
+    crate::platform::process::apply_clean_subprocess_env(&mut cmd, Some(spec.state_dir), &[], &[]);
     cmd.env("TMPDIR", &tmpdir).args(args);
     if !running() {
         return Err("inactive");
@@ -516,7 +499,7 @@ pub fn run_grok_turn(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Cursor;

@@ -4,7 +4,7 @@
 use crate::{
     daemon_config::{DaemonRuntimeSpec, ValidatedDaemon},
     i18n::Locale,
-    lane_runtime::{Result, build_sandboxed_command, resolve_tmpdir},
+    lane_runtime::{Result, build_sandboxed_command},
     live_trace::now_epoch_secs,
 };
 use serde_json::{Value, json};
@@ -121,17 +121,6 @@ impl QuotaSnapshot {
     }
 }
 
-fn find_in_path(bin: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 struct CachedQuota {
     fetched_at: Instant,
     snapshot: QuotaSnapshot,
@@ -188,7 +177,7 @@ impl QuotaStore {
     }
 
     pub fn from_daemon(daemon: &ValidatedDaemon) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::platform::paths::user_home_dir();
         let agy_executable = daemon
             .config
             .quota
@@ -200,27 +189,17 @@ impl QuotaStore {
                     _ => None,
                 })
             })
-            .or_else(|| {
-                home.as_ref()
-                    .map(|h| h.join(".local/bin/agy"))
-                    .filter(|p| p.is_file())
-            })
+            .or_else(crate::platform::paths::find_agy_binary)
             .or_else(|| {
                 let brew = PathBuf::from("/opt/homebrew/bin/agy");
                 brew.is_file().then_some(brew)
-            })
-            .or_else(|| find_in_path("agy"));
+            });
         let grok_executable = daemon
             .config
             .quota
             .grok_executable
             .clone()
-            .or_else(|| {
-                home.as_ref()
-                    .map(|h| h.join(".grok/bin/grok"))
-                    .filter(|p| p.is_file())
-            })
-            .or_else(|| find_in_path("grok"));
+            .or_else(crate::platform::paths::find_grok_binary);
         let codex_executable = daemon
             .routes
             .iter()
@@ -228,11 +207,7 @@ impl QuotaStore {
                 DaemonRuntimeSpec::Codex { executable, .. } => Some(executable.clone()),
                 _ => None,
             })
-            .or_else(|| {
-                home.as_ref()
-                    .map(|h| h.join(".local/bin/codex"))
-                    .filter(|p| p.is_file())
-            })
+            .or_else(crate::platform::paths::find_codex_binary)
             .or_else(|| {
                 let brew = PathBuf::from("/opt/homebrew/bin/codex");
                 brew.is_file().then_some(brew)
@@ -240,8 +215,7 @@ impl QuotaStore {
             .or_else(|| {
                 let usr_local = PathBuf::from("/usr/local/bin/codex");
                 usr_local.is_file().then_some(usr_local)
-            })
-            .or_else(|| find_in_path("codex"));
+            });
         let codex_sessions_dir = home.as_ref().map(|h| h.join(".codex/sessions"));
         let grok_cache_paths = match daemon.config.quota.grok_cache_path.clone() {
             Some(p) => vec![p],
@@ -509,14 +483,8 @@ fn run_agy_usage(executable: &Path, state_dir: Option<&Path>, timeout: Duration)
     cmd.args(["usage", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_clear();
-    for key in ["HOME", "PATH", "LANG"] {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("TMPDIR", resolve_tmpdir(state_dir));
+        .stderr(Stdio::null());
+    crate::platform::process::apply_clean_subprocess_env(&mut cmd, state_dir, &[], &[]);
     let mut child = cmd.spawn().map_err(|_| "agy_spawn_failed")?;
     let reader = child.stdout.take().map(|stdout| {
         thread::spawn(move || {
@@ -612,14 +580,8 @@ fn run_codex_app_server_quota(
     cmd.arg("app-server")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_clear();
-    for key in ["HOME", "PATH", "LANG"] {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("TMPDIR", resolve_tmpdir(state_dir));
+        .stderr(Stdio::null());
+    crate::platform::process::apply_clean_subprocess_env(&mut cmd, state_dir, &[], &[]);
     let mut child = cmd.spawn().ok()?;
     let mut stdin = child.stdin.take()?;
     let reqs = concat!(
@@ -821,31 +783,16 @@ pub fn parse_iso8601_utc_epoch(raw: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + min * 60 + sec - offset_secs)
 }
 
-#[cfg(unix)]
 fn local_calendar_parts(epoch_secs: i64) -> (i64, i64, i64, i64, i64) {
-    let t = epoch_secs as libc::time_t;
-    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-    // SAFETY: valid pointers; `localtime_r` writes into thread-local buffer `tm`.
-    let res = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
-    if res.is_null() {
-        let days = epoch_secs.div_euclid(86_400);
-        let secs_of_day = epoch_secs.rem_euclid(86_400);
-        let (y, m, d) = civil_from_days(days);
-        return (y, m, d, secs_of_day / 3600, (secs_of_day % 3600) / 60);
+    if let Some((y, m, d, h, min, _sec)) = crate::platform::time::local_calendar_hms(epoch_secs) {
+        return (
+            i64::from(y),
+            i64::from(m),
+            i64::from(d),
+            i64::from(h),
+            i64::from(min),
+        );
     }
-    // SAFETY: initialized by `localtime_r`.
-    let tm = unsafe { tm.assume_init() };
-    (
-        i64::from(tm.tm_year) + 1900,
-        i64::from(tm.tm_mon) + 1,
-        i64::from(tm.tm_mday),
-        i64::from(tm.tm_hour),
-        i64::from(tm.tm_min),
-    )
-}
-
-#[cfg(not(unix))]
-fn local_calendar_parts(epoch_secs: i64) -> (i64, i64, i64, i64, i64) {
     let days = epoch_secs.div_euclid(86_400);
     let secs_of_day = epoch_secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
@@ -2048,7 +1995,7 @@ pub fn format_quota_card_at(snap: &QuotaSnapshot, now_epoch: i64) -> String {
     lines.join("\n")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

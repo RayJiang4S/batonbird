@@ -16,9 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -263,27 +262,9 @@ impl HandoffMemoryStore {
             }
         }
         let bytes = serde_json::to_vec_pretty(&turns).map_err(|_| "handoff_encode")?;
-        let tmp = parent.join(format!(
-            ".{}-{}.tmp",
-            sanitize_actor_name(bot_actor),
-            std::process::id()
-        ));
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|_| "handoff_write")?;
-            file.write_all(&bytes).map_err(|_| "handoff_write")?;
-            file.write_all(b"\n").map_err(|_| "handoff_write")?;
-            file.sync_all().map_err(|_| "handoff_write")?;
-        }
-        fs::rename(&tmp, &path).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            "handoff_rename"
-        })
+        let mut buf = bytes;
+        buf.push(b'\n');
+        crate::platform::fs::write_private_file_atomic(&path, &buf).map_err(|_| "handoff_write")
     }
 
     pub fn save_summary(state_dir: &Path, bot_actor: &str, summary: &str) -> Result<()> {
@@ -294,28 +275,9 @@ impl HandoffMemoryStore {
         let path = Self::summary_path(state_dir, bot_actor);
         let parent = path.parent().ok_or("handoff_path")?;
         ensure_private_dir(parent)?;
-        let tmp = parent.join(format!(
-            ".{}-summary-{}.tmp",
-            sanitize_actor_name(bot_actor),
-            std::process::id()
-        ));
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|_| "handoff_write")?;
-            file.write_all(trimmed.as_bytes())
-                .map_err(|_| "handoff_write")?;
-            file.write_all(b"\n").map_err(|_| "handoff_write")?;
-            file.sync_all().map_err(|_| "handoff_write")?;
-        }
-        fs::rename(&tmp, &path).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            "handoff_rename"
-        })
+        let mut buf = trimmed.as_bytes().to_vec();
+        buf.push(b'\n');
+        crate::platform::fs::write_private_file_atomic(&path, &buf).map_err(|_| "handoff_write")
     }
 
     pub fn load_valid_summary(state_dir: &Path, bot_actor: &str) -> Option<String> {
@@ -434,12 +396,12 @@ pub fn resolve_source_transcript_path(
         ActiveEngine::Codex => {
             let base = codex_home
                 .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))?;
+                .or_else(|| crate::platform::paths::user_home_dir().map(|h| h.join(".codex")))?;
             let sessions_dir = base.join("sessions");
             crate::daemon::context_tokens::find_codex_rollout_path(&sessions_dir, sid)
         }
         ActiveEngine::Agy => {
-            let home = std::env::var_os("HOME").map(PathBuf::from)?;
+            let home = crate::platform::paths::user_home_dir()?;
             if let Some(p) = crate::daemon::context_tokens::agy_headless_transcript_path(&home, sid)
                 && p.is_file()
             {

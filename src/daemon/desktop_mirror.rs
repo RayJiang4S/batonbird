@@ -42,10 +42,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     num::NonZeroU64 as Id,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
@@ -107,24 +106,10 @@ impl MirrorCursorStore {
     fn persist_locked(&self, state: &MirrorCursorFile) -> Result<()> {
         let parent = self.path.parent().ok_or("mirror_cursors_path")?;
         ensure_private_dir(parent)?;
-        let tmp = parent.join(format!(".mirror-cursors-{}.tmp", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(state).map_err(|_| "mirror_cursors_encode")?;
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|_| "mirror_cursors_write")?;
-            f.write_all(&bytes).map_err(|_| "mirror_cursors_write")?;
-            f.write_all(b"\n").map_err(|_| "mirror_cursors_write")?;
-            f.sync_all().map_err(|_| "mirror_cursors_write")?;
-        }
-        fs::rename(&tmp, &self.path).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            "mirror_cursors_rename"
-        })
+        let mut bytes = serde_json::to_vec_pretty(state).map_err(|_| "mirror_cursors_encode")?;
+        bytes.push(b'\n');
+        crate::platform::fs::write_private_file_atomic(&self.path, &bytes)
+            .map_err(|_| "mirror_cursors_write")
     }
 
     pub fn get(&self, key: &str) -> u64 {
@@ -384,30 +369,7 @@ fn scrub_local_paths(line: &str, workspace_root: Option<&Path>, home_dir: Option
             s = s.replace(&format!("{trimmed}/"), "~/");
         }
     }
-    for prefix in ["/Users/", "/home/"] {
-        let mut rebuilt = String::with_capacity(s.len());
-        let mut rest = s.as_str();
-        while let Some(pos) = rest.find(prefix) {
-            rebuilt.push_str(&rest[..pos]);
-            let after_prefix = &rest[pos + prefix.len()..];
-            if let Some(slash) = after_prefix.find('/') {
-                let user = &after_prefix[..slash];
-                if !user.is_empty()
-                    && user
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-                {
-                    rebuilt.push_str("~/");
-                    rest = &after_prefix[slash + 1..];
-                    continue;
-                }
-            }
-            rebuilt.push_str(prefix);
-            rest = after_prefix;
-        }
-        rebuilt.push_str(rest);
-        s = rebuilt;
-    }
+    s = crate::live_trace::abbreviate_home_paths(&s);
     s
 }
 
@@ -1161,7 +1123,7 @@ impl DesktopMirrorState {
         initial_reply_gen: u64,
     ) -> Self {
         let tail_offset = fs::metadata(&transcript_path).map(|m| m.len()).unwrap_or(0);
-        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let home_dir = crate::platform::paths::user_home_dir();
         let last_mirrored_step = cursors.get(&target_key);
         Self {
             target_key,
@@ -2826,7 +2788,7 @@ impl DesktopMirrorState {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::desktop_pull::{SidecarConvState, SidecarWatchTarget};
@@ -2899,7 +2861,8 @@ mod tests {
     }
 
     fn append_line(path: &Path, line: &str) {
-        let mut f = OpenOptions::new()
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
@@ -3185,6 +3148,15 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         assert!(!out.contains("very_secret_val"));
         assert!(!out.contains("MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0"));
         assert!(!out.contains("/Users/alice/"));
+        let win_out = redact_mirror_text(
+            r"Path C:\Users\alice\projects\demo\src\lib.rs and D:/Users/bob/notes.md",
+            None,
+            None,
+        );
+        assert!(win_out.contains(r"~/projects\demo\src\lib.rs"));
+        assert!(win_out.contains("~/notes.md"));
+        assert!(!win_out.contains(r"C:\Users\alice\"));
+        assert!(!win_out.contains("D:/Users/bob/"));
         assert!(out.contains("./src/lib.rs"));
     }
 

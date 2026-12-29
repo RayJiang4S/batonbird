@@ -384,23 +384,9 @@ fn format_mm_ss(d: Duration) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
-#[cfg(unix)]
 fn local_tm(epoch_secs: i64) -> Option<(i32, i32, i32, i32, i32)> {
-    let t = epoch_secs as libc::time_t;
-    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-    // SAFETY: valid pointers; `localtime_r` writes into thread-local buffer `tm`.
-    let res = unsafe { libc::localtime_r(&t, tm.as_mut_ptr()) };
-    if res.is_null() {
-        return None;
-    }
-    // SAFETY: initialized by `localtime_r`.
-    let tm = unsafe { tm.assume_init() };
-    Some((tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec))
-}
-
-#[cfg(not(unix))]
-fn local_tm(_epoch_secs: i64) -> Option<(i32, i32, i32, i32, i32)> {
-    None
+    let (_y, mon, mday, hour, min, sec) = crate::platform::time::local_calendar_hms(epoch_secs)?;
+    Some((mon, mday, hour, min, sec))
 }
 
 /// Format exact local start → end timestamps (e.g. `12-25 13:22:35 → 13:28:23`).
@@ -529,21 +515,22 @@ fn is_home_user_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
 }
 
-/// Replace `/Users/<user>/` and `/home/<user>/` prefixes with `~/`, skipping URLs.
+/// Replace `/Users/<user>/`, `/home/<user>/`, and Windows `<drive>:\Users\<user>\`
+/// prefixes with `~/`, skipping URLs.
 pub fn abbreviate_home_paths(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
         let rest = &text[i..];
-        let prefix_len = if rest.starts_with("/Users/") {
+        let unix_prefix_len = if rest.starts_with("/Users/") {
             Some(7)
         } else if rest.starts_with("/home/") {
             Some(6)
         } else {
             None
         };
-        if let Some(plen) = prefix_len {
+        if let Some(plen) = unix_prefix_len {
             let prev_is_scheme = i >= 2 && &bytes[i - 2..i] == b":/"
                 || (i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b':'));
             if !prev_is_scheme {
@@ -555,6 +542,33 @@ pub fn abbreviate_home_paths(text: &str) -> String {
                 if ulen > 0 && ulen < after.len() && after[ulen] == b'/' {
                     out.push_str("~/");
                     i += plen + ulen + 1;
+                    continue;
+                }
+            }
+        }
+        // Match Windows `<drive>:\Users\<user>\` or `<drive>:/Users/<user>/`.
+        if bytes.len() - i >= 10
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
+            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
+        {
+            let prev_is_ident =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'/');
+            if !prev_is_ident {
+                let sep = bytes[i + 8];
+                let after = &bytes[i + 9..];
+                let mut ulen = 0usize;
+                while ulen < after.len() && is_home_user_char(after[ulen]) {
+                    ulen += 1;
+                }
+                if ulen > 0
+                    && ulen < after.len()
+                    && (after[ulen] == sep || after[ulen] == b'/' || after[ulen] == b'\\')
+                {
+                    out.push_str("~/");
+                    i += 9 + ulen + 1;
                     continue;
                 }
             }
@@ -2351,6 +2365,14 @@ pub fn now_epoch_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abbreviates_windows_home_paths() {
+        assert_eq!(
+            abbreviate_home_paths(r"Read C:\Users\alice\docs\notes.md and D:/Users/bob/app.rs"),
+            r"Read ~/docs\notes.md and ~/app.rs"
+        );
+    }
 
     #[test]
     fn redacts_tokens_and_shortens_workspace_paths() {

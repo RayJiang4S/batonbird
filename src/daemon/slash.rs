@@ -2324,7 +2324,7 @@ pub(crate) fn handle_component_interaction(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests {
     use super::*;
     use crate::{

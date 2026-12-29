@@ -424,13 +424,75 @@ mod macos_proc {
     }
 }
 
+#[cfg(windows)]
+mod windows_proc {
+    use super::{GroupSnapshot, ProcessSample};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME, STILL_ACTIVE},
+        System::Threading::{
+            GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        },
+    };
+
+    fn filetime_to_ns(ft: FILETIME) -> u64 {
+        let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        ticks.saturating_mul(100)
+    }
+
+    pub(super) fn sample(leader_pid: u32) -> GroupSnapshot {
+        if leader_pid <= 1 {
+            return GroupSnapshot::default();
+        }
+        // SAFETY: read-only query of child leader process times.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, leader_pid) };
+        if handle.is_null() {
+            return GroupSnapshot::default();
+        }
+        let mut exit_code: u32 = 0;
+        let mut creation: FILETIME = unsafe { std::mem::zeroed() };
+        let mut exit: FILETIME = unsafe { std::mem::zeroed() };
+        let mut kernel: FILETIME = unsafe { std::mem::zeroed() };
+        let mut user: FILETIME = unsafe { std::mem::zeroed() };
+        let ok_exit = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        let ok_time =
+            unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok_exit == 0 || exit_code != STILL_ACTIVE as u32 || ok_time == 0 {
+            return GroupSnapshot::default();
+        }
+        let cpu_ns = filetime_to_ns(kernel).saturating_add(filetime_to_ns(user));
+        GroupSnapshot {
+            processes: vec![ProcessSample {
+                pid: leader_pid,
+                name: "worker".to_owned(),
+                cpu_ns,
+                zombie: false,
+                uninterruptible: false,
+            }],
+            total_cpu_ns: cpu_ns,
+            child_cpu_ns: 0,
+            child_live_count: 0,
+            active_child: Some("worker".to_owned()),
+            any_uninterruptible_hang: false,
+            live_count: 1,
+        }
+    }
+}
+
 /// Sample all processes in `pgid` using native OS APIs without spawning a subprocess.
 pub fn sample_process_group(pgid: i32, leader_pid: u32) -> GroupSnapshot {
     #[cfg(target_os = "macos")]
     {
         macos_proc::sample(pgid, leader_pid)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        let _ = pgid;
+        windows_proc::sample(leader_pid)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (pgid, leader_pid);
         GroupSnapshot::default()

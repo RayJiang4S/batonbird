@@ -28,13 +28,7 @@ pub fn resolve_codex_executable(configured: Option<&Path>) -> PathBuf {
     {
         return p.to_owned();
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let local = home.join(".local/bin/codex");
-        if local.is_file() {
-            return local;
-        }
-    }
-    PathBuf::from("codex")
+    crate::platform::paths::find_codex_binary().unwrap_or_else(|| PathBuf::from("codex"))
 }
 
 pub struct CodexTurnSpec<'a> {
@@ -388,15 +382,17 @@ pub fn run_codex_turn(
     let args = build_codex_args(spec, &out_path)?;
 
     let mut cmd = build_sandboxed_command(spec.executable, true)?;
-    cmd.current_dir(spec.cwd).env_clear();
-    for name in ["HOME", "PATH", "LANG", "CODEX_HOME"] {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
+    cmd.current_dir(spec.cwd);
+    let mut extras = Vec::new();
     if let Some(ch) = spec.codex_home {
-        cmd.env("CODEX_HOME", ch);
+        extras.push(("CODEX_HOME", ch.as_os_str()));
     }
+    crate::platform::process::apply_clean_subprocess_env(
+        &mut cmd,
+        Some(spec.state_dir),
+        &["CODEX_HOME"],
+        &extras,
+    );
     cmd.env("TMPDIR", &tmpdir).args(args);
     if !running() {
         return Err("inactive");
@@ -467,7 +463,7 @@ pub fn run_codex_turn(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Cursor;

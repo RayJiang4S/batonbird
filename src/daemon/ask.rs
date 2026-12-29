@@ -21,10 +21,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     num::NonZeroU64 as Id,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -286,22 +284,9 @@ impl AskStore {
         let Ok(bytes) = serde_json::to_vec_pretty(&state) else {
             return;
         };
-        let tmp = parent.join(format!(".asks-{}.tmp", std::process::id()));
-        let write_ok = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| {
-                f.write_all(&bytes)?;
-                f.write_all(b"\n")?;
-                f.sync_all()
-            })
-            .is_ok();
-        if !write_ok || fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
+        let mut buf = bytes;
+        buf.push(b'\n');
+        let _ = crate::platform::fs::write_private_file_atomic(path, &buf);
     }
 
     fn gen_token() -> String {
@@ -1006,7 +991,7 @@ pub(crate) fn handle_ask_interaction(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

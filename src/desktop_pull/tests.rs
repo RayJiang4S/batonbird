@@ -1288,6 +1288,43 @@ fn annotation_plan_execute_and_tiered_fallback_recovery_and_cache_invalidation()
 }
 
 #[test]
+fn sibling_annotation_path_falls_back_to_user_gemini_annotations_for_junctions() {
+    let root = temp_dir("ann-junction-fallback");
+    let cid = "11111111-2222-3333-4444-555555555555";
+    let redirected_tp = root
+        .join("other-volume")
+        .join("brain")
+        .join(cid)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+    let home = root.join("home");
+    let fallback_ann = home
+        .join(".gemini")
+        .join("antigravity")
+        .join("annotations")
+        .join(format!("{cid}.pbtxt"));
+    fs::create_dir_all(fallback_ann.parent().unwrap()).unwrap();
+    fs::write(&fallback_ann, "plan_execute:true\n").unwrap();
+
+    let resolved =
+        super::transcript::sibling_annotation_path_with_home(&redirected_tp, Some(&home));
+    assert_eq!(resolved.as_deref(), Some(fallback_ann.as_path()));
+
+    let lexical_ann = root
+        .join("other-volume")
+        .join("annotations")
+        .join(format!("{cid}.pbtxt"));
+    fs::create_dir_all(lexical_ann.parent().unwrap()).unwrap();
+    fs::write(&lexical_ann, "plan_execute:false\n").unwrap();
+    let resolved_lex =
+        super::transcript::sibling_annotation_path_with_home(&redirected_tp, Some(&home));
+    assert_eq!(resolved_lex.as_deref(), Some(lexical_ann.as_path()));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn sidecar_poll_fails_closed_when_as_user_model_missing_or_invalid() {
     let dir = temp_dir("sidecar-as-user-fail-closed");
     let mut queues = BTreeMap::new();

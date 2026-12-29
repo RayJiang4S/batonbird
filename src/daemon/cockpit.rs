@@ -34,10 +34,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     num::NonZeroU64 as Id,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
@@ -726,24 +724,11 @@ impl CockpitStateStore {
         st.updated_epoch = now_epoch_secs();
         let parent = self.path.parent().ok_or("cockpit_state_path")?;
         ensure_private_dir(parent)?;
-        let tmp = parent.join(format!(".cockpit-{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(&*st).map_err(|_| "cockpit_state_encode")?;
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|_| "cockpit_state_write")?;
-            f.write_all(&bytes).map_err(|_| "cockpit_state_write")?;
-            f.write_all(b"\n").map_err(|_| "cockpit_state_write")?;
-            f.sync_all().map_err(|_| "cockpit_state_write")?;
-        }
-        fs::rename(&tmp, &self.path).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            "cockpit_state_rename"
-        })
+        let mut buf = bytes;
+        buf.push(b'\n');
+        crate::platform::fs::write_private_file_atomic(&self.path, &buf)
+            .map_err(|_| "cockpit_state_write")
     }
 
     pub(crate) fn set_message_and_change_epoch(
@@ -2554,7 +2539,7 @@ pub(crate) fn spawn_cockpit(
     Some((controller, handle))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{daemon_config::DaemonConfig, preview::PreviewHttp};

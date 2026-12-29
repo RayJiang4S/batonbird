@@ -7,7 +7,7 @@ use super::{
     persistent_watchdog::{
         BoundedLineRead, INTERRUPT_GRACE_TIMEOUT, MAX_LINE_BYTES, MAX_OUTPUT_CHARS,
         PersistentTurnWatchdog, RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT, SteerOutcome,
-        kill_process_group, read_bounded_line_checked, send_raw_json,
+        read_bounded_line_checked, send_raw_json,
     },
     session_pool::EngineSessionPool,
 };
@@ -72,17 +72,17 @@ pub(crate) fn discover_agy_acp_log_path(home: &std::path::Path, pid: i32) -> Opt
 }
 use crate::{
     i18n::Locale,
-    lane_runtime::{
-        AgyTurnSpec, Result, build_sandboxed_command, resolve_agy_acp_selection, resolve_tmpdir,
-    },
+    lane_runtime::{AgyTurnSpec, Result, build_sandboxed_command, resolve_agy_acp_selection},
     live_trace::{LiveEvent, PlanStep, redact_and_clip},
     neon::is_agy_orchestrator,
+    platform::process::{
+        ProcessTreeHandle, apply_clean_subprocess_env, prepare_isolated_process_group,
+    },
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    io::{self, BufReader, Read},
-    os::unix::process::CommandExt,
+    io::{BufReader, Read},
     path::PathBuf,
     process::{Child, ChildStdin, Stdio},
     sync::{
@@ -166,6 +166,7 @@ type RpcSlot = Arc<(Mutex<RpcWaiter>, Condvar)>;
 pub(crate) struct AgyAcpHandle {
     pub(crate) fingerprint: AgySessionFingerprint,
     pgid: i32,
+    tree: ProcessTreeHandle,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
     pub(crate) alive: AtomicBool,
@@ -215,7 +216,7 @@ pub(crate) fn shutdown_agy_handle(handle: Arc<AgyAcpHandle>, sigterm_grace: Dura
     }
     wake_all_waiters(&handle);
 
-    kill_process_group(handle.pgid, libc::SIGTERM);
+    handle.tree.request_graceful_stop();
     let deadline = Instant::now() + sigterm_grace;
     let mut exited = false;
     while Instant::now() < deadline {
@@ -242,14 +243,14 @@ pub(crate) fn shutdown_agy_handle(handle: Arc<AgyAcpHandle>, sigterm_grace: Dura
         thread::sleep(Duration::from_millis(50));
     }
     if !exited {
-        kill_process_group(handle.pgid, libc::SIGKILL);
+        handle.tree.force_kill_tree();
         if let Ok(mut cg) = handle.child.lock()
             && let Some(mut child) = cg.take()
         {
             let _ = child.wait();
         }
     }
-    kill_process_group(handle.pgid, libc::SIGKILL);
+    handle.tree.force_kill_tree();
     if let Ok(mut rg) = handle.reader_thread.lock()
         && let Some(jh) = rg.take()
     {
@@ -321,18 +322,9 @@ impl AgyAcpHandle {
     pub(crate) fn spawn(spec: &AgyTurnSpec<'_>, restricted: bool) -> Result<Arc<Self>> {
         let fingerprint = AgySessionFingerprint::from_spec(spec, restricted);
         let mut cmd = build_sandboxed_command(spec.executable, true)?;
-        cmd.current_dir(spec.cwd).env_clear();
-        for name in ["HOME", "PATH", "LANG"] {
-            if let Some(val) = std::env::var_os(name) {
-                cmd.env(name, val);
-            }
-        }
-        let tmpdir = std::env::var_os("TMPDIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| resolve_tmpdir(Some(spec.state_dir)));
-        cmd.env("TMPDIR", tmpdir)
-            .arg("acp")
+        cmd.current_dir(spec.cwd);
+        apply_clean_subprocess_env(&mut cmd, Some(spec.state_dir), &[], &[]);
+        cmd.arg("acp")
             .arg("--stdio")
             .arg("--dangerously-skip-permissions");
         if spec.sandbox || restricted {
@@ -344,19 +336,14 @@ impl AgyAcpHandle {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the ACP server
-        // and all descendants into their own process group for clean reaping.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
-            });
-        }
+        prepare_isolated_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(|_| "spawn")?;
-        let pgid = i32::try_from(child.id()).map_err(|_| "spawn")?;
+        let tree = ProcessTreeHandle::attach(&child).map_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            "spawn"
+        })?;
+        let pgid = tree.pgid();
         let stdin = child.stdin.take().ok_or("spawn")?;
         let stdout = child.stdout.take().ok_or("spawn")?;
         let stderr = child.stderr.take();
@@ -378,6 +365,7 @@ impl AgyAcpHandle {
         let handle = Arc::new(Self {
             fingerprint,
             pgid,
+            tree,
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(Some(stdin)),
             alive: AtomicBool::new(true),
@@ -1341,16 +1329,14 @@ pub(crate) fn run_agy_turn_on_pool(
     let mut output_acc = AgyOutputAccumulator::new(MAX_OUTPUT_CHARS);
     let mut output_bytes: u64 = 0;
     let mut cancel_sent_at: Option<Instant> = None;
-    let transcript_path = std::env::var_os("HOME")
-        .map(PathBuf::from)
+    let transcript_path = crate::platform::paths::user_home_dir()
         .and_then(|h| super::context_tokens::agy_headless_transcript_path(&h, &session_id));
     let pre_turn_transcript_len = transcript_path
         .as_deref()
         .and_then(|p| std::fs::metadata(p).ok())
         .map(|m| m.len())
         .unwrap_or(0);
-    let acp_log_path = std::env::var_os("HOME")
-        .map(PathBuf::from)
+    let acp_log_path = crate::platform::paths::user_home_dir()
         .and_then(|h| discover_agy_acp_log_path(&h, handle.pgid));
     let mut watchdog = PersistentTurnWatchdog::new(Instant::now(), transcript_path.clone())
         .with_retry_log(acp_log_path, parse_acp_log_retry_line);
@@ -1596,7 +1582,7 @@ pub(crate) fn run_agy_turn_on_pool(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::neon::{MODEL, PLANNER};

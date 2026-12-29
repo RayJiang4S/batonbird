@@ -31,10 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
+    fs,
     io::{Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -244,31 +243,9 @@ fn persist_json_0600<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     let parent = path.parent().ok_or("federation_state_path")?;
     ensure_private_dir(parent)?;
     let bytes = serde_json::to_vec_pretty(value).map_err(|_| "federation_encode")?;
-    let name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("state.json");
-    let tmp = parent.join(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        next_local_msg_id()
-    ));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|_| "federation_state_write")?;
-        f.write_all(&bytes).map_err(|_| "federation_state_write")?;
-        f.write_all(b"\n").map_err(|_| "federation_state_write")?;
-        f.sync_all().map_err(|_| "federation_state_write")?;
-    }
-    fs::rename(&tmp, path).map_err(|_| {
-        let _ = fs::remove_file(&tmp);
-        "federation_state_rename"
-    })
+    let mut buf = bytes;
+    buf.push(b'\n');
+    crate::platform::fs::write_private_file_atomic(path, &buf).map_err(|_| "federation_state_write")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2118,7 +2095,7 @@ pub(crate) fn wake_federation_server(addr: SocketAddr) {
 // Dual-node loopback attack/defense integration tests
 // ---------------------------------------------------------------------------
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{

@@ -1,11 +1,11 @@
 //! Persistent `0600` FIFO queue for `desktop_pull` bots.
 use crate::lane_runtime::{Result, ensure_private_dir};
+use crate::platform::fs::{open_private_write, replace_file_atomic};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -110,19 +110,18 @@ impl DesktopQueue {
             .dir
             .join(format!(".desktop-queue-{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec(&self.state).map_err(|_| "desktop_queue_encode")?;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)
-            .map_err(|_| "desktop_queue_write")?;
+        let mut f = open_private_write(&temp, false).map_err(|_| "desktop_queue_write")?;
         if f.write_all(&bytes).and_then(|_| f.sync_all()).is_err() {
+            drop(f);
             let _ = fs::remove_file(&temp);
             return Err("desktop_queue_write");
         }
         drop(f);
-        fs::rename(&temp, &self.path).map_err(|_| "desktop_queue_write")?;
+        replace_file_atomic(&temp, &self.path).map_err(|_| {
+            let _ = fs::remove_file(&temp);
+            "desktop_queue_write"
+        })?;
+        #[cfg(unix)]
         if let Ok(d) = File::open(&self.dir) {
             let _ = d.sync_all();
         }

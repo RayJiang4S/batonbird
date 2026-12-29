@@ -9,9 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
+    fs,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -250,27 +248,10 @@ impl RuntimeOverridesStore {
         let parent = self.path.parent().ok_or("override_path")?;
         ensure_private_dir(parent)?;
         let bytes = serde_json::to_vec_pretty(map).map_err(|_| "override_encode")?;
-        let tmp = parent.join(format!(
-            ".{OVERRIDES_FILE}.{}.{}.tmp",
-            std::process::id(),
-            now_epoch_secs()
-        ));
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|_| "override_write")?;
-            file.write_all(&bytes).map_err(|_| "override_write")?;
-            file.write_all(b"\n").map_err(|_| "override_write")?;
-            file.sync_all().map_err(|_| "override_write")?;
-        }
-        fs::rename(&tmp, &self.path).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            "override_rename"
-        })
+        let mut buf = bytes;
+        buf.push(b'\n');
+        crate::platform::fs::write_private_file_atomic(&self.path, &buf)
+            .map_err(|_| "override_write")
     }
 }
 
@@ -332,9 +313,8 @@ pub fn effective_route_desktop_transcript_path(
         if let Some(tp) = ov.and_then(|o| o.desktop_transcript_path.clone()) {
             return Some(tp);
         }
-        return std::env::var_os("HOME").and_then(|h| {
-            super::context_tokens::agy_desktop_transcript_path(Path::new(&h), ov_conv)
-        });
+        return crate::platform::paths::user_home_dir()
+            .and_then(|h| super::context_tokens::agy_desktop_transcript_path(&h, ov_conv));
     }
     match &route.spec.runtime {
         DaemonRuntimeSpec::DesktopPull {
@@ -345,8 +325,8 @@ pub fn effective_route_desktop_transcript_path(
             if conversation.trim().is_empty() {
                 None
             } else {
-                std::env::var_os("HOME").and_then(|h| {
-                    super::context_tokens::agy_desktop_transcript_path(Path::new(&h), conversation)
+                crate::platform::paths::user_home_dir().and_then(|h| {
+                    super::context_tokens::agy_desktop_transcript_path(&h, conversation)
                 })
             }
         }),
@@ -380,14 +360,13 @@ pub fn effective_local_peer_desktop_transcript_path(
         if let Some(tp) = ov.and_then(|o| o.desktop_transcript_path.clone()) {
             return Some(tp);
         }
-        return std::env::var_os("HOME").and_then(|h| {
-            super::context_tokens::agy_desktop_transcript_path(Path::new(&h), ov_conv)
-        });
+        return crate::platform::paths::user_home_dir()
+            .and_then(|h| super::context_tokens::agy_desktop_transcript_path(&h, ov_conv));
     }
     lp.transcript_path.clone().or_else(|| {
         lp.effective_conversation().and_then(|c| {
-            std::env::var_os("HOME")
-                .and_then(|h| super::context_tokens::agy_desktop_transcript_path(Path::new(&h), &c))
+            crate::platform::paths::user_home_dir()
+                .and_then(|h| super::context_tokens::agy_desktop_transcript_path(&h, &c))
         })
     })
 }

@@ -7,19 +7,21 @@ use super::{
     persistent_watchdog::{
         BoundedLineRead, COMPACT_MAX_WALL, INTERRUPT_GRACE_TIMEOUT, MAX_LINE_BYTES,
         MAX_OUTPUT_CHARS, PersistentTurnWatchdog, RPC_HANDSHAKE_TIMEOUT, SIGTERM_GRACE_TIMEOUT,
-        SteerOutcome, kill_process_group, read_bounded_line_checked, send_raw_json,
+        SteerOutcome, read_bounded_line_checked, send_raw_json,
     },
 };
 use crate::{
     collab::is_restricted_shared_domain,
-    lane_runtime::{Result, build_sandboxed_command, resolve_tmpdir},
+    lane_runtime::{Result, build_sandboxed_command},
     live_trace::{LiveEvent, redact_and_clip},
+    platform::process::{
+        ProcessTreeHandle, apply_clean_subprocess_env, prepare_isolated_process_group,
+    },
 };
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io::{self, BufReader, Read},
-    os::unix::process::CommandExt,
+    io::{BufReader, Read},
     path::PathBuf,
     process::{Child, ChildStdin, Stdio},
     sync::{
@@ -161,6 +163,7 @@ fn build_collaboration_mode(mode: &str, model: &str, effort: &str) -> Value {
 pub(crate) struct CodexAppServerHandle {
     pub(crate) fingerprint: CodexSessionFingerprint,
     pgid: i32,
+    tree: ProcessTreeHandle,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
     pub(crate) alive: AtomicBool,
@@ -201,7 +204,7 @@ pub(crate) fn shutdown_handle(handle: Arc<CodexAppServerHandle>, sigterm_grace: 
         let _ = turn.event_tx.send(ServerTurnEvent::Eof);
     }
 
-    kill_process_group(handle.pgid, libc::SIGTERM);
+    handle.tree.request_graceful_stop();
     let deadline = Instant::now() + sigterm_grace;
     let mut exited = false;
     while Instant::now() < deadline {
@@ -228,15 +231,15 @@ pub(crate) fn shutdown_handle(handle: Arc<CodexAppServerHandle>, sigterm_grace: 
         thread::sleep(Duration::from_millis(50));
     }
     if !exited {
-        kill_process_group(handle.pgid, libc::SIGKILL);
+        handle.tree.force_kill_tree();
         if let Ok(mut cg) = handle.child.lock()
             && let Some(mut child) = cg.take()
         {
             let _ = child.wait();
         }
     }
-    // Final sweep ensures no detached grandchild lingers inside the group.
-    kill_process_group(handle.pgid, libc::SIGKILL);
+    // Final sweep ensures no detached grandchild lingers inside the group/job.
+    handle.tree.force_kill_tree();
     if let Ok(mut rg) = handle.reader_thread.lock()
         && let Some(jh) = rg.take()
     {
@@ -248,38 +251,25 @@ impl CodexAppServerHandle {
     pub(crate) fn spawn(spec: &CodexTurnSpec<'_>) -> Result<Arc<Self>> {
         let fingerprint = CodexSessionFingerprint::from_spec(spec);
         let mut cmd = build_sandboxed_command(spec.executable, true)?;
-        cmd.current_dir(spec.cwd).env_clear();
-        for name in ["HOME", "PATH", "LANG"] {
-            if let Some(val) = std::env::var_os(name) {
-                cmd.env(name, val);
-            }
-        }
-        let tmpdir = std::env::var_os("TMPDIR")
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| resolve_tmpdir(Some(spec.state_dir)));
-        cmd.env("TMPDIR", tmpdir);
+        cmd.current_dir(spec.cwd);
+        let mut extras = Vec::new();
         if let Some(ch) = spec.codex_home {
-            cmd.env("CODEX_HOME", ch);
+            extras.push(("CODEX_HOME", ch.as_os_str()));
         }
+        apply_clean_subprocess_env(&mut cmd, Some(spec.state_dir), &[], &extras);
         cmd.arg("app-server")
             .arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the app-server
-        // and all descendants into their own process group for clean reaping.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) == 0 {
-                    Ok(())
-                } else {
-                    Err(io::Error::last_os_error())
-                }
-            });
-        }
+        prepare_isolated_process_group(&mut cmd);
         let mut child = cmd.spawn().map_err(|_| "spawn")?;
-        let pgid = i32::try_from(child.id()).map_err(|_| "spawn")?;
+        let tree = ProcessTreeHandle::attach(&child).map_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            "spawn"
+        })?;
+        let pgid = tree.pgid();
         let stdin = child.stdin.take().ok_or("spawn")?;
         let stdout = child.stdout.take().ok_or("spawn")?;
         let stderr = child.stderr.take();
@@ -301,6 +291,7 @@ impl CodexAppServerHandle {
         let handle = Arc::new(Self {
             fingerprint,
             pgid,
+            tree,
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(Some(stdin)),
             alive: AtomicBool::new(true),
@@ -1777,7 +1768,7 @@ pub(crate) fn run_codex_review_on_pool(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::i18n::Locale;

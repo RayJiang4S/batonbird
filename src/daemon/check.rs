@@ -322,7 +322,7 @@ pub(crate) fn live_check(config_path: &Path) -> Result<Value> {
     Ok(summary)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

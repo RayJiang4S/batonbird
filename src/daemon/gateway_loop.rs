@@ -30,9 +30,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    fs::OpenOptions,
     num::NonZeroU64 as Id,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -152,16 +150,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     }
 
     ensure_private_dir(&daemon.config.state_dir)?;
-    let lock_path = daemon.config.state_dir.join("daemon.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|_| "lock")?;
-    lock.try_lock().map_err(|_| "busy")?;
+    let _daemon_lock = crate::platform::instance::DaemonLock::acquire(&daemon.config.state_dir)?;
 
     let collab_ledger = {
         let dir = daemon.config.state_dir.join("collab-ledger");
@@ -1692,7 +1681,7 @@ fn run_bot_gateway(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::desktop_pull::{DesktopIpcRequest, ipc_call};

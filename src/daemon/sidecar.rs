@@ -25,9 +25,8 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -47,7 +46,131 @@ const STATE_IPC_TIMEOUT: Duration = Duration::from_secs(3);
 const COMMAND_RESULT_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 const AGENTAPI_TIMEOUT: Duration = Duration::from_secs(20);
 const AGENTAPI_MAX_STDOUT_BYTES: usize = 64 * 1024;
+#[cfg(windows)]
+const AGENTAPI_MAX_UTF16_UNITS: usize = 24_000;
 const DISCONNECT_BACKOFF_STEPS_MS: [u64; 4] = [500, 1000, 2000, 5000];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentApiInvocation {
+    pub(crate) executable: PathBuf,
+    pub(crate) prefix_args: Vec<String>,
+}
+
+/// Parse Antigravity Windows `agentapi.bat` wrappers into direct executable invocations
+/// so BatonBird never spawns `cmd.exe` (avoiding shell injection and the 8,191-char limit).
+#[cfg(any(windows, test))]
+pub(crate) fn parse_agentapi_bat(raw: &str) -> Option<AgentApiInvocation> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("@echo off")
+            || trimmed.len() >= 3 && trimmed[..3].eq_ignore_ascii_case("rem")
+            || trimmed.starts_with("::")
+        {
+            continue;
+        }
+        let (exe_str, rest) = if let Some(after_q) = trimmed.strip_prefix('"') {
+            let end_q = after_q.find('"')?;
+            (&after_q[..end_q], after_q[end_q + 1..].trim())
+        } else {
+            let split_at = trimmed.find(char::is_whitespace)?;
+            (&trimmed[..split_at], trimmed[split_at..].trim())
+        };
+        if exe_str.is_empty()
+            || exe_str
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '&' | '|' | '^' | '<' | '>' | ';' | '%'))
+            || !exe_str.to_ascii_lowercase().ends_with(".exe")
+        {
+            return None;
+        }
+        let mut tokens = rest.split_whitespace();
+        let first_arg = tokens.next()?;
+        if !first_arg.eq_ignore_ascii_case("agentapi") {
+            return None;
+        }
+        let mut prefix_args = vec!["agentapi".to_owned()];
+        for tok in tokens {
+            if tok == "%*" {
+                continue;
+            }
+            if tok.contains('%') {
+                return None;
+            }
+            prefix_args.push(tok.to_owned());
+        }
+        return Some(AgentApiInvocation {
+            executable: PathBuf::from(exe_str),
+            prefix_args,
+        });
+    }
+    None
+}
+
+fn resolve_agentapi_invocation_from_path(
+    bin: &Path,
+) -> std::result::Result<AgentApiInvocation, String> {
+    let ext = bin
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(ext.as_deref(), Some("bat" | "cmd")) {
+        #[cfg(any(windows, test))]
+        {
+            let raw = fs::read_to_string(bin).map_err(|_| "agentapi_bat_read".to_owned())?;
+            return parse_agentapi_bat(&raw).ok_or_else(|| "agentapi_bat_invalid".to_owned());
+        }
+        #[cfg(not(any(windows, test)))]
+        {
+            return Err("agentapi_bat_unsupported".to_owned());
+        }
+    }
+    let is_language_server = bin
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().starts_with("language_server"));
+    let prefix_args = if is_language_server {
+        vec!["agentapi".to_owned()]
+    } else {
+        Vec::new()
+    };
+    Ok(AgentApiInvocation {
+        executable: bin.to_path_buf(),
+        prefix_args,
+    })
+}
+
+fn build_agentapi_command(agentapi_bin: &Path) -> std::result::Result<Command, String> {
+    let inv = resolve_agentapi_invocation_from_path(agentapi_bin)?;
+    let mut cmd = Command::new(&inv.executable);
+    cmd.args(&inv.prefix_args);
+    crate::platform::process::configure_background_command(&mut cmd);
+    Ok(cmd)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn spill_agentapi_content_if_needed(
+    content: &str,
+    inbox_dir: &Path,
+    hint_id: u64,
+    max_utf16_units: usize,
+) -> String {
+    if content.encode_utf16().count() <= max_utf16_units {
+        return content.to_owned();
+    }
+    if ensure_private_dir(inbox_dir).is_err() {
+        return content.to_owned();
+    }
+    let path = inbox_dir.join(format!("msg-{hint_id}.md"));
+    if crate::platform::fs::write_private_file_atomic(&path, content.as_bytes()).is_err() {
+        return content.to_owned();
+    }
+    let preview: String = content.chars().take(600).collect();
+    format!(
+        "{preview}\n\n[Full message saved due to command-line length limit: {}]",
+        path.display()
+    )
+}
 
 pub(crate) const DISCORD_INBOUND_MARKER: &str = "[BATONBIRD_DISCORD_INBOUND";
 pub(crate) const BOOTSTRAP_PROMPT_MARKER: &str = "[BATONBIRD_DESKTOP_BOOTSTRAP";
@@ -538,7 +661,8 @@ pub(crate) fn get_conversation_metadata_via_agentapi(
     if cid.is_empty() || cid.starts_with('-') || cid.chars().any(char::is_control) {
         return Err("invalid_conversation_id".to_owned());
     }
-    let mut child = Command::new(agentapi_bin)
+    let mut cmd = build_agentapi_command(agentapi_bin)?;
+    let mut child = cmd
         .arg("get-conversation-metadata")
         .arg(cid)
         .stdin(Stdio::null())
@@ -666,7 +790,7 @@ pub(crate) fn push_via_agentapi_with_mode(
     if cid.is_empty() || cid.starts_with('-') || cid.chars().any(char::is_control) {
         return Err("invalid_conversation_id".to_owned());
     }
-    let mut cmd = Command::new(agentapi_bin);
+    let mut cmd = build_agentapi_command(agentapi_bin)?;
     cmd.arg("send-message");
     if as_user {
         let Some(m) = model
@@ -715,42 +839,70 @@ pub(crate) fn push_via_agentapi_with_mode(
 }
 
 fn find_agentapi_binary() -> Option<PathBuf> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join("agentapi");
-            if cand.is_file() {
-                return Some(cand);
-            }
+    if let Some(raw) = std::env::var_os("BATONBIRD_AGENTAPI_BINARY")
+        && !raw.is_empty()
+    {
+        let cand = PathBuf::from(raw);
+        if cand.is_file() {
+            return Some(cand);
         }
     }
-    let home = std::env::var_os("HOME")?;
-    let fallback = PathBuf::from(home).join(".gemini/antigravity/bin/agentapi");
-    fallback.is_file().then_some(fallback)
+    #[cfg(windows)]
+    {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for name in ["agentapi.exe", "agentapi.bat"] {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+        if let Some(home) = crate::platform::paths::user_home_dir() {
+            for rel in [
+                r".gemini\antigravity\bin\agentapi.exe",
+                r".gemini\antigravity\bin\agentapi.bat",
+            ] {
+                let cand = home.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            let ls = PathBuf::from(local)
+                .join("Programs")
+                .join("antigravity")
+                .join("resources")
+                .join("bin")
+                .join("language_server.exe");
+            if ls.is_file() {
+                return Some(ls);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join("agentapi");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        let home = crate::platform::paths::user_home_dir()?;
+        let fallback = home.join(".gemini/antigravity/bin/agentapi");
+        fallback.is_file().then_some(fallback)
+    }
 }
 
-fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+fn write_atomic_file(path: &Path, bytes: &[u8], _mode: u32) -> Result<()> {
     let parent = path.parent().ok_or("sidecar_path")?;
     ensure_private_dir(parent)?;
-    let tmp = parent.join(format!(
-        ".{}.tmp.{}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp"),
-        std::process::id()
-    ));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)
-            .map_err(|_| "sidecar_write")?;
-        f.write_all(bytes).map_err(|_| "sidecar_write")?;
-        f.sync_all().map_err(|_| "sidecar_write")?;
-    }
-    fs::rename(&tmp, path).map_err(|_| {
-        let _ = fs::remove_file(&tmp);
-        "sidecar_rename"
-    })
+    crate::platform::fs::write_private_file_atomic(path, bytes).map_err(|_| "sidecar_write")
 }
 
 pub(crate) fn install_sidecar(
@@ -960,11 +1112,22 @@ pub(crate) fn run_sidecar_loop(
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
+                #[cfg(windows)]
+                let content_owned = spill_agentapi_content_if_needed(
+                    content,
+                    &crate::platform::paths::default_inbox_dir(None),
+                    msg_id,
+                    AGENTAPI_MAX_UTF16_UNITS,
+                );
+                #[cfg(windows)]
+                let content_to_send = content_owned.as_str();
+                #[cfg(not(windows))]
+                let content_to_send = content;
                 let (ok, error) = match push_via_agentapi_with_mode(
                     &agentapi_bin,
                     conv_id,
                     title,
-                    content,
+                    content_to_send,
                     as_user,
                     model,
                 ) {
@@ -1060,8 +1223,8 @@ pub(crate) fn run_sidecar_command(cmd: SidecarCommand, stopping: &AtomicBool) ->
             enable,
             as_json,
         } => {
-            let home = std::env::var_os("HOME").ok_or("home_missing")?;
-            let gemini_config = PathBuf::from(home).join(".gemini/config");
+            let home = crate::platform::paths::user_home_dir().ok_or("home_missing")?;
+            let gemini_config = home.join(".gemini/config");
             let bin = std::env::current_exe().map_err(|_| "current_exe")?;
             let resp = install_sidecar(&gemini_config, &bin, &name, socket.as_deref(), enable)?;
             if as_json {
@@ -1127,7 +1290,7 @@ pub(crate) fn run_sidecar_command(cmd: SidecarCommand, stopping: &AtomicBool) ->
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::io::Read;
@@ -1683,6 +1846,47 @@ mod tests {
         );
         assert!(!recorded_peer.contains("--as-user"));
         assert!(!recorded_peer.contains("--model"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod win_compat_tests {
+    use super::*;
+
+    #[test]
+    fn parse_agentapi_bat_extracts_direct_exe_and_rejects_shell_metachars() {
+        let bat = "@echo off\r\n\"C:\\Program Files\\App\\resources\\bin\\language_server.exe\" agentapi %*\r\n";
+        let inv = parse_agentapi_bat(bat).unwrap();
+        assert_eq!(
+            inv.executable,
+            PathBuf::from(r"C:\Program Files\App\resources\bin\language_server.exe")
+        );
+        assert_eq!(inv.prefix_args, vec!["agentapi"]);
+
+        // Reject shell injection / non-exe wrappers.
+        assert!(parse_agentapi_bat("@echo off\ncmd.exe /c echo hi\n").is_none());
+        assert!(parse_agentapi_bat("\"C:\\App\\ls.exe&calc.exe\" agentapi %*\n").is_none());
+    }
+
+    #[test]
+    fn spill_agentapi_content_writes_inbox_file_only_when_over_limit() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-sidecar-spill-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let short = "hello world";
+        assert_eq!(spill_agentapi_content_if_needed(short, &dir, 42, 24), short);
+        assert!(!dir.exists());
+
+        let long = "a".repeat(800);
+        let spilled = spill_agentapi_content_if_needed(&long, &dir, 42, 100);
+        assert!(spilled.contains("msg-42.md"));
+        assert_eq!(fs::read_to_string(dir.join("msg-42.md")).unwrap(), long);
         let _ = fs::remove_dir_all(&dir);
     }
 }

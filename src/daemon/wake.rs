@@ -17,10 +17,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::Write,
     num::NonZeroU64 as Id,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -388,19 +387,15 @@ impl WakeStore {
             std::process::id(),
             seq
         ));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|_| "wakes_state_write")?;
+        let mut f =
+            crate::platform::fs::open_private_write(&tmp, true).map_err(|_| "wakes_state_write")?;
         if f.write_all(&bytes).is_err() || f.sync_all().is_err() {
             drop(f);
             let _ = fs::remove_file(&tmp);
             return Err("wakes_state_write");
         }
         drop(f);
-        if fs::rename(&tmp, path).is_err() {
+        if crate::platform::fs::replace_file_atomic(&tmp, path).is_err() {
             let _ = fs::remove_file(&tmp);
             return Err("wakes_state_rename");
         }
@@ -1090,7 +1085,7 @@ pub(crate) fn spawn_wake_scanner(
 #[allow(dead_code)]
 fn _keep_id_import(_: Id) {}
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

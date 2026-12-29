@@ -287,7 +287,7 @@ pub fn resolve_target_context_tokens(
     ov: Option<&LaneRuntimeOverride>,
     clone_rec: Option<&CloneRecord>,
 ) -> Option<ContextTokenUsage> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::platform::paths::user_home_dir();
     if let DaemonRuntimeSpec::DesktopPull { .. } = &route.spec.runtime {
         if let Some(p) = super::overrides::effective_route_desktop_transcript_path(route, ov) {
             return read_agy_transcript_tokens(&p);
@@ -355,7 +355,7 @@ pub fn resolve_target_context_tokens(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::daemon_config::{DaemonConfig, ValidatedDaemon};

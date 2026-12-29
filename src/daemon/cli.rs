@@ -2148,7 +2148,7 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
     lines.join("\n")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;

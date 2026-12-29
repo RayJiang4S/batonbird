@@ -14,11 +14,12 @@ use crate::{
 use ring::digest::{Context, SHA256};
 use serde::Serialize;
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::Read,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
 };
@@ -166,8 +167,7 @@ impl PermissionsCommand {
 }
 
 fn default_home_path(rel: &str) -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    crate::platform::paths::user_home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(rel)
 }
@@ -396,9 +396,12 @@ fn validate_shim_executable(path: &Path) -> Result<()> {
     if !meta.is_file() {
         return Err("shim_invalid");
     }
+    #[cfg(unix)]
     if meta.permissions().mode() & 0o111 == 0 {
         return Err("shim_not_executable");
     }
+    #[cfg(not(unix))]
+    let _ = meta;
     Ok(())
 }
 
@@ -610,9 +613,12 @@ fn run_check(opts: &CheckOptions) -> (Value, String, bool) {
     let meta = fs::metadata(&opts.shim).ok();
     let exists = meta.is_some();
     let is_file = meta.as_ref().is_some_and(fs::Metadata::is_file);
+    #[cfg(unix)]
     let executable = meta
         .as_ref()
         .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    #[cfg(not(unix))]
+    let executable = is_file;
     let sha256 = if is_file {
         sha256_file_hex(&opts.shim).ok()
     } else {
@@ -1058,13 +1064,28 @@ pub fn run_permissions_command(
     cmd: &PermissionsCommand,
     stopping: &AtomicBool,
 ) -> Result<(Value, String, bool)> {
-    Ok(match cmd {
-        PermissionsCommand::Check(opts) => run_check(opts),
-        PermissionsCommand::Warmup(opts) => run_warmup(opts, stopping),
-    })
+    #[cfg(windows)]
+    {
+        let _ = (cmd, stopping);
+        let resp = json!({
+            "ok": true,
+            "platform": "windows",
+            "tcc_required": false,
+            "note": "macOS TCC checks and batonbird-shim warmup do not apply on Windows. Use Task Scheduler in an interactive session (session >= 1) and Windows Credential Manager."
+        });
+        let human = "batonbird permissions: Windows does not use macOS TCC. Run daemon via Task Scheduler in an interactive session (session >= 1).".to_owned();
+        Ok((resp, human, true))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(match cmd {
+            PermissionsCommand::Check(opts) => run_check(opts),
+            PermissionsCommand::Warmup(opts) => run_warmup(opts, stopping),
+        })
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::cell::Cell;

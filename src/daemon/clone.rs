@@ -38,10 +38,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     num::NonZeroU64 as Id,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -296,24 +294,10 @@ impl CloneRegistry {
     fn persist_locked(&self, state: &CloneRegistryState) -> Result<()> {
         let parent = self.path.parent().ok_or("clones_path")?;
         ensure_private_dir(parent)?;
-        let tmp = parent.join(format!(".clones-{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(state).map_err(|_| "clones_encode")?;
-        {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|_| "clones_write")?;
-            file.write_all(&bytes).map_err(|_| "clones_write")?;
-            file.write_all(b"\n").map_err(|_| "clones_write")?;
-            file.sync_all().map_err(|_| "clones_write")?;
-        }
-        fs::rename(&tmp, &self.path).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            "clones_rename"
-        })
+        let mut buf = bytes;
+        buf.push(b'\n');
+        crate::platform::fs::write_private_file_atomic(&self.path, &buf).map_err(|_| "clones_write")
     }
 
     pub fn generate_clone_id(&self, daemon: &ValidatedDaemon, owner_bot: &str) -> String {
@@ -981,21 +965,7 @@ pub(crate) fn fallback_agy_executable(daemon: &ValidatedDaemon) -> PathBuf {
     }) {
         return exe;
     }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        let local = home.join(".local/bin/agy");
-        if local.is_file() {
-            return local;
-        }
-    }
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join("agy");
-            if candidate.is_file() {
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from("agy")
+    crate::platform::paths::find_agy_binary().unwrap_or_else(|| PathBuf::from("agy"))
 }
 
 pub(crate) fn fallback_agy_ids(
@@ -1079,7 +1049,7 @@ pub fn inherit_owner_context(
             let cwd = workspace_root
                 .clone()
                 .filter(|p| p.is_dir())
-                .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+                .or_else(crate::platform::paths::user_home_dir)
                 .unwrap_or_else(std::env::temp_dir);
             let sys_rules = cwd.join("SYSTEM_RULES.md");
             Ok(InheritedCloneContext {
@@ -1148,8 +1118,8 @@ pub(crate) fn resolve_clone_desktop_meta_with_overrides(
     }
     let fallback_tp = rec.desktop_transcript_path.clone().or_else(|| {
         let conv = rec.desktop_conversation.as_deref()?;
-        let home = std::env::var_os("HOME")?;
-        super::context_tokens::agy_desktop_transcript_path(Path::new(&home), conv)
+        let home = crate::platform::paths::user_home_dir()?;
+        super::context_tokens::agy_desktop_transcript_path(&home, conv)
     });
     Some((
         daemon.config.state_dir.join("queues").join(actor),
@@ -2142,7 +2112,7 @@ pub(crate) fn execute_clone_turn(
         }
         return Ok((trimmed.to_owned(), None));
     }
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let home_dir = crate::platform::paths::user_home_dir();
     let full_text = match header_note {
         Some(ref hdr) if !hdr.trim().is_empty() => format!("{hdr}\n\n{trimmed}"),
         _ => trimmed.to_owned(),
@@ -2634,9 +2604,8 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
                 .and_then(Value::as_str)
                 .map(str::to_owned)
                 .or(project_id);
-            let desktop_transcript_path = std::env::var_os("HOME").and_then(|h| {
-                super::context_tokens::agy_desktop_transcript_path(Path::new(&h), &conv_id)
-            });
+            let desktop_transcript_path = crate::platform::paths::user_home_dir()
+                .and_then(|h| super::context_tokens::agy_desktop_transcript_path(&h, &conv_id));
             let q_dir = ctx.daemon.config.state_dir.join("queues").join(&clone_id);
             hub.ensure_queue(&clone_id, &q_dir)?;
 
@@ -4212,7 +4181,7 @@ pub(crate) fn handle_clone_transport(
 #[allow(dead_code)]
 fn _keep_lane_ctx(_: &LaneContext) {}
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::daemon_config::DaemonConfig;

@@ -1,16 +1,14 @@
-//! Local Unix-socket IPC schema, reconnect policy, server listener, and client.
+//! Local IPC schema, reconnect policy, server listener, and client.
 use super::SidecarConvState;
-use crate::lane_runtime::{Result, ensure_private_dir};
+use crate::lane_runtime::Result;
+use crate::platform::ipc::{
+    IpcListener, IpcStream, connect_ipc, is_early_write_close, set_stream_read_timeout,
+    set_stream_write_timeout, wake_ipc_listener,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    fs,
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::PermissionsExt,
-        io::AsRawFd,
-        net::{UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -445,63 +443,13 @@ pub fn wait_with_reconnect(
     )
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd"
-))]
-pub(super) fn peer_uid_matches(stream: &UnixStream) -> bool {
-    let mut euid: libc::uid_t = 0;
-    let mut egid: libc::gid_t = 0;
-    // SAFETY: valid file descriptor and output pointers.
-    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
-    if rc != 0 {
-        return false;
-    }
-    // SAFETY: `geteuid` has no preconditions.
-    euid == unsafe { libc::geteuid() }
+pub(super) fn peer_uid_matches(stream: &IpcStream) -> bool {
+    stream.peer_authorized()
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn peer_uid_matches(stream: &UnixStream) -> bool {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: u32::MAX,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: valid socket fd, `ucred` buffer, and matching byte length.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    if rc != 0 || (len as usize) < std::mem::size_of::<libc::ucred>() {
-        return false;
-    }
-    // SAFETY: `geteuid` has no preconditions.
-    cred.uid == unsafe { libc::geteuid() }
-}
-
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "linux"
-)))]
-pub(super) fn peer_uid_matches(_stream: &UnixStream) -> bool {
-    false
-}
-
-/// Wake a blocking Unix-socket listener after setting `stopping = true`.
+/// Wake a blocking local IPC listener after setting `stopping = true`.
 pub fn wake_ipc_server(socket_path: &Path) {
-    let _ = UnixStream::connect(socket_path);
+    wake_ipc_listener(socket_path);
 }
 
 pub(super) struct ConnGuard<'a>(&'a AtomicUsize);
@@ -578,15 +526,7 @@ pub fn spawn_ipc_server_with_split_limits<F>(
 where
     F: Fn(DesktopIpcRequest) -> Value + Send + Sync + 'static,
 {
-    if let Some(parent) = socket_path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    if socket_path.exists() {
-        let _ = fs::remove_file(&socket_path);
-    }
-    let listener = UnixListener::bind(&socket_path).map_err(|_| "desktop_socket_bind")?;
-    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-        .map_err(|_| "desktop_socket_mode")?;
+    let mut listener = IpcListener::bind(&socket_path)?;
 
     let active_conns = Arc::new(AtomicUsize::new(0));
     let active_wait_conns = Arc::new(AtomicUsize::new(0));
@@ -595,21 +535,24 @@ where
     let handle = thread::Builder::new()
         .name("desktop-ipc".to_owned())
         .spawn(move || {
-            for incoming in listener.incoming() {
+            loop {
+                let Ok(mut stream) = listener.accept() else {
+                    if stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                };
                 if stopping.load(Ordering::Acquire) {
                     break;
                 }
-                let Ok(mut stream) = incoming else {
-                    continue;
-                };
                 if !peer_uid_matches(&stream) {
                     continue;
                 }
                 if !try_reserve_conn(&active_conns, cap) {
-                    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                    set_stream_write_timeout(&mut stream, Some(Duration::from_millis(500)));
                     let _ = stream.write_all(b"{\"ok\":false,\"error\":\"ipc_busy\"}\n");
                     let _ = stream.flush();
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                    let _ = stream.shutdown_write();
                     continue;
                 }
                 let h = Arc::clone(&handler);
@@ -617,10 +560,10 @@ where
                 let wait_conns = Arc::clone(&active_wait_conns);
                 thread::spawn(move || {
                     let _guard = ConnGuard(&conns);
-                    let Ok(cloned) = stream.try_clone() else {
+                    let Ok(mut cloned) = stream.try_clone() else {
                         return;
                     };
-                    let _ = cloned.set_read_timeout(Some(read_timeout));
+                    set_stream_read_timeout(&mut cloned, Some(read_timeout));
                     let mut reader = BufReader::new(cloned);
                     let mut line = String::new();
                     if reader
@@ -647,7 +590,7 @@ where
                         Ok(req) => h(req),
                         Err(_) => json!({"ok": false, "error": "invalid_ipc_request"}),
                     };
-                    let _ = stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT));
+                    set_stream_write_timeout(&mut stream, Some(IPC_WRITE_TIMEOUT));
                     if let Ok(bytes) = serde_json::to_vec(&reply) {
                         let _ = stream.write_all(&bytes);
                         let _ = stream.write_all(b"\n");
@@ -655,51 +598,24 @@ where
                     }
                 });
             }
-            let _ = fs::remove_file(&socket_path);
         })
         .map_err(|_| "desktop_ipc_thread")?;
     Ok(handle)
 }
 
-/// Default socket path for CLI subcommands (`BATONBIRD_DESKTOP_SOCKET` override).
+/// Default socket path for CLI subcommands (`BATONBIRD_DESKTOP_SOCKET` / `BATONBIRD_HOME`).
 pub fn default_desktop_socket_path() -> PathBuf {
-    if let Some(raw) = std::env::var_os("BATONBIRD_DESKTOP_SOCKET")
-        && !raw.is_empty()
-    {
-        return PathBuf::from(raw);
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let base = PathBuf::from(home);
-        let state_sock = base.join(".local/state/batonbird/desktop.sock");
-        if state_sock.exists() {
-            return state_sock;
-        }
-        let share_sock = base.join(".local/share/batonbird/desktop.sock");
-        if share_sock.exists() {
-            return share_sock;
-        }
-        return state_sock;
-    }
-    PathBuf::from("/private/tmp/batonbird-desktop.sock")
+    crate::platform::paths::default_desktop_socket_path()
 }
 
 /// Send one JSON IPC request over `socket_path` and decode the JSON response.
-fn ipc_exchange(mut stream: UnixStream, req: &DesktopIpcRequest) -> Result<Value> {
+fn ipc_exchange(mut stream: IpcStream, req: &DesktopIpcRequest) -> Result<Value> {
     let mut bytes = serde_json::to_vec(req).map_err(|_| "desktop_ipc_encode")?;
     bytes.push(b'\n');
     let write_res = stream.write_all(&bytes).and_then(|_| stream.flush());
     let early_close = match write_res {
         Ok(()) => false,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::BrokenPipe
-                    | std::io::ErrorKind::ConnectionReset
-                    | std::io::ErrorKind::NotConnected
-            ) || e.raw_os_error() == Some(libc::EPROTOTYPE) =>
-        {
-            true
-        }
+        Err(e) if is_early_write_close(&e) => true,
         Err(_) => return Err("desktop_ipc_write"),
     };
     let reader = BufReader::new(stream);
@@ -725,7 +641,7 @@ fn ipc_exchange(mut stream: UnixStream, req: &DesktopIpcRequest) -> Result<Value
 }
 
 pub fn ipc_call(socket_path: &Path, req: &DesktopIpcRequest) -> Result<Value> {
-    let stream = UnixStream::connect(socket_path).map_err(|_| "desktop_socket_connect")?;
+    let stream = connect_ipc(socket_path, None)?;
     ipc_exchange(stream, req)
 }
 
@@ -735,8 +651,6 @@ pub fn ipc_call_with_timeout(
     req: &DesktopIpcRequest,
     timeout: Duration,
 ) -> Result<Value> {
-    let stream = UnixStream::connect(socket_path).map_err(|_| "desktop_socket_connect")?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let stream = connect_ipc(socket_path, Some(timeout))?;
     ipc_exchange(stream, req)
 }

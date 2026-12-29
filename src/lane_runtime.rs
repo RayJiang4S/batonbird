@@ -24,10 +24,9 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufReader, Write},
     num::NonZeroU64 as Id,
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -289,29 +288,11 @@ pub struct InboundMessage {
 }
 
 pub fn check_private_file(path: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(path).map_err(|_| "config_missing")?;
-    if !meta.file_type().is_file() {
-        return Err("config_type");
-    }
-    // SAFETY: `getuid` has no preconditions and cannot fail.
-    let uid = unsafe { libc::getuid() };
-    if meta.uid() != uid {
-        return Err("config_owner");
-    }
-    if meta.mode() & 0o777 != 0o600 {
-        return Err("config_mode");
-    }
-    Ok(())
+    crate::platform::fs::check_private_file(path)
 }
 
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir).map_err(|_| "state_dir")?;
-    let meta = fs::symlink_metadata(dir).map_err(|_| "state_dir")?;
-    if !meta.file_type().is_dir() {
-        return Err("state_dir");
-    }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|_| "state_dir")?;
-    Ok(())
+    crate::platform::fs::ensure_private_dir(dir)
 }
 
 pub fn bot_token_ref_matches_self(value: &Value, self_keychain: Option<(&str, &str)>) -> bool {
@@ -428,28 +409,7 @@ pub fn check_legacy_disabled(path: Option<&Path>, channel: Id) -> Result<()> {
 }
 
 pub fn load_keychain_token(service: &str, account: &str) -> Result<String> {
-    if service.is_empty() || account.is_empty() {
-        return Err("keychain_ref");
-    }
-    let output = Command::new("/usr/bin/security")
-        .env_clear()
-        .args(["find-generic-password", "-s", service, "-a", account, "-w"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|_| "keychain_exec")?;
-    if !output.status.success() {
-        return Err("keychain_missing");
-    }
-    let token = String::from_utf8(output.stdout)
-        .map_err(|_| "keychain_utf8")?
-        .trim_end_matches(['\r', '\n'])
-        .to_owned();
-    if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err("keychain_format");
-    }
-    Ok(token)
+    crate::platform::secrets::load_secret(service, account)
 }
 
 pub fn load_watermark(state_dir: &Path) -> Option<u64> {
@@ -463,21 +423,18 @@ pub fn save_watermark(state_dir: &Path, floor: u64) -> Result<()> {
     let target = state_dir.join("watermark.json");
     let temp = state_dir.join(format!(".watermark-{}-{}", std::process::id(), floor));
     let payload = json!({"floor": floor}).to_string();
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temp)
-        .map_err(|_| "watermark")?;
+    let mut f = crate::platform::fs::open_private_write(&temp, true).map_err(|_| "watermark")?;
     if f.write_all(payload.as_bytes()).is_err() || f.sync_all().is_err() {
+        drop(f);
         let _ = fs::remove_file(&temp);
         return Err("watermark");
     }
     drop(f);
-    if fs::rename(&temp, &target).is_err() {
+    if crate::platform::fs::replace_file_atomic(&temp, &target).is_err() {
         let _ = fs::remove_file(&temp);
         return Err("watermark");
     }
+    #[cfg(unix)]
     if let Ok(dir) = File::open(state_dir) {
         let _ = dir.sync_all();
     }
@@ -492,6 +449,7 @@ pub fn reserve_turn_phase(dir: &Path, id: Id, phase: &str) -> io::Result<bool> {
     match File::create_new(file) {
         Ok(f) => {
             f.sync_all()?;
+            #[cfg(unix)]
             File::open(dir)?.sync_all()?;
             Ok(true)
         }
@@ -614,19 +572,7 @@ pub fn append_owner_subtext_to_first_segment(
 pub use crate::discord_interactions::*;
 
 pub fn resolve_tmpdir(state_dir: Option<&Path>) -> PathBuf {
-    if let Some(dir) = state_dir {
-        let candidate = dir.join("tmp");
-        if ensure_private_dir(&candidate).is_ok() {
-            return candidate;
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let candidate = PathBuf::from(home).join(".local/share/batonbird/tmp");
-        if ensure_private_dir(&candidate).is_ok() {
-            return candidate;
-        }
-    }
-    PathBuf::from("/private/tmp")
+    crate::platform::paths::resolve_tmpdir(state_dir)
 }
 
 pub fn probe_command_bounded(cmd: &mut Command, timeout: Duration) -> Result<()> {
@@ -664,12 +610,20 @@ pub fn probe_command_bounded(cmd: &mut Command, timeout: Duration) -> Result<()>
 }
 
 pub fn probe_external_volume_dir(path: &Path, timeout: Duration) -> Result<()> {
-    if !path.is_absolute() || !path.starts_with("/Volumes") {
-        return Err("external_volume_path");
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, timeout);
+        Ok(())
     }
-    let mut cmd = Command::new("/bin/ls");
-    cmd.env_clear().args(["-A"]).arg(path);
-    probe_command_bounded(&mut cmd, timeout)
+    #[cfg(target_os = "macos")]
+    {
+        if !path.is_absolute() || !path.starts_with("/Volumes") {
+            return Err("external_volume_path");
+        }
+        let mut cmd = Command::new("/bin/ls");
+        cmd.env_clear().args(["-A"]).arg(path);
+        probe_command_bounded(&mut cmd, timeout)
+    }
 }
 
 pub fn valid_discord_cdn_url(url: &str) -> bool {
@@ -1247,12 +1201,7 @@ fn stream_reader_to_private_file<R: io::Read>(
     single_limit: u64,
     remaining_budget: u64,
 ) -> std::result::Result<u64, AttachmentError> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(dest)
+    let mut file = crate::platform::fs::open_private_write(dest, false)
         .map_err(|_| AttachmentError::IoFailed)?;
     let mut buf = vec![0u8; ATTACHMENT_STREAM_CHUNK_BYTES];
     let mut written: u64 = 0;
@@ -2374,17 +2323,9 @@ pub fn run_agy_turn_with_session_ext(
         None => prompt.to_owned(),
     };
     let mut cmd = build_sandboxed_command(spec.executable, true)?;
-    cmd.current_dir(spec.cwd).env_clear();
-    for name in ["HOME", "PATH", "LANG"] {
-        if let Some(value) = std::env::var_os(name) {
-            cmd.env(name, value);
-        }
-    }
-    let tmpdir = std::env::var_os("TMPDIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| resolve_tmpdir(Some(spec.state_dir)));
-    cmd.env("TMPDIR", tmpdir).args(args);
+    cmd.current_dir(spec.cwd);
+    crate::platform::process::apply_clean_subprocess_env(&mut cmd, Some(spec.state_dir), &[], &[]);
+    cmd.args(args);
     if !running() {
         return Err("inactive");
     }
@@ -2825,7 +2766,7 @@ impl ProgressHandle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -3790,10 +3731,14 @@ let ignored = 1;
             stream_reader_to_private_file(&mut cur, &ok_path, 70_000, 70_000).unwrap(),
             70_000
         );
-        assert_eq!(
-            fs::metadata(&ok_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&ok_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
 
         let single_path = dir.join("single.bin");
         let mut cur_big = io::Cursor::new(vec![1u8; 80_000]);

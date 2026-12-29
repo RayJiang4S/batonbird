@@ -1355,7 +1355,10 @@ fn is_tiered_fallback_model(model: &str) -> bool {
     model.to_ascii_lowercase().contains("-tiered-")
 }
 
-fn sibling_annotation_path(transcript_path: &Path) -> Option<PathBuf> {
+pub(super) fn sibling_annotation_path_with_home(
+    transcript_path: &Path,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
     // Expected layout: <root>/brain/<cid>/.system_generated/logs/transcript.jsonl
     let logs_dir = transcript_path.parent()?;
     let sys_dir = logs_dir.parent()?;
@@ -1369,7 +1372,28 @@ fn sibling_annotation_path(transcript_path: &Path) -> Option<PathBuf> {
         return None;
     }
     let root_dir = brain_dir.parent()?;
-    Some(root_dir.join("annotations").join(format!("{cid}.pbtxt")))
+    let lexical = root_dir.join("annotations").join(format!("{cid}.pbtxt"));
+    if lexical.exists() {
+        return Some(lexical);
+    }
+    // Windows NTFS Junction fallback: when `brain/` is redirected to another volume
+    // while `annotations/` remains under `%USERPROFILE%\.gemini\antigravity\annotations`.
+    if let Some(home) = home_dir {
+        let fallback = home
+            .join(".gemini")
+            .join("antigravity")
+            .join("annotations")
+            .join(format!("{cid}.pbtxt"));
+        if fallback.exists() {
+            return Some(fallback);
+        }
+    }
+    Some(lexical)
+}
+
+fn sibling_annotation_path(transcript_path: &Path) -> Option<PathBuf> {
+    let home = crate::platform::paths::user_home_dir();
+    sibling_annotation_path_with_home(transcript_path, home.as_deref())
 }
 
 /// Parse top-level `plan_execute:true` from Antigravity text-proto annotation

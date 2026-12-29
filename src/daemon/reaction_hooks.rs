@@ -4,9 +4,7 @@
 //! events triggered by `daemon.config.owner` — never touches AI engines and
 //! never hardcodes personal tools. Message context is fed as JSON on stdin.
 use crate::{
-    daemon_config::ReactionHookSpec,
-    lane_runtime::{discord_jump_url, resolve_tmpdir},
-    preview::DiscordPreview,
+    daemon_config::ReactionHookSpec, lane_runtime::discord_jump_url, preview::DiscordPreview,
 };
 use serde_json::{Value, json};
 use std::{
@@ -748,13 +746,12 @@ pub(crate) fn run_sandboxed_hook_command(
 ) -> std::result::Result<String, String> {
     let exe = command.first().ok_or("empty_command")?;
     let mut cmd = Command::new(exe);
-    cmd.env_clear();
-    for key in ["HOME", "PATH", "LANG", "LC_ALL", "USER"] {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("TMPDIR", resolve_tmpdir(Some(state_dir)));
+    crate::platform::process::apply_clean_subprocess_env(
+        &mut cmd,
+        Some(state_dir),
+        &["LC_ALL", "USER"],
+        &[],
+    );
     cmd.args(&command[1..])
         .stdin(Stdio::piped())
         .stdout(if capture_stdout {
@@ -932,7 +929,7 @@ impl ReactionHookRunner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::PermissionsExt};

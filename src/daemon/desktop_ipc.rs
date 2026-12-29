@@ -846,7 +846,7 @@ pub(crate) fn handle_desktop_send_ex(
     if raw_text.trim().is_empty() {
         return Err("missing_text");
     }
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let home_dir = crate::platform::paths::user_home_dir();
     let ws_root = match &route.spec.runtime {
         DaemonRuntimeSpec::DesktopPull { workspace_root, .. } => workspace_root.as_deref(),
         DaemonRuntimeSpec::Agy { cwd, .. } => Some(cwd.as_path()),
@@ -1470,11 +1470,8 @@ fn resolve_desktop_as_user_model(
     let derived_tp = transcript_path
         .map(std::path::Path::to_path_buf)
         .or_else(|| {
-            std::env::var_os("HOME").and_then(|h| {
-                super::context_tokens::agy_desktop_transcript_path(
-                    std::path::Path::new(&h),
-                    conversation_id,
-                )
+            crate::platform::paths::user_home_dir().and_then(|h| {
+                super::context_tokens::agy_desktop_transcript_path(&h, conversation_id)
             })
         });
     if let Some(tp) = derived_tp
@@ -2663,9 +2660,8 @@ Previous conversation `{old_conv}` is preserved read-only",
     else {
         return json!({"ok": false, "error": "desktop_conversation_create_failed"});
     };
-    let new_tp = std::env::var_os("HOME").and_then(|h| {
-        super::context_tokens::agy_desktop_transcript_path(std::path::Path::new(&h), &new_conv_id)
-    });
+    let new_tp = crate::platform::paths::user_home_dir()
+        .and_then(|h| super::context_tokens::agy_desktop_transcript_path(&h, &new_conv_id));
 
     let persist_res = match &target {
         DesktopRotateTarget::Route { siblings, .. } => {
@@ -3062,7 +3058,7 @@ pub(crate) fn handle_session_rotate(
     json!({"ok": false, "error": "session_target_unknown"})
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::daemon_config::{DaemonConfig, ValidatedDaemon};

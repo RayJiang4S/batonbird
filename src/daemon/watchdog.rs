@@ -518,7 +518,7 @@ pub(crate) fn rotate_file_in_place(
         tmp_name.push(format!(".tmp.{}", std::process::id()));
         let tmp_path = parent.join(tmp_name);
         if fs::copy(p, &tmp_path).is_ok() {
-            let _ = fs::rename(&tmp_path, &backup_path);
+            let _ = crate::platform::fs::replace_file_atomic(&tmp_path, &backup_path);
         } else {
             let _ = fs::remove_file(&tmp_path);
         }
@@ -768,7 +768,7 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

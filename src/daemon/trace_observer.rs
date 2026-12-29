@@ -23,10 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    fs::{self, File},
+    io::{Read, Seek, SeekFrom},
     num::NonZeroU64 as Id,
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -104,24 +103,11 @@ impl ActiveTraceRegistry {
     fn persist_locked(&self, state: &ActiveTracesState) -> Result<()> {
         let parent = self.path.parent().ok_or("active_traces_path")?;
         ensure_private_dir(parent)?;
-        let tmp = parent.join(format!(".active-traces-{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec_pretty(state).map_err(|_| "active_traces_encode")?;
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)
-                .map_err(|_| "active_traces_write")?;
-            f.write_all(&bytes).map_err(|_| "active_traces_write")?;
-            f.write_all(b"\n").map_err(|_| "active_traces_write")?;
-            f.sync_all().map_err(|_| "active_traces_write")?;
-        }
-        fs::rename(&tmp, &self.path).map_err(|_| {
-            let _ = fs::remove_file(&tmp);
-            "active_traces_rename"
-        })
+        let mut buf = bytes;
+        buf.push(b'\n');
+        crate::platform::fs::write_private_file_atomic(&self.path, &buf)
+            .map_err(|_| "active_traces_write")
     }
 
     pub fn register(&self, entry: ActiveTraceEntry) {
@@ -1642,8 +1628,8 @@ pub(crate) fn spawn_passive_observers(
         let is_restricted = crate::collab::is_restricted_shared_domain(&route.spec.trust_domain);
         let resolved_tp = eff_tp.or_else(|| {
             if !is_restricted {
-                std::env::var_os("HOME").and_then(|h| {
-                    super::context_tokens::agy_desktop_transcript_path(Path::new(&h), conversation)
+                crate::platform::paths::user_home_dir().and_then(|h| {
+                    super::context_tokens::agy_desktop_transcript_path(&h, conversation)
                 })
             } else {
                 None
@@ -2252,7 +2238,7 @@ pub(crate) fn spawn_passive_observers(
     handles
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::preview::PreviewHttp;
@@ -2336,7 +2322,8 @@ mod tests {
     }
 
     fn append_line(path: &Path, line: &str) {
-        let mut f = OpenOptions::new()
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)

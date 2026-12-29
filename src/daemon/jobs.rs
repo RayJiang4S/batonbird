@@ -351,7 +351,13 @@ pub fn default_scheduled_jobs_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    if let Some(bb_home) = crate::platform::paths::batonbird_home() {
+        let p = bb_home.join("jobs");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let home = crate::platform::paths::user_home_dir()?;
     let p = home.join(".local/share/batonbird/jobs");
     p.is_dir().then_some(p)
 }

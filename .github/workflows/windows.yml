@@ -1,0 +1,70 @@
+name: Windows
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --check
+      - name: Run Clippy
+        run: cargo clippy --lib --bin batonbird-daemon --tests -- -D warnings
+      - name: Run library unit tests
+        run: cargo test --lib -- --test-threads=4
+      - name: Build release binary
+        run: cargo build --release --target x86_64-pc-windows-msvc --bin batonbird-daemon
+      - name: Verify PE version metadata and CLI smoke
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\batonbird-daemon.exe"
+          $vi = (Get-Item $exe).VersionInfo
+          Write-Host "ProductName=$($vi.ProductName) OriginalFilename=$($vi.OriginalFilename) FileVersion=$($vi.FileVersion) ProductVersion=$($vi.ProductVersion)"
+          if ($vi.ProductName -ne "BatonBird") { throw "Unexpected ProductName: $($vi.ProductName)" }
+          if ($vi.OriginalFilename -ne "batonbird-daemon.exe") { throw "Unexpected OriginalFilename: $($vi.OriginalFilename)" }
+          $ver = & $exe --version
+          Write-Host "VERSION_OUT=$ver"
+          if ($LASTEXITCODE -ne 0 -or $ver -notmatch "^batonbird ") { throw "Unexpected --version output: $ver" }
+          $envOut = & $exe init --check-env --json
+          Write-Host "CHECK_ENV_LEN=$($envOut.Length)"
+          if ($LASTEXITCODE -ne 0) { throw "init --check-env failed with exit code $LASTEXITCODE" }
+          $parsed = $envOut | ConvertFrom-Json
+          if (-not $parsed.ok) { throw "init --check-env returned ok=false" }
+      - name: Package Windows release archive
+        shell: pwsh
+        run: |
+          $ver = ((Get-Content Cargo.toml | Select-String '^version = "([^"]+)"').Matches[0].Groups[1].Value)
+          $pkg = "dist\batonbird-v$ver-windows-x86_64"
+          $zip = "dist\batonbird-v$ver-windows-x86_64.zip"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\batonbird-daemon.exe" "$pkg\batonbird-daemon.exe" -Force
+          Copy-Item "README.md","README.zh-CN.md","LICENSE" $pkg -Force
+          Compress-Archive -Path "$pkg\*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+          "$hash  batonbird-v$ver-windows-x86_64.zip" | Set-Content -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: batonbird-windows-x86_64
+          path: |
+            dist\*.zip
+            dist\SHA256SUMS.txt
+          retention-days: 14

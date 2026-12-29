@@ -6,12 +6,7 @@
 use crate::lane_runtime::{Result, ensure_private_dir};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitOptions {
@@ -88,20 +83,19 @@ fn find_binary(bin: &str, extra_candidates: &[PathBuf]) -> Option<PathBuf> {
 }
 
 pub fn detect_environment() -> EnvReport {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let agy_extra = home
-        .iter()
-        .map(|h| h.join(".local/bin/agy"))
-        .collect::<Vec<_>>();
-    let grok_extra = home
-        .iter()
-        .map(|h| h.join(".grok/bin/grok"))
-        .collect::<Vec<_>>();
-    let agy_path = find_binary("agy", &agy_extra);
-    let codex_path = find_binary("codex", &[]);
-    let grok_path = find_binary("grok", &grok_extra);
-    let security_path = find_binary("security", &[PathBuf::from("/usr/bin/security")]);
-    let launchctl_path = find_binary("launchctl", &[PathBuf::from("/bin/launchctl")]);
+    let agy_path = crate::platform::paths::find_agy_binary();
+    let codex_path = crate::platform::paths::find_codex_binary();
+    let grok_path = crate::platform::paths::find_grok_binary();
+    let security_path = if cfg!(target_os = "macos") {
+        find_binary("security", &[PathBuf::from("/usr/bin/security")])
+    } else {
+        None
+    };
+    let launchctl_path = if cfg!(target_os = "macos") {
+        find_binary("launchctl", &[PathBuf::from("/bin/launchctl")])
+    } else {
+        None
+    };
 
     let recommended_engine = if agy_path.is_some() {
         "agy"
@@ -156,8 +150,7 @@ pub fn detect_environment() -> EnvReport {
 }
 
 pub fn default_config_path() -> Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or("missing_home")?;
-    Ok(PathBuf::from(home).join(".config/batonbird/daemon.json"))
+    crate::platform::paths::default_config_path()
 }
 
 pub fn build_starter_config(home: &Path, env: &EnvReport) -> Value {
@@ -237,45 +230,33 @@ fn write_private_json(path: &Path, value: &Value) -> Result<()> {
     let parent = path.parent().ok_or("init_bad_output")?;
     ensure_private_dir(parent)?;
     let bytes = serde_json::to_vec_pretty(value).map_err(|_| "init_encode")?;
-    let tmp = parent.join(format!(".daemon-init-{}.tmp", std::process::id()));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|_| "init_write")?;
-        f.write_all(&bytes)
-            .and_then(|_| f.write_all(b"\n"))
-            .and_then(|_| f.sync_all())
-            .map_err(|_| {
-                let _ = fs::remove_file(&tmp);
-                "init_write"
-            })?;
-    }
-    fs::rename(&tmp, path).map_err(|_| {
-        let _ = fs::remove_file(&tmp);
-        "init_rename"
-    })
+    let mut buf = bytes;
+    buf.push(b'\n');
+    crate::platform::fs::write_private_file_atomic(path, &buf).map_err(|_| "init_write")
 }
 
 fn five_step_guide(config_path: &Path) -> Vec<String> {
     let cfg = config_path.display();
     vec![
         "1. Discord Developer Portal: create a Bot, enable **Message Content Intent**, and invite it to your private server.".to_owned(),
-        "2. Store the Bot token in macOS Keychain: `security add-generic-password -s batonbird -a assistant -w '<TOKEN>'`.".to_owned(),
+        if cfg!(windows) {
+            "2. Store the Bot token in Windows Credential Manager (Generic Credential): target `batonbird:assistant` (password = bot token).".to_owned()
+        } else {
+            "2. Store the Bot token in macOS Keychain: `security add-generic-password -s batonbird -a assistant -w '<TOKEN>'`.".to_owned()
+        },
         format!("3. Edit `{cfg}`: replace placeholder `guild`, `owner`, `bot`, `channel`, and `conversation` UUID/paths (optional `\"locale\"`: `\"auto\"`, `\"en\"`, or `\"zh-CN\"`)."),
         format!("4. Validate config & permissions: `batonbird --offline-check {cfg}` then `batonbird --check {cfg}`."),
-        format!("5. Start the daemon: `batonbird --serve {cfg}` (optional LaunchAgent: `~/Library/LaunchAgents/com.batonbird.daemon.plist`), then test `/status`, `/quota`, and `/model` in Discord."),
+        if cfg!(windows) {
+            format!("5. Start the daemon: `batonbird --serve {cfg}` (optional Task Scheduler ONLOGON task in an interactive session >= 1), then test `/status`, `/quota`, and `/model` in Discord.")
+        } else {
+            format!("5. Start the daemon: `batonbird --serve {cfg}` (optional LaunchAgent: `~/Library/LaunchAgents/com.batonbird.daemon.plist`), then test `/status`, `/quota`, and `/model` in Discord.")
+        },
     ]
 }
 
 pub(crate) fn run_init(opts: &InitOptions) -> Result<Value> {
     let env = detect_environment();
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let home = crate::platform::paths::user_home_dir().unwrap_or_else(|| PathBuf::from("."));
     let target_path = match &opts.output {
         Some(p) => p.clone(),
         None => default_config_path()?,
@@ -353,10 +334,11 @@ pub fn format_init_human(resp: &Value) -> String {
     lines.join("\n")
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::daemon_config::{DaemonConfig, ValidatedDaemon};
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
     #[test]

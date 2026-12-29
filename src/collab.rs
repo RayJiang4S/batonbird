@@ -8,13 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 
 pub const DEFAULT_MAX_HOPS: u32 = 10;
 pub const DEFAULT_MAX_AUTO_TURNS: u32 = 12;
@@ -912,11 +909,7 @@ impl CollabLedger {
     pub fn open(dir: &Path) -> io::Result<Self> {
         fs::create_dir_all(dir)?;
         let lock_path = dir.join("collab.lock");
-        let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let lock = opts.open(&lock_path)?;
+        let lock = crate::platform::fs::open_private_rw_lock(&lock_path)?;
         lock.try_lock()?;
         let data_path = dir.join("collab-ledger.json");
         let data = if data_path.exists() {
@@ -951,20 +944,18 @@ impl CollabLedger {
             .join(format!(".collab-ledger-{}.tmp", std::process::id()));
         let bytes = serde_json::to_vec(&self.data)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "collab_ledger_encode"))?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut file = opts.open(&temp)?;
+        let mut file = crate::platform::fs::open_private_write(&temp, false)?;
         if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            drop(file);
             let _ = fs::remove_file(&temp);
             return Err(err);
         }
         drop(file);
-        if let Err(err) = fs::rename(&temp, &target) {
+        if let Err(err) = crate::platform::fs::replace_file_atomic(&temp, &target) {
             let _ = fs::remove_file(&temp);
             return Err(err);
         }
+        #[cfg(unix)]
         if let Ok(dir) = File::open(&self.dir) {
             let _ = dir.sync_all();
         }

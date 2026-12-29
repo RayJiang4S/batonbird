@@ -1634,7 +1634,7 @@ pub(crate) fn handle_cmd_slash(
 
             let trimmed = out.text.trim();
             if !trimmed.is_empty() {
-                let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+                let home_dir = crate::platform::paths::user_home_dir();
                 let delivery = render_for_discord_delivery_with_options(
                     trimmed,
                     &RenderContext {
@@ -1698,7 +1698,7 @@ pub(crate) fn handle_cmd_slash(
         });
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::{

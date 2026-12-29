@@ -6,7 +6,9 @@
 //! process group (`SIGTERM` -> `SIGKILL`), and removes both the temporary work
 //! directory and `~/.grok/sessions/<percent_encoded_realpath_tmp>`.
 use super::quota::parse_iso8601_utc_epoch;
+#[cfg(unix)]
 use crate::{lane_runtime::resolve_tmpdir, live_trace::now_epoch_secs};
+#[cfg(unix)]
 use std::{
     fs,
     os::unix::{
@@ -14,10 +16,11 @@ use std::{
         io::{AsRawFd, FromRawFd, OwnedFd},
         process::CommandExt,
     },
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+use std::{path::Path, time::Duration};
 
 pub const GROK_PTY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PTY_CAPTURE_BYTES: usize = 256 * 1024;
@@ -526,11 +529,13 @@ pub fn parse_grok_usage_tui_output(raw: &str, now_epoch: i64) -> Option<GrokPtyQ
         .or_else(|| find_window_entry(&clean, "Monthly limit", now_epoch))
 }
 
+#[cfg(unix)]
 struct GrokTempGuard {
     tmp_dir: PathBuf,
     session_dir: Option<PathBuf>,
 }
 
+#[cfg(unix)]
 impl Drop for GrokTempGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.tmp_dir);
@@ -542,6 +547,7 @@ impl Drop for GrokTempGuard {
 
 /// Collect live 0-Token Grok quota over a native POSIX 120x40 PTY (`libc::openpty`).
 /// Unconditionally kills the process group and cleans up temporary & session dirs.
+#[cfg(unix)]
 pub fn run_grok_pty_quota(
     grok_bin: &Path,
     state_dir: Option<&Path>,
@@ -804,7 +810,16 @@ pub fn run_grok_pty_quota(
     parse_grok_usage_tui_output(&text, now_epoch_secs())
 }
 
-#[cfg(test)]
+#[cfg(not(unix))]
+pub fn run_grok_pty_quota(
+    _grok_bin: &Path,
+    _state_dir: Option<&Path>,
+    _timeout: Duration,
+) -> Option<GrokPtyQuota> {
+    None
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

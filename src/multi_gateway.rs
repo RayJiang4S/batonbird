@@ -13,9 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io::{self, BufReader, Read, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -62,54 +60,14 @@ fn sha256_bytes(bytes: &[u8]) -> String {
 }
 
 fn read_private_file(path: &Path) -> Result<(Vec<u8>, (u64, u64)), &'static str> {
-    if !path.is_absolute() {
-        return Err("proof_path_not_absolute");
-    }
-    let meta = std::fs::symlink_metadata(path).map_err(|_| "proof_stat_failed")?;
-    // SAFETY: geteuid takes no arguments.
-    let uid = unsafe { libc::geteuid() };
-    if !meta.is_file()
-        || meta.nlink() != 1
-        || meta.mode() & 0o077 != 0
-        || meta.uid() != uid
-        || meta.len() == 0
-        || meta.len() > 16 * 1024 * 1024
-    {
-        return Err("proof_file_unsafe");
-    }
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|_| "proof_open_failed")?;
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut bytes)
-        .map_err(|_| "proof_read_failed")?;
-    let after = file.metadata().map_err(|_| "proof_meta_failed")?;
-    let stat_after = std::fs::symlink_metadata(path).map_err(|_| "proof_recheck_failed")?;
-    if (after.dev(), after.ino(), after.len(), after.mode())
-        != (meta.dev(), meta.ino(), meta.len(), meta.mode())
-        || (
-            stat_after.dev(),
-            stat_after.ino(),
-            stat_after.len(),
-            stat_after.mode(),
-        ) != (meta.dev(), meta.ino(), meta.len(), meta.mode())
-        || bytes.len() as u64 != meta.len()
-    {
-        return Err("proof_file_changed");
-    }
-    Ok((bytes, (meta.dev(), meta.ino())))
+    crate::platform::fs::read_private_proof_file(path)
 }
 
 fn process_stopped(pid: i32) -> bool {
     if pid <= 1 {
         return false;
     }
-    // SAFETY: signal 0 probes process existence without delivering a signal.
-    unsafe {
-        libc::kill(pid, 0) == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    }
+    !crate::platform::process::process_exists(pid as u32)
 }
 
 #[derive(Deserialize)]
@@ -711,10 +669,11 @@ impl<S: Read + Write> BotGateway<S> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use std::fs::File;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::UnixStream;
     use tungstenite::protocol::Role;
 

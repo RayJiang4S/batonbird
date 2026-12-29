@@ -1349,7 +1349,7 @@ pub(crate) fn respond_model_panel_with_swr_in(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::daemon::{

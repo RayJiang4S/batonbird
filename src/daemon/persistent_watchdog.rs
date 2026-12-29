@@ -125,15 +125,6 @@ pub(crate) fn send_raw_json(stdin: &Mutex<Option<ChildStdin>>, payload: &Value) 
     w.write_all(line.as_bytes()).is_ok() && w.flush().is_ok()
 }
 
-pub(crate) fn kill_process_group(pgid: i32, sig: libc::c_int) {
-    if pgid > 0 {
-        // SAFETY: `kill(-pgid, sig)` targets only the isolated process group created via `setpgid(0, 0)`.
-        unsafe {
-            libc::kill(-pgid, sig);
-        }
-    }
-}
-
 /// Shared periodic liveness + transcript-activity + retry-transparency +
 /// silence watchdog for persistent engine loops (Codex `app-server` and AGY `acp`).
 ///
@@ -597,7 +588,7 @@ impl PersistentTurnWatchdog {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     #[cfg(target_os = "macos")]

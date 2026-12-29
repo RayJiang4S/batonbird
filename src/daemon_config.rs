@@ -2081,7 +2081,7 @@ impl<T: Send + 'static> Drop for LanePool<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -3951,6 +3951,30 @@ mod tests {
                 "daemon_desktop_model_invalid",
                 "lp model={bad_model}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod win_compat_tests {
+    use super::*;
+
+    #[test]
+    fn valid_abs_no_parent_rejects_relative_and_parent_traversal() {
+        assert!(!valid_abs_no_parent(Path::new("relative/path")));
+        assert!(!valid_abs_no_parent(Path::new("foo/../bar")));
+        #[cfg(windows)]
+        {
+            assert!(valid_abs_no_parent(Path::new(r"C:\BatonBird\state")));
+            assert!(valid_abs_no_parent(Path::new(
+                r"D:\BatonBird\config\daemon.json"
+            )));
+            assert!(!valid_abs_no_parent(Path::new(r"D:\BatonBird\..\Windows")));
+        }
+        #[cfg(unix)]
+        {
+            assert!(valid_abs_no_parent(Path::new("/tmp/batonbird/state")));
+            assert!(!valid_abs_no_parent(Path::new("/tmp/../etc/passwd")));
         }
     }
 }

@@ -71,7 +71,7 @@ impl Reader {
             .poll_guarded(deadline, |end| connect(end).map(Some), verify)
     }
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{os::unix::net::UnixStream, time::Duration};

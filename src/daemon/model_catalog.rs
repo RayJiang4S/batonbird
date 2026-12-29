@@ -712,7 +712,7 @@ impl ModelCatalogStore {
     }
 
     pub fn from_daemon(daemon: &ValidatedDaemon) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = crate::platform::paths::user_home_dir();
         let agy_executable = daemon
             .config
             .quota
@@ -724,15 +724,8 @@ impl ModelCatalogStore {
                     _ => None,
                 })
             })
-            .or_else(|| {
-                home.as_ref()
-                    .map(|h| h.join(".local/bin/agy"))
-                    .filter(|p| p.is_file())
-            });
-        let grok_executable = home
-            .as_ref()
-            .map(|h| h.join(".grok/bin/grok"))
-            .filter(|p| p.is_file());
+            .or_else(crate::platform::paths::find_agy_binary);
+        let grok_executable = crate::platform::paths::find_grok_binary();
         let codex_models_cache = home
             .as_ref()
             .map(|h| h.join(".codex/models_cache.json"))
@@ -835,14 +828,8 @@ fn run_grok_models(
     cmd.arg("models")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_clear();
-    for key in ["HOME", "PATH", "LANG"] {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("TMPDIR", crate::lane_runtime::resolve_tmpdir(state_dir));
+        .stderr(Stdio::null());
+    crate::platform::process::apply_clean_subprocess_env(&mut cmd, state_dir, &[], &[]);
     let mut child = cmd.spawn().ok()?;
     let reader = child.stdout.take().map(|stdout| {
         thread::spawn(move || {
@@ -886,14 +873,8 @@ fn run_agy_models(
     cmd.arg("models")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env_clear();
-    for key in ["HOME", "PATH", "LANG"] {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("TMPDIR", crate::lane_runtime::resolve_tmpdir(state_dir));
+        .stderr(Stdio::null());
+    crate::platform::process::apply_clean_subprocess_env(&mut cmd, state_dir, &[], &[]);
     let mut child = cmd.spawn().ok()?;
     let reader = child.stdout.take().map(|stdout| {
         thread::spawn(move || {

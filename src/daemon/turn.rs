@@ -906,7 +906,7 @@ pub(crate) fn execute_local_notify_agy_with_header(
         super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok(());
     }
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let home_dir = crate::platform::paths::user_home_dir();
     let plan = render_for_discord_delivery_with_options(
         trimmed,
         &RenderContext {
@@ -1127,7 +1127,7 @@ pub(crate) fn execute_peer_bus_headless(
         super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok((trimmed.to_owned(), None));
     }
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let home_dir = crate::platform::paths::user_home_dir();
     let full_text = format!("{header_note}\n\n{trimmed}");
     let plan = render_for_discord_delivery_with_options(
         &full_text,
@@ -1556,7 +1556,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     }
 
     let failure = run_result.as_ref().err().copied();
-    let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+    let home_dir = crate::platform::paths::user_home_dir();
 
     if route_to_home {
         return deliver_collab_to_home(
@@ -3077,7 +3077,7 @@ fn deliver_inline_turn(
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::lane_runtime::{build_agy_resume_args, load_system_prompt_prefix};

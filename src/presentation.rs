@@ -47,7 +47,8 @@ pub fn render_for_discord(text: &str, ctx: &RenderContext<'_>) -> String {
         RenderEngine::Codex | RenderEngine::Grok => text.to_owned(),
     };
     let with_tables = convert_tables_outside_fences(&engine_rendered);
-    normalize_markdown_outside_fences(&with_tables)
+    let with_trees = convert_tree_fences(&with_tables);
+    normalize_markdown_outside_fences(&with_trees)
 }
 
 /// Transform model output for Discord display AND extract overly long fenced
@@ -1102,6 +1103,461 @@ fn convert_tables_outside_fences(text: &str) -> String {
     out.join("\n")
 }
 
+#[derive(Clone, Debug)]
+struct TreeNode {
+    label: String,
+    comment: Option<String>,
+    children: Vec<usize>,
+}
+
+fn is_tree_candidate_lang(open_line: &str, count: usize) -> bool {
+    let trimmed = open_line.trim_start_matches(' ');
+    let info = trimmed[count..].trim();
+    if info.is_empty() {
+        return true;
+    }
+    let lang = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        lang.as_str(),
+        "text" | "txt" | "plaintext" | "plain" | "tree" | "ascii"
+    )
+}
+
+fn has_2d_diagram_syntax(lines: &[&str]) -> bool {
+    const BOX_CHARS: &[char] = &[
+        '┌', '┐', '┘', '┬', '┴', '┼', '╔', '╗', '╚', '╝', '═', '║', '╭', '╮', '╯', '╰', '▶', '◀',
+        '▲', '▼',
+    ];
+    const ASCII_PATTERNS: &[&str] = &["+---", "---+", "+===", "-->", "<--", "==>", "──>", "<──"];
+    lines.iter().any(|line| {
+        line.chars().any(|c| BOX_CHARS.contains(&c))
+            || ASCII_PATTERNS.iter().any(|pat| line.contains(pat))
+    })
+}
+
+fn char_display_width(c: char) -> usize {
+    let u = c as u32;
+    if c == '\t' {
+        4
+    } else if matches!(
+        u,
+        0x1100..=0x115F
+            | 0x2E80..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn is_guide_spacer_line(line: &str) -> bool {
+    line.chars()
+        .all(|c| matches!(c, ' ' | '\t' | '│' | '|' | '┃'))
+}
+
+fn parse_continuation_comment(line: &str) -> Option<&str> {
+    let rest = line.trim_start_matches([' ', '\t', '│', '|', '┃']);
+    let body = rest
+        .strip_prefix("# ")
+        .or_else(|| rest.strip_prefix("// "))
+        .map(str::trim)?;
+    (!body.is_empty()).then_some(body)
+}
+
+fn parse_tree_branch_line(line: &str) -> Option<(usize, &str)> {
+    const CONNECTORS: &[&str] = &[
+        "├──",
+        "└──",
+        "├─",
+        "└─",
+        "┣━━",
+        "┗━━",
+        "┣━",
+        "┗━",
+        "|--",
+        "+--",
+        "`--",
+    ];
+    let mut byte_idx = 0usize;
+    let mut col = 0usize;
+    while byte_idx < line.len() {
+        let rest = &line[byte_idx..];
+        for conn in CONNECTORS {
+            if let Some(after) = rest.strip_prefix(conn) {
+                let body = after.trim();
+                return (!body.is_empty()).then_some((col, body));
+            }
+        }
+        let ch = rest.chars().next()?;
+        if matches!(ch, ' ' | '\t' | '│' | '|' | '┃') {
+            col = col.saturating_add(char_display_width(ch));
+            byte_idx += ch.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn looks_like_dir_path(label: &str) -> bool {
+    let inner = label
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .unwrap_or(label);
+    inner.len() > 1 && inner.ends_with('/') && !inner.chars().any(char::is_whitespace)
+}
+
+fn looks_like_file_or_token(label: &str) -> bool {
+    let trimmed = label.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if !(trimmed.is_ascii() || trimmed.starts_with('.')) {
+        return false;
+    }
+    trimmed.contains(['.', '/', '_', '-'])
+        || matches!(
+            trimmed,
+            "Makefile"
+                | "Dockerfile"
+                | "LICENSE"
+                | "README"
+                | "Cargo"
+                | "Gemfile"
+                | "Procfile"
+                | "Vagrantfile"
+                | "CMakeLists"
+        )
+}
+
+fn split_tree_node_and_comment(raw: &str) -> (String, Option<String>) {
+    let s = raw.trim();
+    let mut best: Option<(usize, usize)> = None;
+
+    let mut consider = |pos: usize, marker_len: usize| {
+        if best.is_none_or(|(b, _)| pos < b) {
+            best = Some((pos, marker_len));
+        }
+    };
+
+    // Prefer aligned `# ` / `// ` / dash delimiters (>= 2 spaces or tab before marker).
+    for (idx, _) in s.char_indices() {
+        let rest = &s[idx..];
+        let prev = &s[..idx];
+        let aligned_gap = prev.ends_with("  ") || prev.ends_with('\t');
+        if let Some(after) = rest.strip_prefix("# ")
+            && !after.trim().is_empty()
+        {
+            let before = prev.trim_end();
+            if aligned_gap
+                || (!before.is_empty()
+                    && prev.ends_with(' ')
+                    && (looks_like_dir_path(before) || looks_like_file_or_token(before)))
+            {
+                consider(idx, 2);
+            }
+        } else if aligned_gap
+            && let Some(after) = rest.strip_prefix("// ")
+            && !after.trim().is_empty()
+        {
+            let before = prev.trim_end();
+            if !before.ends_with(':') {
+                consider(idx, 3);
+            }
+        } else if aligned_gap {
+            for sep in ["— ", "– ", "- "] {
+                if let Some(after) = rest.strip_prefix(sep)
+                    && !after.trim().is_empty()
+                {
+                    consider(idx, sep.len());
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some((pos, marker_len)) = best {
+        let label = s[..pos].trim_end().to_owned();
+        let comment = s[pos + marker_len..].trim();
+        if !label.is_empty() && !comment.is_empty() {
+            return (label, Some(comment.to_owned()));
+        }
+    }
+    (s.to_owned(), None)
+}
+
+fn compact_single_child_dirs(nodes: &mut [TreeNode], idx: usize) {
+    loop {
+        if !looks_like_dir_path(&nodes[idx].label)
+            || nodes[idx].comment.is_some()
+            || nodes[idx].children.len() != 1
+        {
+            break;
+        }
+        let child_idx = nodes[idx].children[0];
+        if !looks_like_dir_path(&nodes[child_idx].label) {
+            break;
+        }
+        let parent_clean = nodes[idx]
+            .label
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .unwrap_or(&nodes[idx].label)
+            .to_owned();
+        let child_clean = nodes[child_idx]
+            .label
+            .strip_prefix('`')
+            .and_then(|s| s.strip_suffix('`'))
+            .unwrap_or(&nodes[child_idx].label)
+            .to_owned();
+        let child_comment = nodes[child_idx].comment.take();
+        let grand_children = std::mem::take(&mut nodes[child_idx].children);
+        nodes[idx].label = format!("{parent_clean}{child_clean}");
+        nodes[idx].comment = child_comment;
+        nodes[idx].children = grand_children;
+    }
+    let children = nodes[idx].children.clone();
+    for c in children {
+        compact_single_child_dirs(nodes, c);
+    }
+}
+
+fn starts_with_visual_symbol(s: &str) -> bool {
+    let Some(c) = s.chars().next() else {
+        return false;
+    };
+    let u = c as u32;
+    !c.is_ascii()
+        && u >= 0x2190
+        && !matches!(
+            u,
+            0x3000..=0x303F | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFD
+        )
+}
+
+fn format_tree_node_line(node: &TreeNode) -> String {
+    let raw = node.label.trim();
+    let unwrapped = raw
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .filter(|s| !s.contains('`'));
+    let has_children = !node.children.is_empty();
+    let formatted_label = if starts_with_visual_symbol(raw) {
+        if has_children || looks_like_dir_path(raw) {
+            format!("**{raw}**")
+        } else {
+            raw.to_owned()
+        }
+    } else if looks_like_dir_path(raw) {
+        let inner = unwrapped.unwrap_or(raw);
+        format!("📂 **`{inner}`**")
+    } else if let Some(inner) = unwrapped {
+        if has_children {
+            format!("**`{inner}`**")
+        } else {
+            format!("`{inner}`")
+        }
+    } else if looks_like_file_or_token(raw) {
+        if has_children {
+            format!("**`{raw}`**")
+        } else {
+            format!("`{raw}`")
+        }
+    } else if has_children {
+        format!("**{raw}**")
+    } else {
+        raw.to_owned()
+    };
+    match node.comment.as_deref() {
+        Some(c) if !c.trim().is_empty() => format!("{formatted_label} — {}", c.trim()),
+        _ => formatted_label,
+    }
+}
+
+fn render_tree_node(nodes: &[TreeNode], idx: usize, depth: usize, out: &mut Vec<String>) {
+    let line = format_tree_node_line(&nodes[idx]);
+    if depth <= 3 {
+        let indent = "  ".repeat(depth);
+        out.push(format!("{indent}- {line}"));
+    } else {
+        out.push(format!("      - ↳ {line}"));
+    }
+    for &child in &nodes[idx].children {
+        render_tree_node(nodes, child, depth + 1, out);
+    }
+}
+
+fn try_convert_tree_block(lines: &[&str]) -> Option<String> {
+    if lines.is_empty() || has_2d_diagram_syntax(lines) {
+        return None;
+    }
+    let mut nodes: Vec<TreeNode> = Vec::new();
+    let mut roots: Vec<usize> = Vec::new();
+    let mut stack: Vec<(isize, usize)> = Vec::new();
+    let mut last_node: Option<usize> = None;
+    let mut branch_count = 0usize;
+    let mut max_width = 0usize;
+    let mut has_comment = false;
+
+    for &line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        max_width = max_width.max(display_width(line));
+        if is_guide_spacer_line(line) {
+            continue;
+        }
+        if let Some(cont) = parse_continuation_comment(line) {
+            let target = last_node?;
+            has_comment = true;
+            match nodes[target].comment {
+                Some(ref mut existing) => {
+                    existing.push(' ');
+                    existing.push_str(cont);
+                }
+                None => nodes[target].comment = Some(cont.to_owned()),
+            }
+            continue;
+        }
+        if let Some((col, body)) = parse_tree_branch_line(line) {
+            branch_count += 1;
+            let (label, comment) = split_tree_node_and_comment(body);
+            if comment.is_some() {
+                has_comment = true;
+            }
+            let col_i = col as isize;
+            while stack.last().is_some_and(|&(c, _)| c >= col_i) {
+                stack.pop();
+            }
+            let id = nodes.len();
+            nodes.push(TreeNode {
+                label,
+                comment,
+                children: Vec::new(),
+            });
+            if let Some(&(_, parent_id)) = stack.last() {
+                nodes[parent_id].children.push(id);
+            } else {
+                roots.push(id);
+            }
+            stack.push((col_i, id));
+            last_node = Some(id);
+            continue;
+        }
+        // Potential top-level root line (leading indent == 0).
+        if line.starts_with([' ', '\t']) {
+            return None;
+        }
+        let (label, comment) = split_tree_node_and_comment(line);
+        if label.is_empty() || label.ends_with(';') || label.contains(" = ") {
+            return None;
+        }
+        if comment.is_some() {
+            has_comment = true;
+        }
+        let id = nodes.len();
+        nodes.push(TreeNode {
+            label,
+            comment,
+            children: Vec::new(),
+        });
+        roots.push(id);
+        stack.clear();
+        stack.push((-1, id));
+        last_node = Some(id);
+    }
+
+    if branch_count < 2 || roots.is_empty() {
+        return None;
+    }
+    if roots.len() > 1 && roots[1..].iter().any(|&r| nodes[r].children.is_empty()) {
+        return None;
+    }
+    if max_width <= 36 && !has_comment {
+        return None;
+    }
+
+    for &r in &roots {
+        compact_single_child_dirs(&mut nodes, r);
+    }
+
+    let mut out = Vec::with_capacity(nodes.len());
+    if roots.len() == 1 {
+        let root_id = roots[0];
+        out.push(format_tree_node_line(&nodes[root_id]));
+        for &child in &nodes[root_id].children {
+            render_tree_node(&nodes, child, 0, &mut out);
+        }
+    } else {
+        for &r in &roots {
+            render_tree_node(&nodes, r, 0, &mut out);
+        }
+    }
+    Some(out.join("\n"))
+}
+
+fn convert_tree_fences(text: &str) -> String {
+    let trailing_nl = text.ends_with('\n');
+    let lines: Vec<&str> = if trailing_nl {
+        text[..text.len() - 1].split('\n').collect()
+    } else {
+        text.split('\n').collect()
+    };
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some((ch, count)) = fence_marker(line) {
+            let mut close_idx = None;
+            for (j, cand) in lines.iter().enumerate().skip(i + 1) {
+                if is_closing_fence(cand, ch, count) {
+                    close_idx = Some(j);
+                    break;
+                }
+            }
+            if let Some(end) = close_idx {
+                if is_tree_candidate_lang(line, count)
+                    && let Some(rendered) = try_convert_tree_block(&lines[i + 1..end])
+                {
+                    out.push(rendered);
+                } else {
+                    for orig in &lines[i..=end] {
+                        out.push((*orig).to_owned());
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+            for orig in &lines[i..] {
+                out.push((*orig).to_owned());
+            }
+            break;
+        }
+        out.push(line.to_owned());
+        i += 1;
+    }
+    let mut joined = out.join("\n");
+    if trailing_nl && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,5 +1863,169 @@ and https://zeta.example/q.";
         );
         let zh = extract_long_code_blocks(&big, Locale::ZhCn);
         assert!(zh.text.contains("详见附件 `snippet-1.rs`"));
+    }
+
+    #[test]
+    fn directory_tree_fence_converts_to_nested_bullets_with_compact_folders() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let input = "\
+```text
+demo-bridge/
+# 新建的独立协作中转 Git 仓库
+├── README.md          # 仓库同步规则 + 云盘共享总入口说明
+└── projects/
+    └── reading/       # 按项目划分：阅读项目
+        ├── deliverables/  # 双方共用的工程交付物（接口契约等）
+        └── agents/
+            └── reader-eng/  # 角色：阅读器架构师
+                ├── PROFILE.md
+                # 角色设定与职责边界
+                ├── GOOGLE_DRIVE.md
+                └── skills/
+```";
+        let got = render_for_discord(input, &ctx);
+        assert!(
+            !got.contains("```"),
+            "expected tree converted out of fence: {got}"
+        );
+        assert!(
+            got.contains("📂 **`demo-bridge/`** — 新建的独立协作中转 Git 仓库"),
+            "{got}"
+        );
+        assert!(
+            got.contains("- `README.md` — 仓库同步规则 + 云盘共享总入口说明"),
+            "{got}"
+        );
+        assert!(
+            got.contains("- 📂 **`projects/reading/`** — 按项目划分：阅读项目"),
+            "{got}"
+        );
+        assert!(
+            got.contains("  - 📂 **`deliverables/`** — 双方共用的工程交付物（接口契约等）"),
+            "{got}"
+        );
+        assert!(
+            got.contains("  - 📂 **`agents/reader-eng/`** — 角色：阅读器架构师"),
+            "{got}"
+        );
+        assert!(
+            got.contains("    - `PROFILE.md` — 角色设定与职责边界"),
+            "{got}"
+        );
+        assert!(got.contains("    - `GOOGLE_DRIVE.md`"), "{got}");
+        assert!(got.contains("    - 📂 **`skills/`**"), "{got}");
+    }
+
+    #[test]
+    fn concept_hierarchy_and_ascii_tree_variants_convert_cleanly() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let input = "\
+```tree
+组织架构
+|-- 研发中心  // 核心工程部门
+|   +-- 平台组
+|   |   `-- 基础设施
+|   `-- 客户端组
+`-- 产品中心
+    `-- 设计组
+        `-- 视觉子组
+            `-- 图标规范
+                `-- 移动端规范
+```";
+        let got = render_for_discord(input, &ctx);
+        assert!(!got.contains("```"), "{got}");
+        assert!(
+            !got.contains("📂"),
+            "concept tree must not add folder emoji: {got}"
+        );
+        assert!(got.contains("**组织架构**"), "{got}");
+        assert!(got.contains("- **研发中心** — 核心工程部门"), "{got}");
+        assert!(got.contains("  - **平台组**"), "{got}");
+        assert!(got.contains("    - 基础设施"), "{got}");
+        assert!(
+            got.contains("      - ↳ 移动端规范"),
+            "deep nodes must cap indent with ↳: {got}"
+        );
+    }
+
+    #[test]
+    fn tree_converter_skips_short_trees_real_code_and_2d_box_diagrams() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let short_tree = "\
+```text
+app/
+├── main.rs
+└── lib.rs
+```";
+        assert_eq!(render_for_discord(short_tree, &ctx), short_tree);
+
+        let rust_code = "\
+```rust
+// demo/
+// ├── a.rs
+// └── b.rs
+let x = 1;
+```";
+        assert_eq!(render_for_discord(rust_code, &ctx), rust_code);
+
+        let mermaid = "\
+```mermaid
+flowchart LR
+    A[Start] --> B[End]
+```";
+        assert_eq!(render_for_discord(mermaid, &ctx), mermaid);
+
+        let box_diagram = "\
+```text
+┌─────────┐     ┌─────────┐
+│ Client  │ ──▶ │ Server  │
+└─────────┘     └─────────┘
+```";
+        assert_eq!(render_for_discord(box_diagram, &ctx), box_diagram);
+
+        let ascii_box = "\
+```text
++------+     +------+
+| A    | --> | B    |
++------+     +------+
+```";
+        assert_eq!(render_for_discord(ascii_box, &ctx), ascii_box);
+    }
+
+    #[test]
+    fn long_annotated_tree_converts_inline_instead_of_extracting_txt_attachment() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let mut lines = vec!["```text".to_owned(), "workspace/".to_owned()];
+        for idx in 1..=28 {
+            let conn = if idx == 28 { "└──" } else { "├──" };
+            lines.push(format!(
+                "{conn} module-{idx:02}.rs  # 模块说明编号 {idx:02}"
+            ));
+        }
+        lines.push("```".to_owned());
+        let input = lines.join("\n");
+        let rendered = render_for_discord_rich(&input, &ctx);
+        assert!(
+            rendered.attachments.is_empty(),
+            "long tree should stay inline as Markdown bullets, not become snippet-1.txt"
+        );
+        assert!(rendered.text.contains("📂 **`workspace/`**"));
+        assert!(rendered.text.contains("- `module-28.rs` — 模块说明编号 28"));
     }
 }

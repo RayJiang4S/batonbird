@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.15.4`
+
+- Add deterministic 0-token directory and hierarchy tree adaptation (`convert_tree_fences` in `src/presentation.rs`) right after `convert_tables_outside_fences`:
+  - Only inspects untagged/`text`/`txt`/`plaintext`/`plain`/`tree`/`ascii` fenced blocks containing `>= 2` Unicode/ASCII tree branches while excluding 2D box/flowchart diagrams (reserved for PNG rendering) and short commentless trees (`<= 36` display columns).
+  - Splits inline `#` / `//` / em-dash alignment comments and continuation comment lines, folds single-child commentless directory chains (`projects/reading/`), renders mobile-friendly native nested Markdown lists with directory/file styling and capped indentation depth (`<= 4` visual levels, deep items prefixed with `↳`).
+  - Runs before `extract_long_code_blocks` so long annotated directory trees stay readable inline on mobile instead of being stripped into `.txt` attachments.
+
 ## `v0.15.3`
 
 - Prevent `batonbird clone switch` and `batonbird clone transport` from aborting active clone turns (`src/daemon/session_pool.rs`, `src/daemon/clone.rs`): add atomic `EngineSessionPool::evict_scope_if_idle`, replace unconditional `evict_scope` calls with `evict_scope_if_idle`, reclaim stale idle pooled handles when entering non-pooled `OneShot`/`Grok` turns, and include backward-compatible `in_flight` and `effective_on` (`"next_turn"` | `"immediate"`) fields in responses.

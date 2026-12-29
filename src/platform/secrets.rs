@@ -35,10 +35,8 @@ fn decode_credential_blob(bytes: &[u8]) -> Result<String> {
         && bytes.len() % 2 == 0
         && bytes.iter().skip(1).step_by(2).any(|&b| b == 0);
     let raw = if looks_utf16le {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let (chunks, _) = bytes.as_chunks::<2>();
+        let units: Vec<u16> = chunks.iter().map(|&c| u16::from_le_bytes(c)).collect();
         String::from_utf16(&units).map_err(|_| "keychain_utf8")?
     } else {
         String::from_utf8(bytes.to_vec()).map_err(|_| "keychain_utf8")?

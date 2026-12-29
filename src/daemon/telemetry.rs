@@ -136,6 +136,7 @@ pub(crate) fn record_mirror_skipped() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+#[cfg(unix)]
 pub(crate) fn record_stdout_rotation() {
     RUNTIME_COUNTERS
         .stdout_rotations

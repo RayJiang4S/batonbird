@@ -23,6 +23,7 @@ use std::{
 use std::{path::Path, time::Duration};
 
 pub const GROK_PTY_TIMEOUT: Duration = Duration::from_secs(8);
+#[cfg(unix)]
 const MAX_PTY_CAPTURE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

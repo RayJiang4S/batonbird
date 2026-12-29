@@ -503,10 +503,7 @@ impl ReservedReply<'_> {
                         false,
                     )
                     .map(|row| json!([row])),
-                #[cfg(unix)]
                 None => api.gateway_after(ch, id),
-                #[cfg(not(unix))]
-                None => return Err("receipt_missing_id"),
             };
             let Some(page) = page else {
                 if pass == 0 {
@@ -859,10 +856,7 @@ impl ReservedFollowup<'_> {
                         false,
                     )
                     .map(|row| json!([row])),
-                #[cfg(unix)]
                 None => api.gateway_after(ch, prev),
-                #[cfg(not(unix))]
-                None => return Err("receipt_missing_id"),
             };
             let Some(page) = page else {
                 if pass == 0 {
@@ -1138,10 +1132,7 @@ impl ReservedHomeSegment<'_> {
                         false,
                     )
                     .map(|row| json!([row])),
-                #[cfg(unix)]
                 None => api.gateway_after(home_ch, after),
-                #[cfg(not(unix))]
-                None => return Err("receipt_missing_id"),
             };
             let Some(page) = page else {
                 if pass == 0 {

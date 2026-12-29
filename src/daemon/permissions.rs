@@ -7,21 +7,23 @@
 //!   user agent whose `ProgramArguments[0]` is the frozen `batonbird-shim` binary, so
 //!   TCC prompts bind to `batonbird-shim` instead of `Terminal.app`. Probes are strictly
 //!   read-only and all temporary artifacts are torn down unconditionally via `Drop`.
+use crate::lane_runtime::Result;
+#[cfg(not(windows))]
 use crate::{
     daemon_config::{DaemonConfig, DaemonRuntimeSpec},
-    lane_runtime::{EXTERNAL_VOLUME_PROBE_TIMEOUT, Result, probe_external_volume_dir},
+    lane_runtime::{EXTERNAL_VOLUME_PROBE_TIMEOUT, probe_external_volume_dir},
 };
+#[cfg(not(windows))]
 use ring::digest::{Context, SHA256};
 use serde::Serialize;
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(not(windows))]
 use std::{
     collections::BTreeSet,
     fs::{self, File},
     io::Read,
-    path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
 };
 #[cfg(target_os = "macos")]
 use std::{
@@ -34,7 +36,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
+};
 
+#[cfg(not(windows))]
 const FROZEN_SHIM_NOTE: &str =
     "Keep batonbird-shim frozen across batonbird-daemon upgrades to preserve macOS TCC grants.";
 
@@ -363,6 +370,7 @@ pub fn render_warmup_script(app: WarmupApp, exit_code_path: &Path) -> String {
     lines.join("\n") + "\n"
 }
 
+#[cfg(not(windows))]
 fn sha256_file_hex(path: &Path) -> Result<String> {
     let mut f = File::open(path).map_err(|_| "shim_read_failed")?;
     let mut ctx = Context::new(&SHA256);
@@ -451,6 +459,7 @@ pub fn parse_tcc_sqlite_output(raw: &str) -> Vec<TccEntry> {
     out
 }
 
+#[cfg(not(windows))]
 fn collect_config_paths(cfg: &DaemonConfig) -> Vec<PathBuf> {
     let mut set = BTreeSet::new();
     set.insert(cfg.state_dir.clone());
@@ -500,6 +509,7 @@ fn collect_config_paths(cfg: &DaemonConfig) -> Vec<PathBuf> {
     set.into_iter().collect()
 }
 
+#[cfg(not(windows))]
 fn check_single_path_readable(path: &Path) -> (&'static str, bool, Option<&'static str>) {
     let kind = if path.starts_with("/Volumes") {
         "external_volume"
@@ -600,7 +610,7 @@ fn inspect_user_tcc_for_shim() -> (&'static str, Vec<TccEntry>, &'static str) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 fn inspect_user_tcc_for_shim() -> (&'static str, Vec<TccEntry>, &'static str) {
     (
         "unsupported_platform",
@@ -609,6 +619,7 @@ fn inspect_user_tcc_for_shim() -> (&'static str, Vec<TccEntry>, &'static str) {
     )
 }
 
+#[cfg(not(windows))]
 fn run_check(opts: &CheckOptions) -> (Value, String, bool) {
     let meta = fs::metadata(&opts.shim).ok();
     let exists = meta.is_some();
@@ -748,14 +759,14 @@ fn run_check(opts: &CheckOptions) -> (Value, String, bool) {
     (resp, lines.join("\n"), ok)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) struct WarmupLaunchdGuard<F: FnOnce(&str, &Path)> {
     label: String,
     temp_dir: PathBuf,
     cleanup: Option<F>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 impl<F: FnOnce(&str, &Path)> WarmupLaunchdGuard<F> {
     pub(crate) fn new(label: String, temp_dir: PathBuf, cleanup: F) -> Self {
         Self {
@@ -766,7 +777,7 @@ impl<F: FnOnce(&str, &Path)> WarmupLaunchdGuard<F> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 impl<F: FnOnce(&str, &Path)> Drop for WarmupLaunchdGuard<F> {
     fn drop(&mut self) {
         if let Some(cleanup) = self.cleanup.take() {
@@ -775,6 +786,7 @@ impl<F: FnOnce(&str, &Path)> Drop for WarmupLaunchdGuard<F> {
     }
 }
 
+#[cfg(not(windows))]
 fn format_warmup_guide(shim: &Path) -> (Value, String, bool) {
     let available: Vec<&str> = WarmupApp::ALL.iter().map(|a| a.key()).collect();
     let resp = json!({
@@ -1045,7 +1057,7 @@ fn run_warmup(opts: &WarmupOptions, stopping: &AtomicBool) -> (Value, String, bo
     (resp, lines.join("\n"), all_ok)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(windows)))]
 fn run_warmup(opts: &WarmupOptions, _stopping: &AtomicBool) -> (Value, String, bool) {
     if opts.apps.is_none() && !opts.open_fda {
         return format_warmup_guide(&opts.shim);

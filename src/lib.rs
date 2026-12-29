@@ -1,4 +1,8 @@
 //! BatonBird multi-bot local router for AI assistants.
+// Legacy Unix-specific unit test modules are gated `#[cfg(all(test, unix))]`;
+// keep non-test builds and Unix tests strictly checked while allowing
+// test-only helpers that have no non-Unix callers yet.
+#![cfg_attr(all(test, not(unix)), allow(dead_code))]
 pub mod collab;
 pub mod components_v2;
 pub mod daemon;

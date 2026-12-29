@@ -77,8 +77,6 @@ mod diagnostic {
             self.bytes.load(Ordering::Relaxed)
         }
 
-        pub fn drain(&mut self) {}
-
         pub fn before_cleanup(&mut self) {
             self.before_cleanup = self.total_bytes();
         }

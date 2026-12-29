@@ -16,11 +16,10 @@ use crate::{
     preview::DiscordPreview,
 };
 #[cfg(unix)]
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Seek, SeekFrom},
     num::NonZeroU64 as Id,
     path::Path,
     path::PathBuf,
@@ -498,6 +497,7 @@ fn cleanup_daemon_tmpdirs(state_dir: &Path) -> usize {
 /// Safely rotate an append-mode log file in place (preserving its open inode)
 /// once it reaches `max_bytes`: copies to `<path>.1` atomically, truncates to 0,
 /// and rewinds the fd offset.
+#[cfg(unix)]
 pub(crate) fn rotate_file_in_place(
     file: &fs::File,
     path: Option<&Path>,

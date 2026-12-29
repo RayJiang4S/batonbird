@@ -1671,6 +1671,7 @@ pub(crate) fn spawn_passive_observers(
         let cursors_bg = Arc::clone(&mirror_cursors);
         let locale = daemon.default_locale;
         let max_inline_chars = daemon.config.delivery.max_inline_chars;
+        let render_diagrams = daemon.config.delivery.render_diagrams;
         let has_explicit_tp = transcript_path.is_some()
             || initial_ov
                 .as_ref()
@@ -1708,6 +1709,7 @@ pub(crate) fn spawn_passive_observers(
             )
             .with_scope(mirror_scope)
             .with_max_inline_chars(max_inline_chars)
+            .with_render_diagrams(render_diagrams)
             .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
             .with_mirror_enabled(enable_mirror)
             .with_auto_reply_enabled(init_auto_reply)
@@ -1918,6 +1920,7 @@ pub(crate) fn spawn_passive_observers(
                                 )
                                 .with_scope(mirror_scope)
                                 .with_max_inline_chars(max_inline_chars)
+                                .with_render_diagrams(render_diagrams)
                                 .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
                                 .with_mirror_enabled(enable_mirror)
                                 .with_auto_reply_enabled(auto_reply_now),
@@ -1998,6 +2001,7 @@ pub(crate) fn spawn_passive_observers(
     {
         let locale = daemon.default_locale;
         let max_inline_chars = daemon.config.delivery.max_inline_chars;
+        let render_diagrams = daemon.config.delivery.render_diagrams;
         let owner_id = Some(daemon.config.owner.get());
         for rec in clones.list(None, false) {
             if rec.status != super::clone::CloneStatus::Active
@@ -2049,6 +2053,7 @@ pub(crate) fn spawn_passive_observers(
             )
             .with_scope(rec.mirror_scope)
             .with_max_inline_chars(max_inline_chars)
+            .with_render_diagrams(render_diagrams)
             .with_auto_reply_context(
                 Some(actor_key.clone()),
                 Some(rec.clone_id.clone()),
@@ -2126,6 +2131,7 @@ pub(crate) fn spawn_passive_observers(
                 initial_clone_mirrors;
             let locale = daemon_sup.default_locale;
             let max_inline_chars = daemon_sup.config.delivery.max_inline_chars;
+            let render_diagrams = daemon_sup.config.delivery.render_diagrams;
             let owner_id = Some(daemon_sup.config.owner.get());
             while !stop_sup.load(Ordering::Acquire) {
                 thread::sleep(OBSERVER_STAT_INTERVAL);
@@ -2189,6 +2195,7 @@ pub(crate) fn spawn_passive_observers(
                             )
                             .with_scope(rec.mirror_scope)
                             .with_max_inline_chars(max_inline_chars)
+                            .with_render_diagrams(render_diagrams)
                             .with_auto_reply_context(
                                 Some(actor_key.clone()),
                                 Some(rec.clone_id.clone()),
@@ -2211,6 +2218,7 @@ pub(crate) fn spawn_passive_observers(
                         )
                         .with_scope(rec.mirror_scope)
                         .with_max_inline_chars(max_inline_chars)
+                        .with_render_diagrams(render_diagrams)
                         .with_auto_reply_context(
                             Some(actor_key.clone()),
                             Some(rec.clone_id.clone()),

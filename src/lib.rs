@@ -7,6 +7,7 @@ pub mod daemon;
 pub mod daemon_config;
 #[cfg(unix)]
 pub mod desktop_pull;
+pub mod diagram_render;
 pub mod discord_interactions;
 pub mod discord_projection;
 #[cfg(unix)]

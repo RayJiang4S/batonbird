@@ -428,17 +428,24 @@ fn default_max_inline_chars() -> usize {
     crate::presentation::OVERFLOW_TOTAL_CHARS
 }
 
+fn default_render_diagrams() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryConfig {
     #[serde(default = "default_max_inline_chars")]
     pub max_inline_chars: usize,
+    #[serde(default = "default_render_diagrams")]
+    pub render_diagrams: bool,
 }
 
 impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
             max_inline_chars: default_max_inline_chars(),
+            render_diagrams: default_render_diagrams(),
         }
     }
 }
@@ -3578,6 +3585,7 @@ mod tests {
 
         let def = compile(base(json!({}))).unwrap();
         assert_eq!(def.config.delivery.max_inline_chars, 12_000);
+        assert!(def.config.delivery.render_diagrams);
         assert_eq!(
             def.config.peer_bus.clone_to_root_policy,
             CloneToRootPolicy::OwnerOnly
@@ -3585,6 +3593,10 @@ mod tests {
 
         assert!(compile(base(json!({"delivery": {"max_inline_chars": 2_000}}))).is_ok());
         assert!(compile(base(json!({"delivery": {"max_inline_chars": 50_000}}))).is_ok());
+        let no_diag = compile(base(json!({"delivery": {"render_diagrams": false}}))).unwrap();
+        assert!(!no_diag.config.delivery.render_diagrams);
+        let yes_diag = compile(base(json!({"delivery": {"render_diagrams": true}}))).unwrap();
+        assert!(yes_diag.config.delivery.render_diagrams);
         assert_eq!(
             compile(base(json!({"delivery": {"max_inline_chars": 1_999}}))).unwrap_err(),
             "daemon_delivery_config"

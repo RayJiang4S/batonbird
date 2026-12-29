@@ -267,6 +267,13 @@ pub fn close_button_label(locale: Locale) -> &'static str {
     locale.pick("⏹ Close", "⏹ 结案")
 }
 
+pub fn diagram_attached_caption(locale: Locale, idx: usize) -> String {
+    match locale {
+        Locale::En => format!("-# 🖼️ Diagram {idx} (tap to zoom)"),
+        Locale::ZhCn => format!("-# 🖼️ 架构图 {idx}（点击全屏缩放）"),
+    }
+}
+
 pub fn clone_native_lock_handback(locale: Locale, name: &str, clone_id: &str) -> String {
     match locale {
         Locale::En => {

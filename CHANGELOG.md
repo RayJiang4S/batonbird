@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.16.0`
+
+- Add pure-Rust, 100% offline PNG diagram rendering (`src/diagram_render.rs`) backed by `mermaid-svg` (native SVG `<text>`/`<tspan>`, dark theme, CJK width metrics, zero `<foreignObject>`) and `resvg` (with cached `FontdbResolver::system()` and macOS/Linux CJK font fallback chains).
+- Render `mermaid` / `mmd` fences and validated 2D ASCII/Unicode box & flow diagrams into high-DPI dark-theme `image/png` attachments (`diagram-1.png`, `diagram-2.png`) with localized inline captions (`en` and `zh-CN`), omitting raw source by default while failing open verbatim on parse errors, timeouts, saturation, or oversized inputs.
+- Enforce strict safety caps: `<= 2` rendered diagrams per reply (sharing the `MAX_CODE_ATTACHMENTS = 5` limit with `snippet-*` attachments), `<= 16 KiB` source, `<= 200` Mermaid lines, `3..=120` lines / `16..=160` columns for 2D box/flow diagrams, `<= 2400px` / `<= 6M` pixels / `<= 2 MiB` PNG output, `3s` timeout, and `<= 4` concurrent renders; full overflow `.md` documents keep raw diagram source intact.
+- Add optional `delivery.render_diagrams` configuration field (default `true`, backward compatible) and thread it through all outbound delivery paths.
+
 ## `v0.15.4`
 
 - Add deterministic 0-token directory and hierarchy tree adaptation (`convert_tree_fences` in `src/presentation.rs`) right after `convert_tables_outside_fences`:

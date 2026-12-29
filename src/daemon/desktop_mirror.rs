@@ -34,7 +34,7 @@ use crate::{
     },
     lane_runtime::{Result, ensure_private_dir},
     presentation::{
-        OVERFLOW_TOTAL_CHARS, RenderContext, RenderEngine, render_for_discord_delivery_with_limit,
+        OVERFLOW_TOTAL_CHARS, RenderContext, RenderEngine, render_for_discord_delivery_with_options,
     },
     preview::DiscordPreview,
 };
@@ -935,6 +935,7 @@ pub fn format_mirrored_assistant_reply(
     format!("{}\n{cleaned}", mirror_desktop_reply_header(locale))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_l3_silent(
     api: &DiscordPreview,
     channel: Id,
@@ -943,8 +944,9 @@ fn send_l3_silent(
     home_dir: Option<&Path>,
     locale: Locale,
     max_inline_chars: usize,
+    render_diagrams: bool,
 ) -> bool {
-    let plan = render_for_discord_delivery_with_limit(
+    let plan = render_for_discord_delivery_with_options(
         formatted,
         &RenderContext {
             engine: RenderEngine::Agy,
@@ -953,6 +955,7 @@ fn send_l3_silent(
         },
         locale,
         max_inline_chars,
+        render_diagrams,
     );
     super::turn::send_standalone_with_options(
         api,
@@ -977,9 +980,10 @@ fn send_l1_auto_reply(
     home_dir: Option<&Path>,
     locale: Locale,
     max_inline_chars: usize,
+    render_diagrams: bool,
 ) -> Option<Vec<Id>> {
     let cleaned = redact_mirror_text(raw.trim(), workspace_root, home_dir);
-    let plan = render_for_discord_delivery_with_limit(
+    let plan = render_for_discord_delivery_with_options(
         &cleaned,
         &RenderContext {
             engine: RenderEngine::Agy,
@@ -988,6 +992,7 @@ fn send_l1_auto_reply(
         },
         locale,
         max_inline_chars,
+        render_diagrams,
     );
     super::turn::send_standalone_with_options(
         api,
@@ -1116,6 +1121,7 @@ pub struct DesktopMirrorState {
     home_dir: Option<PathBuf>,
     scope: MirrorScope,
     max_inline_chars: usize,
+    render_diagrams: bool,
     actor_key: Option<String>,
     clone_id: Option<String>,
     owner_id: Option<u64>,
@@ -1168,6 +1174,7 @@ impl DesktopMirrorState {
             home_dir,
             scope: MirrorScope::default(),
             max_inline_chars: OVERFLOW_TOTAL_CHARS,
+            render_diagrams: true,
             actor_key: None,
             clone_id: None,
             owner_id: None,
@@ -1204,6 +1211,11 @@ impl DesktopMirrorState {
 
     pub fn with_max_inline_chars(mut self, max_inline_chars: usize) -> Self {
         self.max_inline_chars = max_inline_chars;
+        self
+    }
+
+    pub fn with_render_diagrams(mut self, render_diagrams: bool) -> Self {
+        self.render_diagrams = render_diagrams;
         self
     }
 
@@ -1356,6 +1368,7 @@ impl DesktopMirrorState {
                         self.home_dir.as_deref(),
                         locale,
                         self.max_inline_chars,
+                        self.render_diagrams,
                     );
                 }
             }
@@ -1782,6 +1795,7 @@ impl DesktopMirrorState {
                     self.home_dir.as_deref(),
                     locale,
                     self.max_inline_chars,
+                    self.render_diagrams,
                 )
             });
             if let Some(sent_ids) = sent_opt {
@@ -2072,6 +2086,7 @@ impl DesktopMirrorState {
                             self.home_dir.as_deref(),
                             locale,
                             self.max_inline_chars,
+                            self.render_diagrams,
                         ) {
                             super::telemetry::record_mirror_sent();
                             let _ = super::emit(serde_json::json!({
@@ -2176,6 +2191,7 @@ impl DesktopMirrorState {
                                         self.home_dir.as_deref(),
                                         locale,
                                         self.max_inline_chars,
+                                        self.render_diagrams,
                                     );
                                 }
                             }
@@ -2546,6 +2562,7 @@ impl DesktopMirrorState {
                                             self.home_dir.as_deref(),
                                             locale,
                                             self.max_inline_chars,
+                                            self.render_diagrams,
                                         )
                                         .is_some()
                                         {
@@ -2649,6 +2666,7 @@ impl DesktopMirrorState {
                                     self.home_dir.as_deref(),
                                     locale,
                                     self.max_inline_chars,
+                                    self.render_diagrams,
                                 )
                             });
                             if let Some(sent_ids) = sent_opt {
@@ -2750,6 +2768,7 @@ impl DesktopMirrorState {
                             self.home_dir.as_deref(),
                             locale,
                             self.max_inline_chars,
+                            self.render_diagrams,
                         ) {
                             super::telemetry::record_mirror_sent();
                             let _ = super::emit(serde_json::json!({

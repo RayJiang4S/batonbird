@@ -32,7 +32,7 @@ use crate::{
         AgyTurnSpec, ProgressHandle, ensure_private_dir, failure_notice_in,
         run_agy_turn_with_session_ext,
     },
-    presentation::{RenderContext, render_for_discord_delivery_with_limit},
+    presentation::{RenderContext, render_for_discord_delivery_with_options},
 };
 use serde_json::{Value, json};
 use std::{
@@ -1629,7 +1629,7 @@ pub(crate) fn handle_cmd_slash(
             let trimmed = out.text.trim();
             if !trimmed.is_empty() {
                 let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-                let delivery = render_for_discord_delivery_with_limit(
+                let delivery = render_for_discord_delivery_with_options(
                     trimmed,
                     &RenderContext {
                         engine: plan.engine.render_engine(),
@@ -1638,6 +1638,7 @@ pub(crate) fn handle_cmd_slash(
                     },
                     locale,
                     daemon.config.delivery.max_inline_chars,
+                    daemon.config.delivery.render_diagrams,
                 );
                 match send_standalone_with_overflow_fallback(
                     &target_api,

@@ -7,6 +7,7 @@ use std::path::Path;
 pub const LONG_CODE_MAX_LINES: usize = 25;
 pub const LONG_CODE_MAX_CHARS: usize = 800;
 pub const MAX_CODE_ATTACHMENTS: usize = 5;
+pub const MAX_DIAGRAM_ATTACHMENTS: usize = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeAttachment {
@@ -56,7 +57,7 @@ pub fn render_for_discord(text: &str, ctx: &RenderContext<'_>) -> String {
 /// into native text attachments.
 pub fn render_for_discord_rich(text: &str, ctx: &RenderContext<'_>) -> RenderedMessage {
     let rendered = render_for_discord(text, ctx);
-    extract_long_code_blocks(&rendered, crate::i18n::Locale::ZhCn)
+    extract_diagrams_and_code_blocks(&rendered, crate::i18n::Locale::ZhCn, true)
 }
 
 fn find_balanced_paren_end(s: &str) -> Option<usize> {
@@ -77,14 +78,28 @@ fn find_balanced_paren_end(s: &str) -> Option<usize> {
     None
 }
 
-fn code_lang_meta(open_line: &str, count: usize) -> (&'static str, &'static str) {
+fn fence_lang(open_line: &str, count: usize) -> String {
     let trimmed = open_line.trim_start_matches(' ');
     let info = trimmed[count..].trim();
-    let lang = info
-        .split_whitespace()
+    info.split_whitespace()
         .next()
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+fn is_mermaid_lang(lang: &str) -> bool {
+    matches!(lang, "mermaid" | "mmd")
+}
+
+fn is_box_diagram_candidate_lang(lang: &str) -> bool {
+    matches!(
+        lang,
+        "" | "text" | "txt" | "plaintext" | "plain" | "ascii" | "diagram" | "box" | "art"
+    )
+}
+
+fn code_lang_meta(open_line: &str, count: usize) -> (&'static str, &'static str) {
+    let lang = fence_lang(open_line, count);
     match lang.as_str() {
         "json" | "jsonc" | "json5" => ("json", "application/json; charset=utf-8"),
         "rs" | "rust" => ("rs", "text/plain; charset=utf-8"),
@@ -97,7 +112,11 @@ fn code_lang_meta(open_line: &str, count: usize) -> (&'static str, &'static str)
     }
 }
 
-fn extract_long_code_blocks(text: &str, locale: crate::i18n::Locale) -> RenderedMessage {
+fn extract_diagrams_and_code_blocks(
+    text: &str,
+    locale: crate::i18n::Locale,
+    render_diagrams: bool,
+) -> RenderedMessage {
     let trailing_nl = text.ends_with('\n');
     let lines: Vec<&str> = if trailing_nl {
         text[..text.len() - 1].split('\n').collect()
@@ -106,6 +125,8 @@ fn extract_long_code_blocks(text: &str, locale: crate::i18n::Locale) -> Rendered
     };
     let mut out_lines: Vec<String> = Vec::with_capacity(lines.len());
     let mut attachments: Vec<CodeAttachment> = Vec::new();
+    let mut diagram_count = 0usize;
+    let mut snippet_count = 0usize;
     let mut i = 0;
 
     while i < lines.len() {
@@ -123,12 +144,41 @@ fn extract_long_code_blocks(text: &str, locale: crate::i18n::Locale) -> Rendered
                 let line_count = code_lines.len();
                 let body = code_lines.join("\n");
                 let char_count = body.chars().count();
+
+                if render_diagrams
+                    && diagram_count < MAX_DIAGRAM_ATTACHMENTS
+                    && attachments.len() < MAX_CODE_ATTACHMENTS
+                {
+                    let lang = fence_lang(line, count);
+                    let png = if is_mermaid_lang(&lang) {
+                        crate::diagram_render::render_mermaid_to_png(&body)
+                    } else if is_box_diagram_candidate_lang(&lang)
+                        && crate::diagram_render::is_2d_box_diagram(code_lines)
+                    {
+                        crate::diagram_render::render_2d_box_to_png(code_lines)
+                    } else {
+                        None
+                    };
+                    if let Some(bytes) = png {
+                        diagram_count += 1;
+                        attachments.push(CodeAttachment {
+                            filename: format!("diagram-{diagram_count}.png"),
+                            content_type: "image/png",
+                            bytes,
+                        });
+                        out_lines
+                            .push(crate::i18n::diagram_attached_caption(locale, diagram_count));
+                        i = end + 1;
+                        continue;
+                    }
+                }
+
                 if (line_count > LONG_CODE_MAX_LINES || char_count > LONG_CODE_MAX_CHARS)
                     && attachments.len() < MAX_CODE_ATTACHMENTS
                 {
                     let (ext, content_type) = code_lang_meta(line, count);
-                    let idx = attachments.len() + 1;
-                    let filename = format!("snippet-{idx}.{ext}");
+                    snippet_count += 1;
+                    let filename = format!("snippet-{snippet_count}.{ext}");
                     let mut bytes = body.into_bytes();
                     if !bytes.is_empty() && !bytes.ends_with(b"\n") {
                         bytes.push(b'\n');
@@ -763,7 +813,7 @@ pub fn render_for_discord_delivery(
     ctx: &RenderContext<'_>,
     locale: crate::i18n::Locale,
 ) -> DeliveryPlan {
-    render_for_discord_delivery_with_limit(text, ctx, locale, OVERFLOW_TOTAL_CHARS)
+    render_for_discord_delivery_with_options(text, ctx, locale, OVERFLOW_TOTAL_CHARS, true)
 }
 
 /// Configurable variant of `render_for_discord_delivery`.
@@ -773,10 +823,22 @@ pub fn render_for_discord_delivery_with_limit(
     locale: crate::i18n::Locale,
     max_inline_chars: usize,
 ) -> DeliveryPlan {
+    render_for_discord_delivery_with_options(text, ctx, locale, max_inline_chars, true)
+}
+
+/// Fully configurable variant of `render_for_discord_delivery` allowing callers
+/// to control both overflow threshold and offline diagram PNG rendering.
+pub fn render_for_discord_delivery_with_options(
+    text: &str,
+    ctx: &RenderContext<'_>,
+    locale: crate::i18n::Locale,
+    max_inline_chars: usize,
+    render_diagrams: bool,
+) -> DeliveryPlan {
     let base = render_for_discord(text, ctx);
     let with_sources = append_compact_sources_bar(&base, locale);
     let overflow = build_overflow_package_with_limit(&with_sources, locale, max_inline_chars);
-    let inline = extract_long_code_blocks(&with_sources, locale);
+    let inline = extract_diagrams_and_code_blocks(&with_sources, locale, render_diagrams);
     DeliveryPlan { overflow, inline }
 }
 
@@ -1818,7 +1880,7 @@ and https://zeta.example/q.";
             "+line\n".repeat(350)
         );
         assert!(build_overflow_package(&mixed, Locale::En).is_none());
-        let inline = extract_long_code_blocks(&mixed, Locale::En);
+        let inline = extract_diagrams_and_code_blocks(&mixed, Locale::En, true);
         assert_eq!(inline.attachments.len(), 1);
         assert_eq!(inline.attachments[0].filename, "snippet-1.diff");
         assert!(inline.text.contains("Intro prose."));
@@ -1854,14 +1916,14 @@ and https://zeta.example/q.";
     fn long_code_attachment_notice_respects_locale_without_cjk_in_en() {
         use crate::i18n::Locale;
         let big = format!("```rust\n{}\n```", "let x = 1;\n".repeat(30));
-        let en = extract_long_code_blocks(&big, Locale::En);
+        let en = extract_diagrams_and_code_blocks(&big, Locale::En, true);
         assert!(en.text.contains("See attachment `snippet-1.rs`"));
         assert!(
             !en.text
                 .chars()
                 .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
         );
-        let zh = extract_long_code_blocks(&big, Locale::ZhCn);
+        let zh = extract_diagrams_and_code_blocks(&big, Locale::ZhCn, true);
         assert!(zh.text.contains("详见附件 `snippet-1.rs`"));
     }
 
@@ -2027,5 +2089,150 @@ flowchart LR
         );
         assert!(rendered.text.contains("📂 **`workspace/`**"));
         assert!(rendered.text.contains("- `module-28.rs` — 模块说明编号 28"));
+    }
+
+    #[test]
+    fn mermaid_fence_renders_png_attachment_and_omits_source() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let input = "\
+Before
+```mermaid
+flowchart TD
+    A[开始] --> B[结束]
+```
+After";
+        let zh = render_for_discord_delivery_with_options(
+            input,
+            &ctx,
+            crate::i18n::Locale::ZhCn,
+            OVERFLOW_TOTAL_CHARS,
+            true,
+        );
+        assert_eq!(zh.inline.attachments.len(), 1);
+        assert_eq!(zh.inline.attachments[0].filename, "diagram-1.png");
+        assert_eq!(zh.inline.attachments[0].content_type, "image/png");
+        assert!(
+            zh.inline.attachments[0]
+                .bytes
+                .starts_with(b"\x89PNG\r\n\x1a\n")
+        );
+        assert!(zh.inline.text.contains("-# 🖼️ 架构图 1（点击全屏缩放）"));
+        assert!(!zh.inline.text.contains("```mermaid"));
+
+        let en = render_for_discord_delivery_with_options(
+            input,
+            &ctx,
+            crate::i18n::Locale::En,
+            OVERFLOW_TOTAL_CHARS,
+            true,
+        );
+        assert!(en.inline.text.contains("-# 🖼️ Diagram 1 (tap to zoom)"));
+    }
+
+    #[test]
+    fn unicode_2d_box_fence_renders_png_and_caps_at_two_diagrams() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let box_block = "\
+```text
+┌─────────┐     ┌─────────┐
+│ Client  │ ──▶ │ Server  │
+└─────────┘     └─────────┘
+```";
+        let input = format!("{box_block}\n\n{box_block}\n\n{box_block}");
+        let plan = render_for_discord_delivery_with_options(
+            &input,
+            &ctx,
+            crate::i18n::Locale::ZhCn,
+            OVERFLOW_TOTAL_CHARS,
+            true,
+        );
+        assert_eq!(plan.inline.attachments.len(), 2);
+        assert_eq!(plan.inline.attachments[0].filename, "diagram-1.png");
+        assert_eq!(plan.inline.attachments[1].filename, "diagram-2.png");
+        assert!(plan.inline.text.contains("-# 🖼️ 架构图 1（点击全屏缩放）"));
+        assert!(plan.inline.text.contains("-# 🖼️ 架构图 2（点击全屏缩放）"));
+        assert!(plan.inline.text.contains("┌─────────┐"));
+    }
+
+    #[test]
+    fn malformed_mermaid_and_disabled_flag_preserve_original_fence() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let bad = "\
+```mermaid
+not valid mermaid syntax
+foo bar
+```";
+        let bad_plan = render_for_discord_delivery_with_options(
+            bad,
+            &ctx,
+            crate::i18n::Locale::En,
+            OVERFLOW_TOTAL_CHARS,
+            true,
+        );
+        assert!(bad_plan.inline.attachments.is_empty());
+        assert_eq!(bad_plan.inline.text, bad);
+
+        let good = "\
+```mermaid
+flowchart LR
+    A[Start] --> B[End]
+```";
+        let disabled = render_for_discord_delivery_with_options(
+            good,
+            &ctx,
+            crate::i18n::Locale::En,
+            OVERFLOW_TOTAL_CHARS,
+            false,
+        );
+        assert!(disabled.inline.attachments.is_empty());
+        assert_eq!(disabled.inline.text, good);
+    }
+
+    #[test]
+    fn mixes_diagram_png_and_long_code_snippet_numbering() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let mut lines = vec![
+            "```mermaid".to_owned(),
+            "flowchart LR".to_owned(),
+            "  A[In] --> B[Out]".to_owned(),
+            "```".to_owned(),
+            "```rust".to_owned(),
+        ];
+        for idx in 1..=28 {
+            lines.push(format!("let v{idx} = {idx};"));
+        }
+        lines.push("```".to_owned());
+        let input = lines.join("\n");
+        let plan = render_for_discord_delivery_with_options(
+            &input,
+            &ctx,
+            crate::i18n::Locale::ZhCn,
+            OVERFLOW_TOTAL_CHARS,
+            true,
+        );
+        assert_eq!(plan.inline.attachments.len(), 2);
+        assert_eq!(plan.inline.attachments[0].filename, "diagram-1.png");
+        assert_eq!(plan.inline.attachments[0].content_type, "image/png");
+        assert_eq!(plan.inline.attachments[1].filename, "snippet-1.rs");
+        assert_eq!(
+            plan.inline.attachments[1].content_type,
+            "text/plain; charset=utf-8"
+        );
     }
 }

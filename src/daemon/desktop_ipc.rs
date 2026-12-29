@@ -17,7 +17,7 @@ use crate::{
         owner_subtext_mention, parse_collab_handoff, strip_peer_bot_mentions, wire_text,
     },
     presentation::{
-        CodeAttachment, RenderContext, RenderEngine, render_for_discord_delivery_with_limit,
+        CodeAttachment, RenderContext, RenderEngine, render_for_discord_delivery_with_options,
         suppress_embeds_for_text,
     },
     preview::DiscordPreview,
@@ -716,7 +716,7 @@ pub(crate) fn handle_desktop_send_ex(
     let (formatted, attachments, overflow_pkg) = if plain {
         (raw_text.trim().to_owned(), Vec::new(), None)
     } else {
-        let plan = render_for_discord_delivery_with_limit(
+        let plan = render_for_discord_delivery_with_options(
             raw_text,
             &RenderContext {
                 engine: RenderEngine::Agy,
@@ -725,6 +725,7 @@ pub(crate) fn handle_desktop_send_ex(
             },
             ctx.daemon.default_locale,
             ctx.daemon.config.delivery.max_inline_chars,
+            ctx.daemon.config.delivery.render_diagrams,
         );
         (plan.inline.text, plan.inline.attachments, plan.overflow)
     };

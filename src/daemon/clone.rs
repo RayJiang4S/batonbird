@@ -30,7 +30,7 @@ use crate::{
     },
     live_trace::now_epoch_secs,
     neon::{MODEL, PLANNER, default_planner_for_agy_model, is_valid_effort},
-    presentation::{RenderContext, render_for_discord_delivery_with_limit},
+    presentation::{RenderContext, render_for_discord_delivery_with_options},
     preview::DiscordPreview,
 };
 use ring::rand::{SecureRandom, SystemRandom};
@@ -2077,7 +2077,7 @@ pub(crate) fn execute_clone_turn(
         Some(ref hdr) if !hdr.trim().is_empty() => format!("{hdr}\n\n{trimmed}"),
         _ => trimmed.to_owned(),
     };
-    let plan = render_for_discord_delivery_with_limit(
+    let plan = render_for_discord_delivery_with_options(
         &full_text,
         &RenderContext {
             engine: active_engine.render_engine(),
@@ -2086,6 +2086,7 @@ pub(crate) fn execute_clone_turn(
         },
         daemon.default_locale,
         daemon.config.delivery.max_inline_chars,
+        daemon.config.delivery.render_diagrams,
     );
     let base_flags = notify_mode.reply_base_flags();
     let reply_anchor = notify_mode.reply_anchor(daemon.config.notify_replied_user);

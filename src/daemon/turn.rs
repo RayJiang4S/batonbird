@@ -36,7 +36,7 @@ use crate::{
     live_trace::now_epoch_secs,
     presentation::{
         CodeAttachment, DeliveryPlan, RenderContext, RenderEngine,
-        render_for_discord_delivery_with_limit, suppress_embeds_for_text,
+        render_for_discord_delivery_with_options, suppress_embeds_for_text,
     },
     preview::{DiscordPreview, ScopeCheckFailure, ScopeFetchError},
 };
@@ -849,7 +849,7 @@ pub(crate) fn execute_local_notify_agy_with_header(
         return Ok(());
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
-    let plan = render_for_discord_delivery_with_limit(
+    let plan = render_for_discord_delivery_with_options(
         trimmed,
         &RenderContext {
             engine: render_engine,
@@ -858,6 +858,7 @@ pub(crate) fn execute_local_notify_agy_with_header(
         },
         ctx.daemon.default_locale,
         ctx.daemon.config.delivery.max_inline_chars,
+        ctx.daemon.config.delivery.render_diagrams,
     );
     let base_flags = if silent {
         FLAG_SUPPRESS_NOTIFICATIONS
@@ -1070,7 +1071,7 @@ pub(crate) fn execute_peer_bus_headless(
     }
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     let full_text = format!("{header_note}\n\n{trimmed}");
-    let plan = render_for_discord_delivery_with_limit(
+    let plan = render_for_discord_delivery_with_options(
         &full_text,
         &RenderContext {
             engine: render_engine,
@@ -1079,6 +1080,7 @@ pub(crate) fn execute_peer_bus_headless(
         },
         ctx.daemon.default_locale,
         ctx.daemon.config.delivery.max_inline_chars,
+        ctx.daemon.config.delivery.render_diagrams,
     );
     let base_flags = peer_reply_base_flags(reply_notify);
     let sent_ids =
@@ -2011,7 +2013,7 @@ fn deliver_collab_to_home(
         escalation,
     ) = match run_result {
         Ok(body) => {
-            let plan = render_for_discord_delivery_with_limit(
+            let plan = render_for_discord_delivery_with_options(
                 &body,
                 &RenderContext {
                     engine: render_engine,
@@ -2020,6 +2022,7 @@ fn deliver_collab_to_home(
                 },
                 ctx.daemon.default_locale,
                 ctx.daemon.config.delivery.max_inline_chars,
+                ctx.daemon.config.delivery.render_diagrams,
             );
             let formatted = plan.inline.text.clone();
             let (target_peer, is_terminal_label) = parse_collab_handoff(&formatted, route);
@@ -2535,7 +2538,7 @@ fn deliver_inline_turn(
     let mut overflow_fallback_text: Option<String> = None;
     let (deliver_parts, deliver_attachments) = match run_result {
         Ok(body) => {
-            let plan = render_for_discord_delivery_with_limit(
+            let plan = render_for_discord_delivery_with_options(
                 &body,
                 &RenderContext {
                     engine: render_engine,
@@ -2544,6 +2547,7 @@ fn deliver_inline_turn(
                 },
                 ctx.daemon.default_locale,
                 ctx.daemon.config.delivery.max_inline_chars,
+                ctx.daemon.config.delivery.render_diagrams,
             );
             let formatted = plan.inline.text.clone();
             let final_text = if let Some(route) = collab_route {

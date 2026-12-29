@@ -1399,6 +1399,7 @@ impl DesktopMirrorState {
         };
         let now_epoch = crate::live_trace::now_epoch_secs();
         if item.one_way_wakeup
+            || item.sender_is_bot
             || item.channel != self.channel.get()
             || item.received_epoch <= 0
             || now_epoch.saturating_sub(item.received_epoch) > IN_FLIGHT_RECOVERY_MAX_AGE_SECS

@@ -119,6 +119,26 @@ impl EngineSessionPool {
         }
     }
 
+    /// Evict and shut down the pooled backend for `scope_id` only if it is
+    /// currently idle (`!in_flight`). Never interrupts an active turn.
+    pub fn evict_scope_if_idle(&self, scope_id: &str) -> bool {
+        let removed = {
+            let Ok(mut map) = self.sessions.lock() else {
+                return false;
+            };
+            match map.get(scope_id) {
+                Some(b) if !b.in_flight() => map.remove(scope_id),
+                _ => None,
+            }
+        };
+        if let Some(b) = removed {
+            b.shutdown(SIGTERM_GRACE_TIMEOUT);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn reap_idle(&self, idle_ttl: Duration, now: Instant) -> usize {
         let stale: Vec<SessionBackend> = {
             let Ok(mut map) = self.sessions.lock() else {

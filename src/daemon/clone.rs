@@ -1828,6 +1828,7 @@ pub(crate) fn execute_clone_turn(
                     )
                 }
                 crate::daemon_config::TransportMode::OneShot => {
+                    session_pool.evict_scope_if_idle(clone_id);
                     let (text, conv_id) = run_agy_turn_with_session(
                         &spec,
                         synth_id,
@@ -1895,19 +1896,24 @@ pub(crate) fn execute_clone_turn(
                             super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
                     },
                 ),
-                crate::daemon_config::TransportMode::OneShot => engines::run_codex_turn(
-                    &spec,
-                    &effective_prompt,
-                    progress.sender(),
-                    &running,
-                    || {
-                        let _ =
-                            super::emit(json!({"clone_first_step": cid_owned, "msg_id": msg_id}));
-                    },
-                ),
+                crate::daemon_config::TransportMode::OneShot => {
+                    session_pool.evict_scope_if_idle(clone_id);
+                    engines::run_codex_turn(
+                        &spec,
+                        &effective_prompt,
+                        progress.sender(),
+                        &running,
+                        || {
+                            let _ = super::emit(
+                                json!({"clone_first_step": cid_owned, "msg_id": msg_id}),
+                            );
+                        },
+                    )
+                }
             }
         }
         ActiveEngine::Grok => {
+            session_pool.evict_scope_if_idle(clone_id);
             let exe = engines::resolve_grok_executable(None);
             let model = ov
                 .as_ref()
@@ -1990,6 +1996,17 @@ pub(crate) fn execute_clone_turn(
             if interrupted_by_restart {
                 return Err("restarting");
             }
+            let _ = super::emit(json!({
+                "clone_turn_failed": clone_id,
+                "owner": rec.owner_bot,
+                "engine": active_engine.as_str(),
+                "transport": rec
+                    .transport
+                    .unwrap_or(crate::daemon_config::TransportMode::OneShot)
+                    .as_str(),
+                "msg_id": msg_id,
+                "reason": reason,
+            }));
             if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
                 super::cockpit::record_recent_completion(
                     &rec.owner_bot,
@@ -3823,7 +3840,7 @@ pub(crate) fn handle_clone_switch(
         let in_flight = ctx.clones.is_in_flight(cid);
         let mut notices = Vec::new();
         if prev_engine != new_engine {
-            ctx.session_pool.evict_scope(cid);
+            ctx.session_pool.evict_scope_if_idle(cid);
             notices.push(super::slash_model::apply_engine_switch(
                 &ctx.daemon,
                 &target,
@@ -3866,6 +3883,8 @@ pub(crate) fn handle_clone_switch(
             "planner": updated.planner,
             "effort": updated.effort,
             "engine_sessions": updated.engine_sessions,
+            "in_flight": in_flight,
+            "effective_on": if in_flight { "next_turn" } else { "immediate" },
             "notice": notices.join("\n"),
         }))
     })();
@@ -3881,14 +3900,17 @@ pub(crate) fn handle_clone_transport(
         let cid = clone_id.trim();
         let mode =
             crate::daemon_config::TransportMode::parse(transport_raw).ok_or("bad_transport")?;
+        let in_flight = ctx.clones.is_in_flight(cid);
         let updated = ctx.clones.set_transport(cid, mode)?;
         if mode == crate::daemon_config::TransportMode::OneShot {
-            ctx.session_pool.evict_scope(cid);
+            ctx.session_pool.evict_scope_if_idle(cid);
         }
         Ok(json!({
             "ok": true,
             "clone_id": updated.clone_id,
             "transport": mode.as_str(),
+            "in_flight": in_flight,
+            "effective_on": if in_flight { "next_turn" } else { "immediate" },
         }))
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
@@ -4775,18 +4797,38 @@ mod tests {
         assert_eq!(sw_grok["engine"], "grok");
         assert_eq!(sw_grok["effort"], "high");
         assert_eq!(sw_grok["engine_sessions"]["codex"], "codex-sess-999");
+        assert_eq!(sw_grok["in_flight"], false);
+        assert_eq!(sw_grok["effective_on"], "immediate");
 
-        let sw_agy = handle_clone_switch(&ctx, "demo-project", "agy", None, None);
-        assert_eq!(sw_agy["ok"], true);
-        assert_eq!(sw_agy["previous_engine"], "grok");
-        assert_eq!(sw_agy["engine"], "agy");
-        assert_eq!(sw_agy["engine_sessions"]["codex"], "codex-sess-999");
+        // In-flight clone switch/transport report `next_turn` without evicting live work.
+        {
+            let _busy = clones.enter_in_flight("demo-project");
+            let sw_busy = handle_clone_switch(&ctx, "demo-project", "agy", None, None);
+            assert_eq!(sw_busy["ok"], true);
+            assert_eq!(sw_busy["previous_engine"], "grok");
+            assert_eq!(sw_busy["engine"], "agy");
+            assert_eq!(sw_busy["in_flight"], true);
+            assert_eq!(sw_busy["effective_on"], "next_turn");
+            assert_eq!(sw_busy["engine_sessions"]["codex"], "codex-sess-999");
+
+            let tr_busy = handle_clone_transport(&ctx, "demo-project", "one_shot");
+            assert_eq!(tr_busy["ok"], true);
+            assert_eq!(tr_busy["transport"], "one_shot");
+            assert_eq!(tr_busy["in_flight"], true);
+            assert_eq!(tr_busy["effective_on"], "next_turn");
+        }
+        let tr_idle = handle_clone_transport(&ctx, "demo-project", "persistent");
+        assert_eq!(tr_idle["ok"], true);
+        assert_eq!(tr_idle["in_flight"], false);
+        assert_eq!(tr_idle["effective_on"], "immediate");
 
         let sw_codex = handle_clone_switch(&ctx, "demo-project", "codex", Some("gpt-5.4"), None);
         assert_eq!(sw_codex["ok"], true);
         assert_eq!(sw_codex["previous_engine"], "agy");
         assert_eq!(sw_codex["engine"], "codex");
         assert_eq!(sw_codex["model"], "gpt-5.4");
+        assert_eq!(sw_codex["in_flight"], false);
+        assert_eq!(sw_codex["effective_on"], "immediate");
         assert_eq!(sw_codex["engine_sessions"]["codex"], "codex-sess-999");
 
         // desktop_proxy clone rejects clone switch.

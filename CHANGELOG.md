@@ -2,6 +2,14 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.15.3`
+
+- Prevent `batonbird clone switch` and `batonbird clone transport` from aborting active clone turns (`src/daemon/session_pool.rs`, `src/daemon/clone.rs`): add atomic `EngineSessionPool::evict_scope_if_idle`, replace unconditional `evict_scope` calls with `evict_scope_if_idle`, reclaim stale idle pooled handles when entering non-pooled `OneShot`/`Grok` turns, and include backward-compatible `in_flight` and `effective_on` (`"next_turn"` | `"immediate"`) fields in responses.
+- Emit sanitized `clone_turn_failed` structured log events on persistent/one-shot clone failures (excluding daemon restart interruptions) so stream/RPC failures stay observable in daemon stdout logs.
+- Accept `--json` idempotently across all JSON-returning `batonbird clone` subcommands (`spawn`, `adopt`, `link`, `unlink`, `archive`, `revive`, `mirror`, `delivery`, `transport`, `switch`, `rename`).
+- Extend pre-prompt `agy acp` handshake recovery (`src/daemon/agy_acp.rs`) from 1 retry (`1.5s`) to 3 progressive retries (`1.5s`, `4.0s`, `8.0s`) with live `UpstreamRetry`/`UpstreamRecovered` progress events to ride out 10-20s transient proxy/upstream `loadCodeAssist` EOF blips while keeping post-prompt retries strictly disabled (`0`).
+- Add an explicit `!item.sender_is_bot` guard at the entry of `DesktopMirrorState::recover_in_flight_auto_reply_on_startup` (`src/daemon/desktop_mirror.rs`).
+
 ## `v0.15.2`
 
 - Persist crash-safe `in_flight_auto_reply` write-ahead metadata (`msg_id`, `channel`, `fingerprint`, `prefix_fingerprint`, `matched_user_step`) in `desktop-queue.json` (`src/desktop_pull/queue.rs`, `src/desktop_pull/hub.rs`) and rehydrate unmatched pushes plus unreplied human guards on daemon startup, maintaining 100% backward compatibility with legacy `version: 1` queue files.

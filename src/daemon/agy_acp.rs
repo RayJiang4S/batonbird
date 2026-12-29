@@ -96,9 +96,17 @@ use std::{
 
 const STEER_ACK_WINDOW: Duration = Duration::from_millis(250);
 #[cfg(not(test))]
-const HANDSHAKE_RETRY_BACKOFF: Duration = Duration::from_millis(1500);
+const HANDSHAKE_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(1500),
+    Duration::from_millis(4000),
+    Duration::from_millis(8000),
+];
 #[cfg(test)]
-const HANDSHAKE_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+const HANDSHAKE_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(50),
+    Duration::from_millis(50),
+    Duration::from_millis(50),
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgySessionFingerprint {
@@ -1001,11 +1009,11 @@ pub(crate) fn run_agy_turn_on_pool(
     let trimmed_sid = existing_sid.map(str::trim).filter(|s| !s.is_empty());
     let cwd_str = spec.cwd.to_string_lossy();
     let mut handshaked: Option<(Arc<AgyAcpHandle>, AgyInFlightReset, String)> = None;
-    for attempt in 0..=1u8 {
+    for attempt in 0..=HANDSHAKE_RETRY_BACKOFFS.len() {
         let handle = match pool.acquire_or_spawn_agy(scope_id, spec, restricted) {
             Ok(h) => h,
             Err(err) => {
-                if attempt == 0
+                if let Some(&backoff) = HANDSHAKE_RETRY_BACKOFFS.get(attempt)
                     && running()
                     && matches!(err, "rpc_error" | "rpc_timeout" | "stream")
                 {
@@ -1013,9 +1021,15 @@ pub(crate) fn run_agy_turn_on_pool(
                         "agy_handshake_retry": true,
                         "scope": scope_id,
                         "reason": err,
-                        "attempt": 1,
+                        "attempt": attempt + 1,
                     }));
-                    let deadline = Instant::now() + HANDSHAKE_RETRY_BACKOFF;
+                    if let Some(ref tx) = progress_tx {
+                        let _ = tx.try_send(LiveEvent::UpstreamRetry {
+                            attempt: Some((attempt + 1) as u32),
+                            reason: err.to_owned(),
+                        });
+                    }
+                    let deadline = Instant::now() + backoff;
                     while Instant::now() < deadline {
                         if !running() {
                             return Err("inactive");
@@ -1106,13 +1120,18 @@ pub(crate) fn run_agy_turn_on_pool(
 
         match handshake_res {
             Ok(session_id) => {
+                if attempt > 0
+                    && let Some(ref tx) = progress_tx
+                {
+                    let _ = tx.try_send(LiveEvent::UpstreamRecovered);
+                }
                 handshaked = Some((handle, inflight, session_id));
                 break;
             }
             Err(err) => {
                 drop(inflight);
                 pool.evict_scope(scope_id);
-                if attempt == 0
+                if let Some(&backoff) = HANDSHAKE_RETRY_BACKOFFS.get(attempt)
                     && running()
                     && matches!(err, "rpc_error" | "rpc_timeout" | "stream")
                 {
@@ -1120,9 +1139,15 @@ pub(crate) fn run_agy_turn_on_pool(
                         "agy_handshake_retry": true,
                         "scope": scope_id,
                         "reason": err,
-                        "attempt": 1,
+                        "attempt": attempt + 1,
                     }));
-                    let deadline = Instant::now() + HANDSHAKE_RETRY_BACKOFF;
+                    if let Some(ref tx) = progress_tx {
+                        let _ = tx.try_send(LiveEvent::UpstreamRetry {
+                            attempt: Some((attempt + 1) as u32),
+                            reason: err.to_owned(),
+                        });
+                    }
+                    let deadline = Instant::now() + backoff;
                     while Instant::now() < deadline {
                         if !running() {
                             return Err("inactive");
@@ -1580,13 +1605,13 @@ for raw in sys.stdin:
         active_session = "agy-forked-uuid-1"
         send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": active_session, "models": {{"currentModelId": model_id}}}}}})
     elif m == "session/set_model":
-        if (MODE == "handshake_flaky_once" and boot_num == 1) or MODE == "handshake_always_fail":
+        if (MODE == "handshake_flaky_once" and boot_num == 1) or (MODE == "handshake_flaky_twice" and boot_num <= 2) or MODE == "handshake_always_fail":
             send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32001, "message": "failed to get model config: loadCodeAssist: EOF"}}}})
         else:
             model_id = p["modelId"]
             send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
     elif m == "session/set_config_option":
-        if p.get("configId") == "model" and ((MODE == "handshake_flaky_once" and boot_num == 1) or MODE == "handshake_always_fail"):
+        if p.get("configId") == "model" and ((MODE == "handshake_flaky_once" and boot_num == 1) or (MODE == "handshake_flaky_twice" and boot_num <= 2) or MODE == "handshake_always_fail"):
             send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32001, "message": "failed to get model config: loadCodeAssist: EOF"}}}})
         elif p.get("configId") == "thought_level" and "orchestrator" in model_id:
             send({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32602, "message": "not offered"}}}})
@@ -2249,7 +2274,57 @@ for raw in sys.stdin:
                 .unwrap();
         assert_eq!(flaky_boots, 2);
 
-        // 2. Persistent rpc_error stops after exactly 2 handshake attempts.
+        // 2. Two consecutive EOF blips recover transparently on boot 3.
+        let exe_twice = write_mock_agy(&dir, "handshake_flaky_twice");
+        let spec_twice = AgyTurnSpec {
+            executable: &exe_twice,
+            ..spec_flaky
+        };
+        let (tx, rx) = mpsc::sync_channel(8);
+        let out_twice = pool
+            .run_agy_turn(
+                "flaky-twice",
+                &spec_twice,
+                false,
+                "hello",
+                Some("sid-1b"),
+                false,
+                None,
+                Some(tx),
+                &|| true,
+                || {},
+            )
+            .unwrap();
+        assert!(out_twice.text.contains("base:hello"));
+        let twice_boots: u32 =
+            fs::read_to_string(dir.join("mock-agy-handshake_flaky_twice.log.boots"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+        assert_eq!(twice_boots, 3);
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(
+            e,
+            LiveEvent::UpstreamRetry {
+                attempt: Some(1),
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            LiveEvent::UpstreamRetry {
+                attempt: Some(2),
+                ..
+            }
+        )));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LiveEvent::UpstreamRecovered))
+        );
+
+        // 3. Persistent rpc_error stops after 1 initial + 3 progressive retries (boots == 4).
         let exe_always = write_mock_agy(&dir, "handshake_always_fail");
         let spec_always = AgyTurnSpec {
             executable: &exe_always,
@@ -2276,7 +2351,18 @@ for raw in sys.stdin:
                 .trim()
                 .parse()
                 .unwrap();
-        assert_eq!(always_boots, 2);
+        assert_eq!(always_boots, 4);
+
+        // 4. evict_scope_if_idle preserves an active handle and evicts an idle handle.
+        let handle = pool
+            .acquire_or_spawn_agy("evict-guard", &spec_flaky, false)
+            .unwrap();
+        assert!(!pool.evict_scope_if_idle("evict-guard"));
+        assert!(handle.alive.load(Ordering::Acquire));
+        handle.in_flight.store(false, Ordering::Release);
+        assert!(pool.evict_scope_if_idle("evict-guard"));
+        assert!(!handle.alive.load(Ordering::Acquire));
+        assert!(!pool.evict_scope_if_idle("evict-guard"));
 
         // 3. Failure AFTER session/prompt is sent must NEVER retry (boots == 1).
         let exe_post = write_mock_agy(&dir, "post_prompt_fail");

@@ -811,6 +811,7 @@ pub(crate) fn parse_cli_clone_command(
                         }
                     }
                     "--stdin" => read_stdin = true,
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -895,6 +896,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut i = 4usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -927,6 +929,7 @@ pub(crate) fn parse_cli_clone_command(
                         }
                     }
                     "--stdin" => read_stdin = true,
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -955,6 +958,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut i = 3usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -1084,6 +1088,7 @@ pub(crate) fn parse_cli_clone_command(
                             .ok_or("bad_transport")?;
                         transport = Some(mode.as_str().to_owned());
                     }
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -1183,6 +1188,7 @@ pub(crate) fn parse_cli_clone_command(
                             .ok_or("bad_mirror_scope")?;
                         scope = Some(sc.as_str().to_owned());
                     }
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -1209,6 +1215,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut i = 4usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -1234,6 +1241,7 @@ pub(crate) fn parse_cli_clone_command(
             let mut i = 4usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -1271,6 +1279,7 @@ pub(crate) fn parse_cli_clone_command(
                         i += 1;
                         effort = Some(args.get(i).ok_or("bad_arg")?.clone());
                     }
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -1317,6 +1326,7 @@ pub(crate) fn parse_cli_clone_command(
                         i += 1;
                         name = Some(args.get(i).ok_or("bad_arg")?.clone());
                     }
+                    "--json" => {}
                     "--socket" => {
                         i += 1;
                         socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
@@ -2623,6 +2633,42 @@ mod tests {
             .unwrap_err(),
             "bad_effort"
         );
+        // All JSON-returning clone subcommands accept explicit `--json` idempotently.
+        for cmd in [
+            vec![
+                "clone", "switch", "c1", "--engine", "agy", "--model", "m", "--json",
+            ],
+            vec!["clone", "transport", "c1", "one_shot", "--json"],
+            vec!["clone", "rename", "c1", "--name", "New", "--json"],
+            vec!["clone", "archive", "c1", "--json"],
+            vec!["clone", "revive", "c1", "--json"],
+            vec!["clone", "delivery", "c1", "push", "--json"],
+            vec!["clone", "mirror", "c1", "on", "--json"],
+            vec!["clone", "link", "c1", "c2", "--json"],
+            vec!["clone", "unlink", "c1", "c2", "--json"],
+            vec![
+                "clone", "spawn", "--owner", "lead", "--name", "T", "--engine", "codex", "--brief",
+                "hi", "--json",
+            ],
+            vec![
+                "clone",
+                "adopt",
+                "--owner",
+                "lead",
+                "--name",
+                "T",
+                "--engine",
+                "codex",
+                "--session-id",
+                "sid-1",
+                "--json",
+            ],
+        ] {
+            assert!(
+                parse_cli_clone_command(&args(&cmd)).is_ok(),
+                "expected --json accepted for {cmd:?}"
+            );
+        }
     }
 
     #[test]

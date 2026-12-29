@@ -1463,6 +1463,7 @@ mod tests {
         let addr = listener.local_addr().unwrap().to_string();
         let srv = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
             let mut buf = [0u8; 2048];
             let _ = stream.read(&mut buf);
             let body = r#"{"conversation":{"state":{"runState":"RUN_STATE_RUNNING","updateTime":"2026-12-28T03:00:00Z"}}}"#;
@@ -1471,6 +1472,10 @@ mod tests {
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut drain = [0u8; 512];
+            while matches!(stream.read(&mut drain), Ok(n) if n > 0) {}
         });
         let target = SidecarWatchTarget {
             actor: "ops".to_owned(),

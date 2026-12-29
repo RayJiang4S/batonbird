@@ -897,6 +897,18 @@ pub fn format_mirrored_assistant_reply(
     format!("{}\n{cleaned}", mirror_desktop_reply_header(locale))
 }
 
+fn emit_mirror_failure(mut obj: serde_json::Value, err: Option<crate::preview::DiscordHttpError>) {
+    if let Some(e) = err {
+        if let Some(status) = e.status {
+            obj["status"] = serde_json::json!(status);
+        }
+        if let Some(code) = e.discord_code {
+            obj["discord_code"] = serde_json::json!(code);
+        }
+    }
+    let _ = super::emit(obj);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_l3_silent(
     api: &DiscordPreview,
@@ -1812,12 +1824,15 @@ impl DesktopMirrorState {
                 };
             }
             super::telemetry::record_mirror_fail();
-            let _ = super::emit(serde_json::json!({
-                "desktop_auto_reply_recover_failed": item.msg_id,
-                "actor": actor,
-                "channel": item.channel,
-                "step": resp_step,
-            }));
+            emit_mirror_failure(
+                serde_json::json!({
+                    "desktop_auto_reply_recover_failed": item.msg_id,
+                    "actor": actor,
+                    "channel": item.channel,
+                    "step": resp_step,
+                }),
+                api.last_channel_post_error(item.channel),
+            );
             return StartupAutoReplyRecovery::None;
         }
 
@@ -2063,11 +2078,14 @@ impl DesktopMirrorState {
                             sent_in_tick = true;
                         } else {
                             super::telemetry::record_mirror_fail();
-                            let _ = super::emit(serde_json::json!({
-                                "mirror_failed": self.target_key,
-                                "kind": "prompt",
-                                "step": step_index,
-                            }));
+                            emit_mirror_failure(
+                                serde_json::json!({
+                                    "mirror_failed": self.target_key,
+                                    "kind": "prompt",
+                                    "step": step_index,
+                                }),
+                                api.last_channel_post_error(self.channel.get()),
+                            );
                         }
                     }
                 }
@@ -2692,12 +2710,15 @@ impl DesktopMirrorState {
                                 }
                             } else {
                                 super::telemetry::record_mirror_fail();
-                                let _ = super::emit(serde_json::json!({
-                                    "desktop_auto_reply_failed": msg_id,
-                                    "actor": self.actor_key,
-                                    "channel": channel,
-                                    "step": step_index,
-                                }));
+                                emit_mirror_failure(
+                                    serde_json::json!({
+                                        "desktop_auto_reply_failed": msg_id,
+                                        "actor": self.actor_key,
+                                        "channel": channel,
+                                        "step": step_index,
+                                    }),
+                                    api.last_channel_post_error(channel),
+                                );
                             }
                         }
                         if self.has_pending_async_work()
@@ -2765,11 +2786,14 @@ impl DesktopMirrorState {
                             }
                         } else {
                             super::telemetry::record_mirror_fail();
-                            let _ = super::emit(serde_json::json!({
-                                "mirror_failed": self.target_key,
-                                "kind": "reply",
-                                "step": step_index,
-                            }));
+                            emit_mirror_failure(
+                                serde_json::json!({
+                                    "mirror_failed": self.target_key,
+                                    "kind": "reply",
+                                    "step": step_index,
+                                }),
+                                api.last_channel_post_error(self.channel.get()),
+                            );
                         }
                     }
                     if tracks_async

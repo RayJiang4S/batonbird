@@ -78,6 +78,7 @@ pub(super) fn finish_trace_session(
     } else {
         let _ = api.trace_collapse_v2(ch, orig, card_id, &summary);
     }
+    crate::daemon::trace_observer::unregister_global_trace(card_id.get());
     Some((ch, card_id, summary))
 }
 
@@ -284,6 +285,7 @@ pub(super) fn finish_displaced_trace(displaced: Option<(DesktopTraceSession, Act
         let _ = meta
             .api
             .trace_delete_or_collapse_v2_by_id(meta.channel, card_id, &summary);
+        crate::daemon::trace_observer::unregister_global_trace(card_id.get());
     }
 }
 
@@ -1053,6 +1055,7 @@ impl DesktopHub {
         let mut should_wake_sidecar = false;
         let mut settled_actors: Vec<String> = Vec::new();
         let mut settled_traces: Vec<(DesktopTraceSession, ActiveTraceMeta)> = Vec::new();
+        let mut finished_dead_traces: Vec<DesktopTraceSession> = Vec::new();
         let mut settled_orphans: Vec<(String, u64)> = Vec::new();
         let now_epoch = crate::live_trace::now_epoch_secs();
         if let Ok(mut inner) = self.inner.lock() {
@@ -1102,10 +1105,20 @@ impl DesktopHub {
                 {
                     settled_traces.push((sess, meta));
                 }
+                if inner.traces.get(&actor).is_some_and(|s| !s.is_active()) {
+                    if let Some(dead) = inner.traces.remove(&actor) {
+                        finished_dead_traces.push(dead);
+                    }
+                    inner.trace_meta.remove(&actor);
+                    dirty = true;
+                }
                 if let Some(idle_at) = idle_since
                     && inner.push_actors.contains(&actor)
                     && now.saturating_duration_since(idle_at) >= ORPHAN_IN_FLIGHT_IDLE_GRACE
-                    && !inner.traces.contains_key(&actor)
+                    && !inner
+                        .traces
+                        .get(&actor)
+                        .is_some_and(DesktopTraceSession::is_active)
                     && !inner
                         .sidecar_inflight_pushes
                         .keys()
@@ -1150,6 +1163,7 @@ impl DesktopHub {
                 }
             }
         }
+        drop(finished_dead_traces);
         for (actor, mid) in settled_orphans {
             let _ = crate::daemon::emit(json!({
                 "desktop_orphan_in_flight_settled": mid,
@@ -1171,6 +1185,7 @@ impl DesktopHub {
                         meta.api
                             .trace_delete_or_collapse_v2_by_id(meta.channel, card_id, &summary);
                 }
+                crate::daemon::trace_observer::unregister_global_trace(card_id.get());
             }
         }
         if should_wake_sidecar {
@@ -1837,6 +1852,7 @@ impl DesktopHub {
                 .api
                 .trace_collapse_v2(meta.channel, meta.orig_msg_id, card_id, &summary);
         }
+        crate::daemon::trace_observer::unregister_global_trace(card_id.get());
         Some((meta.channel, card_id, summary))
     }
 
@@ -1872,7 +1888,103 @@ impl DesktopHub {
                 .api
                 .trace_collapse_v2(meta.channel, meta.orig_msg_id, card_id, &summary);
         }
+        crate::daemon::trace_observer::unregister_global_trace(card_id.get());
         Some((meta.channel, card_id, summary))
+    }
+
+    /// Abort any active trace session and settle any `in_flight` queue entry bound
+    /// to `channel` for `actor` when archiving a desktop-proxy Clone Thread.
+    /// Never disturbs unrelated channels sharing the same desktop actor.
+    pub fn abort_active_for_archive(
+        &self,
+        actor: &str,
+        channel: u64,
+        delete_card_if_open: bool,
+    ) -> bool {
+        let (removed_sess, removed_meta, cleared_any) = {
+            let Ok(mut inner) = self.inner.lock() else {
+                return false;
+            };
+            let mut cleared = false;
+            let mut settled_in_flight = false;
+            if let Some(q) = inner.queues.get_mut(actor)
+                && let Some(item) = q.in_flight(actor)
+                && (item.channel == channel || item.trace_channel == channel)
+            {
+                let mid = item.msg_id;
+                let _ = q.complete_in_flight(actor, Some(mid));
+                inner.trace_configs.remove(&format!("{actor}:{mid}"));
+                settled_in_flight = true;
+                cleared = true;
+            }
+            let trace_matches = inner
+                .trace_meta
+                .get(actor)
+                .is_some_and(|m| m.channel.get() == channel);
+            let (sess, meta) = if trace_matches || settled_in_flight {
+                let s = inner.traces.remove(actor);
+                let m = inner.trace_meta.remove(actor);
+                if s.is_some() || m.is_some() {
+                    cleared = true;
+                }
+                (s, m)
+            } else {
+                (None, None)
+            };
+            if inner
+                .unreplied_human_turns
+                .get(actor)
+                .is_some_and(|u| u.channel == channel)
+            {
+                inner.unreplied_human_turns.remove(actor);
+                cleared = true;
+            }
+            if let Some(q) = inner.auto_reply_pushes.get_mut(actor) {
+                let before = q.len();
+                q.retain(|e| e.channel != channel);
+                if q.len() != before {
+                    cleared = true;
+                }
+            }
+            (sess, meta, cleared)
+        };
+        if let Some(sess) = removed_sess {
+            let card_opt = sess.abort_for_archive();
+            if delete_card_if_open && let (Some(card_id), Some(m)) = (card_opt, &removed_meta) {
+                let _ = m.api.delete_message(m.channel, card_id);
+            }
+        }
+        self.bump_passive_fold(actor);
+        if cleared_any {
+            self.notify_sidecar();
+            crate::daemon::cockpit::notify_cockpit_dirty();
+            crate::daemon::telemetry::notify_work_idle_changed();
+        }
+        cleared_any
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_trace(
+        &self,
+        actor: &str,
+        channel: Id,
+        orig_msg_id: Id,
+        api: Arc<DiscordPreview>,
+        sess: DesktopTraceSession,
+    ) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.traces.insert(actor.to_owned(), sess);
+            inner.trace_meta.insert(
+                actor.to_owned(),
+                ActiveTraceMeta {
+                    channel,
+                    orig_msg_id,
+                    api,
+                    one_way_wakeup: false,
+                    started_at: Instant::now(),
+                },
+            );
+        }
     }
 
     pub fn in_flight(&self, bot: &str) -> Option<DesktopQueueItem> {

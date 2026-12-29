@@ -7,7 +7,7 @@ use super::{
 use crate::{
     lane_runtime::{PROGRESS_CARD_DELAY, PROGRESS_PATCH_INTERVAL, TYPING_INTERVAL},
     live_trace::{LiveEvent, LiveTraceCard, SilentFinishOutcome},
-    preview::DiscordPreview,
+    preview::{DiscordPreview, TracePatchOutcome},
 };
 use serde_json::{Value, json};
 use std::{
@@ -17,7 +17,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -26,8 +26,41 @@ use std::{
 
 const TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(350);
 const IDLE_HEARTBEAT_PATCH_INTERVAL: Duration = Duration::from_secs(15);
+const POST_RETRY_COOLDOWN: Duration = Duration::from_secs(15);
 const TRACE_STALE_ACTIVE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const TRACE_STALE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// Progressive backoff applied after transient trace PATCH failures.
+pub(crate) fn transient_patch_backoff(failures: u32) -> Duration {
+    match failures {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(5),
+        2 => Duration::from_secs(15),
+        3 => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct TraceTimingConfig {
+    pub(crate) poll_interval: Duration,
+    pub(crate) progress_patch_interval: Duration,
+    pub(crate) idle_patch_interval: Duration,
+    pub(crate) transient_backoff_override: Option<Duration>,
+    pub(crate) post_retry_cooldown: Duration,
+}
+
+impl Default for TraceTimingConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: TRANSCRIPT_POLL_INTERVAL,
+            progress_patch_interval: PROGRESS_PATCH_INTERVAL,
+            idle_patch_interval: IDLE_HEARTBEAT_PATCH_INTERVAL,
+            transient_backoff_override: None,
+            post_retry_cooldown: POST_RETRY_COOLDOWN,
+        }
+    }
+}
 
 /// Background 0-token live trace driver fed by manual `progress` events and
 /// optional Antigravity `transcript.jsonl` tailing (seeked to EOF on start).
@@ -53,6 +86,8 @@ pub struct DesktopTraceSession {
     succeeded: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
     abandoned: Arc<AtomicBool>,
+    suppress_http_on_exit: Arc<AtomicBool>,
+    card_id_shared: Arc<AtomicU64>,
     tx: mpsc::SyncSender<LiveEvent>,
     thread: Option<thread::JoinHandle<Option<TraceFinishV2Outcome>>>,
 }
@@ -192,6 +227,69 @@ impl DesktopTraceSession {
         seed: Option<InitialTraceSeed>,
         initial_tail_offset: Option<u64>,
     ) -> Self {
+        Self::start_inner(
+            api,
+            channel,
+            original,
+            workspace_root,
+            header_note,
+            standalone,
+            existing_card,
+            transcript_path,
+            lazy_post,
+            actor_key,
+            actor_resolver,
+            seed,
+            initial_tail_offset,
+            TraceTimingConfig::default(),
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_test_timing(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        existing_card: Option<Id>,
+        actor_key: String,
+        timing: TraceTimingConfig,
+    ) -> Self {
+        Self::start_inner(
+            api,
+            channel,
+            original,
+            None,
+            None,
+            false,
+            existing_card,
+            None,
+            true,
+            actor_key,
+            None,
+            None,
+            Some(0),
+            timing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_inner(
+        api: Arc<DiscordPreview>,
+        channel: Id,
+        original: Id,
+        workspace_root: Option<PathBuf>,
+        header_note: Option<String>,
+        standalone: bool,
+        existing_card: Option<Id>,
+        transcript_path: Option<PathBuf>,
+        lazy_post: bool,
+        actor_key: String,
+        actor_resolver: Option<ActorDisplayResolver>,
+        seed: Option<InitialTraceSeed>,
+        initial_tail_offset: Option<u64>,
+        timing: TraceTimingConfig,
+    ) -> Self {
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = Arc::clone(&done);
         let succeeded = Arc::new(AtomicBool::new(false));
@@ -200,6 +298,10 @@ impl DesktopTraceSession {
         let finished_bg = Arc::clone(&finished);
         let abandoned = Arc::new(AtomicBool::new(false));
         let abandoned_bg = Arc::clone(&abandoned);
+        let suppress_http_on_exit = Arc::new(AtomicBool::new(false));
+        let suppress_http_bg = Arc::clone(&suppress_http_on_exit);
+        let card_id_shared = Arc::new(AtomicU64::new(existing_card.map_or(0, Id::get)));
+        let card_id_bg = Arc::clone(&card_id_shared);
         let (tx, rx) = mpsc::sync_channel::<LiveEvent>(32);
 
         let thread = thread::spawn(move || {
@@ -208,6 +310,9 @@ impl DesktopTraceSession {
             let mut waiting_since: Option<Instant> = None;
             let mut self_settled = false;
             let mut stale_mode: Option<bool> = None;
+            let mut consecutive_patch_failures: u32 = 0;
+            let mut permanent_patch_error: Option<(u16, Option<u64>)> = None;
+            let mut last_post_fail: Option<Instant> = None;
             let mut last_typing = Instant::now();
             if !lazy_post {
                 let _ = api.trigger_typing(channel);
@@ -402,7 +507,7 @@ impl DesktopTraceSession {
             };
 
             while !done_bg.load(Ordering::Acquire) {
-                match rx.recv_timeout(TRANSCRIPT_POLL_INTERVAL) {
+                match rx.recv_timeout(timing.poll_interval) {
                     Ok(ev) => {
                         let now = Instant::now();
                         last_activity_at = now;
@@ -469,7 +574,12 @@ impl DesktopTraceSession {
                 if trace.has_meaningful_activity() {
                     adopted_awaiting_data = false;
                 }
-                if card.is_none() && ready_to_post {
+                if card.is_none()
+                    && ready_to_post
+                    && last_post_fail.is_none_or(|t| {
+                        now.saturating_duration_since(t) >= timing.post_retry_cooldown
+                    })
+                {
                     let v2 = trace.render_running_v2(now, &[]);
                     let posted = if standalone {
                         api.trace_post_standalone_v2_with_components(channel, original, &v2)
@@ -494,31 +604,84 @@ impl DesktopTraceSession {
                             },
                         );
                         card = Some(id);
+                        card_id_bg.store(id.get(), Ordering::Release);
                         last_rendered = Some(v2);
                         trace.mark_clean();
                         last_patch = now;
+                        consecutive_patch_failures = 0;
+                        last_post_fail = None;
+                    } else {
+                        last_post_fail = Some(now);
                     }
                 } else if let Some(id) = card {
                     if adopted_awaiting_data {
                         continue;
                     }
-                    let patch_interval = if trace.is_dirty() {
-                        PROGRESS_PATCH_INTERVAL
+                    let patch_interval = if consecutive_patch_failures > 0 {
+                        timing
+                            .transient_backoff_override
+                            .unwrap_or_else(|| transient_patch_backoff(consecutive_patch_failures))
+                    } else if trace.is_dirty() {
+                        timing.progress_patch_interval
                     } else {
-                        IDLE_HEARTBEAT_PATCH_INTERVAL
+                        timing.idle_patch_interval
                     };
                     if now.duration_since(last_patch) >= patch_interval {
                         let v2 = trace.render_running_v2(now, &[]);
                         let changed = last_rendered.as_ref().is_none_or(|prev| prev != &v2);
-                        if (trace.is_dirty() || changed)
-                            && api.trace_patch_v2(channel, original, id, &v2)
-                        {
-                            last_rendered = Some(v2);
-                            trace.mark_clean();
-                            last_patch = now;
+                        if trace.is_dirty() || changed {
+                            match api.trace_patch_v2_checked(channel, original, id, &v2) {
+                                TracePatchOutcome::Ok => {
+                                    last_rendered = Some(v2);
+                                    trace.mark_clean();
+                                    last_patch = now;
+                                    consecutive_patch_failures = 0;
+                                }
+                                TracePatchOutcome::Permanent {
+                                    status,
+                                    discord_code,
+                                } => {
+                                    permanent_patch_error = Some((status, discord_code));
+                                    break;
+                                }
+                                TracePatchOutcome::Transient { .. } => {
+                                    consecutive_patch_failures =
+                                        consecutive_patch_failures.saturating_add(1);
+                                    last_patch = now;
+                                }
+                            }
                         }
                     }
                 }
+            }
+
+            if suppress_http_bg.load(Ordering::Acquire) {
+                if let Some(card_id) = card {
+                    crate::daemon::trace_observer::unregister_global_trace(card_id.get());
+                }
+                finished_bg.store(true, Ordering::Release);
+                crate::daemon::cockpit::notify_cockpit_dirty();
+                crate::daemon::telemetry::notify_work_idle_changed();
+                return None;
+            }
+            if let Some((status, discord_code)) = permanent_patch_error {
+                if let Some(card_id) = card {
+                    crate::daemon::trace_observer::unregister_global_trace(card_id.get());
+                    let mut obj = json!({
+                        "trace_circuit_broken": actor_key,
+                        "channel": channel.get(),
+                        "card": card_id.get(),
+                        "status": status,
+                    });
+                    if let Some(code) = discord_code {
+                        obj["discord_code"] = json!(code);
+                    }
+                    let _ = crate::daemon::emit(obj);
+                }
+                finished_bg.store(true, Ordering::Release);
+                crate::daemon::cockpit::notify_cockpit_dirty();
+                crate::daemon::telemetry::notify_work_idle_changed();
+                return None;
             }
 
             // Final non-blocking drain so outcomes emitted alongside `wait --replace` are captured.
@@ -563,6 +726,7 @@ impl DesktopTraceSession {
                         wait_target.as_deref(),
                     );
                     let _ = api.trace_finalize_v2_by_id(channel, card_id, &card_v2);
+                    crate::daemon::trace_observer::unregister_global_trace(card_id.get());
                     crate::daemon::telemetry::record_trace_stale_collapsed();
                     crate::daemon::cockpit::record_soft_stale_completion(
                         if actor_key.is_empty() {
@@ -600,9 +764,11 @@ impl DesktopTraceSession {
                             let _ =
                                 api.trace_delete_or_collapse_v2_by_id(channel, card_id, &summary);
                         }
+                        crate::daemon::trace_observer::unregister_global_trace(card_id.get());
                         crate::daemon::cockpit::clear_stale_failure_for_channel(channel.get());
                     } else {
                         let _ = api.trace_delete_or_collapse_v2_by_id(channel, card_id, &summary);
+                        crate::daemon::trace_observer::unregister_global_trace(card_id.get());
                     }
                 }
                 finished_bg.store(true, Ordering::Release);
@@ -629,6 +795,8 @@ impl DesktopTraceSession {
             succeeded,
             finished,
             abandoned,
+            suppress_http_on_exit,
+            card_id_shared,
             tx,
             thread: Some(thread),
         }
@@ -636,6 +804,18 @@ impl DesktopTraceSession {
 
     pub fn is_active(&self) -> bool {
         !self.finished.load(Ordering::Acquire)
+    }
+
+    /// Stop this trace session immediately for thread archive without issuing any
+    /// final PATCH/DELETE calls from the worker thread; returns the tracked card ID if any.
+    pub fn abort_for_archive(mut self) -> Option<Id> {
+        self.suppress_http_on_exit.store(true, Ordering::Release);
+        self.abandoned.store(true, Ordering::Release);
+        self.done.store(true, Ordering::Release);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+        Id::new(self.card_id_shared.load(Ordering::Acquire))
     }
 
     pub fn push_progress(&self, text: &str) {

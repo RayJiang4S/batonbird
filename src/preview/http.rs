@@ -46,6 +46,84 @@ pub enum PatchV2Outcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscordHttpError {
+    pub status: Option<u16>,
+    pub discord_code: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TracePatchOutcome {
+    Ok,
+    Permanent {
+        status: u16,
+        discord_code: Option<u64>,
+    },
+    Transient {
+        status: Option<u16>,
+        discord_code: Option<u64>,
+    },
+}
+
+const MAX_LAST_POST_ERRORS: usize = 64;
+
+fn extract_discord_code_from_bytes(bytes: &[u8]) -> Option<u64> {
+    let parsed = crate::turn_stream::decode_json(bytes).ok()?;
+    parsed["code"].as_u64()
+}
+
+fn extract_http_error(resp: &Value) -> DiscordHttpError {
+    let status = resp["status"].as_u64().and_then(|s| u16::try_from(s).ok());
+    let discord_code = resp["discord_code"].as_u64().or_else(|| {
+        resp["body"]
+            .as_str()
+            .and_then(|raw| extract_discord_code_from_bytes(raw.as_bytes()))
+    });
+    DiscordHttpError {
+        status,
+        discord_code,
+    }
+}
+
+fn classify_trace_patch_outcome(resp: &Value) -> TracePatchOutcome {
+    let err = extract_http_error(resp);
+    match err.status {
+        Some(200) => TracePatchOutcome::Ok,
+        Some(status @ (400 | 401 | 403 | 404)) => TracePatchOutcome::Permanent {
+            status,
+            discord_code: err.discord_code,
+        },
+        _ => TracePatchOutcome::Transient {
+            status: err.status,
+            discord_code: err.discord_code,
+        },
+    }
+}
+
+fn parse_channel_id_from_path(path: &str) -> Option<u64> {
+    let rest = path.strip_prefix("/channels/")?;
+    let id_str = rest.split('/').next()?;
+    id_str.parse::<u64>().ok()
+}
+
+fn emit_trace_op_failed(op: &str, channel: NonZeroU64, resp: &Value, fallback: bool) {
+    let err = extract_http_error(resp);
+    let mut obj = json!({
+        "trace_op_failed": op,
+        "channel": channel.get(),
+    });
+    if let Some(status) = err.status {
+        obj["status"] = json!(status);
+    }
+    if let Some(code) = err.discord_code {
+        obj["discord_code"] = json!(code);
+    }
+    if fallback {
+        obj["fallback"] = json!(true);
+    }
+    let _ = crate::daemon::emit(obj);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScopeFetchError {
     InvalidInput,
     RateLimited,
@@ -289,12 +367,6 @@ impl PreviewHttp {
         if status == 204 {
             return Some(result);
         }
-        if matches!(status, 401 | 403 | 404) {
-            return Some(result);
-        }
-        if !matches!(status, 200 | 201 | 429) {
-            return None;
-        }
         if status == 429 {
             let mut headers = reply.headers().get_all("retry-after").iter();
             if let Some(value) = headers.next() {
@@ -303,6 +375,29 @@ impl PreviewHttp {
                     return Some(json!({"status":429}));
                 }
             }
+            let data = reply
+                .body_mut()
+                .with_config()
+                .limit(65536)
+                .read_to_vec()
+                .ok()?;
+            if let Some(code) = extract_discord_code_from_bytes(&data) {
+                result["discord_code"] = json!(code);
+            }
+            result["body"] = json!(String::from_utf8(data).ok()?);
+            return Some(result);
+        }
+        if (400..=599).contains(&status) {
+            // Preserve HTTP status and integer Discord error code without storing raw error text.
+            if let Ok(data) = reply.body_mut().with_config().limit(4096).read_to_vec()
+                && let Some(code) = extract_discord_code_from_bytes(&data)
+            {
+                result["discord_code"] = json!(code);
+            }
+            return Some(result);
+        }
+        if !matches!(status, 200 | 201) {
+            return None;
         }
         let data = reply
             .body_mut()
@@ -344,6 +439,7 @@ pub struct DiscordPreview {
     cooldown: Mutex<Option<Instant>>,
     thread_patch_cooldowns: Mutex<BTreeMap<(ThreadPatchBucket, NonZeroU64), Instant>>,
     scope_cache: Mutex<BTreeMap<ScopeCacheKey, Instant>>,
+    last_post_errors: Mutex<BTreeMap<u64, DiscordHttpError>>,
     scope_cache_ttl: Duration,
     scope_retry_backoff: Duration,
     #[expect(dead_code)]
@@ -365,6 +461,7 @@ impl DiscordPreview {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
             review,
@@ -461,13 +558,21 @@ impl DiscordPreview {
         Some(items.into_iter().map(|(_, v)| v).collect())
     }
 
-    /// Best-effort DELETE of a bot message (returns true on 204 or already-deleted 404).
-    pub fn delete_message(&self, channel: NonZeroU64, msg_id: NonZeroU64) -> bool {
+    pub fn last_channel_post_error(&self, channel: u64) -> Option<DiscordHttpError> {
+        self.last_post_errors.lock().ok()?.get(&channel).copied()
+    }
+
+    fn delete_message_raw(&self, channel: NonZeroU64, msg_id: NonZeroU64) -> Value {
         if msg_id <= channel {
-            return false;
+            return json!({"status": 400});
         }
         let path = format!("/channels/{channel}/messages/{msg_id}");
-        let resp = self.guarded(|| self.http.send("DELETE", &path, Vec::new()));
+        self.guarded(|| self.http.send("DELETE", &path, Vec::new()))
+    }
+
+    /// Best-effort DELETE of a bot message (returns true on 204 or already-deleted 404).
+    pub fn delete_message(&self, channel: NonZeroU64, msg_id: NonZeroU64) -> bool {
+        let resp = self.delete_message_raw(channel, msg_id);
         matches!(resp["status"].as_u64(), Some(204 | 404))
     }
 
@@ -907,11 +1012,11 @@ impl DiscordPreview {
         let Ok(bytes) = serde_json::to_vec(&body) else {
             return false;
         };
-        let ok = self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200;
+        let resp = self.guarded(|| self.http.send("PATCH", &path, bytes));
+        let ok = resp["status"] == 200;
         crate::daemon::telemetry::record_trace_edit(ok);
         if !ok {
-            let _ =
-                crate::daemon::emit(json!({"trace_op_failed": "edit", "channel": channel.get()}));
+            emit_trace_op_failed("edit", channel, &resp, false);
         }
         if ok && components.is_some() {
             crate::daemon::trace_observer::unregister_global_trace(card.get());
@@ -978,20 +1083,23 @@ impl DiscordPreview {
     }
 
     /// Update an existing silent Embed trace card by `(channel, card)` without requiring
-    /// a reply anchor (supports adopted cards across daemon restarts).
-    pub fn trace_patch_embed_by_id(
+    /// a reply anchor, returning a classified `TracePatchOutcome`.
+    pub fn trace_patch_embed_by_id_checked(
         &self,
         channel: NonZeroU64,
         card: NonZeroU64,
         content: &str,
         embed: &Value,
-    ) -> bool {
+    ) -> TracePatchOutcome {
         if card <= channel
             || !embed.is_object()
             || content.contains('\0')
             || content.encode_utf16().count() > 1950
         {
-            return false;
+            return TracePatchOutcome::Permanent {
+                status: 400,
+                discord_code: None,
+            };
         }
         let path = format!("/channels/{channel}/messages/{card}");
         let body = json!({
@@ -1000,9 +1108,34 @@ impl DiscordPreview {
             "allowed_mentions": {"parse": [], "replied_user": false}
         });
         let Ok(bytes) = serde_json::to_vec(&body) else {
-            return false;
+            return TracePatchOutcome::Permanent {
+                status: 400,
+                discord_code: None,
+            };
         };
-        self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200
+        let resp = self.guarded(|| self.http.send("PATCH", &path, bytes));
+        let outcome = classify_trace_patch_outcome(&resp);
+        let ok = outcome == TracePatchOutcome::Ok;
+        crate::daemon::telemetry::record_trace_edit(ok);
+        if !ok {
+            emit_trace_op_failed("edit", channel, &resp, false);
+        }
+        outcome
+    }
+
+    /// Update an existing silent Embed trace card by `(channel, card)` without requiring
+    /// a reply anchor (supports adopted cards across daemon restarts).
+    pub fn trace_patch_embed_by_id(
+        &self,
+        channel: NonZeroU64,
+        card: NonZeroU64,
+        content: &str,
+        embed: &Value,
+    ) -> bool {
+        matches!(
+            self.trace_patch_embed_by_id_checked(channel, card, content, embed),
+            TracePatchOutcome::Ok
+        )
     }
 
     /// Collapse any active Embed trace card into a plain 1-line subtext by clearing
@@ -1072,8 +1205,7 @@ impl DiscordPreview {
         });
         crate::daemon::telemetry::record_trace_post(res.is_some());
         if res.is_none() {
-            let _ =
-                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
+            emit_trace_op_failed("post", channel, &resp, false);
         }
         res
     }
@@ -1107,8 +1239,7 @@ impl DiscordPreview {
         });
         crate::daemon::telemetry::record_trace_post(res.is_some());
         if res.is_none() {
-            let _ =
-                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
+            emit_trace_op_failed("post", channel, &resp, false);
         }
         res
     }
@@ -1144,8 +1275,7 @@ impl DiscordPreview {
             });
         crate::daemon::telemetry::record_trace_post(res.is_some());
         if res.is_none() {
-            let _ =
-                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
+            emit_trace_op_failed("post", channel, &resp, false);
         }
         res
     }
@@ -1183,10 +1313,46 @@ impl DiscordPreview {
             });
         crate::daemon::telemetry::record_trace_post(res.is_some());
         if res.is_none() {
-            let _ =
-                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
+            emit_trace_op_failed("post", channel, &resp, false);
         }
         res
+    }
+
+    /// Update an existing silent Components V2 trace card (no `content` or `embeds`),
+    /// returning a classified `TracePatchOutcome`.
+    pub fn trace_patch_v2_checked(
+        &self,
+        channel: NonZeroU64,
+        original: NonZeroU64,
+        card: NonZeroU64,
+        components: &Value,
+    ) -> TracePatchOutcome {
+        if card <= original || card == channel || components.as_array().is_none_or(Vec::is_empty) {
+            return TracePatchOutcome::Permanent {
+                status: 400,
+                discord_code: None,
+            };
+        }
+        let path = format!("/channels/{channel}/messages/{card}");
+        let body = json!({
+            "flags": crate::components_v2::FLAGS_V2_SILENT,
+            "components": components,
+            "allowed_mentions": {"parse": [], "replied_user": false}
+        });
+        let Ok(bytes) = serde_json::to_vec(&body) else {
+            return TracePatchOutcome::Permanent {
+                status: 400,
+                discord_code: None,
+            };
+        };
+        let resp = self.guarded(|| self.http.send("PATCH", &path, bytes));
+        let outcome = classify_trace_patch_outcome(&resp);
+        let ok = outcome == TracePatchOutcome::Ok;
+        crate::daemon::telemetry::record_trace_edit(ok);
+        if !ok {
+            emit_trace_op_failed("edit", channel, &resp, false);
+        }
+        outcome
     }
 
     /// Update an existing silent Components V2 trace card (no `content` or `embeds`).
@@ -1197,25 +1363,10 @@ impl DiscordPreview {
         card: NonZeroU64,
         components: &Value,
     ) -> bool {
-        if card <= original || card == channel || components.as_array().is_none_or(Vec::is_empty) {
-            return false;
-        }
-        let path = format!("/channels/{channel}/messages/{card}");
-        let body = json!({
-            "flags": crate::components_v2::FLAGS_V2_SILENT,
-            "components": components,
-            "allowed_mentions": {"parse": [], "replied_user": false}
-        });
-        let Ok(bytes) = serde_json::to_vec(&body) else {
-            return false;
-        };
-        let ok = self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200;
-        crate::daemon::telemetry::record_trace_edit(ok);
-        if !ok {
-            let _ =
-                crate::daemon::emit(json!({"trace_op_failed": "edit", "channel": channel.get()}));
-        }
-        ok
+        matches!(
+            self.trace_patch_v2_checked(channel, original, card, components),
+            TracePatchOutcome::Ok
+        )
     }
 
     /// Patch a silent Components V2 message and distinguish `404 Not Found`
@@ -1245,15 +1396,19 @@ impl DiscordPreview {
         }
     }
 
-    /// Update an existing silent Components V2 trace card by `(channel, card)`.
-    pub fn trace_patch_v2_by_id(
+    /// Update an existing silent Components V2 trace card by `(channel, card)`,
+    /// returning a classified `TracePatchOutcome`.
+    pub fn trace_patch_v2_by_id_checked(
         &self,
         channel: NonZeroU64,
         card: NonZeroU64,
         components: &Value,
-    ) -> bool {
+    ) -> TracePatchOutcome {
         if card <= channel || components.as_array().is_none_or(Vec::is_empty) {
-            return false;
+            return TracePatchOutcome::Permanent {
+                status: 400,
+                discord_code: None,
+            };
         }
         let path = format!("/channels/{channel}/messages/{card}");
         let body = json!({
@@ -1262,15 +1417,32 @@ impl DiscordPreview {
             "allowed_mentions": {"parse": [], "replied_user": false}
         });
         let Ok(bytes) = serde_json::to_vec(&body) else {
-            return false;
+            return TracePatchOutcome::Permanent {
+                status: 400,
+                discord_code: None,
+            };
         };
-        let ok = self.guarded(|| self.http.send("PATCH", &path, bytes))["status"] == 200;
+        let resp = self.guarded(|| self.http.send("PATCH", &path, bytes));
+        let outcome = classify_trace_patch_outcome(&resp);
+        let ok = outcome == TracePatchOutcome::Ok;
         crate::daemon::telemetry::record_trace_edit(ok);
         if !ok {
-            let _ =
-                crate::daemon::emit(json!({"trace_op_failed": "edit", "channel": channel.get()}));
+            emit_trace_op_failed("edit", channel, &resp, false);
         }
-        ok
+        outcome
+    }
+
+    /// Update an existing silent Components V2 trace card by `(channel, card)`.
+    pub fn trace_patch_v2_by_id(
+        &self,
+        channel: NonZeroU64,
+        card: NonZeroU64,
+        components: &Value,
+    ) -> bool {
+        matches!(
+            self.trace_patch_v2_by_id_checked(channel, card, components),
+            TracePatchOutcome::Ok
+        )
     }
 
     /// Collapse an existing Components V2 trace card to a bare single-line Text Display.
@@ -1361,17 +1533,14 @@ impl DiscordPreview {
         is_v2: bool,
         fallback_summary: &str,
     ) -> bool {
-        if self.delete_message(channel, card) {
+        let del_resp = self.delete_message_raw(channel, card);
+        if matches!(del_resp["status"].as_u64(), Some(204 | 404)) {
             crate::daemon::telemetry::record_trace_delete(true);
             crate::daemon::trace_observer::unregister_global_trace(card.get());
             return true;
         }
         crate::daemon::telemetry::record_trace_delete(false);
-        let _ = crate::daemon::emit(json!({
-            "trace_op_failed": "delete",
-            "channel": channel.get(),
-            "fallback": true,
-        }));
+        emit_trace_op_failed("delete", channel, &del_resp, true);
         if is_v2 {
             self.trace_collapse_v2_by_id(channel, card, fallback_summary)
         } else {
@@ -1418,8 +1587,7 @@ impl DiscordPreview {
         });
         crate::daemon::telemetry::record_trace_post(res.is_some());
         if res.is_none() {
-            let _ =
-                crate::daemon::emit(json!({"trace_op_failed": "post", "channel": channel.get()}));
+            emit_trace_op_failed("post", channel, &resp, false);
         }
         res
     }
@@ -2617,7 +2785,23 @@ impl DiscordPreview {
         // Preserve the exact bytes for the outbox's duplicate-key and
         // original/author/text checks. No parse-and-reserialize step.
         if reply["status"] != 200 {
+            if let Some(ch_id) = parse_channel_id_from_path(path)
+                && let Ok(mut errs) = self.last_post_errors.lock()
+            {
+                if errs.len() >= MAX_LAST_POST_ERRORS
+                    && !errs.contains_key(&ch_id)
+                    && let Some(oldest) = errs.keys().next().copied()
+                {
+                    errs.remove(&oldest);
+                }
+                errs.insert(ch_id, extract_http_error(&reply));
+            }
             return None;
+        }
+        if let Some(ch_id) = parse_channel_id_from_path(path)
+            && let Ok(mut errs) = self.last_post_errors.lock()
+        {
+            errs.remove(&ch_id);
         }
         Some(reply["body"].as_str()?.as_bytes().to_vec())
     }
@@ -2810,6 +2994,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
             review: |_| false,
@@ -2920,6 +3105,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
             review: |_| false,
@@ -2953,6 +3139,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
             review: |_| false,
@@ -3005,6 +3192,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
             review: |_| false,
@@ -3074,6 +3262,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
             review: |_| false,
@@ -3156,6 +3345,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
             review: |_| false,
@@ -4350,6 +4540,106 @@ mod scope_tests {
             recorded
                 .iter()
                 .any(|(m, p)| m == "PATCH" && p.ends_with("/601"))
+        );
+    }
+
+    #[test]
+    fn http_error_status_and_discord_code_are_preserved_and_classified() {
+        struct ErrorFixtureMw;
+        impl Middleware for ErrorFixtureMw {
+            fn handle(
+                &self,
+                req: Request<SendBody<'_>>,
+                _: MiddlewareNext<'_>,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let path = req.uri().path();
+                let method = req.method().as_str();
+                if path == "/api/v10/users/@me" {
+                    return Ok(Response::builder()
+                        .status(200)
+                        .body(Body::builder().data(r#"{"id":"11","bot":true}"#))
+                        .unwrap());
+                }
+                if method == "PATCH" && path.ends_with("/701") {
+                    return Ok(Response::builder()
+                        .status(400)
+                        .body(
+                            Body::builder()
+                                .data(r#"{"message":"Thread is archived","code":50083}"#),
+                        )
+                        .unwrap());
+                }
+                if method == "PATCH" && path.ends_with("/702") {
+                    return Ok(Response::builder()
+                        .status(503)
+                        .body(Body::builder().data(r#"{"message":"upstream busy"}"#))
+                        .unwrap());
+                }
+                if method == "PATCH" && path.ends_with("/703") {
+                    return Ok(Response::builder()
+                        .status(404)
+                        .body(Body::builder().data(r#"{"code":10008}"#))
+                        .unwrap());
+                }
+                if method == "POST" && path == "/api/v10/channels/22/messages" {
+                    return Ok(Response::builder()
+                        .status(403)
+                        .body(Body::builder().data(r#"{"code":50001}"#))
+                        .unwrap());
+                }
+                Ok(Response::builder()
+                    .status(200)
+                    .body(Body::builder().data(r#"{"id":"704"}"#))
+                    .unwrap())
+            }
+        }
+
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(ErrorFixtureMw),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let ch = NonZeroU64::new(22).unwrap();
+        let orig = NonZeroU64::new(100).unwrap();
+        let comp = crate::components_v2::collapsed_subtext("-# working");
+
+        assert_eq!(
+            api.trace_patch_v2_checked(ch, orig, NonZeroU64::new(701).unwrap(), &comp),
+            TracePatchOutcome::Permanent {
+                status: 400,
+                discord_code: Some(50083),
+            }
+        );
+        assert_eq!(
+            api.trace_patch_v2_by_id_checked(ch, NonZeroU64::new(702).unwrap(), &comp),
+            TracePatchOutcome::Transient {
+                status: Some(503),
+                discord_code: None,
+            }
+        );
+        assert_eq!(
+            api.trace_patch_embed_by_id_checked(
+                ch,
+                NonZeroU64::new(703).unwrap(),
+                "x",
+                &json!({"description":"hi"}),
+            ),
+            TracePatchOutcome::Permanent {
+                status: 404,
+                discord_code: Some(10008),
+            }
+        );
+        assert!(
+            api.send_standalone_segment(ch, "hello", 0, None, &[])
+                .is_none()
+        );
+        assert_eq!(
+            api.last_channel_post_error(ch.get()),
+            Some(DiscordHttpError {
+                status: Some(403),
+                discord_code: Some(50001),
+            })
         );
     }
 }

@@ -2,6 +2,15 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.17.1`
+
+- Fix four chained lifecycle defects triggered when a desktop-proxy Clone Thread self-archives (including actors also listed in `local_peers`):
+  - **Archive abort & in-flight cleanup (`src/daemon/clone.rs`, `src/desktop_pull/hub.rs`)**: Add `DesktopHub::abort_active_for_archive` and invoke it in both `handle_clone_archive_core` and native Discord `ThreadLock` sync before archiving/queue cleanup so active `DesktopTraceSession`s terminate without issuing failing PATCHes, open cards are deleted when still unlocked, and `in_flight` / `unreplied_human_turns` / `auto_reply_pushes` for that channel are released cleanly.
+  - **Permanent error circuit breaker & transient patch backoff (`src/desktop_pull/trace.rs`, `src/daemon/trace_observer.rs`, `src/preview/http.rs`)**: Classify Discord trace PATCH responses into `TracePatchOutcome::{Ok, Permanent, Transient}`; immediately break out of the trace loop on permanent errors (`400` including `50083`, `401`, `403`, `404`), advance `last_patch` with progressive backoff (`5s -> 15s -> 30s -> 60s`) on transient errors (and guard failed initial POST retries), and unconditionally invoke `unregister_global_trace` on every exit path (including `trace_stale_collapsed`, circuit break, and archive abort) so `active-traces.json` never retains zombie cards.
+  - **Dead-session eviction in orphan sweep (`src/desktop_pull/hub.rs`)**: Update `sidecar_report_states_with_settled` to evict finished (`!is_active()`) `DesktopTraceSession` entries before the `ORPHAN_IN_FLIGHT_IDLE_GRACE` check so stale sessions can never pin `in_flight` indefinitely.
+  - **Structured HTTP error diagnostics (`src/preview/http.rs`, `src/daemon/desktop_mirror.rs`)**: Preserve HTTP `status` and integer Discord error `code` (without leaking raw error bodies) in `trace_op_failed`, `trace_circuit_broken`, `mirror_failed`, and `desktop_auto_reply_*failed` structured logs.
+- Add cross-platform pure-Rust regression tests covering HTTP error classification, permanent circuit break and transient backoff on both `DesktopTraceSession` and `PassiveObserverState`, finished-trace eviction during orphan settlement, and desktop `local_peer` self-archive cleanup.
+
 ## `v0.17.0`
 
 - Add native Windows single-node runtime support through a cohesive, zero-sprawl platform abstraction layer (`src/platform/{mod,fs,instance,ipc,liveness,log_rotate,paths,process,process_watch,secrets,signals,time}.rs`) plus dedicated platform submodules (`src/daemon/permissions/{mod,windows,unix,macos}.rs`, `src/daemon/grok_pty/{mod,unix}.rs`), leaving core business modules with zero runtime `#[cfg(windows|unix|target_os)]` branches while keeping Unix behavior and the frozen `batonbird-shim` launcher unchanged:

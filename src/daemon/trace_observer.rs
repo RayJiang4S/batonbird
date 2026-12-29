@@ -709,6 +709,9 @@ pub(crate) struct PassiveObserverState {
     adopted_awaiting_data: bool,
     last_rendered: Option<Value>,
     last_patch: Instant,
+    consecutive_patch_failures: u32,
+    #[cfg(test)]
+    transient_backoff_override: Option<Duration>,
     step_seq: u64,
     last_fold_gen: u64,
     last_channel_reply_gen: u64,
@@ -849,6 +852,9 @@ impl PassiveObserverState {
             adopted_awaiting_data,
             last_rendered: None,
             last_patch: now,
+            consecutive_patch_failures: 0,
+            #[cfg(test)]
+            transient_backoff_override: None,
             step_seq,
             last_fold_gen: initial_fold_gen,
             last_channel_reply_gen: 0,
@@ -908,6 +914,12 @@ impl PassiveObserverState {
 
     pub(crate) fn with_initial_reply_gen(mut self, reply_gen: u64) -> Self {
         self.last_channel_reply_gen = reply_gen;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_transient_backoff(mut self, delay: Duration) -> Self {
+        self.transient_backoff_override = Some(delay);
         self
     }
 
@@ -983,6 +995,7 @@ impl PassiveObserverState {
                 }
                 self.last_rendered = Some(v2);
                 self.last_patch = now;
+                self.consecutive_patch_failures = 0;
             }
             return;
         }
@@ -996,23 +1009,61 @@ impl PassiveObserverState {
         let Some(card_id) = self.active_card else {
             return;
         };
-        if self.active_card_is_v2 {
+        let outcome = if self.active_card_is_v2 {
             let v2 = trace.render_running_v2(now, &[]);
             let changed = self.last_rendered.as_ref().is_none_or(|prev| prev != &v2);
-            if changed && api.trace_patch_v2_by_id(self.channel, card_id, &v2) {
-                if let Some(t) = self.trace.as_mut() {
-                    t.mark_clean();
-                }
-                self.last_rendered = Some(v2);
-                self.last_patch = now;
+            if !changed {
+                return;
             }
+            let out = api.trace_patch_v2_by_id_checked(self.channel, card_id, &v2);
+            if out == crate::preview::TracePatchOutcome::Ok {
+                self.last_rendered = Some(v2);
+            }
+            out
         } else {
             let (content, embed) = trace.render_running_embed(now);
-            if api.trace_patch_embed_by_id(self.channel, card_id, &content, &embed) {
+            let out = api.trace_patch_embed_by_id_checked(self.channel, card_id, &content, &embed);
+            if out == crate::preview::TracePatchOutcome::Ok {
+                self.last_rendered = Some(embed);
+            }
+            out
+        };
+        match outcome {
+            crate::preview::TracePatchOutcome::Ok => {
                 if let Some(t) = self.trace.as_mut() {
                     t.mark_clean();
                 }
-                self.last_rendered = Some(embed);
+                self.last_patch = now;
+                self.consecutive_patch_failures = 0;
+            }
+            crate::preview::TracePatchOutcome::Permanent {
+                status,
+                discord_code,
+            } => {
+                registry.unregister(card_id.get());
+                let mut obj = serde_json::json!({
+                    "trace_circuit_broken": self.bot_key,
+                    "channel": self.channel.get(),
+                    "card": card_id.get(),
+                    "status": status,
+                });
+                if let Some(code) = discord_code {
+                    obj["discord_code"] = serde_json::json!(code);
+                }
+                let _ = super::emit(obj);
+                self.active_card = None;
+                self.active_card_is_v2 = false;
+                self.adopted_awaiting_data = false;
+                self.trace = None;
+                self.last_rendered = None;
+                self.first_meaningful_at = None;
+                self.consecutive_patch_failures = 0;
+                self.suppress_new_cards_this_turn = true;
+                self.silent_outcome = SilentFinishOutcome::HandledSilently;
+                self.reset_wait_state();
+            }
+            crate::preview::TracePatchOutcome::Transient { .. } => {
+                self.consecutive_patch_failures = self.consecutive_patch_failures.saturating_add(1);
                 self.last_patch = now;
             }
         }
@@ -1089,6 +1140,7 @@ impl PassiveObserverState {
         self.trace = None;
         self.last_rendered = None;
         self.first_meaningful_at = None;
+        self.consecutive_patch_failures = 0;
         self.silent_outcome = SilentFinishOutcome::HandledSilently;
         self.reset_wait_state();
     }
@@ -1122,6 +1174,7 @@ impl PassiveObserverState {
         self.trace = None;
         self.last_rendered = None;
         self.first_meaningful_at = None;
+        self.consecutive_patch_failures = 0;
         self.silent_outcome = SilentFinishOutcome::HandledSilently;
         self.reset_wait_state();
     }
@@ -1168,6 +1221,7 @@ impl PassiveObserverState {
         self.trace = None;
         self.last_rendered = None;
         self.first_meaningful_at = None;
+        self.consecutive_patch_failures = 0;
         self.silent_outcome = SilentFinishOutcome::HandledSilently;
         self.reset_wait_state();
         super::cockpit::clear_stale_failure_for_channel(self.channel.get());
@@ -1546,7 +1600,22 @@ impl PassiveObserverState {
             return;
         }
 
-        if force_patch_wait && !explicit_active {
+        let transient_backoff = if self.consecutive_patch_failures > 0 {
+            let default =
+                crate::desktop_pull::transient_patch_backoff(self.consecutive_patch_failures);
+            #[cfg(test)]
+            let eff = self.transient_backoff_override.unwrap_or(default);
+            #[cfg(not(test))]
+            let eff = default;
+            Some(eff)
+        } else {
+            None
+        };
+
+        if force_patch_wait
+            && !explicit_active
+            && transient_backoff.is_none_or(|b| now.duration_since(self.last_patch) >= b)
+        {
             self.post_or_patch_now(api, registry, now);
             return;
         }
@@ -1565,7 +1634,9 @@ impl PassiveObserverState {
             return;
         }
 
-        let patch_interval = if self.trace.as_ref().is_some_and(LiveTraceCard::is_dirty) {
+        let patch_interval = if let Some(b) = transient_backoff {
+            b
+        } else if self.trace.as_ref().is_some_and(LiveTraceCard::is_dirty) {
             PROGRESS_PATCH_INTERVAL
         } else {
             IDLE_HEARTBEAT_PATCH_INTERVAL
@@ -4986,6 +5057,150 @@ mod tests {
             "resumed --as-user turn must preserve pre-restart trace card"
         );
         let _ = hub.finish_active_trace("lead-derived", true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn passive_observer_circuit_breaks_permanent_error_and_backs_off_transient_patch() {
+        use std::sync::atomic::AtomicUsize;
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-obs-circuit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir).unwrap();
+
+        let mode = Arc::new(AtomicUsize::new(0)); // 0=ok, 1=503 transient, 2=400/50083 permanent
+        let patch_hits = Arc::new(AtomicUsize::new(0));
+        let mode_c = Arc::clone(&mode);
+        let hits_c = Arc::clone(&patch_hits);
+        struct CircuitMw {
+            mode: Arc<AtomicUsize>,
+            hits: Arc<AtomicUsize>,
+        }
+        impl ureq::middleware::Middleware for CircuitMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody<'_>>,
+                _: ureq::middleware::MiddlewareNext<'_>,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let path = req.uri().path();
+                let method = req.method().as_str();
+                if path == "/api/v10/users/@me" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(r#"{"id":"11","bot":true}"#))
+                        .unwrap());
+                }
+                if method == "POST" && path == "/api/v10/channels/100/messages" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(r#"{"id":"9100"}"#))
+                        .unwrap());
+                }
+                if method == "PATCH" {
+                    self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    return match self.mode.load(std::sync::atomic::Ordering::SeqCst) {
+                        1 => Ok(ureq::http::Response::builder()
+                            .status(503)
+                            .body(ureq::Body::builder().data(r#"{"message":"busy"}"#))
+                            .unwrap()),
+                        2 => Ok(ureq::http::Response::builder()
+                            .status(400)
+                            .body(
+                                ureq::Body::builder()
+                                    .data(r#"{"message":"Thread is archived","code":50083}"#),
+                            )
+                            .unwrap()),
+                        _ => Ok(ureq::http::Response::builder()
+                            .status(200)
+                            .body(ureq::Body::builder().data(r#"{"id":"9100"}"#))
+                            .unwrap()),
+                    };
+                }
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(r#"{}"#))
+                    .unwrap())
+            }
+        }
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(CircuitMw {
+                    mode: mode_c,
+                    hits: hits_c,
+                }),
+                Id::new(11).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let t0 = Instant::now();
+        let parser: Arc<dyn TranscriptParser> = Arc::new(AgyTranscriptParser);
+        let mut obs = PassiveObserverState::new(
+            "desk".to_owned(),
+            Id::new(100).unwrap(),
+            None,
+            tp.clone(),
+            parser,
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_card_delay(Duration::ZERO)
+        .with_transient_backoff(Duration::from_secs(10));
+
+        // Append SYSTEM_MESSAGE + step 1 to post card 9100.
+        fs::write(
+            &tp,
+            "{\"step_index\":0,\"type\":\"SYSTEM_MESSAGE\",\"content\":\"[PEER_BUS] wake\"}\n{\"step_index\":1,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"a.rs\"}}]}\n",
+        )
+        .unwrap();
+        obs.tick(&api, &reg, false, 0, t0);
+        assert_eq!(obs.active_card.map(Id::get), Some(9100));
+        assert!(reg.list().iter().any(|e| e.card_msg_id == 9100));
+
+        // Switch to 503 transient failure: first patch fails and sets backoff (10s).
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut f = fs::OpenOptions::new().append(true).open(&tp).unwrap();
+        use std::io::Write;
+        writeln!(
+            f,
+            "{{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{{\"name\":\"read_file\",\"args\":{{\"Path\":\"b.rs\"}}}}]}}"
+        )
+        .unwrap();
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(3));
+        assert_eq!(patch_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(obs.consecutive_patch_failures, 1);
+
+        // Within backoff window (even past normal PROGRESS_PATCH_INTERVAL), no retry is fired.
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(7));
+        assert_eq!(patch_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // After backoff expires, 400/50083 permanent error triggers circuit break & unregister.
+        mode.store(2, std::sync::atomic::Ordering::SeqCst);
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(14));
+        assert_eq!(patch_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(obs.active_card.is_none());
+        assert!(obs.suppress_new_cards_this_turn);
+        assert!(!reg.list().iter().any(|e| e.card_msg_id == 9100));
+
+        // Subsequent updates inside the same turn do not emit more PATCHes or recreate cards.
+        writeln!(
+            f,
+            "{{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"tool_calls\":[{{\"name\":\"read_file\",\"args\":{{\"Path\":\"c.rs\"}}}}]}}"
+        )
+        .unwrap();
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(30));
+        assert_eq!(patch_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

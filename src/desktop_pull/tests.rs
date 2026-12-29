@@ -3529,3 +3529,210 @@ fn self_command_classifiers_require_shell_head_and_ignore_summaries() {
     assert_eq!(rec.tool_calls[0].0, "run_command");
     assert!(!rec.turn_finished);
 }
+
+#[test]
+fn desktop_trace_session_circuit_breaks_on_permanent_patch_error_and_unregisters_trace() {
+    use std::sync::atomic::AtomicUsize;
+    let dir = std::env::temp_dir().join(format!(
+        "batonbird-trace-circuit-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let reg = Arc::new(crate::daemon::trace_observer::ActiveTraceRegistry::open(&dir).unwrap());
+    crate::daemon::trace_observer::install_global_registry(Arc::clone(&reg));
+    reg.register(crate::daemon::trace_observer::ActiveTraceEntry {
+        channel_id: 100,
+        card_msg_id: 9901,
+        actor_key: "desk".to_owned(),
+        runtime_kind: crate::daemon::trace_observer::TraceRuntimeKind::Desktop,
+        started_epoch: 1_798_500_000,
+        is_v2: true,
+        header_note: None,
+    });
+
+    let mode = Arc::new(AtomicUsize::new(1)); // 1=503 transient, 2=400/50083 permanent
+    let patch_hits = Arc::new(AtomicUsize::new(0));
+    struct PatchCircuitMw {
+        mode: Arc<AtomicUsize>,
+        hits: Arc<AtomicUsize>,
+    }
+    impl ureq::middleware::Middleware for PatchCircuitMw {
+        fn handle(
+            &self,
+            req: ureq::http::Request<ureq::SendBody<'_>>,
+            _: ureq::middleware::MiddlewareNext<'_>,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let path = req.uri().path();
+            let method = req.method().as_str();
+            if path == "/api/v10/users/@me" {
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(r#"{"id":"11","bot":true}"#))
+                    .unwrap());
+            }
+            if method == "PATCH" && path.ends_with("/9901") {
+                let n = self.hits.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= 2 {
+                    self.mode.store(2, Ordering::SeqCst);
+                }
+                let (status, body) = match self.mode.load(Ordering::SeqCst) {
+                    1 => (503, r#"{"message":"busy"}"#),
+                    _ => (400, r#"{"message":"Thread is archived","code":50083}"#),
+                };
+                return Ok(ureq::http::Response::builder()
+                    .status(status)
+                    .body(ureq::Body::builder().data(body))
+                    .unwrap());
+            }
+            Ok(ureq::http::Response::builder()
+                .status(200)
+                .body(ureq::Body::builder().data(r#"{"id":"9901"}"#))
+                .unwrap())
+        }
+    }
+    let api = Arc::new(
+        DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(PatchCircuitMw {
+                mode: Arc::clone(&mode),
+                hits: Arc::clone(&patch_hits),
+            }),
+            Id::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let sess = DesktopTraceSession::start_with_test_timing(
+        api,
+        Id::new(100).unwrap(),
+        Id::new(500).unwrap(),
+        Id::new(9901),
+        "desk".to_owned(),
+        TraceTimingConfig {
+            poll_interval: Duration::from_millis(10),
+            progress_patch_interval: Duration::from_millis(15),
+            idle_patch_interval: Duration::from_millis(15),
+            transient_backoff_override: Some(Duration::from_millis(80)),
+            post_retry_cooldown: Duration::from_millis(80),
+        },
+    );
+    sess.push_progress("step 1");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while sess.is_active() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !sess.is_active(),
+        "session should circuit-break on 400/50083"
+    );
+    assert_eq!(patch_hits.load(Ordering::SeqCst), 2);
+    assert!(
+        !reg.list().iter().any(|e| e.card_msg_id == 9901),
+        "card 9901 must be unregistered on permanent patch error"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn orphan_in_flight_settles_after_finished_trace_session_is_evicted() {
+    let dir = std::env::temp_dir().join(format!(
+        "batonbird-orphan-dead-trace-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut q = DesktopQueue::open(&dir.join("q")).unwrap();
+    let mut item = sample_item("peer", 7001);
+    item.received_epoch = crate::live_trace::now_epoch_secs() - 120;
+    assert!(q.enqueue(item).unwrap().is_some());
+    assert!(q.claim_next("peer").unwrap().is_some());
+
+    let mut queues = BTreeMap::new();
+    queues.insert("peer".to_owned(), q);
+    let hub = DesktopHub::new(queues);
+    hub.set_push_actor("peer", true);
+
+    struct OkMw;
+    impl ureq::middleware::Middleware for OkMw {
+        fn handle(
+            &self,
+            req: ureq::http::Request<ureq::SendBody<'_>>,
+            _: ureq::middleware::MiddlewareNext<'_>,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let body = if req.uri().path() == "/api/v10/users/@me" {
+                r#"{"id":"11","bot":true}"#
+            } else {
+                r#"{"message":"archived","code":50083}"#
+            };
+            let status = if req.uri().path() == "/api/v10/users/@me" {
+                200
+            } else {
+                400
+            };
+            Ok(ureq::http::Response::builder()
+                .status(status)
+                .body(ureq::Body::builder().data(body))
+                .unwrap())
+        }
+    }
+    let api = Arc::new(
+        DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(OkMw),
+            Id::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let sess = DesktopTraceSession::start_with_test_timing(
+        Arc::clone(&api),
+        Id::new(100).unwrap(),
+        Id::new(7001).unwrap(),
+        Id::new(9902),
+        "peer".to_owned(),
+        TraceTimingConfig {
+            poll_interval: Duration::from_millis(10),
+            progress_patch_interval: Duration::from_millis(15),
+            idle_patch_interval: Duration::from_millis(15),
+            transient_backoff_override: Some(Duration::from_millis(50)),
+            post_retry_cooldown: Duration::from_millis(50),
+        },
+    );
+    sess.push_progress("step 1");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while sess.is_active() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!sess.is_active());
+    hub.insert_test_trace(
+        "peer",
+        Id::new(100).unwrap(),
+        Id::new(7001).unwrap(),
+        api,
+        sess,
+    );
+    {
+        let mut inner = hub.inner.lock().unwrap();
+        inner
+            .sidecar_idle_since
+            .insert("peer".to_owned(), Instant::now() - Duration::from_secs(120));
+    }
+    let _ = hub.sidecar_report_states(vec![SidecarConvState {
+        actor: "peer".to_owned(),
+        conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+        run_state: "RUN_STATE_IDLE".to_owned(),
+        reachable: true,
+        update_time: None,
+    }]);
+    assert!(
+        hub.in_flight("peer").is_none(),
+        "orphan in_flight must settle once dead DesktopTraceSession is evicted"
+    );
+    assert!(!hub.has_active_trace("peer"));
+    let _ = fs::remove_dir_all(&dir);
+}

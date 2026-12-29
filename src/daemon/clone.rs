@@ -3128,6 +3128,9 @@ pub(crate) fn handle_thread_update_sync(
                 }
             }
             if let Some(ref actor) = archived_rec.desktop_actor {
+                if let Some(hub) = ctx.hub.as_ref() {
+                    let _ = hub.abort_active_for_archive(actor, archived_rec.thread_id, false);
+                }
                 sync_push_actor_state(ctx, actor);
                 cleanup_archived_clone_desktop_queue(ctx, actor);
             }
@@ -3217,6 +3220,9 @@ pub(crate) fn handle_clone_archive_core(
             }
         }
         if let Some(ref actor) = rec.desktop_actor {
+            if let Some(hub) = ctx.hub.as_ref() {
+                let _ = hub.abort_active_for_archive(actor, rec.thread_id, true);
+            }
             sync_push_actor_state(ctx, actor);
             cleanup_archived_clone_desktop_queue(ctx, actor);
         }
@@ -6533,6 +6539,272 @@ mod tests {
         assert_eq!(arch2["ok"], true);
         assert!(hub.bot_statuses().iter().any(|s| s["bot"] == "lead"));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_clone_self_archive_aborts_trace_and_settles_in_flight_even_for_local_peer() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-clone-self-archive-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("state")).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 1,
+            "owner": 9,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "lead", "bot": 2, "keychain_service": "s", "keychain_account": "a"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-solo",
+                    "channel": 100,
+                    "bot_actor": "lead",
+                    "trust_domain": "personal",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q-lead"),
+                        "conversation": "11111111-2222-3333-4444-555555555555"
+                    }
+                }
+            ],
+            "local_peers": [
+                {
+                    "actor_key": "peer-desk",
+                    "display_name": "Peer Desk",
+                    "trust_domain": "personal",
+                    "queue_dir": dir.join("q-peer"),
+                    "enabled": true,
+                    "conversation": "22222222-3333-4444-5555-666666666666",
+                    "delivery": "push",
+                    "desktop_reply_mode": "auto"
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let clones = Arc::new(CloneRegistry::open(&daemon.config.state_dir).unwrap());
+        clones
+            .insert(CloneRecord {
+                clone_id: "peer-desk-thread".to_owned(),
+                owner_bot: "lead".to_owned(),
+                parent_channel: 100,
+                thread_id: 8101,
+                name: "Peer Desk".to_owned(),
+                engine: ActiveEngine::Agy,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: BTreeSet::new(),
+                linked_roots: BTreeSet::new(),
+                created_epoch: 1,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: Some("peer-desk".to_owned()),
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                transport: None,
+                mirror_desktop_turns: true,
+                mirror_scope: crate::daemon_config::MirrorScope::All,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: None,
+            })
+            .unwrap();
+
+        let mut q_peer = crate::desktop_pull::DesktopQueue::open(&dir.join("q-peer")).unwrap();
+        let item_peer = crate::desktop_pull::DesktopQueueItem {
+            seq: 0,
+            bot: "peer-desk".to_owned(),
+            lane_key: "peer-desk-thread".to_owned(),
+            guild: 1,
+            channel: 8101,
+            channel_alias: Some("peer-desk-thread".to_owned()),
+            msg_id: 5001,
+            sender_id: 9,
+            sender_label: "Owner".to_owned(),
+            sender_is_bot: false,
+            sender_actor: None,
+            content: "done, archive".to_owned(),
+            prompt: "done, archive".to_owned(),
+            reference_id: None,
+            received_epoch: 1_798_500_000,
+            is_collab: false,
+            deliver_to_home: false,
+            one_way_wakeup: false,
+            hop: 0,
+            effective_max_hops: 0,
+            chain_root: 5001,
+            trace_channel: 8101,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        assert!(q_peer.enqueue(item_peer).unwrap().is_some());
+        let claimed = q_peer.claim_next("peer-desk").unwrap().unwrap();
+        assert_eq!(claimed.msg_id, 5001);
+
+        let mut q_lead = crate::desktop_pull::DesktopQueue::open(&dir.join("q-lead")).unwrap();
+        let item_lead = crate::desktop_pull::DesktopQueueItem {
+            seq: 0,
+            bot: "lead".to_owned(),
+            lane_key: "lead-solo".to_owned(),
+            guild: 1,
+            channel: 100,
+            channel_alias: Some("lead-solo".to_owned()),
+            msg_id: 6001,
+            sender_id: 9,
+            sender_label: "Owner".to_owned(),
+            sender_is_bot: false,
+            sender_actor: None,
+            content: "keep running".to_owned(),
+            prompt: "keep running".to_owned(),
+            reference_id: None,
+            received_epoch: 1_798_500_000,
+            is_collab: false,
+            deliver_to_home: false,
+            one_way_wakeup: false,
+            hop: 0,
+            effective_max_hops: 0,
+            chain_root: 6001,
+            trace_channel: 100,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        assert!(q_lead.enqueue(item_lead).unwrap().is_some());
+        assert!(q_lead.claim_next("lead").unwrap().is_some());
+
+        let mut queues = BTreeMap::new();
+        queues.insert("lead".to_owned(), q_lead);
+        queues.insert("peer-desk".to_owned(), q_peer);
+        let hub = Arc::new(crate::desktop_pull::DesktopHub::new(queues));
+
+        let http_calls = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        #[derive(Clone)]
+        struct ArchiveTraceMw(Arc<std::sync::Mutex<Vec<(String, String)>>>);
+        impl ureq::middleware::Middleware for ArchiveTraceMw {
+            fn handle(
+                &self,
+                request: ureq::http::Request<ureq::SendBody<'_>>,
+                _: ureq::middleware::MiddlewareNext<'_>,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = request.method().to_string();
+                let path = request.uri().path().to_owned();
+                if path != "/api/v10/users/@me" {
+                    self.0.lock().unwrap().push((method.clone(), path.clone()));
+                }
+                let (status, data) = if path == "/api/v10/users/@me" {
+                    (200, br#"{"id":"2","bot":true}"#.to_vec())
+                } else if method == "DELETE" {
+                    (204, Vec::new())
+                } else {
+                    (
+                        200,
+                        br#"{"id":"8101","archived":true,"locked":true}"#.to_vec(),
+                    )
+                };
+                Ok(ureq::http::Response::builder()
+                    .status(status)
+                    .body(ureq::Body::builder().data(data))?)
+            }
+        }
+        let api_lead = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(ArchiveTraceMw(Arc::clone(&http_calls))),
+                Id::new(2).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let sess_peer = crate::desktop_pull::DesktopTraceSession::start_with_test_timing(
+            Arc::clone(&api_lead),
+            Id::new(8101).unwrap(),
+            Id::new(5001).unwrap(),
+            Id::new(9200),
+            "peer-desk".to_owned(),
+            crate::desktop_pull::TraceTimingConfig {
+                poll_interval: Duration::from_millis(20),
+                progress_patch_interval: Duration::from_millis(20),
+                idle_patch_interval: Duration::from_secs(60),
+                transient_backoff_override: Some(Duration::from_secs(60)),
+                post_retry_cooldown: Duration::from_secs(60),
+            },
+        );
+        hub.insert_test_trace(
+            "peer-desk",
+            Id::new(8101).unwrap(),
+            Id::new(5001).unwrap(),
+            Arc::clone(&api_lead),
+            sess_peer,
+        );
+        let mut clients = BTreeMap::new();
+        clients.insert("lead".to_owned(), api_lead);
+
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: Some(Arc::clone(&hub)),
+            telemetry: Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("desktop.sock"),
+            clients,
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&clones),
+            conv_locks: Arc::new(ConversationLocks::default()),
+            overrides: Arc::new(RuntimeOverridesStore::open(&daemon.config.state_dir)),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+                &daemon,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(
+                super::super::ask::AskStore::open(&daemon.config.state_dir).unwrap(),
+            ),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::open(&daemon.config.state_dir).unwrap()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        let arch = handle_clone_archive(&ctx, "peer-desk-thread", None);
+        assert_eq!(arch["ok"], true);
+        assert!(hub.in_flight("peer-desk").is_none());
+        assert!(!hub.has_active_trace("peer-desk"));
+        // Unrelated route `lead` stays completely untouched.
+        assert_eq!(hub.in_flight("lead").map(|i| i.msg_id), Some(6001));
+        // Open trace card 9200 was deleted cleanly without firing message PATCHes on 9200.
+        let calls = http_calls.lock().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|(m, p)| m == "DELETE" && p == "/api/v10/channels/8101/messages/9200")
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, p)| m == "PATCH" && p == "/api/v10/channels/8101/messages/9200")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

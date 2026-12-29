@@ -21,7 +21,10 @@ pub const MIN_BOX_COLS: usize = 16;
 const MAX_PNG_DIM: f32 = 2400.0;
 const MAX_PNG_PIXELS: u64 = 6_000_000;
 const MAX_PNG_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(not(debug_assertions))]
 const RENDER_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(debug_assertions)]
+const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_RENDERS: usize = 4;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -30,8 +33,8 @@ const DARK_BG_HEX: &str = "#1e1f22";
 
 // macOS exposes `Hiragino Sans GB` and `Menlo` directly to fontdb; keep them
 // ahead of `PingFang SC` (not indexed in system fontdb) and Linux CJK fallbacks.
-const CJK_SANS_FAMILIES: &str = "Hiragino Sans GB, PingFang SC, Noto Sans CJK SC, Noto Sans SC, WenQuanYi Micro Hei, Helvetica Neue, DejaVu Sans, Liberation Sans, sans-serif";
-const CJK_MONO_FAMILIES: &str = "Menlo, Monaco, Hiragino Sans GB, PingFang SC, Noto Sans CJK SC, DejaVu Sans Mono, Liberation Mono, monospace";
+const CJK_SANS_FAMILIES: &str = "Hiragino Sans GB, PingFang SC, Microsoft YaHei UI, Microsoft YaHei, SimHei, Noto Sans CJK SC, Noto Sans SC, WenQuanYi Micro Hei, Segoe UI, Helvetica Neue, DejaVu Sans, Liberation Sans, sans-serif";
+const CJK_MONO_FAMILIES: &str = "Menlo, Monaco, Cascadia Mono, Consolas, Hiragino Sans GB, PingFang SC, Microsoft YaHei UI, Microsoft YaHei, Noto Sans CJK SC, DejaVu Sans Mono, Liberation Mono, monospace";
 
 static FONT_RESOLVER: OnceLock<usvg::FontdbResolver> = OnceLock::new();
 static ACTIVE_RENDERS: AtomicUsize = AtomicUsize::new(0);
@@ -70,6 +73,7 @@ fn run_bounded_render<F>(f: F) -> Option<Vec<u8>>
 where
     F: FnOnce() -> Option<Vec<u8>> + Send + 'static,
 {
+    let _ = font_resolver();
     if !acquire_render_slot() {
         return None;
     }

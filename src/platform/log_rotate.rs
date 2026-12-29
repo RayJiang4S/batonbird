@@ -1,5 +1,5 @@
 //! Cross-platform in-place stdout log rotation helpers.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::{
     fs,
     io::{Seek, SeekFrom},
@@ -9,7 +9,7 @@ use std::{
 /// Safely rotate an append-mode log file in place (preserving its open inode)
 /// once it reaches `max_bytes`: copies to `<path>.1` atomically, truncates to 0,
 /// and rewinds the fd offset.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn rotate_file_in_place(
     file: &fs::File,
     path: Option<&Path>,
@@ -96,9 +96,12 @@ pub fn maybe_rotate_stdout_log(max_bytes: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::Write;
+    #[cfg(unix)]
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[cfg(unix)]
     #[test]
     fn rotate_file_in_place_copies_backup_and_truncates_over_threshold() {
         let dir = std::env::temp_dir().join(format!(
@@ -137,5 +140,12 @@ mod tests {
         f.write_all(b"after\n").unwrap();
         assert_eq!(fs::read_to_string(&log_path).unwrap(), "after\n");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn maybe_rotate_stdout_log_is_noop_on_non_unix() {
+        assert_eq!(maybe_rotate_stdout_log(0), None);
+        assert_eq!(maybe_rotate_stdout_log(1024), None);
     }
 }

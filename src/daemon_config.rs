@@ -2443,16 +2443,25 @@ mod tests {
     #[test]
     fn agy_add_dirs_and_system_prompt_validation_and_volume_probes() {
         let mut doc = synthetic_multi_bot_json();
-        doc["routes"][0]["runtime"]["add_dirs"] =
-            json!([tp("/private/tmp/obsidian"), "/Volumes/external-disk/shared"]);
+        doc["routes"][0]["runtime"]["add_dirs"] = json!([
+            tp("/private/tmp/obsidian"),
+            tp("/Volumes/external-disk/shared")
+        ]);
         doc["routes"][0]["runtime"]["system_prompt_file"] =
             json!(tp("/private/tmp/lead-ops/SYSTEM_RULES.md"));
         let compiled = ValidatedDaemon::compile(
             DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
         )
         .unwrap();
-        let probes = compiled.collect_external_volume_probes();
-        assert!(probes.contains(&PathBuf::from("/Volumes/external-disk/shared")));
+        #[cfg(unix)]
+        {
+            let probes = compiled.collect_external_volume_probes();
+            assert!(probes.contains(&PathBuf::from("/Volumes/external-disk/shared")));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = compiled;
+        }
 
         // Relative or parent-dir paths fail closed.
         let mut bad_rel = doc.clone();

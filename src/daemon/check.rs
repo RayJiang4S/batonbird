@@ -629,7 +629,7 @@ mod tests {
                 "guild": 3,
                 "owner": 1,
                 "trusted_admin_bots": admins,
-                "state_dir": "/tmp/batonbird-check-admin-state",
+                "state_dir": crate::platform::paths::test_abs_path("/tmp/batonbird-check-admin-state"),
                 "cockpit": {"enabled": true, "bot": "lead", "channel": 200},
                 "bots": [
                     {"actor_key": "lead", "bot": 20, "keychain_service": "s", "keychain_account": "a"}
@@ -641,7 +641,7 @@ mod tests {
                     "surface": {"kind": "private_solo"},
                     "runtime": {
                         "kind": "desktop_pull",
-                        "queue_dir": "/tmp/batonbird-check-admin-q",
+                        "queue_dir": crate::platform::paths::test_abs_path("/tmp/batonbird-check-admin-q"),
                         "conversation": "11111111-2222-3333-4444-555555555555"
                     }
                 }]

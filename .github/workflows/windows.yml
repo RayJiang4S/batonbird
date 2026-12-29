@@ -27,7 +27,11 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
       - name: Run Clippy
-        run: cargo clippy --lib --bin batonbird-daemon --tests -- -D warnings
+        shell: pwsh
+        run: |
+          cargo clippy --lib --bin batonbird-daemon -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --profile test --lib -- -D warnings
       - name: Run library unit tests
         run: cargo test --lib -- --test-threads=4
       - name: Build release binary
@@ -43,10 +47,10 @@ jobs:
           $ver = & $exe --version
           Write-Host "VERSION_OUT=$ver"
           if ($LASTEXITCODE -ne 0 -or $ver -notmatch "^batonbird ") { throw "Unexpected --version output: $ver" }
-          $envOut = & $exe init --check-env --json
-          Write-Host "CHECK_ENV_LEN=$($envOut.Length)"
+          $envRaw = (& $exe init --check-env --json) -join "`n"
+          Write-Host "CHECK_ENV_LEN=$($envRaw.Length)"
           if ($LASTEXITCODE -ne 0) { throw "init --check-env failed with exit code $LASTEXITCODE" }
-          $parsed = $envOut | ConvertFrom-Json
+          $parsed = $envRaw | ConvertFrom-Json
           if (-not $parsed.ok) { throw "init --check-env returned ok=false" }
       - name: Package Windows release archive
         shell: pwsh

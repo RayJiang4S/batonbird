@@ -95,6 +95,7 @@ where
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn compose_solo_steer_prompt_in<FRef, FAtt>(
     event: &InboundMessage,
@@ -115,6 +116,46 @@ where
         std::result::Result<PathBuf, crate::lane_runtime::AttachmentError>,
     )>,
 {
+    let saved = if event.attachments.is_empty() {
+        Vec::new()
+    } else {
+        download_atts(&event.attachments)
+    };
+    let items: Vec<super::media::PreprocessedAttachment> = saved
+        .into_iter()
+        .map(|(meta, download)| super::media::PreprocessedAttachment {
+            meta,
+            download,
+            audio: None,
+            image: None,
+        })
+        .collect();
+    compose_solo_steer_prompt_with_media_in(
+        event,
+        authoritative,
+        owner,
+        bot_id,
+        bot_label,
+        locale,
+        fetch_ref,
+        &items,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_solo_steer_prompt_with_media_in<FRef>(
+    event: &InboundMessage,
+    authoritative: &Value,
+    owner: Id,
+    bot_id: Id,
+    bot_label: Option<&str>,
+    locale: crate::i18n::Locale,
+    fetch_ref: FRef,
+    media_items: &[super::media::PreprocessedAttachment],
+) -> String
+where
+    FRef: FnOnce(Id) -> Option<Value>,
+{
     let quote_block = event.reference_id.and_then(|ref_id| {
         let ref_id_s = ref_id.to_string();
         let ch_s = event.channel.to_string();
@@ -131,12 +172,12 @@ where
             &quote, owner, bot_id, bot_label,
         ))
     });
-    let saved = if event.attachments.is_empty() {
-        Vec::new()
-    } else {
-        download_atts(&event.attachments)
-    };
-    crate::lane_runtime::build_prompt_in(&event.content, quote_block.as_deref(), &saved, locale)
+    crate::lane_runtime::build_prompt_with_media_in(
+        &event.content,
+        quote_block.as_deref(),
+        media_items,
+        locale,
+    )
 }
 
 pub(crate) fn serve(config_path: &Path) -> Result<()> {
@@ -869,7 +910,16 @@ fn dispatch_inbound_message(
                                 }));
                                 return;
                             }
-                            let prompt = compose_solo_steer_prompt_in(
+                            let media_cfg = d_bg.hot_media();
+                            let media_batch = super::media::preprocess_downloaded_attachments(
+                                &media_cfg,
+                                &attach_dir_bg,
+                                &saved,
+                                || {
+                                    let _ = api_bg.trigger_typing(event.channel);
+                                },
+                            );
+                            let prompt = compose_solo_steer_prompt_with_media_in(
                                 &event,
                                 &authoritative,
                                 owner_bg,
@@ -877,7 +927,7 @@ fn dispatch_inbound_message(
                                 Some(bot_label_bg.as_str()),
                                 d_bg.default_locale,
                                 |ref_id| api_bg.fetch_message_optional(event.channel, ref_id),
-                                |_| saved,
+                                &media_batch.items,
                             );
                             let text = prompt.trim();
                             if !text.is_empty()
@@ -1965,6 +2015,8 @@ mod tests {
             content_type: Some("image/png".to_owned()),
             size: 1234,
             url: "https://cdn.discordapp.com/attachments/1/2/shot.png".to_owned(),
+            duration_secs: None,
+            is_voice_message: false,
         };
 
         // 1. Attachment-only message (empty text) yields non-empty steer prompt.

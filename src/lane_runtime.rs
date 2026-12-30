@@ -259,6 +259,53 @@ pub struct AttachmentMeta {
     pub content_type: Option<String>,
     pub size: u64,
     pub url: String,
+    pub duration_secs: Option<u32>,
+    pub is_voice_message: bool,
+}
+
+impl AttachmentMeta {
+    pub fn is_audio(&self) -> bool {
+        if self.is_voice_message {
+            return true;
+        }
+        let ct_match = self.content_type.as_deref().is_some_and(|ct| {
+            let base = ct
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            base.starts_with("audio/") || base == "application/ogg"
+        });
+        if ct_match {
+            return true;
+        }
+        let lower = self.filename.to_ascii_lowercase();
+        [
+            ".ogg", ".opus", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".aiff",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+    }
+
+    pub fn is_image(&self) -> bool {
+        let ct_match = self.content_type.as_deref().is_some_and(|ct| {
+            let base = ct
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            base.starts_with("image/")
+        });
+        if ct_match {
+            return true;
+        }
+        let lower = self.filename.to_ascii_lowercase();
+        [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -622,6 +669,13 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 pub fn parse_attachment_meta(item: &Value) -> Option<AttachmentMeta> {
+    parse_attachment_meta_with_msg_flags(item, 0)
+}
+
+pub fn parse_attachment_meta_with_msg_flags(
+    item: &Value,
+    msg_flags: u64,
+) -> Option<AttachmentMeta> {
     let obj = item.as_object()?;
     let id: Id = obj.get("id")?.as_str()?.parse().ok()?;
     let filename = obj.get("filename")?.as_str()?.trim();
@@ -637,12 +691,20 @@ pub fn parse_attachment_meta(item: &Value) -> Option<AttachmentMeta> {
         .get("content_type")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let duration_secs = obj
+        .get("duration_secs")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| v.round().clamp(0.0, u32::MAX as f64) as u32);
+    let is_voice_message = (msg_flags & (1 << 13)) != 0 || obj.get("waveform").is_some();
     Some(AttachmentMeta {
         id,
         filename: filename.to_owned(),
         content_type,
         size,
         url: url.to_owned(),
+        duration_secs,
+        is_voice_message,
     })
 }
 
@@ -724,10 +786,11 @@ pub fn select_solo_or_delegate_inbound(
         }
         _ => return None,
     };
+    let msg_flags = d["flags"].as_u64().unwrap_or(0);
     let arr = d["attachments"].as_array()?;
     let mut attachments = Vec::with_capacity(arr.len());
     for item in arr {
-        attachments.push(parse_attachment_meta(item)?);
+        attachments.push(parse_attachment_meta_with_msg_flags(item, msg_flags)?);
     }
     let content = d["content"].as_str()?.to_owned();
     if (content.trim().is_empty() && attachments.is_empty())
@@ -840,10 +903,11 @@ pub fn select_solo_inbound(
         }
         _ => return None,
     };
+    let msg_flags = d["flags"].as_u64().unwrap_or(0);
     let arr = d["attachments"].as_array()?;
     let mut attachments = Vec::with_capacity(arr.len());
     for item in arr {
-        attachments.push(parse_attachment_meta(item)?);
+        attachments.push(parse_attachment_meta_with_msg_flags(item, msg_flags)?);
     }
     let content = d["content"].as_str()?.to_owned();
     if (content.trim().is_empty() && attachments.is_empty())
@@ -951,10 +1015,11 @@ pub fn select_shared_inbound(
             _ => return None,
         }
     }
+    let msg_flags = d["flags"].as_u64().unwrap_or(0);
     let arr = d["attachments"].as_array()?;
     let mut attachments = Vec::with_capacity(arr.len());
     for item in arr {
-        attachments.push(parse_attachment_meta(item)?);
+        attachments.push(parse_attachment_meta_with_msg_flags(item, msg_flags)?);
     }
     let content = d["content"].as_str()?.to_owned();
     if (content.trim().is_empty() && attachments.is_empty())
@@ -1026,10 +1091,11 @@ pub fn select_collab_inbound(
         &route.policy,
         reply_target_author_id,
     )?;
+    let msg_flags = d["flags"].as_u64().unwrap_or(0);
     let arr = d["attachments"].as_array()?;
     let mut attachments = Vec::with_capacity(arr.len());
     for item in arr {
-        attachments.push(parse_attachment_meta(item)?);
+        attachments.push(parse_attachment_meta_with_msg_flags(item, msg_flags)?);
     }
     let content = d["content"].as_str()?.to_owned();
     if (content.trim().is_empty() && attachments.is_empty())
@@ -1656,37 +1722,144 @@ pub fn build_prompt_in(
     )],
     locale: crate::i18n::Locale,
 ) -> String {
+    let items: Vec<crate::daemon::media::PreprocessedAttachment> = attachments
+        .iter()
+        .map(|(meta, res)| crate::daemon::media::PreprocessedAttachment {
+            meta: meta.clone(),
+            download: res.clone(),
+            audio: None,
+            image: None,
+        })
+        .collect();
+    build_prompt_with_media_in(content, quote_block, &items, locale)
+}
+
+pub fn build_prompt_with_media_in(
+    content: &str,
+    quote_block: Option<&str>,
+    media_items: &[crate::daemon::media::PreprocessedAttachment],
+    locale: crate::i18n::Locale,
+) -> String {
+    use crate::daemon::media::AudioPreprocessOutcome;
     use crate::i18n::Locale;
-    if quote_block.is_none() && attachments.is_empty() {
+    if quote_block.is_none() && media_items.is_empty() {
         return content.to_owned();
     }
     let mut sections = Vec::new();
     if let Some(q) = quote_block {
         sections.push(q.to_owned());
     }
-    if !attachments.is_empty() {
+    let mut any_audio_transcribed = false;
+    for item in media_items {
+        if let (Ok(path), Some(AudioPreprocessOutcome::Transcribed(t))) =
+            (&item.download, &item.audio)
+        {
+            any_audio_transcribed = true;
+            let dur_part = t
+                .duration_secs
+                .map(|d| format!(" · {d}s"))
+                .unwrap_or_default();
+            let header = match locale {
+                Locale::En => format!(
+                    "[VOICE_TRANSCRIPT | {}{} · {}]",
+                    item.meta.filename, dur_part, t.model
+                ),
+                Locale::ZhCn => format!(
+                    "[语音转写 | {}{} · {}]",
+                    item.meta.filename, dur_part, t.model
+                ),
+            };
+            let hint = match locale {
+                Locale::En => format!(
+                    "(Handle normal tasks directly from this transcript without re-reading the raw audio file; raw fallback path: {})",
+                    path.display()
+                ),
+                Locale::ZhCn => format!(
+                    "（常规任务请直接按上述转写文本处理，无需重读原始音频文件以节省上下文；原始音频兜底路径: {}）",
+                    path.display()
+                ),
+            };
+            let trunc_note = if t.truncated {
+                match locale {
+                    Locale::En => {
+                        "\n(Note: transcript reached configured character limit and was truncated.)"
+                    }
+                    Locale::ZhCn => "\n（提示：转写文本已达长度上限并被截断。）",
+                }
+            } else {
+                ""
+            };
+            sections.push(format!("{header}\n{}\n{hint}{trunc_note}", t.text));
+        }
+    }
+    if !media_items.is_empty() {
         let mut lines = vec![match locale {
             Locale::En => "[User Attachments]".to_owned(),
             Locale::ZhCn => "[用户附件]".to_owned(),
         }];
-        for (meta, res) in attachments {
+        for item in media_items {
+            let meta = &item.meta;
             let ct = meta.content_type.as_deref().unwrap_or("unknown");
-            match res {
+            let img_suffix = match &item.image {
+                Some(info) => {
+                    let mut parts = Vec::new();
+                    if let Some(d) = info.dimensions {
+                        parts.push(format!("{}x{}", d.width, d.height));
+                    }
+                    if info.heavy {
+                        parts.push("[heavy_image]".to_owned());
+                    }
+                    if parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {}", parts.join(", "))
+                    }
+                }
+                None => String::new(),
+            };
+            let audio_note = match &item.audio {
+                Some(AudioPreprocessOutcome::Failed { reason }) => match locale {
+                    Locale::En => format!(
+                        " (voice transcription failed: {reason}; raw audio kept as fallback)"
+                    ),
+                    Locale::ZhCn => {
+                        format!(" (语音转写未成功: {reason}，已保留原始音频兜底)")
+                    }
+                },
+                Some(AudioPreprocessOutcome::Skipped { reason })
+                    if reason == "exceeds_max_bytes" || reason == "exceeds_max_duration" =>
+                {
+                    match locale {
+                        Locale::En => format!(
+                            " (voice transcription skipped: {reason}; raw audio kept as fallback)"
+                        ),
+                        Locale::ZhCn => {
+                            format!(" (已跳过语音转写: {reason}，已保留原始音频兜底)")
+                        }
+                    }
+                }
+                _ => String::new(),
+            };
+            match &item.download {
                 Ok(path) => {
                     lines.push(match locale {
                         Locale::En => format!(
-                            "- {} ({}, {} bytes) -> local path: {}",
+                            "- {} ({}, {} bytes{}) -> local path: {}{}",
                             meta.filename,
                             ct,
                             meta.size,
-                            path.display()
+                            img_suffix,
+                            path.display(),
+                            audio_note
                         ),
                         Locale::ZhCn => format!(
-                            "- {} ({}, {} bytes) -> 本地路径: {}",
+                            "- {} ({}, {} bytes{}) -> 本地路径: {}{}",
                             meta.filename,
                             ct,
                             meta.size,
-                            path.display()
+                            img_suffix,
+                            path.display(),
+                            audio_note
                         ),
                     });
                 }
@@ -1712,9 +1885,16 @@ pub fn build_prompt_in(
         sections.push(lines.join("\n"));
     }
     let body = if content.trim().is_empty() {
-        match locale {
-            Locale::En => "(No accompanying text; see the attachments above.)",
-            Locale::ZhCn => "(无附带文字，请查看上述附件)",
+        if any_audio_transcribed {
+            match locale {
+                Locale::En => "(See the voice transcript above.)",
+                Locale::ZhCn => "(见上方语音转写内容)",
+            }
+        } else {
+            match locale {
+                Locale::En => "(No accompanying text; see the attachments above.)",
+                Locale::ZhCn => "(无附带文字，请查看上述附件)",
+            }
         }
     } else {
         content
@@ -3911,6 +4091,8 @@ let ignored = 1;
             content_type: Some("image/jpeg".to_owned()),
             size,
             url: url.to_owned(),
+            duration_secs: None,
+            is_voice_message: false,
         };
         let mut list = vec![
             make(1, "zero.jpg", 0, "https://cdn.discordapp.com/a/1/z.jpg"),
@@ -3979,6 +4161,8 @@ let ignored = 1;
             content_type: Some("image/heic".to_owned()),
             size: 1024,
             url: "https://cdn.discordapp.com/attachments/1/2/a.heic".to_owned(),
+            duration_secs: None,
+            is_voice_message: false,
         };
         let mixed = vec![
             (mk(1, "ok.heic"), Ok(PathBuf::from("/tmp/ok.heic"))),
@@ -4276,5 +4460,96 @@ let ignored = 1;
         let quote = json!({"id": "50", "author": {"id": "77", "bot": false, "username": "helper"}, "content": "hi"});
         let qtext = format_quote_block_with_delegates(&quote, owner, bot, Some("Bot"), &del_labels);
         assert!(qtext.contains("来自=CoOwner(协管人)"));
+    }
+
+    #[test]
+    fn voice_attachment_metadata_and_media_prompt_format_bilingually() {
+        use crate::daemon::media::{
+            AudioPreprocessOutcome, AudioTranscriptResult, ImageAttachmentInfo, ImageDimensions,
+            PreprocessedAttachment,
+        };
+        use crate::i18n::Locale;
+
+        let meta = parse_attachment_meta_with_msg_flags(
+            &json!({
+                "id": "99",
+                "filename": "voice-message.ogg",
+                "content_type": "audio/ogg; codecs=opus",
+                "size": 12345,
+                "url": "https://cdn.discordapp.com/attachments/1/2/voice-message.ogg",
+                "duration_secs": 18.4,
+                "waveform": "AAAA",
+            }),
+            1 << 13,
+        )
+        .unwrap();
+        assert!(meta.is_voice_message);
+        assert!(meta.is_audio());
+        assert!(!meta.is_image());
+        assert_eq!(meta.duration_secs, Some(18));
+
+        let img_meta = parse_attachment_meta(&json!({
+            "id": "100",
+            "filename": "exam.jpg",
+            "content_type": "image/jpeg",
+            "size": 2_000_000,
+            "url": "https://cdn.discordapp.com/attachments/1/2/exam.jpg",
+        }))
+        .unwrap();
+        assert!(img_meta.is_image());
+        assert!(!img_meta.is_audio());
+
+        let items = vec![
+            PreprocessedAttachment {
+                meta: meta.clone(),
+                download: Ok(PathBuf::from("/tmp/voice-message.ogg")),
+                audio: Some(AudioPreprocessOutcome::Transcribed(AudioTranscriptResult {
+                    text: "Check BatonBird status".to_owned(),
+                    provider_kind: "gemini_interactions".to_owned(),
+                    model: "gemini-3.5-transcribe".to_owned(),
+                    duration_secs: Some(18),
+                    elapsed_ms: 420,
+                    cached: false,
+                    truncated: false,
+                })),
+                image: None,
+            },
+            PreprocessedAttachment {
+                meta: img_meta,
+                download: Ok(PathBuf::from("/tmp/exam.jpg")),
+                audio: None,
+                image: Some(ImageAttachmentInfo {
+                    dimensions: Some(ImageDimensions {
+                        width: 4032,
+                        height: 3024,
+                    }),
+                    heavy: true,
+                }),
+            },
+        ];
+        let zh = build_prompt_with_media_in("", None, &items, Locale::ZhCn);
+        assert!(zh.contains("[语音转写 | voice-message.ogg · 18s · gemini-3.5-transcribe]"));
+        assert!(zh.contains("Check BatonBird status"));
+        assert!(zh.contains("无需重读原始音频文件"));
+        assert!(zh.contains("4032x3024, [heavy_image]"));
+        assert!(zh.contains("(见上方语音转写内容)"));
+
+        let en_fail = build_prompt_with_media_in(
+            "",
+            None,
+            &[PreprocessedAttachment {
+                meta,
+                download: Ok(PathBuf::from("/tmp/voice-message.ogg")),
+                audio: Some(AudioPreprocessOutcome::Failed {
+                    reason: "http_429".to_owned(),
+                }),
+                image: None,
+            }],
+            Locale::En,
+        );
+        assert!(
+            en_fail.contains("voice transcription failed: http_429; raw audio kept as fallback")
+        );
+        assert!(en_fail.contains("(No accompanying text; see the attachments above.)"));
     }
 }

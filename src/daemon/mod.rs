@@ -22,6 +22,7 @@ pub mod hook;
 pub mod init;
 pub mod jobs;
 pub mod lifecycle_hooks;
+pub mod media;
 pub mod model_catalog;
 pub mod overrides;
 pub mod pagination;

@@ -599,6 +599,7 @@ impl DaemonTelemetry {
             "trusted_admin_bots": trusted_admin_bots,
             "trusted_delegate_count": trusted_delegates.len(),
             "trusted_delegates": trusted_delegates,
+            "media": daemon.media_audit_json(),
             "socket": socket_path.to_string_lossy(),
             "bots": bots_json,
             "lanes": lanes_json,
@@ -766,6 +767,8 @@ mod tests {
         assert_eq!(s0["trusted_admin_bots"], json!([]));
         assert_eq!(s0["trusted_delegate_count"], 0);
         assert_eq!(s0["trusted_delegates"], json!([]));
+        assert_eq!(s0["media"]["audio"]["enabled"], false);
+        assert_eq!(s0["media"]["audio"]["echo_transcript"], "trace");
 
         // Only clone in flight -> idle=false, any_in_flight=true.
         let clones = vec!["clone-1".to_owned()];

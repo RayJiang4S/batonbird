@@ -55,6 +55,17 @@ pub(crate) fn verify_active_executables(daemon: &ValidatedDaemon) -> Result<()> 
             DaemonRuntimeSpec::DesktopPull { .. } => {}
         }
     }
+    let media = daemon.hot_media();
+    if media.audio.enabled {
+        for provider in &media.audio.providers {
+            if let crate::daemon_config::MediaAudioProviderSpec::Cli { command, .. } = provider
+                && !command.starts_with("/Volumes")
+                && !command.is_file()
+            {
+                return Err("media_cli_executable");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -132,6 +143,7 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "trusted_admin_bots": trusted_admin_bots,
         "trusted_delegate_count": trusted_delegates.len(),
         "trusted_delegates": trusted_delegates,
+        "media": daemon.media_audit_json(),
         "lifecycle_hooks_count": daemon.config.lifecycle_hooks.len(),
         "legacy_guard": true,
         "external_volumes_checked": probes_checked,
@@ -328,6 +340,7 @@ pub(crate) fn live_check(config_path: &Path) -> Result<Value> {
             api.verify_human_guild_member(daemon.config.guild.get(), delegate.user.get())?;
         }
     }
+    super::media::verify_media_credentials(&daemon.hot_media())?;
     for route in &daemon.routes {
         if !route.spec.mode.is_live() {
             continue;

@@ -826,6 +826,390 @@ pub struct TrustedDelegateSpec {
     pub allow_ops_slash: bool,
 }
 
+pub const DEFAULT_MEDIA_CONCURRENCY: usize = 2;
+pub const MAX_MEDIA_CONCURRENCY: usize = 8;
+pub const DEFAULT_MEDIA_AUDIO_MAX_BYTES: u64 = 15 * 1024 * 1024;
+pub const MAX_MEDIA_AUDIO_MAX_BYTES: u64 = 25 * 1024 * 1024;
+pub const DEFAULT_MEDIA_AUDIO_MAX_DURATION_SECS: u32 = 1800;
+pub const MAX_MEDIA_AUDIO_MAX_DURATION_SECS: u32 = 7200;
+pub const DEFAULT_MEDIA_AUDIO_TIMEOUT_SECS: u64 = 30;
+pub const MAX_MEDIA_AUDIO_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_MEDIA_AUDIO_MAX_TRANSCRIPT_CHARS: usize = 12_000;
+pub const MAX_MEDIA_PROVIDERS: usize = 6;
+pub const MAX_CUSTOM_VOCABULARY_TERMS: usize = 1_000;
+
+fn default_media_concurrency() -> usize {
+    DEFAULT_MEDIA_CONCURRENCY
+}
+
+fn default_media_audio_max_bytes() -> u64 {
+    DEFAULT_MEDIA_AUDIO_MAX_BYTES
+}
+
+fn default_media_audio_max_duration_secs() -> u32 {
+    DEFAULT_MEDIA_AUDIO_MAX_DURATION_SECS
+}
+
+fn default_media_audio_timeout_secs() -> u64 {
+    DEFAULT_MEDIA_AUDIO_TIMEOUT_SECS
+}
+
+fn default_media_audio_max_transcript_chars() -> usize {
+    DEFAULT_MEDIA_AUDIO_MAX_TRANSCRIPT_CHARS
+}
+
+fn default_gemini_base_url() -> String {
+    "https://generativelanguage.googleapis.com".to_owned()
+}
+
+fn default_gemini_transcribe_model() -> String {
+    "gemini-3.5-transcribe".to_owned()
+}
+
+fn default_openai_base_url() -> String {
+    "https://api.openai.com/v1".to_owned()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EchoTranscriptMode {
+    #[default]
+    Trace,
+    ReplySubtext,
+    Off,
+}
+
+impl EchoTranscriptMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::ReplySubtext => "reply_subtext",
+            Self::Off => "off",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeminiTranscribeMode {
+    #[default]
+    Smart,
+    Verbatim,
+}
+
+impl GeminiTranscribeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Smart => "smart",
+            Self::Verbatim => "verbatim",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRefConfig {
+    pub service: String,
+    pub account: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaAudioProviderSpec {
+    GeminiInteractions {
+        #[serde(default = "default_gemini_base_url")]
+        base_url: String,
+        #[serde(default = "default_gemini_transcribe_model")]
+        model: String,
+        #[serde(default)]
+        api_key_secret: Option<SecretRefConfig>,
+        #[serde(default)]
+        api_key_env: Option<String>,
+        #[serde(default)]
+        mode: GeminiTranscribeMode,
+        #[serde(default)]
+        language_codes: Vec<String>,
+        #[serde(default)]
+        custom_vocabulary: Vec<String>,
+        #[serde(default)]
+        diarization: bool,
+        #[serde(default)]
+        word_timestamps: bool,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+    OpenaiCompatible {
+        #[serde(default = "default_openai_base_url")]
+        base_url: String,
+        model: String,
+        #[serde(default)]
+        api_key_secret: Option<SecretRefConfig>,
+        #[serde(default)]
+        api_key_env: Option<String>,
+        #[serde(default)]
+        language: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+    Cli {
+        command: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaAudioConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub echo_transcript: EchoTranscriptMode,
+    #[serde(default = "default_media_audio_max_bytes")]
+    pub max_bytes: u64,
+    #[serde(default = "default_media_audio_max_duration_secs")]
+    pub max_duration_secs: u32,
+    #[serde(default = "default_media_audio_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_media_audio_max_transcript_chars")]
+    pub max_transcript_chars: usize,
+    #[serde(default)]
+    pub providers: Vec<MediaAudioProviderSpec>,
+}
+
+impl Default for MediaAudioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            echo_transcript: EchoTranscriptMode::Trace,
+            max_bytes: DEFAULT_MEDIA_AUDIO_MAX_BYTES,
+            max_duration_secs: DEFAULT_MEDIA_AUDIO_MAX_DURATION_SECS,
+            timeout_secs: DEFAULT_MEDIA_AUDIO_TIMEOUT_SECS,
+            max_transcript_chars: DEFAULT_MEDIA_AUDIO_MAX_TRANSCRIPT_CHARS,
+            providers: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaConfig {
+    #[serde(default = "default_media_concurrency")]
+    pub concurrency: usize,
+    #[serde(default)]
+    pub audio: MediaAudioConfig,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            concurrency: DEFAULT_MEDIA_CONCURRENCY,
+            audio: MediaAudioConfig::default(),
+        }
+    }
+}
+
+fn is_valid_secret_ref(secret: &SecretRefConfig) -> bool {
+    let valid_part = |s: &str| {
+        !s.is_empty() && s.len() <= 128 && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+    };
+    valid_part(&secret.service) && valid_part(&secret.account)
+}
+
+fn is_valid_media_http_base_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or("");
+        return !host.is_empty();
+    }
+    crate::daemon::media::is_loopback_http_url(trimmed)
+}
+
+fn is_valid_lang_code(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 24
+        && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_valid_cli_arg_templates(arg: &str) -> bool {
+    let mut rest = arg;
+    while let Some(open) = rest.find("{{") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            return false;
+        };
+        let key = &after[..close];
+        if !matches!(
+            key,
+            "attachment_path" | "mime_type" | "language" | "max_chars"
+        ) {
+            return false;
+        }
+        rest = &after[close + 2..];
+    }
+    !rest.contains("}}")
+}
+
+fn validate_media_config(cfg: &MediaConfig) -> Result<()> {
+    if !(1..=MAX_MEDIA_CONCURRENCY).contains(&cfg.concurrency) {
+        return Err("daemon_media_config");
+    }
+    let audio = &cfg.audio;
+    if !(1024..=MAX_MEDIA_AUDIO_MAX_BYTES).contains(&audio.max_bytes)
+        || !(1..=MAX_MEDIA_AUDIO_MAX_DURATION_SECS).contains(&audio.max_duration_secs)
+        || !(1..=MAX_MEDIA_AUDIO_TIMEOUT_SECS).contains(&audio.timeout_secs)
+        || !(256..=64_000).contains(&audio.max_transcript_chars)
+        || audio.providers.len() > MAX_MEDIA_PROVIDERS
+    {
+        return Err("daemon_media_config");
+    }
+    if audio.enabled && audio.providers.is_empty() {
+        return Err("daemon_media_config");
+    }
+    for provider in &audio.providers {
+        match provider {
+            MediaAudioProviderSpec::GeminiInteractions {
+                base_url,
+                model,
+                api_key_secret,
+                api_key_env,
+                mode,
+                language_codes,
+                custom_vocabulary,
+                diarization,
+                word_timestamps,
+                timeout_secs,
+            } => {
+                if timeout_secs.is_some_and(|t| !(1..=MAX_MEDIA_AUDIO_TIMEOUT_SECS).contains(&t)) {
+                    return Err("daemon_media_config");
+                }
+                if !is_valid_media_http_base_url(base_url) {
+                    return Err("daemon_media_config");
+                }
+                let m = model.trim();
+                if m.is_empty()
+                    || m.len() > 128
+                    || !m
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?'))
+                {
+                    return Err("daemon_media_config");
+                }
+                if api_key_secret.is_some() && api_key_env.is_some() {
+                    return Err("daemon_media_config");
+                }
+                let has_secret = api_key_secret.as_ref().is_some_and(is_valid_secret_ref);
+                let has_env = api_key_env.as_deref().is_some_and(is_valid_secret_env_name);
+                if (api_key_secret.is_some() && !has_secret)
+                    || (api_key_env.is_some() && !has_env)
+                    || (!has_secret && !has_env)
+                {
+                    return Err("daemon_media_config");
+                }
+                if language_codes.len() > 16
+                    || language_codes.iter().any(|l| !is_valid_lang_code(l))
+                {
+                    return Err("daemon_media_config");
+                }
+                if custom_vocabulary.len() > MAX_CUSTOM_VOCABULARY_TERMS
+                    || custom_vocabulary.iter().any(|w| {
+                        let tw = w.trim();
+                        tw.is_empty() || tw.chars().count() > 128 || w.chars().any(char::is_control)
+                    })
+                {
+                    return Err("daemon_media_config");
+                }
+                // Official Gemini 3.5 Transcribe constraints: custom_vocabulary and Smart mode
+                // cannot be combined with diarization or word-level timestamps.
+                if (!custom_vocabulary.is_empty() || *mode == GeminiTranscribeMode::Smart)
+                    && (*diarization || *word_timestamps)
+                {
+                    return Err("daemon_media_config");
+                }
+            }
+            MediaAudioProviderSpec::OpenaiCompatible {
+                base_url,
+                model,
+                api_key_secret,
+                api_key_env,
+                language,
+                prompt,
+                timeout_secs,
+            } => {
+                if timeout_secs.is_some_and(|t| !(1..=MAX_MEDIA_AUDIO_TIMEOUT_SECS).contains(&t)) {
+                    return Err("daemon_media_config");
+                }
+                if !is_valid_media_http_base_url(base_url) {
+                    return Err("daemon_media_config");
+                }
+                let m = model.trim();
+                if m.is_empty() || m.len() > 128 || model.chars().any(char::is_control) {
+                    return Err("daemon_media_config");
+                }
+                if api_key_secret.is_some() && api_key_env.is_some() {
+                    return Err("daemon_media_config");
+                }
+                if let Some(s) = api_key_secret.as_ref()
+                    && !is_valid_secret_ref(s)
+                {
+                    return Err("daemon_media_config");
+                }
+                if let Some(e) = api_key_env.as_deref()
+                    && !is_valid_secret_env_name(e)
+                {
+                    return Err("daemon_media_config");
+                }
+                if base_url.trim().to_ascii_lowercase().starts_with("https://")
+                    && api_key_secret.is_none()
+                    && api_key_env.is_none()
+                {
+                    return Err("daemon_media_config");
+                }
+                if let Some(l) = language.as_deref()
+                    && !is_valid_lang_code(l)
+                {
+                    return Err("daemon_media_config");
+                }
+                if let Some(p) = prompt.as_deref()
+                    && (p.chars().count() > 2000 || p.contains('\0'))
+                {
+                    return Err("daemon_media_config");
+                }
+            }
+            MediaAudioProviderSpec::Cli {
+                command,
+                args,
+                timeout_secs,
+            } => {
+                if timeout_secs.is_some_and(|t| !(1..=MAX_MEDIA_AUDIO_TIMEOUT_SECS).contains(&t)) {
+                    return Err("daemon_media_config");
+                }
+                if !valid_abs_no_parent(command) || args.len() > 32 {
+                    return Err("daemon_media_config");
+                }
+                if args
+                    .iter()
+                    .any(|a| a.contains('\0') || !is_valid_cli_arg_templates(a))
+                {
+                    return Err("daemon_media_config");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
@@ -858,6 +1242,8 @@ pub struct DaemonConfig {
     pub peer_bus: PeerBusConfig,
     #[serde(default)]
     pub delivery: DeliveryConfig,
+    #[serde(default)]
+    pub media: MediaConfig,
     #[serde(default)]
     pub local_peers: Vec<LocalPeerSpec>,
     #[serde(default)]
@@ -947,6 +1333,7 @@ pub(crate) struct HotDaemonState {
     pub(crate) reaction_hooks: Vec<ReactionHookSpec>,
     pub(crate) peer_bus: PeerBusConfig,
     pub(crate) jobs_dir: Option<PathBuf>,
+    pub(crate) media: MediaConfig,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1645,6 +2032,8 @@ impl ValidatedDaemon {
             }
         }
 
+        validate_media_config(&cfg.media)?;
+
         let mut route_deliveries = BTreeMap::new();
         let mut route_reply_modes = BTreeMap::new();
         let mut route_desktop_models = BTreeMap::new();
@@ -1676,6 +2065,7 @@ impl ValidatedDaemon {
             reaction_hooks: cfg.reaction_hooks.clone(),
             peer_bus: cfg.peer_bus.clone(),
             jobs_dir: cfg.quota.jobs_dir.clone(),
+            media: cfg.media.clone(),
         }));
         let compiled = Self {
             config: cfg,
@@ -1883,6 +2273,90 @@ impl ValidatedDaemon {
             .unwrap_or_else(|_| self.config.quota.jobs_dir.clone())
     }
 
+    pub(crate) fn hot_media(&self) -> MediaConfig {
+        self.hot
+            .read()
+            .map(|h| h.media.clone())
+            .unwrap_or_else(|_| self.config.media.clone())
+    }
+
+    /// Sanitized audit summary of the effective `media` configuration (zero secrets or full paths).
+    pub fn media_audit_json(&self) -> Value {
+        let m = self.hot_media();
+        let providers: Vec<Value> = m
+            .audio
+            .providers
+            .iter()
+            .map(|p| match p {
+                MediaAudioProviderSpec::GeminiInteractions {
+                    model,
+                    api_key_secret,
+                    api_key_env,
+                    mode,
+                    custom_vocabulary,
+                    ..
+                } => {
+                    let auth_source = if api_key_secret.is_some() {
+                        "secret"
+                    } else if api_key_env.is_some() {
+                        "env"
+                    } else {
+                        "none"
+                    };
+                    serde_json::json!({
+                        "kind": "gemini_interactions",
+                        "model": model,
+                        "mode": mode.as_str(),
+                        "custom_vocabulary_count": custom_vocabulary.len(),
+                        "auth_source": auth_source,
+                    })
+                }
+                MediaAudioProviderSpec::OpenaiCompatible {
+                    model,
+                    api_key_secret,
+                    api_key_env,
+                    ..
+                } => {
+                    let auth_source = if api_key_secret.is_some() {
+                        "secret"
+                    } else if api_key_env.is_some() {
+                        "env"
+                    } else {
+                        "none"
+                    };
+                    serde_json::json!({
+                        "kind": "openai_compatible",
+                        "model": model,
+                        "auth_source": auth_source,
+                    })
+                }
+                MediaAudioProviderSpec::Cli { command, .. } => {
+                    let cmd_name = command
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("cli");
+                    serde_json::json!({
+                        "kind": "cli",
+                        "command_name": cmd_name,
+                        "auth_source": "none",
+                    })
+                }
+            })
+            .collect();
+        serde_json::json!({
+            "concurrency": m.concurrency,
+            "audio": {
+                "enabled": m.audio.enabled,
+                "echo_transcript": m.audio.echo_transcript.as_str(),
+                "max_bytes": m.audio.max_bytes,
+                "max_duration_secs": m.audio.max_duration_secs,
+                "timeout_secs": m.audio.timeout_secs,
+                "max_transcript_chars": m.audio.max_transcript_chars,
+                "providers": providers,
+            }
+        })
+    }
+
     pub(crate) fn apply_hot_reload(&self, fresh: &ValidatedDaemon) -> HotReloadReport {
         let mut restart_required = Vec::new();
         if self.config.guild != fresh.config.guild {
@@ -2025,6 +2499,9 @@ impl ValidatedDaemon {
             if hot.jobs_dir != fresh.config.quota.jobs_dir {
                 reloaded_fields.push("quota.jobs_dir".to_owned());
             }
+            if hot.media != fresh.config.media {
+                reloaded_fields.push("media".to_owned());
+            }
             hot.route_deliveries = fresh_route_deliveries;
             hot.route_reply_modes = fresh_route_reply_modes;
             hot.route_desktop_models = fresh_route_desktop_models;
@@ -2034,6 +2511,7 @@ impl ValidatedDaemon {
             hot.reaction_hooks = fresh.config.reaction_hooks.clone();
             hot.peer_bus = fresh.config.peer_bus.clone();
             hot.jobs_dir = fresh.config.quota.jobs_dir.clone();
+            hot.media = fresh.config.media.clone();
         }
         HotReloadReport {
             reloaded_fields,
@@ -4519,6 +4997,144 @@ mod tests {
                 "bad={bad}"
             );
         }
+    }
+
+    #[test]
+    fn media_config_validation_hot_reload_and_audit_redaction() {
+        let base_doc = synthetic_multi_bot_json();
+        let default_compiled = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(!default_compiled.hot_media().audio.enabled);
+        assert_eq!(default_compiled.hot_media().concurrency, 2);
+        assert_eq!(
+            default_compiled.hot_media().audio.echo_transcript,
+            EchoTranscriptMode::Trace
+        );
+
+        // Plaintext `api_key` rejected by deny_unknown_fields.
+        let mut plaintext = base_doc.clone();
+        plaintext["media"] = json!({
+            "audio": {
+                "enabled": true,
+                "providers": [{
+                    "kind": "gemini_interactions",
+                    "api_key": "must-fail"
+                }]
+            }
+        });
+        assert!(DaemonConfig::from_json_bytes(&serde_json::to_vec(&plaintext).unwrap()).is_err());
+
+        // Enabled with empty providers, vocab+diarization conflict, smart+timestamps conflict,
+        // and relative cli command all fail closed.
+        let bad_cases = [
+            json!({"audio": {"enabled": true, "providers": []}}),
+            json!({
+                "audio": {
+                    "enabled": true,
+                    "providers": [{
+                        "kind": "gemini_interactions",
+                        "api_key_env": "GEMINI_API_KEY",
+                        "mode": "verbatim",
+                        "custom_vocabulary": ["BatonBird"],
+                        "diarization": true
+                    }]
+                }
+            }),
+            json!({
+                "audio": {
+                    "enabled": true,
+                    "providers": [{
+                        "kind": "gemini_interactions",
+                        "api_key_env": "GEMINI_API_KEY",
+                        "mode": "smart",
+                        "word_timestamps": true
+                    }]
+                }
+            }),
+            json!({
+                "audio": {
+                    "enabled": true,
+                    "providers": [{
+                        "kind": "cli",
+                        "command": "bin/whisper-cli"
+                    }]
+                }
+            }),
+            json!({
+                "audio": {
+                    "enabled": true,
+                    "providers": [{
+                        "kind": "cli",
+                        "command": tp("/tmp/whisper-cli"),
+                        "args": ["{{bad_placeholder}}"]
+                    }]
+                }
+            }),
+        ];
+        for bad in bad_cases {
+            let mut d = base_doc.clone();
+            d["media"] = bad.clone();
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&d).unwrap()).unwrap()
+                )
+                .unwrap_err(),
+                "daemon_media_config",
+                "expected failure for {bad}"
+            );
+        }
+
+        // Valid multi-provider config compiles, hot-reloads cleanly, and redacts audit JSON.
+        let mut ok_doc = base_doc;
+        ok_doc["media"] = json!({
+            "concurrency": 3,
+            "audio": {
+                "enabled": true,
+                "echo_transcript": "reply_subtext",
+                "providers": [
+                    {
+                        "kind": "gemini_interactions",
+                        "model": "gemini-3.5-transcribe",
+                        "api_key_secret": {"service": "svc-gem", "account": "acct-gem"},
+                        "mode": "smart",
+                        "custom_vocabulary": ["BatonBird", "AGY"]
+                    },
+                    {
+                        "kind": "openai_compatible",
+                        "base_url": "http://127.0.0.1:8080/v1",
+                        "model": "whisper-large-v3"
+                    },
+                    {
+                        "kind": "cli",
+                        "command": tp("/tmp/local/bin/whisper-cli"),
+                        "args": ["--file", "{{attachment_path}}"]
+                    }
+                ]
+            }
+        });
+        let fresh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&ok_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = default_compiled.apply_hot_reload(&fresh);
+        assert_eq!(report.reloaded_fields, vec!["media"]);
+        assert!(report.restart_required.is_empty());
+        let audit = default_compiled.media_audit_json();
+        let audit_str = audit.to_string();
+        assert_eq!(audit["concurrency"], 3);
+        assert_eq!(audit["audio"]["enabled"], true);
+        assert_eq!(audit["audio"]["echo_transcript"], "reply_subtext");
+        assert_eq!(audit["audio"]["providers"][0]["custom_vocabulary_count"], 2);
+        assert_eq!(audit["audio"]["providers"][0]["auth_source"], "secret");
+        assert_eq!(
+            audit["audio"]["providers"][2]["command_name"],
+            "whisper-cli"
+        );
+        assert!(!audit_str.contains("svc-gem"));
+        assert!(!audit_str.contains("acct-gem"));
+        assert!(!audit_str.contains("/local/bin/"));
     }
 }
 

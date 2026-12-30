@@ -25,8 +25,8 @@ use crate::{
     discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
     lane_runtime::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result,
-        attachment_only_failure_notice, build_prompt_in, download_attachments, ensure_private_dir,
-        format_delegate_prompt_prefix, format_quote_block_with_delegates,
+        attachment_only_failure_notice, build_prompt_with_media_in, download_attachments,
+        ensure_private_dir, format_delegate_prompt_prefix, format_quote_block_with_delegates,
         resolve_delegate_display_label, run_agy_turn_with_session, verify_authoritative_matches,
         verify_explicit_bot_mention,
     },
@@ -1579,11 +1579,14 @@ fn select_clone_thread_inbound_inner(
         .pointer("/message_reference/message_id")
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<Id>().ok());
+    let msg_flags = d["flags"].as_u64().unwrap_or(0);
     let attachments: Vec<crate::lane_runtime::AttachmentMeta> = d["attachments"]
         .as_array()
         .map(|arr| {
             arr.iter()
-                .filter_map(crate::lane_runtime::parse_attachment_meta)
+                .filter_map(|item| {
+                    crate::lane_runtime::parse_attachment_meta_with_msg_flags(item, msg_flags)
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1726,6 +1729,41 @@ pub(crate) fn execute_clone_turn(
     header_note: Option<String>,
     notify_mode: CloneTurnNotifyMode,
 ) -> Result<(String, Option<Id>)> {
+    execute_clone_turn_with_trace_status(
+        daemon,
+        clones,
+        api,
+        conv_locks,
+        overrides,
+        model_catalog,
+        session_pool,
+        live,
+        clone_id,
+        msg_id,
+        prompt,
+        header_note,
+        None,
+        notify_mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_clone_turn_with_trace_status(
+    daemon: &Arc<ValidatedDaemon>,
+    clones: &Arc<CloneRegistry>,
+    api: &Arc<DiscordPreview>,
+    conv_locks: &Arc<ConversationLocks>,
+    overrides: &Arc<RuntimeOverridesStore>,
+    model_catalog: &Arc<super::model_catalog::ModelCatalogStore>,
+    session_pool: &Arc<super::session_pool::EngineSessionPool>,
+    live: &Arc<AtomicBool>,
+    clone_id: &str,
+    msg_id: u64,
+    prompt: &str,
+    header_note: Option<String>,
+    initial_trace_status: Option<String>,
+    notify_mode: CloneTurnNotifyMode,
+) -> Result<(String, Option<Id>)> {
     let rec = clones.get(clone_id).ok_or("clone_not_found")?;
     if rec.status != CloneStatus::Active {
         return Err("clone_archived");
@@ -1815,6 +1853,9 @@ pub(crate) fn execute_clone_turn(
         header_note.clone(),
         Some(clone_id.to_owned()),
     );
+    if let (Some(status), Some(tx)) = (initial_trace_status, progress.sender()) {
+        let _ = tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus { text: Some(status) });
+    }
     let running = || {
         live.load(Ordering::Acquire)
             && !super::is_hard_stopping()
@@ -2336,10 +2377,40 @@ pub(crate) fn spawn_owner_clone_turn(
                     &del_labels,
                 ))
             });
-            let raw_prompt = build_prompt_in(
+            let media_cfg = daemon.hot_media();
+            let media_batch = super::media::preprocess_downloaded_attachments(
+                &media_cfg,
+                &state_dir,
+                &saved,
+                || {
+                    if let Some(tid) = Id::new(rec.thread_id) {
+                        let _ = api.trigger_typing(tid);
+                    }
+                },
+            );
+            if media_batch.any_audio_attempted {
+                super::media::emit_reply_subtext_echo_if_needed(
+                    &api,
+                    msg.channel,
+                    msg.id,
+                    media_cfg.audio.echo_transcript,
+                    media_batch.primary_transcript.as_deref(),
+                    daemon.default_locale,
+                );
+            }
+            let stt_trace_preview = if media_cfg.audio.echo_transcript
+                == crate::daemon_config::EchoTranscriptMode::Trace
+            {
+                media_batch.primary_transcript.as_deref().map(|t| {
+                    super::media::format_trace_transcript_preview(t, daemon.default_locale)
+                })
+            } else {
+                None
+            };
+            let raw_prompt = build_prompt_with_media_in(
                 &msg.content,
                 quote.as_deref(),
-                &saved,
+                &media_batch.items,
                 daemon.default_locale,
             );
             let prompt = if is_delegate {
@@ -2388,7 +2459,7 @@ pub(crate) fn spawn_owner_clone_turn(
             } else {
                 CloneTurnNotifyMode::OwnerDirect { reply_to: msg.id }
             };
-            let _ = execute_clone_turn(
+            let _ = execute_clone_turn_with_trace_status(
                 &daemon,
                 &clones,
                 &api,
@@ -2401,6 +2472,7 @@ pub(crate) fn spawn_owner_clone_turn(
                 msg.id.get(),
                 &prompt,
                 None,
+                stt_trace_preview,
                 notify_mode,
             );
         });
@@ -2492,10 +2564,48 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                     &del_labels,
                 ))
             });
-            let raw_prompt = build_prompt_in(
+            let media_cfg = daemon.hot_media();
+            let media_batch = super::media::preprocess_downloaded_attachments(
+                &media_cfg,
+                &state_dir,
+                &saved,
+                || {
+                    if let Some(tid) = Id::new(rec.thread_id) {
+                        let _ = api.trigger_typing(tid);
+                    }
+                },
+            );
+            if media_batch.any_audio_attempted {
+                super::media::emit_reply_subtext_echo_if_needed(
+                    &api,
+                    msg.channel,
+                    msg.id,
+                    media_cfg.audio.echo_transcript,
+                    media_batch.primary_transcript.as_deref(),
+                    daemon.default_locale,
+                );
+            }
+            let trace_header_note = if media_cfg.audio.echo_transcript
+                == crate::daemon_config::EchoTranscriptMode::Trace
+            {
+                media_batch.primary_transcript.as_deref().map(|t| {
+                    super::media::format_trace_transcript_header_note(t, daemon.default_locale)
+                })
+            } else {
+                None
+            };
+            let effective_content = if msg.content.trim().is_empty() {
+                media_batch
+                    .primary_transcript
+                    .clone()
+                    .unwrap_or_else(|| msg.content.clone())
+            } else {
+                msg.content.clone()
+            };
+            let raw_prompt = build_prompt_with_media_in(
                 &msg.content,
                 quote.as_deref(),
-                &saved,
+                &media_batch.items,
                 daemon.default_locale,
             );
             let (prompt, sender_label) = if is_delegate {
@@ -2531,7 +2641,7 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 sender_is_bot: false,
                 sender_actor: None,
                 sender_label,
-                content: msg.content,
+                content: effective_content,
                 prompt,
                 is_collab: false,
                 deliver_to_home: false,
@@ -2548,7 +2658,7 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 api,
                 transcript_path,
                 ws_opt.or_else(|| Some(rec.cwd.clone())),
-                None,
+                trace_header_note,
                 crate::desktop_pull::DEFAULT_OFFLINE_NOTICE_DELAY,
             );
         });

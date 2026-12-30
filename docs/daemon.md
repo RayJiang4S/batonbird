@@ -664,3 +664,68 @@ verified human co-operators step in explicitly via `@Bot`:
   requires a restart (`restart_required`) and causes `AudiencePolicy` to fail
   closed if stale Discord channel overwrites remain, enforcing synchronized
   config and ACL revocation.
+
+## Inbound Media Preprocessing (`v0.20.0`)
+
+Optional, zero-new-crate voice transcription (`media.audio`, disabled by
+default) plus always-on zero-token image metadata (`WxH` + `[heavy_image]`
+annotation inside `[User Attachments]`).
+
+```json
+"media": {
+  "concurrency": 2,
+  "audio": {
+    "enabled": true,
+    "echo_transcript": "trace",
+    "max_bytes": 15728640,
+    "max_duration_secs": 1800,
+    "timeout_secs": 30,
+    "max_transcript_chars": 12000,
+    "providers": [
+      {
+        "kind": "gemini_interactions",
+        "base_url": "https://generativelanguage.googleapis.com",
+        "model": "gemini-3.5-transcribe",
+        "api_key_secret": { "service": "batonbird-media", "account": "gemini" },
+        "mode": "smart",
+        "language_codes": ["zh-CN", "en-US"],
+        "custom_vocabulary": ["BatonBird", "AGY", "Codex"]
+      },
+      {
+        "kind": "openai_compatible",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-transcribe",
+        "api_key_env": "OPENAI_API_KEY"
+      },
+      {
+        "kind": "cli",
+        "command": "/usr/local/bin/whisper-cli",
+        "args": ["-f", "{{attachment_path}}"]
+      }
+    ]
+  }
+}
+```
+
+- **Zero vendor lock-in & secrets**: `providers` run in order as a fallback
+  chain. Plaintext `api_key` fields are rejected by `deny_unknown_fields`; use
+  `api_key_secret` (macOS Keychain / Windows Credential Manager) or
+  `api_key_env`. `cli` invokes binaries directly without a shell and only
+  expands `{{attachment_path}}`, `{{mime_type}}`, `{{language}}`, and
+  `{{max_chars}}`.
+- **Validation & hot reload**: `batonbird reload` hot-reloads `media` without
+  restarting. `--offline-check` enforces Gemini's official incompatibility
+  between `custom_vocabulary`/`smart` and `diarization`/`word_timestamps`, and
+  `--check` verifies configured credentials exist without printing them.
+- **UX, fail-open & multi-node compatibility**: Downloads and STT execute only
+  after Owner/Delegate authorization and authoritative REST readback, locally on
+  the owning Home Node (never proxied over Reverse-WSS). `echo_transcript`
+  supports `"trace"` (default Live Trace preview, zero channel clutter),
+  `"reply_subtext"` (L3 silent `flags: 4096` subtext echo), or `"off"`.
+  Delegate speaker headers always stay above `[VOICE_TRANSCRIPT]`. Provider
+  timeouts/failures emit sanitized `media_preprocess_failed` events and fall
+  back cleanly to the raw `.ogg` path so messages are never dropped.
+- **Zero-token image metadata**: Pure-Rust header parsing reads at most `64 KiB`
+  from PNG, JPEG, WebP, and GIF attachments to report pixel dimensions and flag
+  `[heavy_image]` (`>= 3` images in one turn, `> 2000px`, `> 1 MiB`, or
+  `.heic`/`.heif`) while preserving original local image paths.

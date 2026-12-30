@@ -25,7 +25,7 @@ use crate::{
     lane_runtime::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result, TURN_MARKER_MAX_KEEP,
         TURN_MARKER_RETENTION_SECS, apply_collab_directive, attachment_only_failure_notice,
-        build_collab_escalation_components, build_prompt_in, discord_jump_url,
+        build_collab_escalation_components, build_prompt_with_media_in, discord_jump_url,
         download_attachments, extract_deterministic_summary, format_bridge_receipt,
         format_delegate_prompt_prefix, format_escalation_notice, format_failure_wakeup_notice,
         format_home_collab_header, format_quote_block_with_delegates, leading_terminal_prefix,
@@ -1398,10 +1398,86 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         }));
         return Ok(());
     }
-    let raw_base_prompt = build_prompt_in(
+    let bot_guard = ctx.conv_locks.lock("bot", &ctx.route.bot.actor_key);
+    if !active() {
+        return Err("restarting");
+    }
+    ctx.active_cancelled.store(false, Ordering::Release);
+    let _reset = ActiveResetGuard(&ctx.active_cancelled);
+    let bridge_url = discord_jump_url(guild, msg.channel, msg.id);
+    let sender_label = match (collab_route, &peer_sender) {
+        (Some(route), Some((actor_key, _, _))) => peer_display_label(
+            actor_key,
+            route.peer_names.get(actor_key).map(String::as_str),
+        ),
+        _ => "Owner".to_owned(),
+    };
+    let trace_channel = if route_to_home {
+        ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel)
+    } else {
+        msg.channel
+    };
+    let progress = if route_to_home {
+        let note = format!("-# 📥 来自 {sender_label} 协作派单 · [桥接原帖]({bridge_url})");
+        ProgressHandle::start_standalone_with_stop(
+            Arc::clone(&ctx.api),
+            trace_channel,
+            msg.id,
+            Some(cwd.to_path_buf()),
+            Some(note),
+            Some(ctx.route.spec.lane_key.clone()),
+        )
+    } else {
+        ProgressHandle::start_with_stop(
+            Arc::clone(&ctx.api),
+            trace_channel,
+            msg.id,
+            Some(cwd.to_path_buf()),
+            Some(ctx.route.spec.lane_key.clone()),
+        )
+    };
+    let media_cfg = ctx.daemon.hot_media();
+    let media_batch = super::media::preprocess_downloaded_attachments(
+        &media_cfg,
+        &ctx.state_dir,
+        &downloaded,
+        || {
+            let _ = ctx.api.trigger_typing(trace_channel);
+            if let Some(tx) = progress.sender() {
+                let _ = tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus {
+                    text: Some(super::media::transcribing_status_text(
+                        ctx.daemon.default_locale,
+                    )),
+                });
+            }
+        },
+    );
+    if media_batch.any_audio_attempted {
+        if let Some(tx) = progress.sender() {
+            let status_text = match media_cfg.audio.echo_transcript {
+                crate::daemon_config::EchoTranscriptMode::Trace => {
+                    media_batch.primary_transcript.as_deref().map(|t| {
+                        super::media::format_trace_transcript_preview(t, ctx.daemon.default_locale)
+                    })
+                }
+                _ => None,
+            };
+            let _ =
+                tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus { text: status_text });
+        }
+        super::media::emit_reply_subtext_echo_if_needed(
+            &ctx.api,
+            msg.channel,
+            msg.id,
+            media_cfg.audio.echo_transcript,
+            media_batch.primary_transcript.as_deref(),
+            ctx.daemon.default_locale,
+        );
+    }
+    let raw_base_prompt = build_prompt_with_media_in(
         &msg.content,
         quote_block.as_deref(),
-        &downloaded,
+        &media_batch.items,
         ctx.daemon.default_locale,
     );
     let base_prompt = if is_solo_delegate {
@@ -1452,45 +1528,6 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
             )
         }
         _ => base_prompt,
-    };
-
-    let bot_guard = ctx.conv_locks.lock("bot", &ctx.route.bot.actor_key);
-    if !active() {
-        return Err("restarting");
-    }
-    ctx.active_cancelled.store(false, Ordering::Release);
-    let _reset = ActiveResetGuard(&ctx.active_cancelled);
-    let bridge_url = discord_jump_url(guild, msg.channel, msg.id);
-    let sender_label = match (collab_route, &peer_sender) {
-        (Some(route), Some((actor_key, _, _))) => peer_display_label(
-            actor_key,
-            route.peer_names.get(actor_key).map(String::as_str),
-        ),
-        _ => "Owner".to_owned(),
-    };
-    let trace_channel = if route_to_home {
-        ctx.home.as_ref().map(|h| h.channel).unwrap_or(msg.channel)
-    } else {
-        msg.channel
-    };
-    let progress = if route_to_home {
-        let note = format!("-# 📥 来自 {sender_label} 协作派单 · [桥接原帖]({bridge_url})");
-        ProgressHandle::start_standalone_with_stop(
-            Arc::clone(&ctx.api),
-            trace_channel,
-            msg.id,
-            Some(cwd.to_path_buf()),
-            Some(note),
-            Some(ctx.route.spec.lane_key.clone()),
-        )
-    } else {
-        ProgressHandle::start_with_stop(
-            Arc::clone(&ctx.api),
-            trace_channel,
-            msg.id,
-            Some(cwd.to_path_buf()),
-            Some(ctx.route.spec.lane_key.clone()),
-        )
     };
 
     let lane_key = ctx.route.spec.lane_key.clone();
@@ -1936,11 +1973,30 @@ fn enqueue_desktop_pull_turn(
             }));
             return Ok(());
         }
+        let media_cfg = ctx.daemon.hot_media();
+        let media_batch = super::media::preprocess_downloaded_attachments(
+            &media_cfg,
+            &ctx.state_dir,
+            &downloaded,
+            || {
+                let _ = ctx.api.trigger_typing(msg.channel);
+            },
+        );
+        if media_batch.any_audio_attempted {
+            super::media::emit_reply_subtext_echo_if_needed(
+                &ctx.api,
+                msg.channel,
+                msg.id,
+                media_cfg.audio.echo_transcript,
+                media_batch.primary_transcript.as_deref(),
+                ctx.daemon.default_locale,
+            );
+        }
         let is_solo_delegate = matches!(msg.origin, InboundOrigin::SoloDelegate { .. });
-        let raw_base_prompt = build_prompt_in(
+        let raw_base_prompt = build_prompt_with_media_in(
             &msg.content,
             quote_block.as_deref(),
-            &downloaded,
+            &media_batch.items,
             ctx.daemon.default_locale,
         );
         let base_prompt = if is_solo_delegate {
@@ -2027,8 +2083,21 @@ fn enqueue_desktop_pull_turn(
             Some(format!(
                 "-# 📥 来自 {sender_label} 协作回执处理 · [桥接原帖]({bridge_url})"
             ))
+        } else if media_cfg.audio.echo_transcript == crate::daemon_config::EchoTranscriptMode::Trace
+        {
+            media_batch.primary_transcript.as_deref().map(|t| {
+                super::media::format_trace_transcript_header_note(t, ctx.daemon.default_locale)
+            })
         } else {
             None
+        };
+        let effective_content = if msg.content.trim().is_empty() {
+            media_batch
+                .primary_transcript
+                .clone()
+                .unwrap_or_else(|| msg.content.clone())
+        } else {
+            msg.content.clone()
         };
         let alias = match &ctx.route.spec.surface {
             RouteSurfaceSpec::PrivateSolo => "solo".to_owned(),
@@ -2051,7 +2120,7 @@ fn enqueue_desktop_pull_turn(
             sender_label,
             sender_is_bot,
             sender_actor: peer_sender.as_ref().map(|(k, _, _)| k.clone()),
-            content: msg.content.clone(),
+            content: effective_content,
             prompt,
             reference_id: msg.reference_id.map(Id::get),
             received_epoch: now_epoch_secs(),

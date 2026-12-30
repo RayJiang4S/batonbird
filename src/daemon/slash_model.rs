@@ -196,7 +196,7 @@ pub fn build_model_autocomplete_choices_in(
                 && (q.is_empty() || m.to_ascii_lowercase().contains(&q))
             {
                 choices.push(json!({
-                    "name": truncate_choice_name(&catalog.format_effective_label(m, None, None)),
+                    "name": truncate_choice_name(&format_desktop_model_label(catalog, m, None)),
                     "value": m,
                 }));
             }
@@ -276,6 +276,19 @@ fn desktop_group_has_valid_model(group: &ModelGroup) -> bool {
     !desktop_group_valid_efforts(group).is_empty()
 }
 
+fn format_desktop_model_label(
+    catalog: &AgyModelCatalog,
+    model: &str,
+    observed_effort: Option<&str>,
+) -> String {
+    let planner = if observed_effort.is_some() {
+        None
+    } else {
+        default_planner_for_agy_model(model)
+    };
+    catalog.format_effective_label(model, planner, observed_effort)
+}
+
 fn resolve_desktop_model_selection(
     catalog: &AgyModelCatalog,
     model_arg: Option<&str>,
@@ -330,7 +343,7 @@ fn resolve_desktop_model_selection(
             "桌面端不支持模型：`{resolved}`（已拒绝非白名单/tiered ID）。"
         ));
     }
-    let label = catalog.format_effective_label(&resolved, None, None);
+    let label = format_desktop_model_label(catalog, &resolved, None);
     Ok((resolved, label))
 }
 
@@ -380,15 +393,15 @@ pub(crate) fn effective_lane_model_and_pool(
                     let pool = pool_for_model(target_m, "desktop_pull");
                     if eff_source == "transcript" {
                         (
-                            catalog.format_effective_label(&obs.model, None, obs.effort.as_deref()),
+                            format_desktop_model_label(catalog, &obs.model, obs.effort.as_deref()),
                             pool,
                         )
                     } else if desktop_models_match(target_m, &obs.model) {
-                        (catalog.format_effective_label(target_m, None, None), pool)
+                        (format_desktop_model_label(catalog, target_m, None), pool)
                     } else {
-                        let target_label = catalog.format_effective_label(target_m, None, None);
+                        let target_label = format_desktop_model_label(catalog, target_m, None);
                         let obs_label =
-                            catalog.format_effective_label(&obs.model, None, obs.effort.as_deref());
+                            format_desktop_model_label(catalog, &obs.model, obs.effort.as_deref());
                         let dual = match locale {
                             Locale::En => {
                                 format!("{target_label} (next push; last run: {obs_label})")
@@ -402,12 +415,12 @@ pub(crate) fn effective_lane_model_and_pool(
                 }
                 (Some(target_m), None) => {
                     let pool = pool_for_model(target_m, "desktop_pull");
-                    (catalog.format_effective_label(target_m, None, None), pool)
+                    (format_desktop_model_label(catalog, target_m, None), pool)
                 }
                 (None, Some(obs)) => {
                     let pool = pool_for_model(&obs.model, "desktop_pull");
                     (
-                        catalog.format_effective_label(&obs.model, None, obs.effort.as_deref()),
+                        format_desktop_model_label(catalog, &obs.model, obs.effort.as_deref()),
                         pool,
                     )
                 }
@@ -1231,14 +1244,14 @@ pub fn apply_model_command(
                     desktop_route_lww_state(target, current.as_ref(), desktop_model.as_deref());
                 let target_label = eff_model
                     .as_deref()
-                    .map(|m| catalog.format_effective_label(m, None, None))
+                    .map(|m| format_desktop_model_label(catalog, m, None))
                     .unwrap_or_else(|| "未配置".to_owned());
                 let latest = observed
                     .as_ref()
                     .map(|obs| {
-                        catalog.format_effective_label(
+                        format_desktop_model_label(
+                            catalog,
                             &obs.info.model,
-                            None,
                             obs.info.effort.as_deref(),
                         )
                     })
@@ -1286,7 +1299,7 @@ pub fn apply_model_command(
                 Err(msg) => return msg,
             };
         let before_label = cur_target
-            .map(|m| catalog.format_effective_label(m, None, None))
+            .map(|m| format_desktop_model_label(catalog, m, None))
             .unwrap_or_else(|| "未配置".to_owned());
         let mut next = current.unwrap_or_default();
         next.model = Some(resolved_id);
@@ -2084,9 +2097,36 @@ mod tests {
         let catalog = store.cached_agy();
         let (_, zh_label, _, _, _) =
             effective_lane_model_and_pool(route, None, &catalog, Locale::ZhCn);
-        assert!(zh_label.contains("Orchestrator (Neon)"), "got {zh_label}");
+        assert!(
+            zh_label.contains("Orchestrator (Neon) · high"),
+            "got {zh_label}"
+        );
         assert!(zh_label.contains("下次生效"), "got {zh_label}");
         assert!(zh_label.contains("Gemini Hydrogen"), "got {zh_label}");
+
+        // Observed desktop orchestrator without explicit effort shows default `high`;
+        // explicit observed effort (`xhigh`) and Carbon orchestrator are preserved.
+        assert_eq!(
+            format_desktop_model_label(&catalog, "gemini-pro-orchestrator-neon", None),
+            "Orchestrator (Neon) · high"
+        );
+        assert_eq!(
+            format_desktop_model_label(&catalog, "gemini-pro-orchestrator-neon", Some("xhigh")),
+            "Orchestrator (Neon) · xhigh"
+        );
+        assert_eq!(
+            format_desktop_model_label(&catalog, crate::neon::CARBON_ORCHESTRATOR, None),
+            "Orchestrator (Carbon) · high"
+        );
+        std::fs::write(
+            &tr,
+            "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T03:00:00Z\",\"content\":\"hi\"}\n\
+             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T03:00:05Z\",\"model\":\"gemini-pro-orchestrator-neon\"}\n",
+        )
+        .unwrap();
+        let (_, obs_orch_label, _, _, _) =
+            effective_lane_model_and_pool(route, None, &catalog, Locale::ZhCn);
+        assert_eq!(obs_orch_label, "Orchestrator (Neon) · high");
 
         let (_, comps) = build_model_panel_in(
             route,

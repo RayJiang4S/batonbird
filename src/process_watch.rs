@@ -1,14 +1,17 @@
 //! One watchdog per invocation. No background timer, detached pipe reader or
 //! dependence on Discord traffic. Only the native decoder can extend a run.
 use crate::{
-    liveness::{LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_group},
+    liveness::{
+        LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_group, sample_process_tree,
+    },
     neon::stream::Observation,
-    platform::process_watch as backend,
+    platform::{process::ProcessTreeHandle, process_watch as backend},
 };
 use std::{
     cell::{Cell, RefCell},
     io::Read,
     process::Command,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -38,6 +41,7 @@ pub struct Watch<'a> {
     last_step: Cell<Option<u64>>,
     last_event_at: Cell<Instant>,
     pgid: Cell<Option<i32>>,
+    tree: RefCell<Option<Arc<ProcessTreeHandle>>>,
     liveness: RefCell<LivenessTracker>,
     renewals: Cell<u32>,
     last_active_cmd: RefCell<Option<String>>,
@@ -67,6 +71,7 @@ impl<'a> Watch<'a> {
             last_step: Cell::new(None),
             last_event_at: Cell::new(now),
             pgid: Cell::new(None),
+            tree: RefCell::new(None),
             liveness: RefCell::new(LivenessTracker::new(policy, now)),
             renewals: Cell::new(0),
             last_active_cmd: RefCell::new(None),
@@ -86,7 +91,11 @@ impl<'a> Watch<'a> {
             .stdout_bytes
             .get()
             .saturating_add(self.capture.borrow().total_bytes());
-        let snap = sample_process_group(pgid, pgid as u32);
+        let snap = if let Some(tree) = self.tree.borrow().as_ref() {
+            sample_process_tree(tree)
+        } else {
+            sample_process_group(pgid, pgid as u32)
+        };
         let verdict = self
             .liveness
             .borrow_mut()
@@ -196,6 +205,11 @@ impl<'a> Watch<'a> {
 
     pub(crate) fn set_pgid(&self, pgid: Option<i32>) {
         self.pgid.set(pgid);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_tree(&self, tree: Option<Arc<ProcessTreeHandle>>) {
+        *self.tree.borrow_mut() = tree;
     }
 }
 

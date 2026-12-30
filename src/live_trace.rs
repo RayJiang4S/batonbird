@@ -2178,13 +2178,19 @@ impl LiveTraceCard {
         if let Some(ref model) = self.model_name {
             meta.push(model.clone());
         }
+        if self.renew_count > 0 {
+            meta.push(match self.locale {
+                Locale::En => format!("renewed {}×", self.renew_count),
+                Locale::ZhCn => format!("续期 {} 次", self.renew_count),
+            });
+        }
         if self.retry_count > 0 {
             meta.push(crate::i18n::final_summary_retries(
                 self.locale,
                 self.retry_count,
             ));
         }
-        let body = if meta.is_empty() {
+        let mut body = if meta.is_empty() {
             match self.locale {
                 Locale::En => format!("Elapsed {dur}"),
                 Locale::ZhCn => format!("总耗时 {dur}"),
@@ -2192,6 +2198,27 @@ impl LiveTraceCard {
         } else {
             format!("{} · {dur}", meta.join(" · "))
         };
+        if let Some(step) = self.steps.last() {
+            let raw = format_step_display(&step.kind, &step.detail, self.locale);
+            let short = clip_by_display_width(&raw, MAX_FAILURE_LAST_STEP_COLS);
+            let is_stall = matches!(
+                reason.map(str::trim),
+                Some(
+                    "idle_timeout"
+                        | "idle_timeout_schedule"
+                        | "kernel_io_hang"
+                        | "stalled_spin_limit"
+                )
+            );
+            let step_line = match (self.locale, is_stall) {
+                (Locale::En, true) => format!("Stalled at: {short}"),
+                (Locale::ZhCn, true) => format!("最后挂起：{short}"),
+                (Locale::En, false) => format!("Last step: {short}"),
+                (Locale::ZhCn, false) => format!("最后步骤：{short}"),
+            };
+            body.push('\n');
+            body.push_str(&step_line);
+        }
         let diag_label = match self.locale {
             Locale::En => format!("🔍 Execution trace & diagnostics ({count} steps · {dur})"),
             Locale::ZhCn => format!("🔍 执行轨迹与诊断（最近 {count} 步 · 耗时 {dur}）"),
@@ -2307,12 +2334,15 @@ fn failure_status_label(locale: Locale, reason: Option<&str>, silent: Duration) 
             if silent.as_secs() >= 1 {
                 let d = format_duration_compact(silent);
                 match locale {
-                    Locale::En => format!("⚠️ Timed out ({d} silent)"),
-                    Locale::ZhCn => format!("⚠️ 执行超时（静默 {d}）"),
+                    Locale::En => format!("⚠️ Stalled & stopped ({d} no output/activity)"),
+                    Locale::ZhCn => format!("⚠️ 执行静默超时（{d} 无输出/无活性）"),
                 }
             } else {
                 locale
-                    .pick("⚠️ Timed out (idle)", "⚠️ 执行超时（无新进展）")
+                    .pick(
+                        "⚠️ Stalled & stopped (no output/activity)",
+                        "⚠️ 执行静默超时（无输出/无活性）",
+                    )
                     .to_owned()
             }
         }
@@ -3571,7 +3601,7 @@ second line";
         let idle_zh =
             zh.render_failure_summary(926, t0 + Duration::from_secs(826), Some("idle_timeout"));
         assert!(
-            idle_zh.starts_with("-# ⚠️ 执行超时（静默 10m00s）"),
+            idle_zh.starts_with("-# ⚠️ 执行静默超时（10m00s 无输出/无活性）"),
             "got: {idle_zh}"
         );
         assert!(
@@ -3596,7 +3626,7 @@ second line";
         let idle_en =
             en.render_failure_summary(926, t0 + Duration::from_secs(826), Some("idle_timeout"));
         assert!(
-            idle_en.starts_with("-# ⚠️ Timed out (10m00s silent)"),
+            idle_en.starts_with("-# ⚠️ Stalled & stopped (10m00s no output/activity)"),
             "got: {idle_en}"
         );
         assert!(idle_en.contains("last:"), "got: {idle_en}");
@@ -3668,6 +3698,15 @@ second line";
             en.render_failure_v2_card(926, t0 + Duration::from_secs(826), Some("idle_timeout"));
         assert_eq!(diag_fail[0]["type"], 17);
         assert_eq!(diag_fail[0]["accent_color"], 0xE74C3C);
+        let diag_fail_str = diag_fail[0]["components"][0]["content"].as_str().unwrap();
+        assert!(
+            diag_fail_str.contains("Stalled & stopped (10m00s no output/activity)"),
+            "got: {diag_fail_str}"
+        );
+        assert!(
+            diag_fail_str.contains("Stalled at:") && diag_fail_str.contains("gh run watch"),
+            "got: {diag_fail_str}"
+        );
         let fail_coll = diag_fail[0]["components"]
             .as_array()
             .unwrap()
@@ -3675,6 +3714,31 @@ second line";
             .find(|c| c["type"] == 24)
             .expect("expected failure diagnostic collapsible");
         assert_eq!(fail_coll["items"][0]["expanded"], false);
+
+        zh.apply(
+            LiveEvent::SubprocessAlive {
+                cmd: "cargo build".to_owned(),
+                renewed: true,
+            },
+            t0 + Duration::from_secs(300),
+        );
+        let diag_fail_zh =
+            zh.render_failure_v2_card(926, t0 + Duration::from_secs(900), Some("idle_timeout"));
+        let diag_fail_zh_str = diag_fail_zh[0]["components"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            diag_fail_zh_str.contains("执行静默超时（10m00s 无输出/无活性）"),
+            "got: {diag_fail_zh_str}"
+        );
+        assert!(
+            diag_fail_zh_str.contains("续期 1 次"),
+            "got: {diag_fail_zh_str}"
+        );
+        assert!(
+            diag_fail_zh_str.contains("最后挂起："),
+            "got: {diag_fail_zh_str}"
+        );
 
         let diag_stale = en.render_stale_v2_card(t0 + Duration::from_secs(600));
         assert_eq!(diag_stale[0]["type"], 17);

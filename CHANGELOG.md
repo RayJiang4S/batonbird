@@ -2,6 +2,21 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.20.2`
+
+- **Descendant-tree & Job Object liveness sampling (`src/liveness.rs`, `src/platform/{liveness,process}.rs`, `src/platform/process_watch/windows.rs`, `src/process_watch.rs`, `src/daemon/{persistent_watchdog,agy_acp,codex_app_server}.rs`)**:
+  - Upgrade macOS (`libproc` `PROC_ALL_PIDS` PPID-descendant BFS + `PGID` union) and Linux (`/proc/<pid>/stat` parser + BFS + `PGID` union) liveness sampling so tools spawned into new sessions/PGIDs (`setsid()` / `setpgid()`) keep healthy long-running commands alive under `child_only_cpu: true`, capped at `256` processes with zero subprocess spawning.
+  - Switch `LivenessTracker` to per-PID positive CPU deltas when process lists are present so short-lived compiler/test child exits never mask ongoing CPU activity; preserve `DEFAULT_NO_PROGRESS_SPIN_LIMIT` (`3600s`) and leader-CPU isolation.
+  - Read Windows nested Job Object `JobObjectBasicAccountingInformation` (`TotalUserTime + TotalKernelTime`, subtracting leader `GetProcessTimes`) in `sample_process_tree` so persistent and one-shot Windows watchdogs track real monotonic child CPU growth (`monotonic_child_accounting: true`).
+  - Reap escaped descendant PGIDs and PIDs during Unix `ProcessTreeHandle::force_kill_tree` (keeping `SIGTERM` graceful shutdown targeted at `-pgid` first and guarding against self-signals).
+- **Clearer timeout card diagnostics & copy (`src/live_trace.rs`, `src/lane_runtime.rs`)**:
+  - Update `idle_timeout` titles to `⚠️ Stalled & stopped (<d> no output/activity)` (with matching localized zh-CN copy), surface `renewed N×` and inline `Stalled at:` (or `Last step:`) directly inside the visible V2 failure card body (with localized zh-CN labels) while keeping the diagnostic collapsible drawer closed by default, and clarify likely interactive-input / blocking hangs in `failure_notice_in("idle_timeout")`.
+- **Desktop orchestrator effort display (`src/daemon/slash_model.rs`)**:
+  - Apply `default_planner_for_agy_model` via `format_desktop_model_label` whenever a `DesktopPull` `Orchestrator (Neon / Carbon)` model has no explicit observed effort, restoring unified `Orchestrator (Neon) · high` / `Orchestrator (Carbon) · high` labels matching headless AGY while preserving explicit observed efforts (such as `xhigh`).
+- **CI noise fix (`.github/workflows/macos.yml`)**:
+  - Trigger hosted `macos-15` CI on `pull_request` and `workflow_dispatch` only (removing `push: tags: ['v*']` to avoid repeated 15-minute runner queue timeout emails on releases).
+- Add cross-platform unit tests covering per-PID anti-drop CPU deltas, `monotonic_child_accounting`, `parse_linux_proc_stat`, escaped-PGID (`set -m`) sampling/reaping on Unix, Windows Job Object sampling, V2 failure card inline stalled-step and renewal counts, bilingual `idle_timeout` notices, and desktop orchestrator effort formatting.
+
 ## `v0.20.1`
 
 - **Desktop `/model` switching & honest `/status` dual-model/busy reporting (`src/daemon/{desktop_ipc,slash_model,slash,engine_capabilities}.rs`, `src/desktop_pull/hub.rs`)**:

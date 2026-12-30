@@ -162,7 +162,6 @@ fn build_collaboration_mode(mode: &str, model: &str, effort: &str) -> Value {
 
 pub(crate) struct CodexAppServerHandle {
     pub(crate) fingerprint: CodexSessionFingerprint,
-    pgid: i32,
     tree: ProcessTreeHandle,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<ChildStdin>>,
@@ -290,7 +289,6 @@ impl CodexAppServerHandle {
 
         let handle = Arc::new(Self {
             fingerprint,
-            pgid,
             tree,
             child: Mutex::new(Some(child)),
             stdin: Mutex::new(Some(stdin)),
@@ -918,9 +916,9 @@ pub(crate) fn run_codex_turn_on_pool(
                 }
                 Some(_) => {}
             }
-        } else if let Err(stage) = watchdog.poll(
+        } else if let Err(stage) = watchdog.poll_tree(
             now,
-            handle.pgid,
+            &handle.tree,
             output_bytes,
             "codex",
             scope_id,
@@ -1243,9 +1241,14 @@ pub(crate) fn run_codex_compact_on_pool(
                 }
                 Some(_) => {}
             }
-        } else if let Err(stage) =
-            watchdog.poll(now, handle.pgid, 0, "codex", scope_id, progress_tx.as_ref())
-        {
+        } else if let Err(stage) = watchdog.poll_tree(
+            now,
+            &handle.tree,
+            0,
+            "codex",
+            scope_id,
+            progress_tx.as_ref(),
+        ) {
             let _ = super::emit(json!({
                 "engine_timeout": true,
                 "engine": "codex",
@@ -1530,9 +1533,9 @@ pub(crate) fn run_codex_review_on_pool(
                 }
                 Some(_) => {}
             }
-        } else if let Err(stage) = watchdog.poll(
+        } else if let Err(stage) = watchdog.poll_tree(
             now,
-            handle.pgid,
+            &handle.tree,
             output_bytes,
             "codex",
             scope_id,

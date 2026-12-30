@@ -735,6 +735,25 @@ annotation inside `[User Attachments]`).
   `[heavy_image]` (`>= 3` images in one turn, `> 2000px`, `> 1 MiB`, or
   `.heic`/`.heif`) while preserving original local image paths.
 
+## Descendant-Tree Liveness & Failure Diagnostics (`v0.20.2`)
+
+- **Cross-platform child-tree liveness**: `sample_process_tree` tracks full
+  descendant trees across `setsid()` / `setpgid()` boundaries (macOS `libproc`
+  PPID BFS + PGID union, Linux `/proc` stat BFS + PGID union, capped at `256`
+  processes) and nested Windows Job Object accounting
+  (`JobObjectBasicAccountingInformation` minus leader `GetProcessTimes`).
+  `LivenessTracker` uses per-PID positive CPU deltas so short-lived child
+  exits never hide real build/test progress, while `child_only_cpu: true`
+  still ignores engine housekeeping heartbeats and `force_kill_tree` reaps
+  escaped descendant groups/PIDs on timeout.
+- **Visible failure diagnostics**: `idle_timeout` V2 cards distinguish stalled
+  runs (`no output/activity` / `无输出/无活性`), surface `renewed N×` and
+  `Stalled at:` / `最后挂起：` inline above the default-collapsed diagnostic
+  drawer, and mention possible interactive input prompts in standalone notices.
+- **Desktop orchestrator effort label**: `DesktopPull` `/status` and `/model`
+  labels apply `default_planner_for_agy_model` when no explicit effort was
+  observed, matching headless AGY (`Orchestrator (Neon) · high`).
+
 ## Desktop `/model` & Headless Restart Recovery (`v0.20.1`)
 
 - **Desktop target model switching**: `/model` supports validated Antigravity

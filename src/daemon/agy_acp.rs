@@ -1364,9 +1364,9 @@ pub(crate) fn run_agy_turn_on_pool(
                 }
                 Some(_) => {}
             }
-        } else if let Err(raw_stage) = watchdog.poll(
+        } else if let Err(raw_stage) = watchdog.poll_tree(
             now,
-            handle.pgid,
+            &handle.tree,
             output_bytes,
             "agy",
             scope_id,

@@ -228,14 +228,39 @@ impl ProcessTreeHandle {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn job_raw_handle(&self) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+        self.job.as_ref().map(|j| j.0)
+    }
+
     pub fn force_kill_tree(&self) {
         #[cfg(unix)]
         {
             let pgid = self.pgid();
-            if pgid > 0 {
+            let (desc_pids, desc_pgids) =
+                crate::platform::liveness::descendant_pids_and_pgids(self.pid, pgid);
+            // SAFETY: `getpid`/`getpgrp` have no preconditions.
+            let (my_pid, my_pgid) = unsafe { (libc::getpid(), libc::getpgrp()) };
+            if pgid > 1 && pgid != my_pgid {
                 // SAFETY: targets only the isolated process group created via `setpgid(0, 0)`.
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            for d_pgid in desc_pgids {
+                if d_pgid > 1 && d_pgid != pgid && d_pgid != my_pgid {
+                    // SAFETY: targets only verified descendant process groups of `self.pid`.
+                    unsafe {
+                        libc::kill(-d_pgid, libc::SIGKILL);
+                    }
+                }
+            }
+            for d_pid in desc_pids {
+                if d_pid > 1 && d_pid != my_pid {
+                    // SAFETY: targets only verified descendant PIDs of `self.pid`.
+                    unsafe {
+                        libc::kill(d_pid, libc::SIGKILL);
+                    }
                 }
             }
         }

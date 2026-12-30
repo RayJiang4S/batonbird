@@ -1919,8 +1919,8 @@ pub fn failure_notice_in(reason: &str, locale: crate::i18n::Locale) -> &'static 
             "首步等待超时（可能是上下文较大或模型繁忙），我已安全停止本轮且未自动重试。原消息已保留，请稍后重试或继续发消息。",
         ),
         "idle_timeout" => locale.pick(
-            "No new progress or process-tree activity for an extended period; stopped this turn without auto-retry. Please verify any external tasks before retrying.",
-            "执行途中长时间没有新进展且进程树无活性，我已停止本轮且未自动重试。外部任务可能仍在运行，请先核对结果。",
+            "No new output or subprocess-tree CPU activity for 10m (likely blocked or waiting for interactive input, e.g. y/n); stopped safely without auto-retry. External tasks may still be running—please verify before retrying.",
+            "连续 10 分钟无新输出且子进程树无 CPU 活性增长（疑似阻塞或等待交互输入，如 y/n 确认），已安全停止本轮且未自动重试。外部任务可能仍在运行，请先核对状态。",
         ),
         "idle_timeout_schedule" => locale.pick(
             "Stopped after idle timeout: headless `agy acp` invoked native `schedule`, which keeps the turn open until the timer fires and blocks reply delivery. For delayed or overnight follow-ups, use `batonbird wake add` instead of native `schedule`.",
@@ -3895,8 +3895,12 @@ let ignored = 1;
         assert!(first_en.contains("without auto-retry"));
 
         let idle_zh = failure_notice_in("idle_timeout", crate::i18n::Locale::ZhCn);
+        assert!(idle_zh.contains("子进程树无 CPU 活性增长"));
+        assert!(idle_zh.contains("交互输入"));
         assert!(idle_zh.contains("未自动重试"));
         let idle_en = failure_notice_in("idle_timeout", crate::i18n::Locale::En);
+        assert!(idle_en.contains("subprocess-tree CPU activity"));
+        assert!(idle_en.contains("interactive input"));
         assert!(idle_en.contains("without auto-retry"));
 
         let retry_zh = failure_notice_in("api_retry_loop", crate::i18n::Locale::ZhCn);

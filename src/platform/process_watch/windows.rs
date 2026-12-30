@@ -99,7 +99,7 @@ impl Capture {
 
 struct WinOwned {
     child: Child,
-    tree: Option<crate::platform::process::ProcessTreeHandle>,
+    tree: Option<std::sync::Arc<crate::platform::process::ProcessTreeHandle>>,
     exited: bool,
 }
 
@@ -181,7 +181,9 @@ pub(crate) fn execute(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "start")?;
-    let tree = crate::platform::process::ProcessTreeHandle::attach(&raw_child).ok();
+    let tree = crate::platform::process::ProcessTreeHandle::attach(&raw_child)
+        .ok()
+        .map(std::sync::Arc::new);
     let mut child = WinOwned {
         child: raw_child,
         tree,
@@ -192,6 +194,7 @@ pub(crate) fn execute(
         .borrow_mut()
         .attach(child.child.stderr.take().ok_or("stderr")?)?;
     watch.set_pgid(Some(child.child.id() as i32));
+    watch.set_tree(child.tree.clone());
 
     let answer = (|| {
         let mut input = child.child.stdin.take().ok_or("stdin")?;
@@ -261,6 +264,7 @@ pub(crate) fn execute(
         }
     })();
 
+    watch.set_tree(None);
     watch.set_pgid(None);
     watch.capture().borrow_mut().before_cleanup();
     drop(child);

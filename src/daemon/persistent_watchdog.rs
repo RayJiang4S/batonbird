@@ -5,7 +5,7 @@ use crate::{
     lane_runtime::Result,
     live_trace::LiveEvent,
     liveness::{
-        GroupSnapshot, LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_group,
+        GroupSnapshot, LivenessPolicy, LivenessTracker, LivenessVerdict, sample_process_tree,
     },
 };
 use serde_json::{Value, json};
@@ -497,6 +497,26 @@ impl PersistentTurnWatchdog {
             .as_secs()
     }
 
+    pub(crate) fn poll_tree(
+        &mut self,
+        now: Instant,
+        tree: &crate::platform::process::ProcessTreeHandle,
+        output_bytes: u64,
+        engine: &str,
+        scope: &str,
+        progress_tx: Option<&mpsc::SyncSender<LiveEvent>>,
+    ) -> Result<()> {
+        self.poll_with_sampler(
+            now,
+            || sample_process_tree(tree),
+            output_bytes,
+            engine,
+            scope,
+            progress_tx,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn poll(
         &mut self,
         now: Instant,
@@ -508,7 +528,7 @@ impl PersistentTurnWatchdog {
     ) -> Result<()> {
         self.poll_with_sampler(
             now,
-            || sample_process_group(pgid, pgid as u32),
+            || crate::liveness::sample_process_group(pgid, pgid as u32),
             output_bytes,
             engine,
             scope,
@@ -931,12 +951,14 @@ mod tests {
         let idle_snap = GroupSnapshot::default();
         let mk_cpu = |child_cpu_ns: u64| GroupSnapshot {
             processes: vec![],
+            leader_pid: 0,
             total_cpu_ns: child_cpu_ns,
             child_cpu_ns,
             child_live_count: 1,
             active_child: Some("tool".to_owned()),
             any_uninterruptible_hang: false,
             live_count: 2,
+            monotonic_child_accounting: false,
         };
 
         // 1. Continuous substantive progress crosses 810s, 3600s, and reaches 5400s cleanly.

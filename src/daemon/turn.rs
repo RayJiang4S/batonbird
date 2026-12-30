@@ -1286,13 +1286,19 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     bump_watermark(&ctx.watermark, &ctx.state_dir, msg.id);
 
     if is_solo_delegate {
-        let _ = super::emit(json!({
+        let mut evt = json!({
             "delegate_turn_started": msg.id,
             "lane": ctx.route.spec.lane_key,
             "bot": ctx.route.bot.actor_key,
             "channel": msg.channel,
             "sender_id": sender_id,
-        }));
+            "acting_user": sender_id,
+            "resource_owner": ctx.daemon.config.owner,
+        });
+        if let Some(lbl) = ctx.daemon.delegate_label(sender_id.get()) {
+            evt["delegate_label"] = json!(lbl);
+        }
+        let _ = super::emit(evt);
     }
     if matches!(msg.origin, InboundOrigin::SoloOwner)
         && let Some(ledger_mutex) = &ctx.collab_ledger

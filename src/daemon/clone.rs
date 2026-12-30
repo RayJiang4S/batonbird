@@ -2289,13 +2289,19 @@ pub(crate) fn spawn_owner_clone_turn(
                 return;
             }
             if is_delegate {
-                let _ = super::emit(json!({
+                let mut evt = json!({
                     "delegate_turn_started": msg.id,
                     "clone_id": cid,
                     "bot": rec.owner_bot,
                     "channel": msg.channel,
                     "sender_id": sender_id,
-                }));
+                    "acting_user": sender_id,
+                    "resource_owner": daemon.config.owner,
+                });
+                if let Some(lbl) = daemon.delegate_label(sender_id.get()) {
+                    evt["delegate_label"] = json!(lbl);
+                }
+                let _ = super::emit(evt);
             }
             let state_dir = clone_state_dir(&daemon, &cid);
             let saved = if msg.attachments.is_empty() {
@@ -2438,14 +2444,20 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 return;
             }
             if is_delegate {
-                let _ = super::emit(json!({
+                let mut evt = json!({
                     "delegate_turn_started": msg.id,
                     "clone_id": cid,
                     "bot": rec.owner_bot,
                     "channel": msg.channel,
                     "sender_id": sender_id,
+                    "acting_user": sender_id,
+                    "resource_owner": daemon.config.owner,
                     "desktop_proxy": true,
-                }));
+                });
+                if let Some(lbl) = daemon.delegate_label(sender_id.get()) {
+                    evt["delegate_label"] = json!(lbl);
+                }
+                let _ = super::emit(evt);
             }
             let state_dir = clone_state_dir(&daemon, &cid);
             let saved = if msg.attachments.is_empty() {

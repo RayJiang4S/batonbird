@@ -648,12 +648,19 @@ verified human co-operators step in explicitly via `@Bot`:
   (default `true`) grants `/status`, `/quota`, and `/jobs`; `allow_ops_slash`
   (default `false`) opts in `/stop`, `/compact`, `/model`, `/cmd`, and matching
   controls strictly on delegated routes/clones. Delegates never `Steer` an
-  active turn, never resolve `batonbird ask` approvals, never trigger
-  `reaction_hooks`, lifecycle/destructive buttons, collab brakes/turn resets,
-  or Live Cockpit Smart Auto-Read (`ClearStaleOnly` on replies).
-- **Auditing**: `--offline-check`, `--check` (verifying each delegate is a
-  non-bot guild member), `batonbird status --json`, and `/v1/federation/health`
-  surface `trusted_delegate_count` and `trusted_delegates`. For non-`guild_owner`
-  delegates, `AudiencePolicy` permits only declared delegate member overwrites
-  on the corresponding `PrivateSolo` channels (still forbidding `ADMIN`
-  overwrites and undeclared humans).
+  active turn, never invoke `LaneRotate` session rotation, never resolve
+  `batonbird ask` approvals, never trigger `reaction_hooks`,
+  lifecycle/destructive buttons, collab brakes/turn resets, or Live Cockpit Smart
+  Auto-Read (`ClearStaleOnly` on replies).
+- **Auditing & revocation**: `--offline-check`, `--check` (verifying each
+  delegate is a non-bot guild member), `batonbird status --json`, and
+  `/v1/federation/health` surface `trusted_delegate_count` and
+  `trusted_delegates`. Structured JSONL audit events (`delegate_turn_started`,
+  `delegate_slash_authorized`, and `delegate_component_authorized`) record both
+  `acting_user` and `resource_owner` (plus optional `delegate_label`). For
+  non-`guild_owner` delegates, `AudiencePolicy` permits only declared delegate
+  member overwrites on the corresponding `PrivateSolo` channels (still
+  forbidding `ADMIN` overwrites and undeclared humans). Removing a delegate
+  requires a restart (`restart_required`) and causes `AudiencePolicy` to fail
+  closed if stale Discord channel overwrites remain, enforcing synchronized
+  config and ACL revocation.

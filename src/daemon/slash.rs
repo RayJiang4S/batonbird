@@ -493,10 +493,59 @@ pub(crate) fn ops_component_lane_key(action: &ButtonAction) -> Option<&str> {
         | ButtonAction::ModelEffort { lane_key, .. }
         | ButtonAction::ModelReset { lane_key }
         | ButtonAction::ModelFastToggle { lane_key }
-        | ButtonAction::LaneCompact { lane_key }
-        | ButtonAction::LaneRotate { lane_key } => Some(lane_key.as_str()),
+        | ButtonAction::LaneCompact { lane_key } => Some(lane_key.as_str()),
         _ => None,
     }
+}
+
+fn button_action_audit_tag(action: &ButtonAction) -> &'static str {
+    match action {
+        ButtonAction::StopTurn { .. } => "stop_turn",
+        ButtonAction::CollabResume { .. } => "collab_resume",
+        ButtonAction::CollabClose { .. } => "collab_close",
+        ButtonAction::QuotaView { .. } => "quota_view",
+        ButtonAction::QuotaRefresh { .. } => "quota_refresh",
+        ButtonAction::ModelSelect { .. } => "model_select",
+        ButtonAction::ModelEngine { .. } => "model_engine",
+        ButtonAction::ModelEffort { .. } => "model_effort",
+        ButtonAction::ModelReset { .. } => "model_reset",
+        ButtonAction::ModelFastToggle { .. } => "model_fast_toggle",
+        ButtonAction::LaneCompact { .. } => "lane_compact",
+        ButtonAction::LaneRotate { .. } => "lane_rotate",
+        ButtonAction::JobsOwner { .. } => "jobs_owner",
+        ButtonAction::JobsView { .. } => "jobs_view",
+        ButtonAction::JobsRefresh { .. } => "jobs_refresh",
+        ButtonAction::JobsDispatch { .. } => "jobs_dispatch",
+        ButtonAction::PageTurn { .. } => "page_turn",
+        ButtonAction::CockpitRefresh => "cockpit_refresh",
+        ButtonAction::CockpitClearRecent => "cockpit_clear_recent",
+        ButtonAction::CockpitBrowseClones { .. } => "cockpit_browse_clones",
+        ButtonAction::CloneArchive { .. } => "clone_archive",
+        ButtonAction::OpenCloneModal { .. } => "open_clone_modal",
+        ButtonAction::AskAnswer { .. } => "ask_answer",
+    }
+}
+
+fn build_delegate_interaction_audit_event(
+    kind_field: &str,
+    target: &str,
+    access: &str,
+    acting_user: u64,
+    resource_owner: Id,
+    channel_id: u64,
+    delegate_label: Option<&str>,
+) -> Value {
+    let mut evt = json!({
+        kind_field: target,
+        "access": access,
+        "acting_user": acting_user,
+        "resource_owner": resource_owner,
+        "channel": channel_id,
+    });
+    if let Some(lbl) = delegate_label {
+        evt["delegate_label"] = json!(lbl);
+    }
+    evt
 }
 
 #[cfg(test)]
@@ -1865,6 +1914,25 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
         }
         return;
     }
+    if !parsed.is_owner
+        && parsed.kind == SlashInteractionKind::Command
+        && let Some(uid) = parsed.user_id
+    {
+        let access = if is_ops_slash_command(&parsed.command_name) {
+            "ops"
+        } else {
+            "readonly"
+        };
+        let _ = super::emit(build_delegate_interaction_audit_event(
+            "delegate_slash_authorized",
+            &parsed.command_name,
+            access,
+            uid,
+            ctx.daemon.config.owner,
+            parsed.channel_id,
+            ctx.daemon.delegate_label(uid),
+        ));
+    }
 
     if parsed.kind == SlashInteractionKind::Autocomplete {
         let choices = if parsed.command_name == "model" {
@@ -2522,6 +2590,22 @@ pub(crate) fn handle_component_interaction(
             locale.pick("Owner only.", "仅限主人操作此按钮。"),
         );
         return;
+    }
+    if !parsed.is_owner {
+        let access = if ops_component_lane_key(&parsed.action).is_some() {
+            "ops"
+        } else {
+            "readonly"
+        };
+        let _ = super::emit(build_delegate_interaction_audit_event(
+            "delegate_component_authorized",
+            button_action_audit_tag(&parsed.action),
+            access,
+            parsed.user_id,
+            ctx.daemon.config.owner,
+            parsed.channel_id,
+            ctx.daemon.delegate_label(parsed.user_id),
+        ));
     }
     match parsed.action {
         ButtonAction::QuotaView { view } => {
@@ -4638,8 +4722,11 @@ pub(crate) mod tests {
             )
         ));
 
-        // High-risk / lifecycle / cockpit actions remain permanently Owner-only even for ops delegate.
+        // High-risk / lifecycle / rotation / cockpit actions remain permanently Owner-only even for ops delegate.
         for locked in [
+            ButtonAction::LaneRotate {
+                lane_key: "a-solo".to_owned(),
+            },
             ButtonAction::AskAnswer {
                 token: "t".to_owned(),
                 value: "yes".to_owned(),
@@ -4670,6 +4757,43 @@ pub(crate) mod tests {
                 &mk_btn(1, 100, locked)
             ));
         }
+
+        // RFC 8693 dual-principal audit event shapes.
+        let slash_evt = build_delegate_interaction_audit_event(
+            "delegate_slash_authorized",
+            "stop",
+            "ops",
+            78,
+            Id::new(1).unwrap(),
+            100,
+            Some("OpsHelper"),
+        );
+        assert_eq!(slash_evt["delegate_slash_authorized"], "stop");
+        assert_eq!(slash_evt["access"], "ops");
+        assert_eq!(slash_evt["acting_user"], 78);
+        assert_eq!(slash_evt["resource_owner"], 1);
+        assert_eq!(slash_evt["channel"], 100);
+        assert_eq!(slash_evt["delegate_label"], "OpsHelper");
+
+        let comp_evt = build_delegate_interaction_audit_event(
+            "delegate_component_authorized",
+            button_action_audit_tag(&ButtonAction::StopTurn {
+                lane_key: "a-solo".to_owned(),
+                msg_id: 5,
+            }),
+            "ops",
+            78,
+            Id::new(1).unwrap(),
+            100,
+            None,
+        );
+        assert_eq!(comp_evt["delegate_component_authorized"], "stop_turn");
+        assert_eq!(comp_evt["access"], "ops");
+        assert_eq!(comp_evt["acting_user"], 78);
+        assert_eq!(comp_evt["resource_owner"], 1);
+        assert_eq!(comp_evt["channel"], 100);
+        assert!(comp_evt.get("delegate_label").is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

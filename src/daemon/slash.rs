@@ -3694,7 +3694,7 @@ pub(crate) mod tests {
         assert_eq!(cur["title"], "主控助理 · 运行状态");
         assert_eq!(cur["color"], COLOR_RED);
         let cur_s = cur.to_string();
-        assert!(cur_s.contains("桌面协同"));
+        assert!(cur_s.contains("🖥️ 桌面端"));
         assert!(cur_s.contains("Gemini Neon · high"));
         assert!(!cur_s.contains("DesktopPull"));
         assert!(!cur_s.contains("lead-main-solo"));

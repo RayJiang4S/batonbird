@@ -436,7 +436,7 @@ pub(crate) fn effective_lane_model_and_pool(
                 ),
             };
             (
-                locale.pick("Desktop sync", "桌面协同").to_owned(),
+                locale.pick("🖥️ Desktop App", "🖥️ 桌面端").to_owned(),
                 label,
                 (!eff_conv.is_empty()).then(|| short_id(&eff_conv).to_owned()),
                 pool,
@@ -766,7 +766,7 @@ fn build_catalog_select_options(
         .map(|g| {
             let effort_text = if g.efforts.is_empty() {
                 empty_effort_label
-                    .unwrap_or_else(|| locale.pick("App settings", "客户端设置"))
+                    .unwrap_or_else(|| locale.pick("App settings", "客户端配置"))
                     .to_owned()
             } else {
                 g.efforts.join("/")
@@ -932,32 +932,7 @@ pub fn build_model_panel_in(
                 )
                 .to_owned(),
         );
-        let cur_target = desktop_lww
-            .as_ref()
-            .and_then(|(m, _, _)| m.as_deref())
-            .unwrap_or(MODEL);
-        let (cur_base, _) = super::model_catalog::split_model_effort_suffix(cur_target);
-        if crate::neon::is_agy_orchestrator(cur_base) {
-            desc_parts.push(
-                locale
-                    .pick(
-                        "ℹ️ Orchestrator effort follows Antigravity App → Settings → Models → Orchestrator Settings (`agentapi` has no per-message orchestrator effort flag). Select any direct model below (e.g. Gemini Neon / Claude Opus 5.5) to switch Low/Medium/High/XHigh here.",
-                        "ℹ️ Orchestrator 思考强度由 Antigravity 客户端「Settings → Models → Orchestrator Settings」控制（`agentapi` 未开放编排思考强度参数）；在下方切换到直连单模型（如 Gemini Neon / Carbon / Claude Opus 5.5）即可直接点选 Low / Medium / High / XHigh。",
-                    )
-                    .to_owned(),
-            );
-        }
     } else {
-        if is_persistent_acp_orchestrator {
-            desc_parts.push(
-                locale
-                    .pick(
-                        "ℹ️ Persistent AGY ACP orchestrators use the default High planner (Antigravity ACP does not expose thinking-level selection for Orchestrator). Select a direct model below (e.g. Gemini Neon / Carbon / Claude Opus 5.5) to pick Low/Medium/High/XHigh.",
-                        "ℹ️ 持久 AGY ACP 编排器固定使用默认 High 档位（Antigravity ACP 协议未对 Orchestrator 开放思考强度切换）；在下方切换到直连单模型（如 Gemini Neon / Carbon / Claude Opus 5.5）即可直接点选 Low / Medium / High / XHigh。",
-                    )
-                    .to_owned(),
-            );
-        }
         if let Some(sess_line) = saved_sessions_summary(target, ov) {
             desc_parts.push(sess_line);
         }
@@ -1083,13 +1058,7 @@ pub fn build_model_panel_in(
                         g
                     })
                     .collect();
-                build_catalog_select_options(
-                    &acp_groups,
-                    cur_base,
-                    quota,
-                    locale,
-                    Some(locale.pick("Default High (ACP)", "默认 High（ACP 限制）")),
-                )
+                build_catalog_select_options(&acp_groups, cur_base, quota, locale, Some("High"))
             } else {
                 build_catalog_select_options(&catalog.groups, cur_base, quota, locale, None)
             };
@@ -1132,7 +1101,7 @@ pub fn build_model_panel_in(
             (cur_e.to_owned(), options, &[][..], None)
         }
     };
-    let mut eff_btns = Vec::new();
+    let mut effort_only_btns = Vec::new();
     if !is_persistent_acp_orchestrator {
         for &eff in caps.effort_levels {
             if !catalog_supported_efforts.is_empty()
@@ -1147,13 +1116,17 @@ pub fn build_model_panel_in(
                 "xhigh" => "XHigh",
                 other => other,
             };
-            eff_btns.push(json!({
+            effort_only_btns.push(json!({
                 "type": 2,
                 "style": if cur_eff == eff { 1 } else { 2 },
                 "label": label,
                 "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
             }));
         }
+    }
+    let mut eff_btns = Vec::new();
+    if effort_only_btns.len() > 1 {
+        eff_btns.extend(effort_only_btns);
     }
     if caps.supports_fast()
         && let Some((cur_f, restricted)) = fast_state
@@ -2175,8 +2148,11 @@ mod tests {
         let route = &daemon.routes[0];
         let store = ModelCatalogStore::new(std::time::Duration::from_secs(60), None);
         let catalog = store.cached_agy();
-        let (_, zh_label, _, _, _) =
+        let (zh_rt, zh_label, _, _, _) =
             effective_lane_model_and_pool(route, None, &catalog, Locale::ZhCn);
+        assert_eq!(zh_rt, "🖥️ 桌面端");
+        let (en_rt, _, _, _, _) = effective_lane_model_and_pool(route, None, &catalog, Locale::En);
+        assert_eq!(en_rt, "🖥️ Desktop App");
         assert!(
             zh_label.contains("Orchestrator (Neon) · high"),
             "got {zh_label}"
@@ -2219,11 +2195,11 @@ mod tests {
             Locale::En,
         );
         assert!(
-            orch_embed["description"]
+            !orch_embed["description"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("Orchestrator Settings"),
-            "expected Orchestrator Settings hint in {orch_embed}"
+            "desktop orchestrator panel should omit preemptive essay: {orch_embed}"
         );
         let arr = comps.as_array().unwrap();
         assert_eq!(
@@ -2350,11 +2326,8 @@ mod tests {
         let route = find_route_by_lane_key(&daemon, "acp-solo").unwrap();
         let store = ModelCatalogStore::new(Duration::from_secs(1200), None);
 
-        // 1. Default Orchestrator (Neon) in ZhCn and En: 2 rows only, ACP limit note, accurate dropdown label.
-        for (locale, expected_note, expected_orch_desc) in [
-            (Locale::ZhCn, "ACP", "默认 High（ACP 限制）"),
-            (Locale::En, "ACP", "Default High (ACP)"),
-        ] {
+        // 1. Default Orchestrator (Neon) in ZhCn and En: 2 rows only, clean card, plain `High` dropdown label.
+        for locale in [Locale::ZhCn, Locale::En] {
             let (embed, comps) = build_model_panel_in(
                 route,
                 None,
@@ -2365,10 +2338,14 @@ mod tests {
                 now_epoch_secs(),
                 locale,
             );
-            let desc = embed["description"].as_str().unwrap_or_default();
             assert!(
-                desc.contains(expected_note) && desc.contains("Gemini Neon"),
-                "missing ACP note for {locale:?}: {desc}"
+                embed.get("description").is_none(),
+                "expected clean card description for {locale:?}: {embed}"
+            );
+            let field_val = embed["fields"][0]["value"].as_str().unwrap_or_default();
+            assert!(
+                field_val.contains("💎 AGY CLI"),
+                "expected AGY CLI badge for {locale:?}: {field_val}"
             );
             let rows = comps.as_array().unwrap();
             assert_eq!(rows.len(), 2, "expected 2 rows for {locale:?}: {comps}");
@@ -2380,7 +2357,8 @@ mod tests {
                 .and_then(|o| o["description"].as_str())
                 .unwrap_or_default();
             assert!(
-                orch_desc.contains(expected_orch_desc)
+                orch_desc.contains("High")
+                    && !orch_desc.contains("ACP")
                     && !orch_desc.contains("low/medium/high/xhigh"),
                 "unexpected orchestrator desc for {locale:?}: {orch_desc}"
             );

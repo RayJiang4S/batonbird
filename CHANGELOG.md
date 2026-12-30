@@ -2,6 +2,16 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.20.7`
+
+- **Plain Desktop App vs CLI runtime badges (`src/daemon/engines/adapter.rs`, `src/daemon/slash_model.rs`)**:
+  - Replace ambiguous runtime labels (`Desktop sync` / `AGY direct` / `Codex direct` / `Grok direct`) with industry-standard `🖥️ Desktop App` (localized in `zh-CN`) and `💎 AGY CLI` / `⚡ Codex CLI` / `🚀 Grok CLI` (appending `· Sandbox` when sandboxed).
+- **Minimalist `/model` panel controls (`src/daemon/slash_model.rs`)**:
+  - Remove preemptive Orchestrator explanation paragraphs from `/model` cards on both Desktop App and CLI routes (keep explicit one-line guidance when a user actively passes an unsupported effort flag via text command).
+  - Label fixed single-effort persistent AGY CLI Orchestrator dropdown items simply as `High` (removing internal `ACP` jargon and slash-separated lists), and update the `zh-CN` default empty-effort fallback for Desktop App Orchestrators to match the concise app-settings wording.
+  - Omit the effort button row generically whenever a model exposes `<= 1` selectable effort level (keeping `⚡ Fast` on Codex when applicable).
+- Update unit tests in `src/daemon/slash.rs` and `src/daemon/slash_model.rs` for the new badges, clean card descriptions, plain `High` dropdown labels, and single-option effort omission.
+
 ## `v0.20.6`
 
 - **Persistent AGY ACP Orchestrator `/model` panel UX (`src/daemon/slash_model.rs`)**:

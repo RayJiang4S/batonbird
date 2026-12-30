@@ -89,9 +89,9 @@ impl EngineAdapter for AgyEngineAdapter {
 
     fn runtime_badge(&self, sandbox: bool, locale: Locale) -> &'static str {
         if sandbox {
-            locale.pick("💎 AGY sandbox", "💎 AGY 沙箱")
+            locale.pick("💎 AGY CLI · Sandbox", "💎 AGY CLI · 沙箱")
         } else {
-            locale.pick("💎 AGY direct", "💎 AGY 直连")
+            locale.pick("💎 AGY CLI", "💎 AGY CLI")
         }
     }
 
@@ -163,9 +163,9 @@ impl EngineAdapter for CodexEngineAdapter {
 
     fn runtime_badge(&self, sandbox: bool, locale: Locale) -> &'static str {
         if sandbox {
-            locale.pick("⚡ Codex sandbox", "⚡ Codex 沙箱")
+            locale.pick("⚡ Codex CLI · Sandbox", "⚡ Codex CLI · 沙箱")
         } else {
-            locale.pick("⚡ Codex direct", "⚡ Codex 直连")
+            locale.pick("⚡ Codex CLI", "⚡ Codex CLI")
         }
     }
 
@@ -240,9 +240,9 @@ impl EngineAdapter for GrokEngineAdapter {
 
     fn runtime_badge(&self, sandbox: bool, locale: Locale) -> &'static str {
         if sandbox {
-            locale.pick("🚀 Grok sandbox", "🚀 Grok 沙箱")
+            locale.pick("🚀 Grok CLI · Sandbox", "🚀 Grok CLI · 沙箱")
         } else {
-            locale.pick("🚀 Grok direct", "🚀 Grok 直连")
+            locale.pick("🚀 Grok CLI", "🚀 Grok CLI")
         }
     }
 

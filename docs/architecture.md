@@ -1,4 +1,4 @@
-# BatonBird V2 Architecture (`v0.15.0`)
+# BatonBird V2 Architecture (`v0.22.0`)
 
 BatonBird is a single-process, fail-closed Rust daemon that turns Discord into a transparent, multi-assistant control plane over local AI CLI runtimes and desktop agent sessions.
 
@@ -52,9 +52,11 @@ flowchart TB
    - `trust_domain` isolation enforces fail-closed authorization across personal/work domains and permanently locks `family_restricted` / `shared_room` domains.
    - Guardrail 2.0 applies per-chain `max_hops` and `max_auto_turns`, 60s pairwise rate limits, repeated-output detection, consecutive-error escalation, owner brake reactions, and explicit `handback` deduplication.
 
-5. **Zero-Trust Cross-Host Federation (`src/daemon/federation.rs`)**
-   - Optional (disabled by default) private-network HTTP API bound strictly to loopback, RFC1918 LAN, or Tailscale (`100.64/10`).
-   - Mutual HMAC-SHA256 authentication, bounded nonce replay protection, directional allowlists, and SHA-256-hashed one-shot `reply_token` reply-only leases.
+5. **Zero-Trust Cross-Host Federation & Same-Owner Reverse-WSS (`src/daemon/federation/`)**
+   - Split cleanly into `mod.rs`, `auth.rs`, `leases.rs`, `transport.rs`, `direct_http.rs`, `reverse_tunnel.rs`, and `control.rs`.
+   - Optional (disabled by default) private-network HTTP API bound strictly to loopback, RFC1918 LAN, or Tailscale (`100.64/10`), plus outbound-only **Reverse-WSS** (`wss://<hub>/v1/federation/tunnel`) for zero-inbound-port spoke nodes.
+   - Supports two explicit trust tiers: `cross_owner_peer` (mutual HMAC-SHA256, directional allowlists, SHA-256-hashed one-shot `reply_token` reply-only leases, zero control-plane sharing) and `same_owner` (cross-node `/status`, `/model`, `/quota` with `force: true`, `/stop`, `/compact`, `/cmd`, `/jobs` with sanitized entries & remote issue dispatch, and Live Cockpit Idle Overview).
+   - Exposes `disk_free_bytes` alongside sanitized health fields in `status --json` and `/v1/federation/health`.
    - Non-blocking cold-boot bind deferral with background exponential backoff (`2s -> 5s -> 15s -> 30s`), exposing `listener_bound`, `last_bind_error`, `bind_attempts`, and `rebind_count` in status APIs.
 
 6. **Zero-Token UX, Observability & Log Hygiene (`src/daemon/slash.rs`, `src/daemon/telemetry.rs`, `src/daemon/trace_observer.rs`, `src/daemon/watchdog.rs`)**
@@ -63,5 +65,10 @@ flowchart TB
    - Serve-mode `super::emit` events carry millisecond `ts` timestamps; `runtime_stats` exposes 12 lock-free atomic counters (trace post/edit/delete outcomes, stale/orphan counts, mirror outcomes, log rotations) across `status --json`, `status --stats`, and `/v1/federation/health`.
    - Safe in-place `stdout.log` rotation (`16 MiB` threshold, retaining `.1` backup while preserving the open `launchd` fd/inode) runs inside the activity-aware watchdog loop.
 
-7. **Zero-Certificate macOS TCC Launcher (`src/bin/batonbird-shim.rs`)**
-   - Minimal unchanging parent shell (`~484 KB`) that spawns `batonbird-daemon` without `exec`, keeping macOS TCC Full Disk Access / Removable Volumes grants stable across hot rebuilds of the main binary.
+7. **Cross-Platform PAL & Zero-Certificate macOS TCC Launcher (`src/platform/`, `src/bin/batonbird-shim.rs`)**
+   - All OS-specific runtime primitives (Named Pipes vs Unix sockets, Job Objects vs POSIX PGID/process-tree liveness, Credential Manager vs Keychain, `statvfs` vs `GetDiskFreeSpaceExW` `disk_free_bytes`, `BATONBIRD_HOME` path resolution, in-place log rotation) live under `src/platform/`, keeping business modules free of runtime `#[cfg]` sprawl.
+   - On macOS, the minimal unchanging parent shell `batonbird-shim` (`~484 KB`) spawns `batonbird-daemon` without `exec`, keeping TCC Full Disk Access / Removable Volumes grants stable across hot rebuilds of the main binary.
+
+8. **Inbound Media Preprocessing & Trusted Delegates (`src/daemon/media/`, `src/daemon_config.rs`)**
+   - Optional `media.audio` ordered STT fallback chain (`gemini_interactions` / `openai_compatible` / shell-free `cli`) runs locally on the owning Home Node after authorization, plus always-on pure-Rust image header inspection (`WxH`, `[heavy_image]`).
+   - Optional `trusted_delegates` (max `4`) enables explicit `@Bot` co-operator access on non-restricted `private_solo` routes with speaker-attributed headers and RFC 8693-style JSONL audit logging (`acting_user` + `resource_owner`).

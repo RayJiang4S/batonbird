@@ -3700,7 +3700,10 @@ let ignored = 1;
             p_disp.action,
             ButtonAction::JobsDispatch {
                 view: "overview".to_owned(),
+                subfilter: "all".to_owned(),
+                node: "all".to_owned(),
                 owner: "all".to_owned(),
+                target_node: None,
                 job_id: "ops-bug-watch".to_owned(),
             }
         );

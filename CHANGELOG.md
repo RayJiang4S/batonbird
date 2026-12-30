@@ -2,6 +2,23 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.22.0`
+
+- **Quota ghost-pool elimination, `quota.disabled_pools` & cross-node force refresh (`src/daemon_config.rs`, `src/daemon/quota.rs`, `src/daemon/federation/control.rs`, `src/daemon/slash.rs`)**:
+  - Gate Codex `app-server` quota probing on local auth/session presence or an explicit configured route so stray unlogged-in binaries are hidden without blocking for 5 seconds.
+  - Tighten auto-detection for AGY, Codex, and Grok pools and add hot-reloadable `quota.disabled_pools` (`"agy"` / `"codex"` / `"grok"`, excluded from `restart_required`), stripping newly disabled pools immediately from cached snapshots.
+  - Support `"force": true` on `PATH_CONTROL_QUOTA` triggered by `ButtonAction::QuotaRefresh` while keeping initial `/quota` renders on fast SWR.
+- **Multi-node `/jobs` dashboard & cross-node interaction closure (`src/daemon/jobs.rs`, `src/daemon/pagination.rs`, `src/discord_interactions.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/federation/control.rs`, `src/daemon/slash.rs`)**:
+  - Add a `same_owner`-only node switcher (`All` or specific node; `cross_owner_peer` strictly isolated), 5 views (`Overview`, `Issues`, `Cadence`, `Recent`, `Disabled`) with a compact header `Refresh` accessory, dual sub-filters (Cadence: `Frequent` / `Daily` / `Weekly` / `Monthly/Long`; Recent: `Today` / `3d` / `7d` / `Older/New`), 3-color tier dots (`T0` / `T1` / `T2`), and sanitized generic short `engine` tags from job JSON (zero hardcoded vendor names).
+  - Extend `PATH_CONTROL_JOBS` with sanitized job entries (omitting `last_log`), add `PATH_CONTROL_JOBS_DISPATCH` for one-click Hub-to-Spoke remote issue dispatch with `trust_domain` enforcement, and hide the local-only `Spawn Clone` button on remote `/status` cards.
+  - Maintain backward-compatible `custom_id` parsing for legacy 2-part `/jobs` component interactions and enforce Discord's 40-component V2 budget.
+- **Read-only disk observability (`src/platform/fs.rs`, `src/daemon/telemetry.rs`, `src/daemon/federation/mod.rs`)**:
+  - Add zero-dependency `platform::fs::disk_free_bytes` (`statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows, walking up to the nearest existing ancestor directory) and expose `disk_free_bytes` in `status --json` and `/v1/federation/health`.
+- **Open-source docs overhaul, slim `SKILL.md` & optional recipes (`README.md`, `README.zh-CN.md`, `docs/`, `examples/hooks/apple-reminders.py`, `src/daemon/init.rs`, `skills/batonbird/SKILL.md`)**:
+  - Align READMEs, `docs/architecture.md`, `docs/federation.md`, `docs/engine-capabilities.md`, and `docs/daemon.md` to `v0.22.0`, fixing outdated notes on desktop `/model` LWW switching and `--as-user --model=<exact_id>`.
+  - Slim `skills/batonbird/SKILL.md` under 14 KB and add the post-init optional recipes menu (also appended to `batonbird init` human/JSON output).
+  - Add 6 generic guides under `docs/recipes/` (`reaction-hooks.md`, `voice-transcription.md`, `live-cockpit.md`, `scheduled-jobs.md`, `multi-node-federation.md`, `trusted-delegates.md`) and a stdlib-only argv-safe `examples/hooks/apple-reminders.py` script.
+
 ## `v0.21.1`
 
 - **P0 Hub-to-Spoke slash routing fix (`src/daemon/slash.rs`)**:

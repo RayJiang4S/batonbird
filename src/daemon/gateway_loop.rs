@@ -1926,8 +1926,10 @@ fn run_bot_gateway(
                     | ButtonAction::ModelFastToggle { .. }
                     | ButtonAction::LaneCompact { .. }
                     | ButtonAction::LaneRotate { .. }
+                    | ButtonAction::JobsNode { .. }
                     | ButtonAction::JobsOwner { .. }
                     | ButtonAction::JobsView { .. }
+                    | ButtonAction::JobsSubfilter { .. }
                     | ButtonAction::JobsRefresh { .. }
                     | ButtonAction::JobsDispatch { .. }
                     | ButtonAction::PageTurn { .. }

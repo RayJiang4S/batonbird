@@ -604,6 +604,7 @@ impl DaemonTelemetry {
             "bots": bots_json,
             "lanes": lanes_json,
             "desktop": desktop,
+            "disk_free_bytes": crate::platform::fs::disk_free_bytes(&daemon.config.state_dir),
             "runtime_stats": runtime_counters_snapshot(),
         });
         if let Some(h) = hub

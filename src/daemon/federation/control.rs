@@ -36,6 +36,7 @@ pub const PATH_CONTROL_COMPONENT: &str = "/v1/federation/control/component";
 pub const PATH_CONTROL_STATUS_ALL: &str = "/v1/federation/control/status_all";
 pub const PATH_CONTROL_QUOTA: &str = "/v1/federation/control/quota";
 pub const PATH_CONTROL_JOBS: &str = "/v1/federation/control/jobs";
+pub const PATH_CONTROL_JOBS_DISPATCH: &str = "/v1/federation/control/jobs_dispatch";
 
 pub(crate) const REMOTE_SLASH_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const REMOTE_AUTOCOMPLETE_TIMEOUT: Duration = Duration::from_millis(2200);
@@ -592,9 +593,29 @@ fn serialize_quota_pools(snap: &QuotaSnapshot, now_epoch: i64, locale: Locale) -
     pools
 }
 
+fn owner_allowed_for_peer(
+    ctx: &DesktopIpcContext,
+    peer_cfg: &FederationNodeConfig,
+    owner: &str,
+) -> bool {
+    let matched_routes: Vec<_> = ctx
+        .daemon
+        .routes
+        .iter()
+        .filter(|r| r.spec.bot_actor == owner)
+        .collect();
+    if matched_routes.is_empty() {
+        return true;
+    }
+    matched_routes
+        .iter()
+        .any(|r| is_domain_allowed_for_node(peer_cfg, &r.spec.trust_domain))
+}
+
 fn build_remote_jobs_summary(
     ctx: &DesktopIpcContext,
     fed: &FederationManager,
+    peer_cfg: &FederationNodeConfig,
     locale: Locale,
 ) -> Value {
     let jobs_dir = ctx
@@ -602,8 +623,17 @@ fn build_remote_jobs_summary(
         .effective_jobs_dir()
         .or_else(jobs::default_scheduled_jobs_dir);
     let snap = jobs::load_jobs_snapshot(jobs_dir.as_deref());
-    let active: Vec<_> = snap.entries.iter().filter(|j| j.enabled).collect();
-    let disabled_count = snap.entries.iter().filter(|j| !j.enabled).count();
+    let allowed_entries: Vec<&jobs::JobEntry> = snap
+        .entries
+        .iter()
+        .filter(|j| owner_allowed_for_peer(ctx, peer_cfg, &j.owner))
+        .collect();
+    let active: Vec<&jobs::JobEntry> = allowed_entries
+        .iter()
+        .copied()
+        .filter(|j| j.enabled)
+        .collect();
+    let disabled_count = allowed_entries.iter().filter(|j| !j.enabled).count();
     let failed_count = active
         .iter()
         .filter(|j| j.health == jobs::JobHealth::Failed)
@@ -619,6 +649,26 @@ fn build_remote_jobs_summary(
         .take(6)
         .map(|j| jobs::format_job_line(j, true, Some(&ctx.daemon), locale))
         .collect();
+    // Sanitized entries omit local log file paths and raw prompts.
+    let entries: Vec<Value> = allowed_entries
+        .iter()
+        .map(|j| {
+            json!({
+                "id": j.id,
+                "owner": j.owner,
+                "owner_label": jobs::owner_display_label_in(&j.owner, Some(&ctx.daemon), locale),
+                "title": j.title,
+                "tier": j.tier.as_str(),
+                "engine": j.engine,
+                "cron": j.cron,
+                "enabled": j.enabled,
+                "last_status": j.last_status,
+                "last_time_short": j.last_time_short,
+                "last_run_epoch": j.last_run_epoch,
+                "health": j.health.as_str(),
+            })
+        })
+        .collect();
     json!({
         "ok": true,
         "node_id": fed.config.node_id,
@@ -629,6 +679,7 @@ fn build_remote_jobs_summary(
         "blocked_count": blocked_count,
         "pending_wakes_count": pending_wakes_count,
         "issue_lines": issue_lines,
+        "entries": entries,
     })
 }
 
@@ -728,7 +779,32 @@ fn quota_for_control_rpc(
     fed: &FederationManager,
     cold_wait: Option<Duration>,
 ) -> Option<QuotaSnapshot> {
+    quota_for_control_rpc_with_force(fed, cold_wait, false)
+}
+
+fn quota_for_control_rpc_with_force(
+    fed: &FederationManager,
+    cold_wait: Option<Duration>,
+    force: bool,
+) -> Option<QuotaSnapshot> {
     let store = fed.quota_store()?;
+    if force {
+        let store_bg = Arc::clone(&store);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = thread::Builder::new()
+            .name("fed-quota-force".to_owned())
+            .spawn(move || {
+                let snap = store_bg.force_refresh();
+                let _ = tx.send(snap);
+            });
+        return match cold_wait {
+            Some(wait) => rx
+                .recv_timeout(wait)
+                .ok()
+                .or_else(|| store.cached_latest().map(|(s, _)| s)),
+            None => store.cached_latest().map(|(s, _)| s),
+        };
+    }
     if let Some((snap, fresh)) = store.cached_latest() {
         if !fresh {
             let store_bg = Arc::clone(&store);
@@ -836,7 +912,9 @@ pub(crate) fn handle_control_rpc(
         }
         PATH_CONTROL_QUOTA => {
             let now_epoch = now_epoch_secs();
-            let snap = quota_for_control_rpc(fed, Some(Duration::from_millis(2000)));
+            let force = body["force"].as_bool().unwrap_or(false);
+            let snap =
+                quota_for_control_rpc_with_force(fed, Some(Duration::from_millis(2500)), force);
             match snap {
                 Some(q) => (
                     200,
@@ -859,7 +937,114 @@ pub(crate) fn handle_control_rpc(
                 ),
             }
         }
-        PATH_CONTROL_JOBS => (200, build_remote_jobs_summary(ctx, fed, locale)),
+        PATH_CONTROL_JOBS => (200, build_remote_jobs_summary(ctx, fed, peer_cfg, locale)),
+        PATH_CONTROL_JOBS_DISPATCH => {
+            let Some(job_id) = body["job_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 100)
+            else {
+                return (400, json!({"ok": false, "error": "bad_payload"}));
+            };
+            let jobs_dir = ctx
+                .daemon
+                .effective_jobs_dir()
+                .or_else(jobs::default_scheduled_jobs_dir);
+            let snap = jobs::load_jobs_snapshot(jobs_dir.as_deref());
+            let Some(job) = snap.entries.iter().find(|j| j.id == job_id) else {
+                return (404, json!({"ok": false, "error": "job_not_found"}));
+            };
+            if !owner_allowed_for_peer(ctx, peer_cfg, &job.owner) {
+                return (
+                    403,
+                    json!({"ok": false, "error": "federation_trust_domain_denied"}),
+                );
+            }
+            if !job.health.is_issue() {
+                let msg = match locale {
+                    Locale::En => format!(
+                        "ℹ️ Job **{}** (`{}`) on `{}` is already healthy; no dispatch needed.",
+                        job.title, job.id, fed.config.node_id
+                    ),
+                    Locale::ZhCn => format!(
+                        "ℹ️ 节点 `{}` 任务「{}」（`{}`）已恢复正常，无需派发排查。",
+                        fed.config.node_id, job.title, job.id
+                    ),
+                };
+                return (
+                    200,
+                    json!({"ok": true, "dispatched": false, "message": msg}),
+                );
+            }
+            let Some(ch_id) = slash::find_owner_solo_channel(&ctx.daemon, &job.owner) else {
+                let msg = match locale {
+                    Locale::En => format!(
+                        "⚠️ Owner `{}` on `{}` is not connected to BatonBird.",
+                        job.owner, fed.config.node_id
+                    ),
+                    Locale::ZhCn => format!(
+                        "⚠️ 节点 `{}` 负责人 `{}` 尚未接入接力鸟，无法自动派发。",
+                        fed.config.node_id, job.owner
+                    ),
+                };
+                return (
+                    404,
+                    json!({"ok": false, "error": "owner_not_found", "message": msg}),
+                );
+            };
+            let owner_label = jobs::owner_display_label_in(&job.owner, Some(&ctx.daemon), locale);
+            let cooldown_key = format!("{}:{}", fed.config.node_id, job.id);
+            if let Some(rem) = slash::check_jobs_dispatch_cooldown(&cooldown_key) {
+                let msg = match locale {
+                    Locale::En => format!(
+                        "⏳ Job **{}** on `{}` was just dispatched to {owner_label} ({rem}s cooldown left). Updates will appear in <#{ch_id}>.",
+                        job.title, fed.config.node_id
+                    ),
+                    Locale::ZhCn => format!(
+                        "⏳ 节点 `{}` 任务「{}」刚刚已派给 {owner_label} 排查（冷却还剩 {rem}s），进展会出现在 <#{ch_id}>。",
+                        fed.config.node_id, job.title
+                    ),
+                };
+                return (
+                    200,
+                    json!({"ok": true, "dispatched": false, "cooldown_secs": rem, "message": msg}),
+                );
+            }
+            let prompt = jobs::build_job_troubleshoot_prompt_in(job, locale);
+            let resp = crate::daemon::desktop_ipc::handle_desktop_ipc(
+                ctx,
+                crate::desktop_pull::DesktopIpcRequest::Notify {
+                    bot: job.owner.clone(),
+                    from: Some("jobs-panel".to_owned()),
+                    text: prompt,
+                    silent: false,
+                },
+            );
+            if resp["ok"] == true {
+                let suffix = if resp["mode"] == "desktop_pull" && resp["delivered_now"] == false {
+                    locale.pick(
+                        " (desktop session busy or offline; safely queued)",
+                        "（桌面会话忙碌或离线，已安全入队）",
+                    )
+                } else {
+                    ""
+                };
+                let msg = match locale {
+                    Locale::En => format!(
+                        "✅ Dispatched **{}** (`{}`) on `{}` to {owner_label}; updates will appear in <#{ch_id}>!{suffix}",
+                        job.title, job.id, fed.config.node_id
+                    ),
+                    Locale::ZhCn => format!(
+                        "✅ 已派节点 `{}` 的 {owner_label} 排查「{}」（`{}`），进展会出现在 <#{ch_id}>！{suffix}",
+                        fed.config.node_id, job.title, job.id
+                    ),
+                };
+                (200, json!({"ok": true, "dispatched": true, "message": msg}))
+            } else {
+                let err = resp["error"].as_str().unwrap_or("dispatch_failed");
+                (500, json!({"ok": false, "error": err}))
+            }
+        }
         PATH_CONTROL_AUTOCOMPLETE => {
             let Some(channel_id) = body["channel_id"].as_u64() else {
                 return (400, json!({"ok": false, "error": "bad_payload"}));
@@ -948,18 +1133,10 @@ pub(crate) fn handle_control_rpc(
                 .collect();
             let card = match command {
                 "status" => {
-                    let rows = if is_owner {
-                        slash::status_action_rows_in(
-                            &ctx.daemon,
-                            &live_routes,
-                            Some(&ctx.clones),
-                            channel_id,
-                            "current",
-                            locale,
-                        )
-                    } else {
-                        json!([])
-                    };
+                    // Hide local-only `Spawn Clone` button on remote `/status` cards so Hub users
+                    // never hit an unreachable `bb:clone_modal:<remote_actor>` error.
+                    let _ = is_owner;
+                    let rows = json!([]);
                     let quota = quota_for_control_rpc(fed, Some(Duration::from_millis(2500)));
                     let v2 = slash::build_status_v2_panel_in(
                         &ctx.daemon,

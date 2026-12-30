@@ -573,6 +573,51 @@ pub fn probe_command_bounded(cmd: &mut Command, timeout: Duration) -> Result<()>
     }
 }
 
+/// Query available disk space (bytes) for the filesystem backing `path`.
+/// Walks up to the nearest existing ancestor if `path` does not exist yet.
+pub fn disk_free_bytes(path: &Path) -> Option<u64> {
+    let mut cur = path;
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(cur.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is a valid NUL-terminated path and `st` is writable.
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let avail_blocks = st.f_bavail as u64;
+        #[allow(clippy::unnecessary_cast)]
+        let block_size = if st.f_frsize > 0 {
+            st.f_frsize as u64
+        } else {
+            st.f_bsize as u64
+        };
+        avail_blocks.checked_mul(block_size)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide = path_to_wide_null(cur);
+        let mut free_avail: u64 = 0;
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 path and `free_avail` is writable.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free_avail)
+    }
+}
+
 /// Probe macOS external volumes (`/Volumes/*`) with a bounded `/bin/ls -A` call.
 pub fn probe_external_volume(path: &Path, timeout: Duration) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
@@ -612,5 +657,15 @@ mod tests {
         write_private_file_atomic(&target, br#"{"v":2}"#).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"v":2}"#);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_free_bytes_reports_positive_space_and_walks_up_missing_child() {
+        let base = std::env::temp_dir();
+        let bytes = disk_free_bytes(&base).expect("temp dir filesystem space");
+        assert!(bytes > 0);
+        let missing = base.join(format!("bb-nonexistent-disk-probe-{}", std::process::id()));
+        let child_bytes = disk_free_bytes(&missing).expect("ancestor filesystem space");
+        assert!(child_bytes > 0);
     }
 }

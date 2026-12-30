@@ -2,18 +2,19 @@
 //! single-engine auto-visibility, and mobile-friendly Embed/bar formatting
 //! for AGY, Codex, and Grok Build.
 use crate::{
-    daemon_config::{DaemonRuntimeSpec, ValidatedDaemon},
+    daemon_config::{DaemonRuntimeSpec, HotDaemonState, ValidatedDaemon},
     i18n::Locale,
     lane_runtime::{Result, build_sandboxed_command},
     live_trace::now_epoch_secs,
 };
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, RwLock, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -135,6 +136,7 @@ impl QuotaSnapshot {
 struct CachedQuota {
     fetched_at: Instant,
     snapshot: QuotaSnapshot,
+    collected_disabled: BTreeSet<String>,
 }
 
 pub struct QuotaStore {
@@ -143,6 +145,12 @@ pub struct QuotaStore {
     grok_executable: Option<PathBuf>,
     codex_executable: Option<PathBuf>,
     codex_sessions_dir: Option<PathBuf>,
+    codex_auth_paths: Vec<PathBuf>,
+    agy_explicit: bool,
+    codex_explicit: bool,
+    grok_explicit: bool,
+    hot: Option<Arc<RwLock<HotDaemonState>>>,
+    static_disabled_pools: BTreeSet<String>,
     state_dir: Option<PathBuf>,
     grok_cache_paths: Vec<PathBuf>,
     codex_cache_paths: Vec<PathBuf>,
@@ -178,6 +186,12 @@ impl QuotaStore {
             grok_executable: None,
             codex_executable: None,
             codex_sessions_dir: None,
+            codex_auth_paths: Vec::new(),
+            agy_explicit: false,
+            codex_explicit: false,
+            grok_explicit: false,
+            hot: None,
+            static_disabled_pools: BTreeSet::new(),
             state_dir: None,
             grok_cache_paths,
             codex_cache_paths,
@@ -248,6 +262,27 @@ impl QuotaStore {
                 None => Vec::new(),
             },
         };
+        let mut codex_auth_paths = Vec::new();
+        if let Some(ch) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
+            codex_auth_paths.push(PathBuf::from(ch).join("auth.json"));
+        }
+        if let Some(ref h) = home {
+            codex_auth_paths.push(h.join(".codex/auth.json"));
+        }
+        let agy_explicit = daemon.config.quota.agy_executable.is_some()
+            || daemon.routes.iter().any(|r| {
+                matches!(
+                    r.spec.runtime,
+                    DaemonRuntimeSpec::Agy { .. } | DaemonRuntimeSpec::DesktopPull { .. }
+                )
+            });
+        let codex_explicit = daemon.config.quota.codex_cache_path.is_some()
+            || daemon
+                .routes
+                .iter()
+                .any(|r| matches!(r.spec.runtime, DaemonRuntimeSpec::Codex { .. }));
+        let grok_explicit = daemon.config.quota.grok_executable.is_some()
+            || daemon.config.quota.grok_cache_path.is_some();
         let mut store = Self::new_with_candidates(
             Duration::from_secs(daemon.config.quota.cache_ttl_secs),
             agy_executable,
@@ -257,19 +292,56 @@ impl QuotaStore {
         store.grok_executable = grok_executable;
         store.codex_executable = codex_executable;
         store.codex_sessions_dir = codex_sessions_dir;
+        store.codex_auth_paths = codex_auth_paths;
+        store.agy_explicit = agy_explicit;
+        store.codex_explicit = codex_explicit;
+        store.grok_explicit = grok_explicit;
+        store.hot = Some(Arc::clone(&daemon.hot));
+        store.static_disabled_pools = daemon.effective_disabled_quota_pools();
         store.state_dir = Some(daemon.config.state_dir.clone());
         store.grok_pty_probe = daemon.config.quota.grok_pty_probe;
         store
     }
 
+    fn effective_disabled_pools(&self) -> BTreeSet<String> {
+        if let Some(ref hot) = self.hot
+            && let Ok(g) = hot.read()
+        {
+            return g.disabled_quota_pools.clone();
+        }
+        self.static_disabled_pools.clone()
+    }
+
+    fn codex_has_local_auth_or_sessions(&self) -> bool {
+        if std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+        if self
+            .codex_auth_paths
+            .iter()
+            .any(|p| fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0))
+        {
+            return true;
+        }
+        if let Some(sessions_dir) = self.codex_sessions_dir.as_deref() {
+            let mut files = Vec::new();
+            collect_rollout_files(sessions_dir, 4, &mut files);
+            if !files.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Non-blocking cache peek returning `(snapshot, is_fresh)` without discarding stale entries.
     pub fn cached_latest(&self) -> Option<(QuotaSnapshot, bool)> {
+        let disabled = self.effective_disabled_pools();
         let guard = self.cache.lock().ok()?;
         let entry = guard.as_ref()?;
-        Some((
-            entry.snapshot.clone(),
-            entry.fetched_at.elapsed() <= self.ttl,
-        ))
+        let mut snap = entry.snapshot.clone();
+        strip_disabled_pools(&mut snap, &disabled);
+        let fresh = entry.fetched_at.elapsed() <= self.ttl && entry.collected_disabled == disabled;
+        Some((snap, fresh))
     }
 
     /// Non-blocking cache peek returning only fresh snapshots.
@@ -279,11 +351,17 @@ impl QuotaStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn attach_hot_for_test(&mut self, hot: Arc<RwLock<HotDaemonState>>) {
+        self.hot = Some(hot);
+    }
+
+    #[cfg(test)]
     pub(crate) fn seed_cache_for_test(&self, snapshot: QuotaSnapshot) {
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some(CachedQuota {
                 fetched_at: Instant::now(),
                 snapshot,
+                collected_disabled: self.effective_disabled_pools(),
             });
         }
     }
@@ -297,6 +375,7 @@ impl QuotaStore {
             *guard = Some(CachedQuota {
                 fetched_at: stale_at,
                 snapshot,
+                collected_disabled: self.effective_disabled_pools(),
             });
         }
     }
@@ -320,21 +399,31 @@ impl QuotaStore {
     }
 
     fn collect_and_store(&self) -> QuotaSnapshot {
-        let snapshot = self.collect_now();
+        let (snapshot, disabled) = self.collect_now_with_disabled();
         if let Ok(mut guard) = self.cache.lock() {
             *guard = Some(CachedQuota {
                 fetched_at: Instant::now(),
                 snapshot: snapshot.clone(),
+                collected_disabled: disabled,
             });
         }
         snapshot
     }
 
-    fn collect_now(&self) -> QuotaSnapshot {
+    fn collect_now_with_disabled(&self) -> (QuotaSnapshot, BTreeSet<String>) {
         let now_epoch = now_epoch_secs();
-        let agy_installed = self.agy_executable.as_deref().is_some_and(Path::is_file);
-        let grok_installed = self.grok_executable.as_deref().is_some_and(Path::is_file);
-        let codex_installed = self.codex_executable.as_deref().is_some_and(Path::is_file);
+        let disabled = self.effective_disabled_pools();
+        let agy_disabled = disabled.contains("agy");
+        let grok_disabled = disabled.contains("grok");
+        let codex_disabled = disabled.contains("codex");
+        let agy_installed =
+            !agy_disabled && self.agy_executable.as_deref().is_some_and(Path::is_file);
+        let grok_installed =
+            !grok_disabled && self.grok_executable.as_deref().is_some_and(Path::is_file);
+        let codex_installed =
+            !codex_disabled && self.codex_executable.as_deref().is_some_and(Path::is_file);
+        let codex_should_probe_rpc =
+            codex_installed && (self.codex_explicit || self.codex_has_local_auth_or_sessions());
         let (agy_res, grok_res, codex_res) = thread::scope(|s| {
             let h_agy = s.spawn(|| {
                 if !agy_installed {
@@ -353,6 +442,9 @@ impl QuotaStore {
             });
 
             let h_grok = s.spawn(|| {
+                if grok_disabled {
+                    return None;
+                }
                 // Grok 2-tier 0-Token collection: optional native POSIX PTY `/usage` -> local JSON cache fallback.
                 if self.grok_pty_probe
                     && let Some(exe) = self.grok_executable.as_deref().filter(|p| p.is_file())
@@ -389,8 +481,12 @@ impl QuotaStore {
             });
 
             let h_codex = s.spawn(|| {
-                // Codex 3-tier 0-Token collection: app-server RPC -> rollout-*.jsonl -> JSON cache.
-                if let Some(exe) = self.codex_executable.as_deref().filter(|p| p.is_file())
+                if codex_disabled {
+                    return None;
+                }
+                // Codex 3-tier 0-Token collection: app-server RPC (only when explicit or auth/sessions exist) -> rollout-*.jsonl -> JSON cache.
+                if codex_should_probe_rpc
+                    && let Some(exe) = self.codex_executable.as_deref().filter(|p| p.is_file())
                     && let Some((primary, secondary, plan)) = run_codex_app_server_quota(
                         exe,
                         self.state_dir.as_deref(),
@@ -445,9 +541,12 @@ impl QuotaStore {
 
         let mut snap = QuotaSnapshot {
             fetched_epoch: now_epoch,
-            agy_detected: agy_installed,
-            grok_detected: grok_installed || grok_res.is_some(),
-            codex_detected: codex_installed || codex_res.is_some(),
+            agy_detected: !agy_disabled
+                && (matches!(agy_res, Some(Ok(_))) || (agy_installed && self.agy_explicit)),
+            grok_detected: !grok_disabled
+                && (grok_res.is_some() || (grok_installed && self.grok_explicit)),
+            codex_detected: !codex_disabled
+                && (codex_res.is_some() || (codex_installed && self.codex_explicit)),
             ..QuotaSnapshot::default()
         };
         if let Some(res) = agy_res {
@@ -459,7 +558,9 @@ impl QuotaStore {
                     snap.agy_claude_weekly = parsed.agy_claude_weekly;
                 }
                 Err(err) => {
-                    snap.agy_error = Some(err);
+                    if snap.agy_detected {
+                        snap.agy_error = Some(err);
+                    }
                 }
             }
         }
@@ -478,7 +579,35 @@ impl QuotaStore {
             snap.codex_observed_epoch = obs_epoch;
             snap.codex_stale = stale;
         }
-        snap
+        (snap, disabled)
+    }
+}
+
+fn strip_disabled_pools(snap: &mut QuotaSnapshot, disabled: &BTreeSet<String>) {
+    if disabled.contains("agy") {
+        snap.agy_detected = false;
+        snap.agy_gemini_5h = None;
+        snap.agy_gemini_weekly = None;
+        snap.agy_claude_5h = None;
+        snap.agy_claude_weekly = None;
+        snap.agy_error = None;
+    }
+    if disabled.contains("codex") {
+        snap.codex_detected = false;
+        snap.codex_primary = None;
+        snap.codex_secondary = None;
+        snap.codex_plan = None;
+        snap.codex_observed_at = None;
+        snap.codex_observed_epoch = None;
+        snap.codex_stale = false;
+    }
+    if disabled.contains("grok") {
+        snap.grok_detected = false;
+        snap.grok_weekly = None;
+        snap.grok_observed_at = None;
+        snap.grok_observed_epoch = None;
+        snap.grok_plan = None;
+        snap.grok_stale = false;
     }
 }
 
@@ -2739,5 +2868,82 @@ mod tests {
             .join("\n");
         assert!(all_text_zh.contains("重置"), "{all_text_zh}");
         assert!(all_text_zh.contains("快照已过期"), "{all_text_zh}");
+    }
+
+    #[test]
+    fn stray_unconfigured_codex_binary_is_hidden_and_disabled_pools_strip_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-quota-ghost-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake_codex = dir.join("codex-bin");
+        fs::write(&fake_codex, b"not-executed").unwrap();
+
+        let mut store = QuotaStore::new(
+            Duration::from_secs(60),
+            None,
+            dir.join("missing-grok.json"),
+            dir.join("missing-codex.json"),
+        );
+        store.codex_executable = Some(fake_codex.clone());
+        store.codex_sessions_dir = Some(dir.join("empty-sessions"));
+        store.codex_auth_paths = vec![dir.join("missing-auth.json")];
+        store.codex_explicit = false;
+        let snap = store.get_or_refresh();
+        assert!(
+            !snap.has_codex(),
+            "stray unconfigured binary must stay hidden"
+        );
+
+        // Even when explicit or cached, `disabled_pools: ["codex"]` suppresses Codex completely.
+        let mut hot_state = HotDaemonState {
+            route_deliveries: std::collections::BTreeMap::new(),
+            route_reply_modes: std::collections::BTreeMap::new(),
+            route_desktop_models: std::collections::BTreeMap::new(),
+            ephemeral_deliveries: std::collections::BTreeMap::new(),
+            local_peers: std::collections::BTreeMap::new(),
+            lifecycle_hooks: Vec::new(),
+            reaction_hooks: Vec::new(),
+            peer_bus: crate::daemon_config::PeerBusConfig::default(),
+            jobs_dir: None,
+            disabled_quota_pools: BTreeSet::new(),
+            media: crate::daemon_config::MediaConfig::default(),
+        };
+        hot_state.disabled_quota_pools.clear();
+        let hot = Arc::new(RwLock::new(hot_state));
+        store.codex_explicit = true;
+        store.hot = Some(Arc::clone(&hot));
+        store.seed_cache_for_test(QuotaSnapshot {
+            fetched_epoch: now_epoch_secs(),
+            agy_detected: true,
+            codex_detected: true,
+            codex_primary: Some(QuotaBucket {
+                remaining_pct: 50,
+                reset_time: None,
+                reset_epoch: None,
+                window_mins: Some(300),
+            }),
+            ..QuotaSnapshot::default()
+        });
+        assert!(store.cached_latest().unwrap().0.has_codex());
+        hot.write()
+            .unwrap()
+            .disabled_quota_pools
+            .insert("codex".to_owned());
+        let (stripped, fresh) = store.cached_latest().unwrap();
+        assert!(
+            !stripped.has_codex(),
+            "disabled pool must be stripped immediately"
+        );
+        assert!(!fresh, "cache marked stale when disabled set changes");
+        let after = store.force_refresh();
+        assert!(!after.has_codex(), "force_refresh must skip disabled pool");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

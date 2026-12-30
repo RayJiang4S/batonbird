@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.17.0-2563EB?style=flat-square" alt="Version v0.17.0"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.22.0-2563EB?style=flat-square" alt="Version v0.22.0"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -58,11 +58,11 @@ Your assistant runs `batonbird init --check-env --json`, checks installed CLIs, 
 ```sh
 # 1a. Fast path (Apple Silicon macOS): download prebuilt binaries
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.17.0-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.22.0-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.17.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.17.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.17.0-macos-arm64
+install -m 755 /tmp/batonbird-v0.22.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.22.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.22.0-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. Or build from source (~9.8 MB daemon + 484 KB TCC shim)
@@ -89,7 +89,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## Why BatonBird
 
-| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.15.0`) |
+| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.22.0`) |
 | :--- | :--- | :--- | :--- |
 | **Runtime footprint** | Local terminal session | Node.js / Python + extra deps | **Single ~9.8 MB Rust binary** (7 crates + `libc`) |
 | **Mid-turn `Steer`** | Manual Ctrl-C or wait | Cancels and restarts the turn | **Native `turn/steer`** (`codex app-server`, `agy acp`) |
@@ -113,10 +113,10 @@ batonbird --serve ~/.config/batonbird/daemon.json
 ### 2. Zero-Token Mobile Control Plane
 Seven owner-only ephemeral slash commands (`flags: 64`) registered on a single coordinator bot so multi-bot channels stay uncluttered (intentionally omitting `/new` to prevent accidental memory wipes):
 - `/status [current|all]` — uptime, model, pool health, **0-token context token watermark** (`<= 64 KiB` transcript tail), federation listener state, and a `Spawn Clone` modal button on main solo channels.
-- `/quota` — flat Components V2 overview (`v0.13.3`) with 10-block colored progress bars for AGY (Gemini + Claude/GPT), Codex (`app-server`), and Grok (native POSIX PTY `/usage`), 5-minute SWR keepalive, and auto-hiding of uninstalled engines.
-- `/model` — zero-parameter card for live model, reasoning effort, fast mode, and engine switching on headless lanes (read-only on desktop lanes).
+- `/quota` — flat Components V2 overview (`v0.13.3`–`v0.22.0`) with 10-block colored progress bars for AGY (Gemini + Claude/GPT), Codex (`app-server`), and Grok (native PTY `/usage`), 5-minute SWR keepalive, `quota.disabled_pools` hot-reloadable pool opt-out, automatic hiding of stray unlogged-in binaries, and cross-node `force: true` refresh.
+- `/model` — zero-parameter card for live model, reasoning effort, fast mode, and engine switching on headless lanes (with two-step cross-engine confirmation), plus bidirectional timestamped LWW desktop model switching on `desktop_pull` lanes (`v0.20.1`).
 - `/stop` — interrupts active headless turns or engages the collaboration brake.
-- `/jobs` — read-only dashboard over local scheduled jobs (hot-reloadable `quota.jobs_dir` in `v0.13.3`, or `BATONBIRD_JOBS_DIR`) with one-click troubleshooting dispatch; conditionally lists pending persistent one-shot wakes (`batonbird wake add|list|cancel`, `v0.12.1`) when present.
+- `/jobs` — multi-node (`same_owner`) scheduled-jobs dashboard (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with node switcher, dual cadence/recency sub-filters, `🟢 T0 / 🔵 T1 / 🟣 T2` tier dots, generic short `engine` tags, sanitized remote entries, one-click local/remote issue dispatch, and pending persistent one-shot wakes (`batonbird wake add|list|cancel`).
 - `/compact [focus]` — owner-only native compaction on idle private 1:1 channels and clone threads with before/after context watermarks.
 - `/cmd <command> [prompt]` — dynamic autocomplete filtered per active engine.
 
@@ -131,7 +131,7 @@ Supporting mobile polish:
 ### 3. Antigravity Sidecar Desktop Push & Zero-Token Mirroring (`v0.8.2`–`v0.15.0`)
 - **Unified single-read transcript tailing & reliable receipts (`v0.13.4`–`v0.15.0`)**: a reusable `IncrementalTranscriptReader` inside the modular `src/desktop_pull/` runtime shares one `transcript.jsonl` read pass per 1s tick across `PassiveObserverState` and `DesktopMirrorState` (eliminating duplicate file opens and silent-fold re-reads), while sender-side `peer_bus` outcome tracking and truncated JSON unquoting preserve silent trace receipts even when compact transcripts clip long commands.
 - **Official Antigravity Sidecar `desktop_push` (`v0.11.0`–`v0.11.6`)**: opt in with `"delivery": "push"` per route, `local_peer`, or desktop clone (`batonbird clone delivery`) to deliver inbound Discord and peer-bus messages directly via `agentapi send-message` (no `batonbird wait` polling; `peer_bus` and legacy `manual` mode never pass `--as-user`) and report authoritative `GetConversation.runState`. Fail-open `batonbird hook agy-stop-guard` protects `pull` listeners and unreplied owner turns without blocking normal exits.
-- **Single-Write Bridge (`desktop_reply_mode: "auto"`, `v0.13.0`)**: opt-in per `desktop_push` route, desktop clone, or `local_peer` (default `"manual"`, hot-reloadable via `batonbird reload`, fail-closed on restricted domains). Uses `agentapi send-message --as-user` (omitting `--title` and `--model`, prefixed with `📱 Discord`) strictly for human Discord messages with a claim-time normalized FNV-1a anti-echo fingerprint ledger. The final `PLANNER_RESPONSE` (preserving Orchestrator Plan/Execute transitions and async continuations) auto-delivers to Discord as L1 (`reply_to`, continuations `flags: 4096`) while preventing double-sends and suppressing `DesktopGuard` `unreplied_human_turn` prompts.
+- **Single-Write Bridge (`desktop_reply_mode: "auto"`, `v0.13.0`–`v0.20.1`)**: opt-in per `desktop_push` route, desktop clone, or `local_peer` (default `"manual"`, hot-reloadable via `batonbird reload`, fail-closed on restricted domains). Uses `agentapi send-message --as-user --model=<exact_id>` (omitting `--title`, prefixed with `📱 Discord`, failing closed when unresolved) strictly for human Discord messages with a claim-time normalized FNV-1a anti-echo fingerprint ledger. The final `PLANNER_RESPONSE` (preserving Orchestrator Plan/Execute transitions and async continuations) auto-delivers to Discord as L1 (`reply_to`, continuations `flags: 4096`) while preventing double-sends and suppressing `DesktopGuard` `unreplied_human_turn` prompts.
 - **Bidirectional Sidecar commands, desktop clones & lossless rotation (`v0.12.0`)**: spawn desktop Clone Threads directly (`batonbird clone spawn --desktop --brief -`), inheriting `projectId`/`environmentId`, enforcing non-empty bootstrap prompts so follow-up pushes wake reliably, and asynchronously mirroring `rename`/`archive`/`revive` annotations to `UpdateConversation`. Inspect live state via `batonbird sidecar metadata <target>`, and rotate overgrown desktop sessions losslessly via `batonbird session rotate <target> [--handoff <text|->] [--archive-old]` (persisted in `runtime-overrides.json` / `clones.json`, hot-rebinding observers, mirror cursors, `/status`, `/model`, and `DesktopGuard`).
 - **Zero-token EOF turn mirroring**: opt-in `mirror_desktop_turns: true` (`mirror_scope: "user_only" | "all"`) mirrors direct desktop prompts and final assistant replies into Discord as quiet L3 messages with built-in scrubbing for bearer tokens, API keys, PEM blocks, and local filesystem paths, plus `[SILENT]`/`[NO_MIRROR]` wakeup suppression and bootstrap anti-echo. Starts strictly at EOF (`backfill = 0`), persists `mirror-cursors.json` (`0600`), and skips replies already sent via `batonbird reply`/`send`.
 - **Automatic `pull` fallback**: `batonbird wait <actor> --replace` reconnects automatically with exponential backoff across daemon restarts; Gateway startup/reconnect REST catchup closes message windows during restarts.
@@ -153,6 +153,27 @@ Supporting mobile polish:
 - **Clone-to-root peer routing (`v0.10.5`)**: optional `peer_bus.clone_to_root_policy` (`owner_only` default, `allowlist` + `allow_clone_to_roots`, or `same_domain`) lets Clone Threads reach same-domain root bots in 1 hop while keeping cross-owner clone-to-clone links explicit (`clone link`) and `family_restricted` / `shared_room` permanently locked.
 
 ---
+
+- **Multi-node Reverse-WSS, Windows PAL, voice STT & trusted delegates (`v0.16`–`v0.22`)**:
+  - **Windows native PAL (`v0.17.0`–`v0.20.5`)**: `src/platform/` abstracts Named Pipes, Job Objects, Credential Manager, `statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`, `BATONBIRD_HOME` isolation, and hermetic `sidecar install` `--socket` pinning.
+  - **Same-owner multi-node Reverse-WSS (`v0.18.0`–`v0.21.1`)**: modular `src/daemon/federation/` connects outbound-only spoke nodes (zero inbound ports) for exact cross-node `/status`, `/model`, `/quota`, `/stop`, `/compact`, `/cmd`, `/jobs` (with sanitized entries & remote issue dispatch), and Live Cockpit Idle Overview while isolating `cross_owner_peer` nodes.
+  - **Trusted human delegates (`v0.19.0`)**: optional `trusted_delegates` (max `4`, explicit `@Bot`, speaker-attributed headers, JSONL `acting_user` + `resource_owner` audit trail, zero approval/hook bypass).
+  - **Inbound voice STT & image metadata (`v0.20.0`–`v0.20.1`)**: optional `media.audio` ordered fallback (`gemini_interactions` / `openai_compatible` / shell-free `cli`) with quiet expandable L3 transcript echoes + always-on zero-token `WxH` / `[heavy_image]` annotations.
+  - **Scoped member lookup & multi-user `--mention` (`v0.21.0`)**: `batonbird members` resolves authorized route members without privileged `GUILD_MEMBERS` intent; `--mention <owner|uid[,uid...]>` stays L1 push-enabled and decoupled from silent `--mention-bot`.
+  - **Hardening (`v0.20.2`–`v0.20.8`)**: descendant-tree / Job Object liveness across `setsid()`, resilient Discord readback/callback/CDN retries, headless-only `drain`, and `[SYSTEM_RECOVERY]` restart resume.
+
+## Optional Recipes
+
+Keep your starter setup minimal, then enable optional workflows whenever you need them:
+
+| Recipe | What it solves | Guide |
+| :--- | :--- | :--- |
+| **Reaction Hooks** | Zero-token emoji triggers (+ ready-to-run `examples/hooks/apple-reminders.py`) | [`docs/recipes/reaction-hooks.md`](docs/recipes/reaction-hooks.md) |
+| **Voice STT & Image Metadata** | High-accuracy Discord voice transcription + `[heavy_image]` tags | [`docs/recipes/voice-transcription.md`](docs/recipes/voice-transcription.md) |
+| **Live Cockpit** | Single zero-noise status card with Smart Auto-Read | [`docs/recipes/live-cockpit.md`](docs/recipes/live-cockpit.md) |
+| **Scheduled Jobs & Wakes** | Multi-node `/jobs` dashboard + one-shot `batonbird wake` | [`docs/recipes/scheduled-jobs.md`](docs/recipes/scheduled-jobs.md) |
+| **Multi-Node Federation** | Same-owner Reverse-WSS (zero inbound ports) & cross-owner peering | [`docs/recipes/multi-node-federation.md`](docs/recipes/multi-node-federation.md) |
+| **Trusted Delegates** | Explicit `@Bot` human co-operators with audit attribution | [`docs/recipes/trusted-delegates.md`](docs/recipes/trusted-delegates.md) |
 
 ## Architecture
 
@@ -209,7 +230,9 @@ BatonBird follows a least-privilege two-tier permission model on macOS:
 batonbird --version
 batonbird init [--output <path>] [--check-env] [--force] [--json]
 batonbird status [--json] [--stats]
-batonbird drain [--wait-idle <secs>] [--timeout <secs>] [--cancel] [--json]
+batonbird drain [--wait-idle <secs>] [--headless-only] [--timeout <secs>] [--cancel] [--json]
+batonbird members <actor> [--channel <id|alias>] [--include-bots] [--refresh] [--json]
+batonbird wake add --from <actor> [--to <dst>] (--at <RFC3339> | --in <secs>) [--title "<label>"] (--stdin | --body <text|->)
 batonbird reload [--json]
 batonbird delivery set <actor|all> <pull|push> [--json]
 batonbird cockpit seen <channel_id|actor_key|clone_id|--all> [--json]
@@ -260,7 +283,7 @@ cargo clippy --all-targets -- -D warnings
 TMPDIR=/tmp cargo test -- --test-threads=4
 ```
 
-The test suite includes **439 offline unit tests** (436 library + 3 `batonbird-shim`) covering protocol state machines, Sidecar bidirectional commands, loopback federation attack/defense cases, streaming attachments, redaction, and safe log rotation.
+The test suite includes **615+ offline unit tests** (macOS/Linux/Windows lib tests + 3 `batonbird-shim` tests) covering protocol state machines, Sidecar bidirectional commands, Reverse-WSS and loopback federation attack/defense cases, media STT fallback, scoped member lookup, multi-node `/jobs`, streaming attachments, redaction, and safe log rotation.
 
 ## Roadmap
 

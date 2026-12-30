@@ -66,6 +66,8 @@ pub struct QuotaConfig {
     pub codex_cache_path: Option<PathBuf>,
     #[serde(default)]
     pub jobs_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub disabled_pools: Vec<String>,
     #[serde(default = "default_true")]
     pub grok_pty_probe: bool,
     #[serde(default = "default_quota_cache_ttl_secs")]
@@ -80,6 +82,7 @@ impl Default for QuotaConfig {
             grok_cache_path: None,
             codex_cache_path: None,
             jobs_dir: None,
+            disabled_pools: Vec::new(),
             grok_pty_probe: true,
             cache_ttl_secs: default_quota_cache_ttl_secs(),
         }
@@ -1334,6 +1337,7 @@ pub(crate) struct HotDaemonState {
     pub(crate) reaction_hooks: Vec<ReactionHookSpec>,
     pub(crate) peer_bus: PeerBusConfig,
     pub(crate) jobs_dir: Option<PathBuf>,
+    pub(crate) disabled_quota_pools: BTreeSet<String>,
     pub(crate) media: MediaConfig,
 }
 
@@ -1522,6 +1526,14 @@ impl ValidatedDaemon {
             && !valid_abs_no_parent(sock)
         {
             return Err("daemon_socket_invalid");
+        }
+        let mut disabled_quota_pools = BTreeSet::new();
+        for raw in &cfg.quota.disabled_pools {
+            let norm = raw.trim().to_ascii_lowercase();
+            if !matches!(norm.as_str(), "agy" | "codex" | "grok") {
+                return Err("daemon_quota_config");
+            }
+            disabled_quota_pools.insert(norm);
         }
         let mut seen_hook_emojis = BTreeSet::new();
         for hook in &cfg.reaction_hooks {
@@ -2066,6 +2078,7 @@ impl ValidatedDaemon {
             reaction_hooks: cfg.reaction_hooks.clone(),
             peer_bus: cfg.peer_bus.clone(),
             jobs_dir: cfg.quota.jobs_dir.clone(),
+            disabled_quota_pools,
             media: cfg.media.clone(),
         }));
         let compiled = Self {
@@ -2274,6 +2287,20 @@ impl ValidatedDaemon {
             .unwrap_or_else(|_| self.config.quota.jobs_dir.clone())
     }
 
+    pub(crate) fn effective_disabled_quota_pools(&self) -> BTreeSet<String> {
+        self.hot
+            .read()
+            .map(|h| h.disabled_quota_pools.clone())
+            .unwrap_or_else(|_| {
+                self.config
+                    .quota
+                    .disabled_pools
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect()
+            })
+    }
+
     pub(crate) fn hot_media(&self) -> MediaConfig {
         self.hot
             .read()
@@ -2418,8 +2445,10 @@ impl ValidatedDaemon {
         }
         let mut old_quota = self.config.quota.clone();
         old_quota.jobs_dir = None;
+        old_quota.disabled_pools.clear();
         let mut new_quota = fresh.config.quota.clone();
         new_quota.jobs_dir = None;
+        new_quota.disabled_pools.clear();
         if old_quota != new_quota {
             restart_required.push("quota".to_owned());
         }
@@ -2500,6 +2529,16 @@ impl ValidatedDaemon {
             if hot.jobs_dir != fresh.config.quota.jobs_dir {
                 reloaded_fields.push("quota.jobs_dir".to_owned());
             }
+            let fresh_disabled_pools: BTreeSet<String> = fresh
+                .config
+                .quota
+                .disabled_pools
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            if hot.disabled_quota_pools != fresh_disabled_pools {
+                reloaded_fields.push("quota.disabled_pools".to_owned());
+            }
             if hot.media != fresh.config.media {
                 reloaded_fields.push("media".to_owned());
             }
@@ -2512,6 +2551,7 @@ impl ValidatedDaemon {
             hot.reaction_hooks = fresh.config.reaction_hooks.clone();
             hot.peer_bus = fresh.config.peer_bus.clone();
             hot.jobs_dir = fresh.config.quota.jobs_dir.clone();
+            hot.disabled_quota_pools = fresh_disabled_pools;
             hot.media = fresh.config.media.clone();
         }
         HotReloadReport {
@@ -3664,7 +3704,7 @@ mod tests {
         assert_eq!(compiled.effective_jobs_dir(), None);
 
         // Changing cache_ttl_secs still flags restart_required: ["quota"].
-        let mut ttl_doc = base_doc;
+        let mut ttl_doc = base_doc.clone();
         ttl_doc["quota"] = json!({ "cache_ttl_secs": 120 });
         let fresh_ttl = ValidatedDaemon::compile(
             DaemonConfig::from_json_bytes(&serde_json::to_vec(&ttl_doc).unwrap()).unwrap(),
@@ -3673,6 +3713,30 @@ mod tests {
         let r3 = compiled.apply_hot_reload(&fresh_ttl);
         assert!(r3.reloaded_fields.is_empty());
         assert_eq!(r3.restart_required, vec!["quota"]);
+
+        // quota.disabled_pools validates allowed names and hot-reloads cleanly.
+        let mut bad_pool = base_doc.clone();
+        bad_pool["quota"] = json!({ "disabled_pools": ["unknown"] });
+        assert_eq!(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&bad_pool).unwrap()).unwrap()
+            )
+            .unwrap_err(),
+            "daemon_quota_config"
+        );
+        let mut dis_doc = base_doc;
+        dis_doc["quota"] = json!({ "disabled_pools": ["Codex", "codex", "grok"] });
+        let fresh_dis = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&dis_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let r4 = compiled.apply_hot_reload(&fresh_dis);
+        assert_eq!(r4.reloaded_fields, vec!["quota.disabled_pools"]);
+        assert!(r4.restart_required.is_empty());
+        assert_eq!(
+            compiled.effective_disabled_quota_pools(),
+            BTreeSet::from(["codex".to_owned(), "grok".to_owned()])
+        );
     }
 
     #[test]

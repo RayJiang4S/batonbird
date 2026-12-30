@@ -842,3 +842,27 @@ annotation inside `[User Attachments]`).
   Remote idle clone directories are browsable via `<node_id>:<actor>` in
   `bb:cockpit_browse_clones`, while `cross_owner_peer` nodes remain strictly
   confined to the Federation summary drawer.
+
+## Quota Controls, Multi-Node `/jobs` & Disk Observability (`v0.22.0`)
+
+- **Ghost-pool elimination & `quota.disabled_pools`**: Unlogged-in stray CLI
+  binaries (for example an unused `codex` executable with no auth file or
+  configured Codex route) are skipped without launching `codex app-server`.
+  Configure hot-reloadable `"quota": { "disabled_pools": ["codex"] }` (allowed
+  values: `"agy"`, `"codex"`, `"grok"`) to hide and skip probes for specific
+  pools immediately (`batonbird reload`). Cross-node `/quota` refreshes pass
+  `"force": true` on `PATH_CONTROL_QUOTA`.
+- **Multi-node `/jobs` dashboard**: Supports `same_owner` node switcher (`All`
+  or individual node; `cross_owner_peer` stays isolated), 5 views (`Overview`,
+  `Issues`, `Cadence`, `Recent`, `Disabled`) with a header `🔄 Refresh`
+  accessory, dual sub-filters (Cadence: `Frequent` / `Daily` / `Weekly` /
+  `Monthly/Long`; Recent: `Today` / `3d` / `7d` / `Older/New`), 3-color tier
+  dots (`🟢 T0` / `🔵 T1` / `🟣 T2`), sanitized generic short `engine` tags
+  from job JSON (zero hardcoded vendor names), sanitized remote entries (no
+  `last_log`), and one-click local/remote issue dispatch
+  (`PATH_CONTROL_JOBS_DISPATCH`). Remote `/status` cards omit the local-only
+  `Spawn Clone` button.
+- **Disk observability**: `status --json` and `/v1/federation/health` expose
+  read-only `disk_free_bytes` using native `statvfs` (Unix) and
+  `GetDiskFreeSpaceExW` (Windows), walking up to the nearest existing ancestor
+  directory.

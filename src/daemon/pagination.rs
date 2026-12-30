@@ -24,6 +24,7 @@ pub struct PagedCardSession {
     pub title: String,
     pub color: u32,
     pub header_block: Option<String>,
+    pub header_accessory: Option<Value>,
     pub items: Vec<String>,
     pub page_size: usize,
     pub footer: Option<String>,
@@ -50,6 +51,7 @@ impl PagedCardSession {
             title: title.into(),
             color,
             header_block,
+            header_accessory: None,
             items,
             page_size: page_size.max(1),
             footer,
@@ -57,6 +59,11 @@ impl PagedCardSession {
             locale,
             expires_at: Instant::now() + DEFAULT_PAGE_TTL,
         }
+    }
+
+    pub fn with_header_accessory(mut self, header_accessory: Option<Value>) -> Self {
+        self.header_accessory = header_accessory;
+        self
     }
 
     pub fn total_pages(&self) -> usize {
@@ -100,11 +107,13 @@ impl PagedCardSession {
             ));
         }
 
-        components_v2::card_container(
+        components_v2::card_container_v2(
             self.color,
             None,
             &self.title,
             &body,
+            self.header_accessory.clone(),
+            Vec::new(),
             self.footer.as_deref(),
             &rows,
         )

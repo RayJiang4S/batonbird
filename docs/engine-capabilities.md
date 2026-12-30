@@ -1,4 +1,4 @@
-# AI Engine Capability Matrix (`v0.15.0`)
+# AI Engine Capability Matrix (`v0.22.0`)
 
 BatonBird decouples Discord control-plane logic (`/model`, `/compact`, `/cmd`, `/quota`, Clone Thread adoption, live tracing, and wakeups) from individual AI CLIs using a single declarative capability contract defined in [`src/daemon/engine_capabilities.rs`](../src/daemon/engine_capabilities.rs).
 
@@ -18,8 +18,8 @@ Every capability slot for an engine runtime uses one of three explicit states:
 | 2 | `mid_turn_steer` | `native` / `compensated` | `native` | `native` / `compensated` | `compensated` |
 | 3 | `live_trace` | `native` | `native` | `native` | `compensated` |
 | 4 | `narration_filter` | `compensated` / `native` | `native` | `native` | `native` |
-| 5 | `model_switch` | `native` | `unsupported` | `native` | `native` |
-| 6 | `effort_levels` | `low, medium, high, xhigh` | *(none)* | `low, medium, high, xhigh` | `low, medium, high` |
+| 5 | `model_switch` | `native` | `native` (LWW target) | `native` | `native` |
+| 6 | `effort_levels` | `low, medium, high, xhigh` *(Orchestrator ACP: fixed `high`)* | *(app settings / `high` for Orchestrator)* | `low, medium, high, xhigh` | `low, medium, high` |
 | 7 | `fast_mode` | `unsupported` | `unsupported` | `native` | `unsupported` |
 | 8 | `compact` | `native_with_focus` | `unsupported` | `native` / `unsupported` | `unsupported` |
 | 9 | `native_commands` | `goal, plan, grill-me, boost, learn` | *(none)* | `review, plan` / *(none)* | *(none)* |

@@ -463,8 +463,10 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
     match action {
         ButtonAction::QuotaView { .. }
         | ButtonAction::QuotaRefresh { .. }
+        | ButtonAction::JobsNode { .. }
         | ButtonAction::JobsOwner { .. }
         | ButtonAction::JobsView { .. }
+        | ButtonAction::JobsSubfilter { .. }
         | ButtonAction::JobsRefresh { .. } => true,
         ButtonAction::PageTurn { namespace, .. } => namespace == "jobs" || namespace == "stt",
         ButtonAction::SttToggle { .. } => true,
@@ -522,8 +524,10 @@ fn button_action_audit_tag(action: &ButtonAction) -> &'static str {
         ButtonAction::ModelFastToggle { .. } => "model_fast_toggle",
         ButtonAction::LaneCompact { .. } => "lane_compact",
         ButtonAction::LaneRotate { .. } => "lane_rotate",
+        ButtonAction::JobsNode { .. } => "jobs_node",
         ButtonAction::JobsOwner { .. } => "jobs_owner",
         ButtonAction::JobsView { .. } => "jobs_view",
+        ButtonAction::JobsSubfilter { .. } => "jobs_sub",
         ButtonAction::JobsRefresh { .. } => "jobs_refresh",
         ButtonAction::JobsDispatch { .. } => "jobs_dispatch",
         ButtonAction::PageTurn { .. } => "page_turn",
@@ -643,7 +647,14 @@ fn check_and_record_jobs_cooldown(
     None
 }
 
-fn find_owner_solo_channel(daemon: &ValidatedDaemon, owner_actor: &str) -> Option<u64> {
+pub(crate) fn check_jobs_dispatch_cooldown(key: &str) -> Option<u64> {
+    let cooldowns =
+        JOBS_DISPATCH_COOLDOWNS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut map = cooldowns.lock().ok()?;
+    check_and_record_jobs_cooldown(&mut map, key, Instant::now(), JOBS_DISPATCH_COOLDOWN)
+}
+
+pub(crate) fn find_owner_solo_channel(daemon: &ValidatedDaemon, owner_actor: &str) -> Option<u64> {
     daemon
         .routes
         .iter()
@@ -2546,7 +2557,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                 let _ = thread::Builder::new()
                     .name("jobs-fanout".to_owned())
                     .spawn(move || {
-                        let remote_jobs = fed_opt
+                        let remote_res = fed_opt
                             .as_ref()
                             .map(|f| {
                                 f.fanout_same_owner_readonly(
@@ -2556,23 +2567,26 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
                                 )
                             })
                             .unwrap_or_default();
+                        let remote_nodes: Vec<super::jobs::RemoteNodeJobs> = remote_res
+                            .iter()
+                            .map(|(nid, res)| super::jobs::parse_remote_node_jobs(nid, res))
+                            .collect();
                         let jobs_dir = daemon
                             .effective_jobs_dir()
                             .or_else(super::jobs::default_scheduled_jobs_dir);
                         let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
-                        let base_v2 = super::jobs::build_jobs_v2_panel_with_wakes_in(
+                        let v2 = super::jobs::build_jobs_v2_dashboard_in(
                             &snap,
+                            &remote_nodes,
+                            "all",
                             super::jobs::JobsView::Overview,
                             "all",
+                            "all",
+                            now_epoch_secs(),
                             Some(&daemon),
                             locale,
                             Some(&pagination),
                             &wakes,
-                        );
-                        let v2 = super::jobs::append_remote_jobs_sections_to_v2(
-                            base_v2,
-                            &remote_jobs,
-                            locale,
                         );
                         let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
                     });
@@ -2714,7 +2728,7 @@ pub(crate) fn handle_component_interaction(
                             .map(|f| {
                                 f.fanout_same_owner_readonly(
                                     super::federation::control::PATH_CONTROL_QUOTA,
-                                    &json!({ "locale": locale_wire_str(locale) }),
+                                    &json!({ "locale": locale_wire_str(locale), "force": true }),
                                     super::federation::control::REMOTE_FANOUT_TIMEOUT,
                                 )
                             })
@@ -3219,9 +3233,44 @@ pub(crate) fn handle_component_interaction(
                 locale,
             );
         }
-        ButtonAction::JobsOwner { view, owner }
-        | ButtonAction::JobsView { view, owner }
-        | ButtonAction::JobsRefresh { view, owner } => {
+        ButtonAction::JobsNode { .. }
+        | ButtonAction::JobsOwner { .. }
+        | ButtonAction::JobsView { .. }
+        | ButtonAction::JobsSubfilter { .. }
+        | ButtonAction::JobsRefresh { .. } => {
+            let (jv, sub, node_scope, owner_val) = match parsed.action {
+                ButtonAction::JobsNode {
+                    view,
+                    subfilter,
+                    node,
+                    owner,
+                } => (super::jobs::JobsView::parse(&view), subfilter, node, owner),
+                ButtonAction::JobsOwner {
+                    view,
+                    subfilter,
+                    node,
+                    owner,
+                } => (super::jobs::JobsView::parse(&view), subfilter, node, owner),
+                ButtonAction::JobsView { view, node, owner } => (
+                    super::jobs::JobsView::parse(&view),
+                    "all".to_owned(),
+                    node,
+                    owner,
+                ),
+                ButtonAction::JobsSubfilter {
+                    view,
+                    subfilter,
+                    node,
+                    owner,
+                } => (super::jobs::JobsView::parse(&view), subfilter, node, owner),
+                ButtonAction::JobsRefresh {
+                    view,
+                    subfilter,
+                    node,
+                    owner,
+                } => (super::jobs::JobsView::parse(&view), subfilter, node, owner),
+                _ => unreachable!(),
+            };
             if has_same_owner_nodes(ctx) {
                 if !ctx
                     .api
@@ -3237,13 +3286,12 @@ pub(crate) fn handle_component_interaction(
                     .map(|c| c.wakes.list_pending(None))
                     .unwrap_or_default();
                 let fed_opt = ctx.ipc_ctx.and_then(|c| c.federation.clone());
-                let jv = super::jobs::JobsView::parse(&view);
                 let app_id = parsed.application_id;
                 let token = parsed.token;
                 let _ = thread::Builder::new()
                     .name("jobs-btn-fanout".to_owned())
                     .spawn(move || {
-                        let remote_jobs = fed_opt
+                        let remote_res = fed_opt
                             .as_ref()
                             .map(|f| {
                                 f.fanout_same_owner_readonly(
@@ -3253,23 +3301,26 @@ pub(crate) fn handle_component_interaction(
                                 )
                             })
                             .unwrap_or_default();
+                        let remote_nodes: Vec<super::jobs::RemoteNodeJobs> = remote_res
+                            .iter()
+                            .map(|(nid, res)| super::jobs::parse_remote_node_jobs(nid, res))
+                            .collect();
                         let jobs_dir = daemon
                             .effective_jobs_dir()
                             .or_else(super::jobs::default_scheduled_jobs_dir);
                         let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
-                        let base_v2 = super::jobs::build_jobs_v2_panel_with_wakes_in(
+                        let v2 = super::jobs::build_jobs_v2_dashboard_in(
                             &snap,
+                            &remote_nodes,
+                            &node_scope,
                             jv,
-                            &owner,
+                            &sub,
+                            &owner_val,
+                            now_epoch_secs(),
                             Some(&daemon),
                             locale,
                             Some(&pagination),
                             &wakes,
-                        );
-                        let v2 = super::jobs::append_remote_jobs_sections_to_v2(
-                            base_v2,
-                            &remote_jobs,
-                            locale,
                         );
                         let _ = api.patch_interaction_original_v2(&app_id, &token, &v2);
                     });
@@ -3280,15 +3331,18 @@ pub(crate) fn handle_component_interaction(
                 .effective_jobs_dir()
                 .or_else(super::jobs::default_scheduled_jobs_dir);
             let snap = super::jobs::load_jobs_snapshot(jobs_dir.as_deref());
-            let jv = super::jobs::JobsView::parse(&view);
             let pending_wakes = ctx
                 .ipc_ctx
                 .map(|c| c.wakes.list_pending(None))
                 .unwrap_or_default();
-            let v2 = super::jobs::build_jobs_v2_panel_with_wakes_in(
+            let v2 = super::jobs::build_jobs_v2_dashboard_in(
                 &snap,
+                &[],
+                "all",
                 jv,
-                &owner,
+                &sub,
+                &owner_val,
+                now_epoch_secs(),
                 Some(ctx.daemon),
                 locale,
                 Some(ctx.pagination),
@@ -3329,9 +3383,65 @@ pub(crate) fn handle_component_interaction(
         }
         ButtonAction::JobsDispatch {
             view: _,
+            subfilter: _,
+            node: _,
             owner: _,
+            target_node,
             job_id,
         } => {
+            if let Some(remote_node) = target_node.as_deref().filter(|n| *n != "local") {
+                let Some(fed) = ctx.ipc_ctx.and_then(|c| c.federation.clone()) else {
+                    let _ = ctx.api.respond_interaction_ephemeral(
+                        &parsed.interaction_id,
+                        &parsed.token,
+                        locale.pick(
+                            "⚠️ Federation is not enabled on this host.",
+                            "⚠️ 当前主机未启用联邦通道，无法跨机派发。",
+                        ),
+                    );
+                    return;
+                };
+                if !ctx
+                    .api
+                    .respond_interaction_deferred_ephemeral(&parsed.interaction_id, &parsed.token)
+                {
+                    return;
+                }
+                let api = Arc::clone(ctx.api);
+                let node_owned = remote_node.to_owned();
+                let jid_owned = job_id.clone();
+                let app_id = parsed.application_id;
+                let token = parsed.token;
+                let _ = thread::Builder::new()
+                    .name("jobs-remote-dispatch".to_owned())
+                    .spawn(move || {
+                        let card = match fed.call_remote_control(
+                            &node_owned,
+                            super::federation::control::PATH_CONTROL_JOBS_DISPATCH,
+                            &json!({ "job_id": jid_owned, "locale": locale_wire_str(locale) }),
+                            super::federation::control::REMOTE_SLASH_TIMEOUT,
+                        ) {
+                            Ok(resp) => {
+                                let msg = resp["message"].as_str().unwrap_or(locale.pick(
+                                    "✅ Dispatched to remote node.",
+                                    "✅ 已派发至远端节点。",
+                                ));
+                                crate::components_v2::status_notice_card(
+                                    COLOR_GREEN,
+                                    locale.pick("🔧 Remote Job Dispatch", "🔧 跨机任务派发"),
+                                    msg,
+                                    locale.pick(
+                                        "0-Token · Only visible to you",
+                                        "0-Token · 仅自己可见",
+                                    ),
+                                )
+                            }
+                            Err(err) => remote_offline_notice_card(&node_owned, &err, locale),
+                        };
+                        let _ = api.patch_interaction_original_v2(&app_id, &token, &card);
+                    });
+                return;
+            }
             let jobs_dir = ctx
                 .daemon
                 .effective_jobs_dir()
@@ -4109,7 +4219,10 @@ pub(crate) mod tests {
             original_content: String::new(),
             action: ButtonAction::JobsDispatch {
                 view: "overview".to_owned(),
+                subfilter: "all".to_owned(),
+                node: "all".to_owned(),
                 owner: "all".to_owned(),
+                target_node: None,
                 job_id: job_id.clone(),
             },
         };
@@ -4438,16 +4551,33 @@ pub(crate) mod tests {
             ButtonAction::QuotaRefresh {
                 view: "agy".to_owned(),
             },
+            ButtonAction::JobsNode {
+                view: "overview".to_owned(),
+                subfilter: "all".to_owned(),
+                node: "all".to_owned(),
+                owner: "all".to_owned(),
+            },
             ButtonAction::JobsOwner {
                 view: "overview".to_owned(),
+                subfilter: "all".to_owned(),
+                node: "all".to_owned(),
                 owner: "all".to_owned(),
             },
             ButtonAction::JobsView {
                 view: "cadence".to_owned(),
+                node: "all".to_owned(),
+                owner: "all".to_owned(),
+            },
+            ButtonAction::JobsSubfilter {
+                view: "recent".to_owned(),
+                subfilter: "today".to_owned(),
+                node: "all".to_owned(),
                 owner: "all".to_owned(),
             },
             ButtonAction::JobsRefresh {
                 view: "tier".to_owned(),
+                subfilter: "all".to_owned(),
+                node: "all".to_owned(),
                 owner: "all".to_owned(),
             },
             ButtonAction::PageTurn {
@@ -4509,7 +4639,10 @@ pub(crate) mod tests {
             },
             ButtonAction::JobsDispatch {
                 view: "overview".to_owned(),
+                subfilter: "all".to_owned(),
+                node: "all".to_owned(),
                 owner: "all".to_owned(),
+                target_node: None,
                 job_id: "j1".to_owned(),
             },
             ButtonAction::CloneArchive {
@@ -4660,7 +4793,10 @@ pub(crate) mod tests {
             original_content: String::new(),
             action: ButtonAction::JobsDispatch {
                 view: "overview".to_owned(),
+                subfilter: "all".to_owned(),
+                node: "all".to_owned(),
                 owner: "all".to_owned(),
+                target_node: None,
                 job_id: "j1".to_owned(),
             },
         };
@@ -4995,7 +5131,10 @@ pub(crate) mod tests {
             ButtonAction::CockpitClearRecent,
             ButtonAction::JobsDispatch {
                 view: "overview".to_owned(),
+                subfilter: "all".to_owned(),
+                node: "all".to_owned(),
                 owner: "all".to_owned(),
+                target_node: None,
                 job_id: "j1".to_owned(),
             },
         ] {

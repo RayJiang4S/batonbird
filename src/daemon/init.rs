@@ -254,6 +254,17 @@ fn five_step_guide(config_path: &Path) -> Vec<String> {
     ]
 }
 
+fn optional_recipes() -> Vec<String> {
+    vec![
+        "Reaction Hooks (zero-token emoji triggers + examples/hooks/apple-reminders.py): docs/recipes/reaction-hooks.md".to_owned(),
+        "Voice Transcription & Image Metadata (Gemini/OpenAI/CLI STT): docs/recipes/voice-transcription.md".to_owned(),
+        "Live Cockpit (zero-noise dashboard): docs/recipes/live-cockpit.md".to_owned(),
+        "Scheduled Jobs (/jobs & delayed wakes): docs/recipes/scheduled-jobs.md".to_owned(),
+        "Multi-Node Federation (SameOwner Reverse-WSS & CrossOwnerPeer): docs/recipes/multi-node-federation.md".to_owned(),
+        "Trusted Human Delegates (@Bot co-operators): docs/recipes/trusted-delegates.md".to_owned(),
+    ]
+}
+
 pub(crate) fn run_init(opts: &InitOptions) -> Result<Value> {
     let env = detect_environment();
     let home = crate::platform::paths::user_home_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -273,6 +284,7 @@ pub(crate) fn run_init(opts: &InitOptions) -> Result<Value> {
     };
 
     let steps = five_step_guide(&target_path);
+    let recipes = optional_recipes();
     Ok(json!({
         "ok": true,
         "check_env_only": opts.check_env,
@@ -283,6 +295,7 @@ pub(crate) fn run_init(opts: &InitOptions) -> Result<Value> {
         "environment": env.items,
         "launch_agent_template_path": home.join("Library/LaunchAgents/com.batonbird.daemon.plist"),
         "next_steps": steps,
+        "optional_recipes": recipes,
     }))
 }
 
@@ -328,6 +341,16 @@ pub fn format_init_human(resp: &Value) -> String {
         for s in steps {
             if let Some(text) = s.as_str() {
                 lines.push(format!("  {text}"));
+            }
+        }
+    }
+    if let Some(recipes) = resp["optional_recipes"].as_array()
+        && !recipes.is_empty()
+    {
+        lines.push("\nOptional Recipes (configure later as needed):".to_owned());
+        for r in recipes {
+            if let Some(text) = r.as_str() {
+                lines.push(format!("  - {text}"));
             }
         }
     }
@@ -444,6 +467,10 @@ mod tests {
         let human = format_init_human(&r_force);
         assert!(human.contains("5-Step Quick Start:"));
         assert!(human.contains("Message Content Intent"));
+        assert!(human.contains("Optional Recipes"));
+        assert!(human.contains("docs/recipes/reaction-hooks.md"));
+        assert!(human.contains("docs/recipes/trusted-delegates.md"));
+        assert_eq!(r_force["optional_recipes"].as_array().unwrap().len(), 6);
 
         let _ = fs::remove_dir_all(&dir);
     }

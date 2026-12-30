@@ -1,4 +1,4 @@
-# Zero-Trust Cross-Host Federation (`v0.6.0`)
+# Zero-Trust Cross-Host Federation (`v0.6.0`–`v0.22.0`)
 
 BatonBird supports optional, fail-closed, unidirectional cross-host federation
 between independent `batonbird-daemon` nodes over private networks (loopback,
@@ -45,9 +45,10 @@ and single-host behavior is completely unchanged.
    {
      "ok": true,
      "node_id": "host-b",
-     "version": "0.7.2",
+     "version": "0.22.0",
      "uptime_secs": 3600,
      "healthy": true,
+     "disk_free_bytes": 107374182400,
      "bots_online": 2,
      "bots_total": 2,
      "desktop_waiters_online": 1,
@@ -151,6 +152,22 @@ Upgrading multiple federated hosts without cutting off in-flight work:
 > Note: When upgrading *from* `v0.7.3` or earlier (before `batonbird drain`
 > existed), wait for `batonbird status --json` to show `idle: true` before the
 > first restart. Every subsequent upgrade uses `batonbird drain`.
+
+## Same-Owner Multi-Node & Reverse-WSS (`v0.18.0`–`v0.22.0`)
+
+Beyond cross-owner peering (`trust_tier: "cross_owner_peer"`, default), nodes owned by the same operator can set `"trust_tier": "same_owner"` to share one unified Discord control plane across macOS and Windows hosts:
+
+- **Modular layout**: `src/daemon/federation/{mod,auth,leases,transport,direct_http,reverse_tunnel,control}.rs` reuses the exact same `canonical_signing_string`, HMAC-SHA256, nonce cache, and SHA-256-hashed one-shot `reply_token` model across both transports.
+- **Outbound Reverse-WSS (`tunnel_url: "wss://..."`)**: Spoke nodes with **zero inbound ports** dial `wss://<hub>/v1/federation/tunnel` (with optional Cloudflare Access service tokens via Keychain/Credential Manager or env). The Hub multiplexes signed RPC frames down the persistent socket with jittered reconnect backoff.
+- **Control-plane RPC endpoints (`same_owner` only; rejected on `cross_owner_peer`)**:
+  - `POST /v1/federation/control/status_all` — node topology, online counts, and active clone summaries.
+  - `POST /v1/federation/control/quota` — remote quota pools with optional `"force": true` live refresh.
+  - `POST /v1/federation/control/jobs` — sanitized scheduled-job entries (omitting `last_log` bodies) for the Hub `/jobs` switcher.
+  - `POST /v1/federation/control/jobs_dispatch` — one-click Hub → Spoke dispatch for failing jobs after `trust_domain` re-validation.
+  - `POST /v1/federation/control/slash`, `/component`, `/autocomplete` — exact `channel_id` / `thread_id` proxying for `/status` (hiding local-only `Spawn Clone` on remote nodes), `/model`, `/stop`, `/compact`, and `/cmd`.
+- **Disk observability**: `/v1/federation/health` includes read-only `disk_free_bytes` (`statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows).
+
+See [`docs/recipes/multi-node-federation.md`](recipes/multi-node-federation.md) for a minimal Hub + Spoke configuration.
 
 ## CLI Usage
 

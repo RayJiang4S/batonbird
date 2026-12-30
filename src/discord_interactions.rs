@@ -104,21 +104,41 @@ pub enum ButtonAction {
     LaneRotate {
         lane_key: String,
     },
+    JobsNode {
+        view: String,
+        subfilter: String,
+        node: String,
+        owner: String,
+    },
     JobsOwner {
         view: String,
+        subfilter: String,
+        node: String,
         owner: String,
     },
     JobsView {
         view: String,
+        node: String,
+        owner: String,
+    },
+    JobsSubfilter {
+        view: String,
+        subfilter: String,
+        node: String,
         owner: String,
     },
     JobsRefresh {
         view: String,
+        subfilter: String,
+        node: String,
         owner: String,
     },
     JobsDispatch {
         view: String,
+        subfilter: String,
+        node: String,
         owner: String,
+        target_node: Option<String>,
         job_id: String,
     },
     PageTurn {
@@ -187,7 +207,21 @@ fn valid_quota_view(s: &str) -> bool {
 }
 
 fn valid_jobs_view(s: &str) -> bool {
-    matches!(s, "overview" | "cadence" | "tier" | "issues")
+    matches!(s, "overview" | "cadence" | "recent" | "tier" | "issues")
+}
+
+fn valid_jobs_subfilter(s: &str) -> bool {
+    matches!(
+        s,
+        "all" | "rt" | "day" | "wk" | "mo" | "today" | "3d" | "7d" | "old"
+    )
+}
+
+fn valid_jobs_node(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn valid_jobs_owner(s: &str) -> bool {
@@ -278,15 +312,56 @@ pub fn parse_button_interaction(
                 token: tok.to_owned(),
                 value: value.to_owned(),
             }
-        } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_dispatch:") {
-            let (view, owner) = rest.split_once(':')?;
-            if !valid_jobs_view(view) || !valid_jobs_owner(owner) || !valid_job_id(value) {
+        } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_node:") {
+            let mut parts = rest.splitn(3, ':');
+            let view = parts.next()?;
+            let sub = parts.next()?;
+            let owner = parts.next()?;
+            if !valid_jobs_view(view)
+                || !valid_jobs_subfilter(sub)
+                || !valid_jobs_owner(owner)
+                || !valid_jobs_node(value)
+            {
                 return None;
             }
+            ButtonAction::JobsNode {
+                view: view.to_owned(),
+                subfilter: sub.to_owned(),
+                node: value.to_owned(),
+                owner: owner.to_owned(),
+            }
+        } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_dispatch:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            let (view, sub, node, owner) = match parts.as_slice() {
+                [v, o] => (*v, "all", "all", *o),
+                [v, s, n, o] => (*v, *s, *n, *o),
+                _ => return None,
+            };
+            if !valid_jobs_view(view)
+                || !valid_jobs_subfilter(sub)
+                || !valid_jobs_node(node)
+                || !valid_jobs_owner(owner)
+            {
+                return None;
+            }
+            let (target_node, job_id) = if let Some((tn, jid)) = value.split_once(':') {
+                if !valid_jobs_node(tn) || !valid_job_id(jid) {
+                    return None;
+                }
+                (Some(tn.to_owned()), jid.to_owned())
+            } else {
+                if !valid_job_id(value) {
+                    return None;
+                }
+                (None, value.to_owned())
+            };
             ButtonAction::JobsDispatch {
                 view: view.to_owned(),
+                subfilter: sub.to_owned(),
+                node: node.to_owned(),
                 owner: owner.to_owned(),
-                job_id: value.to_owned(),
+                target_node,
+                job_id,
             }
         } else if custom_id == "bb:cockpit_browse_clones" {
             if !valid_cockpit_browse_target(value) {
@@ -296,22 +371,59 @@ pub fn parse_button_interaction(
                 owner_bot: value.to_owned(),
             }
         } else {
-            let view = custom_id.strip_prefix("bb:jobs_owner:")?;
-            if !valid_jobs_view(view) || !valid_jobs_owner(value) {
+            let rest = custom_id.strip_prefix("bb:jobs_owner:")?;
+            let parts: Vec<&str> = rest.split(':').collect();
+            let (view, sub, node) = match parts.as_slice() {
+                [v] => (*v, "all", "all"),
+                [v, s, n] => (*v, *s, *n),
+                _ => return None,
+            };
+            if !valid_jobs_view(view)
+                || !valid_jobs_subfilter(sub)
+                || !valid_jobs_node(node)
+                || !valid_jobs_owner(value)
+            {
                 return None;
             }
             ButtonAction::JobsOwner {
                 view: view.to_owned(),
+                subfilter: sub.to_owned(),
+                node: node.to_owned(),
                 owner: value.to_owned(),
             }
         }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_sub:") {
+        let mut parts = rest.splitn(4, ':');
+        let view = parts.next()?;
+        let sub = parts.next()?;
+        let node = parts.next()?;
+        let owner = parts.next()?;
+        if !valid_jobs_view(view)
+            || !valid_jobs_subfilter(sub)
+            || !valid_jobs_node(node)
+            || !valid_jobs_owner(owner)
+        {
+            return None;
+        }
+        ButtonAction::JobsSubfilter {
+            view: view.to_owned(),
+            subfilter: sub.to_owned(),
+            node: node.to_owned(),
+            owner: owner.to_owned(),
+        }
     } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_view:") {
-        let (view, owner) = rest.split_once(':')?;
-        if !valid_jobs_view(view) || !valid_jobs_owner(owner) {
+        let parts: Vec<&str> = rest.split(':').collect();
+        let (view, node, owner) = match parts.as_slice() {
+            [v, o] => (*v, "all", *o),
+            [v, n, o] => (*v, *n, *o),
+            _ => return None,
+        };
+        if !valid_jobs_view(view) || !valid_jobs_node(node) || !valid_jobs_owner(owner) {
             return None;
         }
         ButtonAction::JobsView {
             view: view.to_owned(),
+            node: node.to_owned(),
             owner: owner.to_owned(),
         }
     } else if let Some(clone_id) = custom_id.strip_prefix("bb:clone_arch:") {
@@ -366,12 +478,23 @@ pub fn parse_button_interaction(
             page,
         }
     } else if let Some(rest) = custom_id.strip_prefix("bb:jobs_refresh:") {
-        let (view, owner) = rest.split_once(':')?;
-        if !valid_jobs_view(view) || !valid_jobs_owner(owner) {
+        let parts: Vec<&str> = rest.split(':').collect();
+        let (view, sub, node, owner) = match parts.as_slice() {
+            [v, o] => (*v, "all", "all", *o),
+            [v, s, n, o] => (*v, *s, *n, *o),
+            _ => return None,
+        };
+        if !valid_jobs_view(view)
+            || !valid_jobs_subfilter(sub)
+            || !valid_jobs_node(node)
+            || !valid_jobs_owner(owner)
+        {
             return None;
         }
         ButtonAction::JobsRefresh {
             view: view.to_owned(),
+            subfilter: sub.to_owned(),
+            node: node.to_owned(),
             owner: owner.to_owned(),
         }
     } else if custom_id == "bb:cockpit_refresh" {

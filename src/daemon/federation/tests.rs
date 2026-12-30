@@ -7,8 +7,8 @@ use super::{
     },
     control::{
         NodeTopologySnapshot, PATH_CONTROL_AUTOCOMPLETE, PATH_CONTROL_COMPONENT, PATH_CONTROL_JOBS,
-        PATH_CONTROL_QUOTA, PATH_CONTROL_SLASH, PATH_CONTROL_STATUS_ALL, RemoteBotSummary,
-        RemoteCloneSummary, RemoteRouteSummary,
+        PATH_CONTROL_JOBS_DISPATCH, PATH_CONTROL_QUOTA, PATH_CONTROL_SLASH,
+        PATH_CONTROL_STATUS_ALL, RemoteBotSummary, RemoteCloneSummary, RemoteRouteSummary,
     },
     direct_http::{
         ActiveConnGuard, FEDERATION_BIND_BACKOFF_SECS, handle_connection, spawn_federation_server,
@@ -2576,4 +2576,374 @@ fn hub_to_spoke_slash_routing_all_commands_unbound_fail_closed_hot_model_and_col
     hub_srv.wake_and_join();
     let _ = fs::remove_dir_all(&spoke_dir);
     let _ = fs::remove_dir_all(&hub_dir);
+}
+
+#[test]
+fn v0220_control_rpc_hides_spawn_clone_sanitizes_jobs_dispatches_and_force_refreshes_quota() {
+    let dir = temp_dir("v0220-ctrl");
+    let jobs_dir = dir.join("jobs");
+    fs::create_dir_all(jobs_dir.join("jobs")).unwrap();
+    fs::create_dir_all(jobs_dir.join("state")).unwrap();
+    fs::write(
+        jobs_dir.join("jobs/sample.json"),
+        serde_json::to_vec(&json!({
+            "owner": "worker",
+            "jobs": [
+                {
+                    "id": "job-ok",
+                    "title": "Healthy Check",
+                    "owner": "worker",
+                    "enabled": true,
+                    "tier": "T0",
+                    "engine": "local-script",
+                    "cron": "0 8 * * *"
+                },
+                {
+                    "id": "job-fail",
+                    "title": "Broken Check",
+                    "owner": "worker",
+                    "enabled": true,
+                    "tier": "T1",
+                    "engine": "cli-tool",
+                    "cron": "*/15 * * * *"
+                },
+                {
+                    "id": "job-restricted",
+                    "title": "Restricted Job",
+                    "owner": "secret-bot",
+                    "enabled": true,
+                    "tier": "T0",
+                    "engine": "local-script",
+                    "cron": "0 9 * * *"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        jobs_dir.join("state/last-run.json"),
+        serde_json::to_vec(&json!({
+            "job-ok": {
+                "status": "ok",
+                "timestamp": "2026-12-30T08:00:00Z",
+                "rc": 0,
+                "log": "/secret/local/path/ok.log"
+            },
+            "job-fail": {
+                "status": "failed",
+                "timestamp": "2026-12-30T08:15:00Z",
+                "rc": 1,
+                "log": "/secret/local/path/fail.log"
+            },
+            "job-restricted": {
+                "status": "failed",
+                "timestamp": "2026-12-30T09:00:00Z",
+                "rc": 1,
+                "log": "/secret/restricted.log"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let state_dir = dir.join("state");
+    let q_worker = dir.join("q-worker");
+    let q_secret = dir.join("q-secret");
+    let doc = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": state_dir,
+        "quota": {
+            "jobs_dir": jobs_dir,
+            "disabled_pools": ["codex"]
+        },
+        "federation": {
+            "enabled": true,
+            "node_id": "spoke-v0220",
+            "listen_addr": "",
+            "nodes": [
+                {
+                    "node_id": "hub-v0220",
+                    "trust_tier": "same_owner",
+                    "allowed_trust_domains": ["work"],
+                    "tunnel_url": "wss://example.com/v1/federation/tunnel",
+                    "secret_env": "BATONBIRD_TEST_FED_SECRET",
+                    "allow_outbound_to": [],
+                    "allow_inbound_from": [{"from_actor": "lead", "to_actor": "worker"}]
+                }
+            ]
+        },
+        "bots": [
+            {"actor_key": "worker", "bot": 10, "keychain_service": "svc", "keychain_account": "acct1"},
+            {"actor_key": "secret-bot", "bot": 11, "keychain_service": "svc", "keychain_account": "acct2"}
+        ],
+        "routes": [
+            {
+                "lane_key": "worker-solo",
+                "channel": 200,
+                "bot_actor": "worker",
+                "trust_domain": "work",
+                "mode": "active",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": q_worker, "conversation": "11111111-2222-3333-4444-555555555555"}
+            },
+            {
+                "lane_key": "secret-solo",
+                "channel": 201,
+                "bot_actor": "secret-bot",
+                "trust_domain": "personal",
+                "mode": "active",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": q_secret, "conversation": "22222222-2222-3333-4444-555555555555"}
+            }
+        ]
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut qs = BTreeMap::new();
+    qs.insert("worker".to_owned(), DesktopQueue::open(&q_worker).unwrap());
+    qs.insert(
+        "secret-bot".to_owned(),
+        DesktopQueue::open(&q_secret).unwrap(),
+    );
+    let hub = Arc::new(DesktopHub::new(qs));
+    let fed = Arc::new(
+        FederationManager::open_with_config(
+            daemon.config.federation.clone().unwrap(),
+            &daemon.config.state_dir,
+            BTreeMap::from([(
+                "hub-v0220".to_owned(),
+                b"0123456789abcdef0123456789abcdef".to_vec(),
+            )]),
+        )
+        .unwrap(),
+    );
+    let grok_cache = dir.join("grok-quota.json");
+    let codex_cache = dir.join("codex-quota.json");
+    fs::write(
+        &grok_cache,
+        serde_json::to_vec(&json!({
+            "windows": [{"remaining_percent": 60}],
+            "observed_at": "2026-12-30T08:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &codex_cache,
+        serde_json::to_vec(&json!({
+            "windows": [{"remaining_percent": 80}],
+            "observed_at": "2026-12-30T08:00:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut qs_store = QuotaStore::new(
+        Duration::from_secs(300),
+        None,
+        grok_cache.clone(),
+        codex_cache,
+    );
+    qs_store.attach_hot_for_test(Arc::clone(&daemon.hot));
+    let quota_store = Arc::new(qs_store);
+    fed.set_quota_store(Arc::clone(&quota_store));
+
+    struct NoopMw;
+    impl ureq::middleware::Middleware for NoopMw {
+        fn handle(
+            &self,
+            _: ureq::http::Request<ureq::SendBody>,
+            _: ureq::middleware::MiddlewareNext,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let body = json!({"id":"10","bot":true}).to_string();
+            Ok(ureq::http::Response::builder()
+                .status(200)
+                .body(ureq::Body::builder().data(body.into_bytes()))?)
+        }
+    }
+    let worker_api = Arc::new(
+        crate::preview::DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(NoopMw),
+            std::num::NonZeroU64::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: Some(Arc::clone(&hub)),
+        telemetry: Arc::new(DaemonTelemetry::new(&daemon)),
+        socket_path: dir.join("d.sock"),
+        clients: BTreeMap::from([("worker".to_owned(), worker_api)]),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::new(super::super::clone::CloneRegistry::open(&state_dir).unwrap()),
+        conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+        overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        )),
+        model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+            &daemon,
+        )),
+        explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(super::super::ask::AskStore::new()),
+        session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+        federation: Some(Arc::clone(&fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+
+    // 1. Remote `/status` hides local-only `Spawn Clone` button (`bb:clone_modal:`).
+    let (st_status, body_status) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_SLASH,
+        &json!({
+            "command": "status",
+            "channel_id": 200,
+            "is_owner": true,
+            "locale": "en",
+            "options": {"scope": "current"}
+        }),
+    );
+    assert_eq!(st_status, 200, "remote status failed: {body_status}");
+    assert!(
+        !body_status.to_string().contains("bb:clone_modal:"),
+        "remote /status leaked Spawn Clone button: {body_status}"
+    );
+
+    // 2. `PATH_CONTROL_JOBS` returns sanitized entries (no `last_log`, no restricted owner).
+    let (st_jobs, body_jobs) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_JOBS,
+        &json!({"locale": "en"}),
+    );
+    assert_eq!(st_jobs, 200);
+    let jobs_text = body_jobs.to_string();
+    assert!(
+        !jobs_text.contains("last_log"),
+        "leaked last_log: {jobs_text}"
+    );
+    assert!(
+        !jobs_text.contains("/secret/local/path"),
+        "leaked local path: {jobs_text}"
+    );
+    assert!(
+        !jobs_text.contains("job-restricted"),
+        "leaked restricted job: {jobs_text}"
+    );
+    let entries = body_jobs["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["id"] == "job-fail" && e["engine"] == "cli-tool")
+    );
+
+    // 3. `PATH_CONTROL_JOBS_DISPATCH` guards bad/missing/restricted/healthy and dispatches failing job.
+    let (s400, _) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_JOBS_DISPATCH,
+        &json!({"locale": "en"}),
+    );
+    assert_eq!(s400, 400);
+    let (s404, _) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_JOBS_DISPATCH,
+        &json!({"job_id": "no-such-job", "locale": "en"}),
+    );
+    assert_eq!(s404, 404);
+    let (s403, _) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_JOBS_DISPATCH,
+        &json!({"job_id": "job-restricted", "locale": "en"}),
+    );
+    assert_eq!(s403, 403);
+    let (s_ok, b_ok) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_JOBS_DISPATCH,
+        &json!({"job_id": "job-ok", "locale": "en"}),
+    );
+    assert_eq!(s_ok, 200);
+    assert_eq!(b_ok["dispatched"], false);
+    let (s_disp, b_disp) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_JOBS_DISPATCH,
+        &json!({"job_id": "job-fail", "locale": "en"}),
+    );
+    assert_eq!(s_disp, 200, "dispatch failed: {b_disp}");
+    assert_eq!(b_disp["dispatched"], true, "got {b_disp}");
+
+    // 4. `PATH_CONTROL_QUOTA` with `force: true` refreshes and respects `disabled_pools`.
+    let (st_q1, b_q1) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_QUOTA,
+        &json!({"locale": "en", "force": false}),
+    );
+    assert_eq!(st_q1, 200);
+    let pools_q1 = b_q1["pools"].as_array().unwrap();
+    assert!(
+        !pools_q1.iter().any(|p| p["pool"] == "codex"),
+        "disabled codex pool leaked: {b_q1}"
+    );
+    assert!(
+        pools_q1
+            .iter()
+            .any(|p| p["pool"] == "grok" && p["section"].as_str().unwrap_or("").contains("60%")),
+        "expected grok 60% on initial fetch: {b_q1}"
+    );
+    fs::write(
+        &grok_cache,
+        serde_json::to_vec(&json!({
+            "windows": [{"remaining_percent": 45}],
+            "observed_at": "2026-12-30T08:05:00Z"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let (st_q2, b_q2) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        "hub-v0220",
+        PATH_CONTROL_QUOTA,
+        &json!({"locale": "en", "force": true}),
+    );
+    assert_eq!(st_q2, 200);
+    let pools_q2 = b_q2["pools"].as_array().unwrap();
+    assert!(
+        !pools_q2.iter().any(|p| p["pool"] == "codex"),
+        "disabled codex pool leaked on force refresh: {b_q2}"
+    );
+    assert!(
+        pools_q2
+            .iter()
+            .any(|p| p["pool"] == "grok" && p["section"].as_str().unwrap_or("").contains("45%")),
+        "expected grok 45% after force refresh: {b_q2}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

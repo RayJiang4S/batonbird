@@ -12,12 +12,12 @@ When the configured `owner` adds a matching emoji in your server, BatonBird extr
 
 ## 2. Example: Save Any Message to Apple Reminders
 
-This repository ships a ready-to-use, stdlib-only script at [`examples/hooks/apple-reminders.py`](../../examples/hooks/apple-reminders.py) that passes arguments directly via `osascript` `argv` (zero shell interpolation).
+This repository ships a ready-to-use, stdlib-only script at [`examples/hooks/apple-reminders.py`](../../examples/hooks/apple-reminders.py) that passes arguments directly via `osascript` `argv` (zero shell interpolation). Because Apple Reminders notes are plain text, the script puts `jump_url` on line 1 (directly clickable on iOS/macOS and never truncated by long summaries), followed by a blank line and bounded summary, with `---` and a `[bb:<channel_id>:<message_id>]` anchor pinned at the bottom.
 
 Test it offline first:
 
 ```sh
-echo '{"emoji":"📌","extracted_title":"Review PR #42","extracted_text":"Check migration safety","jump_url":"https://discord.com/channels/1/2/3"}' \
+echo '{"emoji":"📌","channel_id":"2","message_id":"3","extracted_title":"Review PR #42","extracted_text":"Check migration safety","jump_url":"https://discord.com/channels/1/2/3"}' \
   | /usr/bin/python3 examples/hooks/apple-reminders.py --list Inbox --dry-run
 ```
 

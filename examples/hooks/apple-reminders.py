@@ -61,23 +61,46 @@ def build_reminder(payload: dict) -> tuple[str, str]:
     )
     title = clip(str(title).replace("\n", " "), 120) or "Discord follow-up"
 
-    body_parts: list[str] = []
+    jump_url = str(payload.get("jump_url") or "").strip()
+
+    summary_parts: list[str] = []
     extracted = str(payload.get("extracted_text") or "").strip()
     raw_content = str(payload.get("content") or "").strip()
     if extracted:
-        body_parts.append(extracted)
+        summary_parts.append(extracted)
     elif raw_content:
-        body_parts.append(raw_content)
+        summary_parts.append(raw_content)
 
     ref_text = str(payload.get("referenced_text") or "").strip()
     if ref_text and ref_text not in extracted:
-        body_parts.append(f"Referenced:\n{ref_text}")
+        summary_parts.append(f"Referenced:\n{ref_text}")
 
-    jump_url = str(payload.get("jump_url") or "").strip()
-    if jump_url:
-        body_parts.append(f"Link: {jump_url}")
+    channel_id = str(payload.get("channel_id") or "").strip()
+    message_id = str(payload.get("message_id") or "").strip()
+    if channel_id and message_id:
+        footer = f"---\n[bb:{channel_id}:{message_id}]"
+    elif message_id:
+        footer = f"---\n[bb:{message_id}]"
+    else:
+        footer = ""
 
-    body = clip("\n\n".join(body_parts), 4000)
+    # Pin jump_url at line 1 and the [bb:...] anchor at the bottom so long
+    # summaries can never truncate either field in plain-text Apple Reminders.
+    max_body = 4000
+    summary = "\n\n".join(summary_parts).strip()
+    if summary:
+        reserved = 0
+        if jump_url:
+            reserved += len(jump_url) + 2
+        if footer:
+            reserved += len(footer) + 2
+        budget = max(max_body - reserved, 0)
+        summary = clip(summary, budget) if budget > 0 else ""
+
+    body_parts = [part for part in (jump_url, summary, footer) if part]
+    body = "\n\n".join(body_parts)
+    if len(body) > max_body:
+        body = clip(body, max_body)
     return title, body
 
 

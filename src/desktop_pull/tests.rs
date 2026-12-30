@@ -196,6 +196,7 @@ fn unix_socket_ipc_wait_replace_and_progress_work_offline() {
             DesktopIpcRequest::SidecarCommandResult { .. } => json!({"ok": true}),
             DesktopIpcRequest::SidecarMetadata { .. } => json!({"ok": true}),
             DesktopIpcRequest::HandoffExport { .. } => json!({"ok": true}),
+            DesktopIpcRequest::Members { .. } => json!({"ok": true, "members": []}),
         }),
     )
     .unwrap();
@@ -269,6 +270,7 @@ fn unix_socket_ipc_wait_replace_and_progress_work_offline() {
             text: Some("ok".to_owned()),
             react: None,
             mention_bot: None,
+            mention_users: Vec::new(),
             mention_owner: false,
             badge_only: false,
             silent: false,

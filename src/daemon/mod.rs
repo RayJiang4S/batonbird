@@ -373,6 +373,23 @@ fn start() -> Result<()> {
                 Err("handoff_export_failed")
             }
         }
+        "members" => {
+            let (socket, req, as_json) = cli::parse_cli_members_args(&args)?;
+            let resp = ipc_call_with_timeout(&socket, &req, Duration::from_secs(20))?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_members_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("members_failed")
+            }
+        }
         "cockpit" => {
             let (socket, target, all, as_json) = cli::parse_cli_cockpit_args(&args)?;
             let resp = ipc_call(&socket, &DesktopIpcRequest::CockpitSeen { target, all })?;

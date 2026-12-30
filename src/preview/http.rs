@@ -19,6 +19,39 @@ pub(crate) const DEFAULT_SCOPE_RETRY_BACKOFF: Duration = Duration::from_millis(3
 const SCOPE_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const POST_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SCOPE_CACHE_ENTRIES: usize = 128;
+pub(crate) const MEMBER_PROFILE_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_MEMBER_PROFILE_CACHE_ENTRIES: usize = 256;
+
+type MemberCacheEntry = (Instant, i64, GuildMemberProfile);
+
+/// Minimal non-sensitive Discord Guild member profile fetched via targeted
+/// `GET /guilds/{guild}/members/{user}` (requires zero privileged intents).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GuildMemberProfile {
+    pub(crate) user_id: u64,
+    pub(crate) username: Option<String>,
+    pub(crate) global_name: Option<String>,
+    pub(crate) server_nick: Option<String>,
+    pub(crate) is_bot: bool,
+    pub(crate) in_guild: bool,
+}
+
+impl GuildMemberProfile {
+    pub(crate) fn display_name(&self) -> Option<&str> {
+        self.server_nick
+            .as_deref()
+            .or(self.global_name.as_deref())
+            .or(self.username.as_deref())
+    }
+}
+
+enum MemberGetOutcome {
+    Ok(Value),
+    NotFound,
+    Denied,
+    RateLimited(Value),
+    Transient,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ScopeCacheKey {
@@ -299,6 +332,73 @@ impl PreviewHttp {
         ScopeGetOutcome::Transient
     }
 
+    /// Targeted single-member REST GET helper (`GET /guilds/{guild}/members/{user}`).
+    /// Distinguishes `404 NotFound` (user not in guild) from other `4xx` denials.
+    fn send_member_get(&self, path: &str, retry_backoff: Duration) -> MemberGetOutcome {
+        const BACKOFF_MULTIPLIERS: [u32; 3] = [1, 3, 8];
+        let agent = self.scope_agent.as_ref().unwrap_or(&self.agent);
+        for attempt in 0..=BACKOFF_MULTIPLIERS.len() {
+            let Ok(request) = Request::builder()
+                .method("GET")
+                .uri(format!("https://discord.com/api/v10{path}"))
+                .header("Authorization", self.authorization.clone())
+                .body(Vec::<u8>::new())
+            else {
+                return MemberGetOutcome::Transient;
+            };
+            let outcome = match agent.run(request) {
+                Ok(mut reply) => {
+                    let status = reply.status().as_u16();
+                    if status == 200 {
+                        match reply
+                            .body_mut()
+                            .with_config()
+                            .limit(65536)
+                            .read_to_vec()
+                            .ok()
+                            .and_then(|data| String::from_utf8(data).ok())
+                            .and_then(|text| crate::turn_stream::decode_json(text.as_bytes()).ok())
+                        {
+                            Some(parsed) => MemberGetOutcome::Ok(parsed),
+                            None => MemberGetOutcome::Transient,
+                        }
+                    } else if status == 429 {
+                        let mut result = json!({"status": 429});
+                        let mut headers = reply.headers().get_all("retry-after").iter();
+                        if let Some(value) = headers.next()
+                            && let Ok(raw) = value.to_str()
+                            && headers.next().is_none()
+                        {
+                            result["retry_after"] = json!(raw);
+                        }
+                        if let Ok(data) = reply.body_mut().with_config().limit(65536).read_to_vec()
+                            && let Ok(text) = String::from_utf8(data)
+                        {
+                            result["body"] = json!(text);
+                        }
+                        return MemberGetOutcome::RateLimited(result);
+                    } else if status == 404 {
+                        return MemberGetOutcome::NotFound;
+                    } else if (400..500).contains(&status) {
+                        return MemberGetOutcome::Denied;
+                    } else {
+                        MemberGetOutcome::Transient
+                    }
+                }
+                Err(_) => MemberGetOutcome::Transient,
+            };
+            if matches!(outcome, MemberGetOutcome::Ok(_)) {
+                return outcome;
+            }
+            if let Some(&mult) = BACKOFF_MULTIPLIERS.get(attempt)
+                && !retry_backoff.is_zero()
+            {
+                std::thread::sleep(retry_backoff.saturating_mul(mult));
+            }
+        }
+        MemberGetOutcome::Transient
+    }
+
     /// Read-only GET helper for bounded message list sweeps (512 KiB limit, 5s timeout).
     fn send_list_get(&self, path: &str) -> Option<Value> {
         let agent = self.scope_agent.as_ref().unwrap_or(&self.agent);
@@ -472,6 +572,7 @@ pub struct DiscordPreview {
     cooldown: Mutex<Option<Instant>>,
     thread_patch_cooldowns: Mutex<BTreeMap<(ThreadPatchBucket, NonZeroU64), Instant>>,
     scope_cache: Mutex<BTreeMap<ScopeCacheKey, Instant>>,
+    member_cache: Mutex<BTreeMap<(u64, u64), MemberCacheEntry>>,
     last_post_errors: Mutex<BTreeMap<u64, DiscordHttpError>>,
     scope_cache_ttl: Duration,
     scope_retry_backoff: Duration,
@@ -494,6 +595,7 @@ impl DiscordPreview {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            member_cache: Mutex::new(BTreeMap::new()),
             last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -664,6 +766,22 @@ impl DiscordPreview {
         mention_bot: Option<u64>,
         attachments: &[CodeAttachment],
     ) -> Option<NonZeroU64> {
+        let single = mention_bot.filter(|id| *id != 0);
+        let users = single.as_slice();
+        self.send_standalone_segment_with_mentions(channel, text, flags, users, attachments)
+    }
+
+    /// Send a standalone message (no `message_reference`) with explicit flags,
+    /// deduplicated `allowed_mentions.users` (capped at 10, `parse: []`), and
+    /// optional text attachments.
+    pub fn send_standalone_segment_with_mentions(
+        &self,
+        channel: NonZeroU64,
+        text: &str,
+        flags: u64,
+        mention_users: &[u64],
+        attachments: &[CodeAttachment],
+    ) -> Option<NonZeroU64> {
         if text.trim().is_empty()
             || text.encode_utf16().count() > 2000
             || text.contains('\0')
@@ -673,9 +791,13 @@ impl DiscordPreview {
         }
         let mut req =
             crate::discord_projection::post_followup_with_flags(channel.get(), text, flags);
-        if let Some(bot_id) = mention_bot.filter(|id| *id != 0) {
+        let users: Vec<String> = crate::lane_runtime::dedup_mention_users(mention_users)
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect();
+        if !users.is_empty() {
             req["body"]["allowed_mentions"] =
-                json!({"parse":[], "users":[bot_id.to_string()], "replied_user":false});
+                json!({"parse":[], "users":users, "replied_user":false});
         }
         let raw = self.send_json_or_multipart(&req, attachments)?;
         let ack = crate::turn_stream::decode_json(&raw).ok()?;
@@ -699,13 +821,13 @@ impl DiscordPreview {
         notify_replied_user: bool,
         attachments: &[CodeAttachment],
     ) -> Option<NonZeroU64> {
-        self.send_reply_segment_with_mention(
+        self.send_reply_segment_with_mentions(
             channel,
             reply_to,
             text,
             flags,
             notify_replied_user,
-            None,
+            &[],
             attachments,
         )
     }
@@ -724,6 +846,31 @@ impl DiscordPreview {
         mention_user: Option<u64>,
         attachments: &[CodeAttachment],
     ) -> Option<NonZeroU64> {
+        let single = mention_user.filter(|id| *id != 0);
+        self.send_reply_segment_with_mentions(
+            channel,
+            reply_to,
+            text,
+            flags,
+            notify_replied_user,
+            single.as_slice(),
+            attachments,
+        )
+    }
+
+    /// Like `send_reply_segment`, adding deduplicated explicit user/bot IDs in
+    /// `allowed_mentions.users` (capped at 10, `parse: []`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_reply_segment_with_mentions(
+        &self,
+        channel: NonZeroU64,
+        reply_to: NonZeroU64,
+        text: &str,
+        flags: u64,
+        notify_replied_user: bool,
+        mention_users: &[u64],
+        attachments: &[CodeAttachment],
+    ) -> Option<NonZeroU64> {
         if text.trim().is_empty()
             || text.encode_utf16().count() > 2000
             || text.contains('\0')
@@ -731,22 +878,14 @@ impl DiscordPreview {
         {
             return None;
         }
-        let mut req = crate::discord_projection::post_with_options(
+        let mut req = crate::discord_projection::post_reply_with_mentions(
             channel.get(),
             reply_to.get(),
             text,
             flags,
+            mention_users,
             notify_replied_user,
         );
-        if let Some(uid) = mention_user.filter(|id| *id != 0) {
-            let eff_ping = notify_replied_user
-                && (flags & crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS == 0);
-            req["body"]["allowed_mentions"] = json!({
-                "parse": [],
-                "users": [uid.to_string()],
-                "replied_user": eff_ping
-            });
-        }
         req["body"]["message_reference"]["fail_if_not_exists"] = json!(false);
         let raw = self.send_json_or_multipart(&req, attachments)?;
         let ack = crate::turn_stream::decode_json(&raw).ok()?;
@@ -2507,6 +2646,97 @@ impl DiscordPreview {
         self.gateway_scope_checked(guild, channel, bot).ok()
     }
 
+    /// Fetch a single Guild member's minimal display profile via REST
+    /// (`GET /guilds/{guild}/members/{user_id}`, zero privileged intents required),
+    /// cached in memory for 300s unless `force_refresh` is true.
+    /// Returns `(profile, served_from_cache, fetched_at_epoch)`.
+    pub(crate) fn fetch_guild_member_profile(
+        &self,
+        guild: u64,
+        user_id: u64,
+        force_refresh: bool,
+    ) -> Result<(GuildMemberProfile, bool, i64), &'static str> {
+        if guild == 0 || user_id == 0 {
+            return Err("member_lookup_invalid");
+        }
+        let key = (guild, user_id);
+        let now = Instant::now();
+        if !force_refresh
+            && let Ok(mut cache) = self.member_cache.lock()
+            && let Some((expires_at, fetched_epoch, profile)) = cache.get(&key).cloned()
+        {
+            if expires_at > now {
+                return Ok((profile, true, fetched_epoch));
+            }
+            cache.remove(&key);
+        }
+        if self.blocked_until().is_some() {
+            return Err("member_lookup_rate_limited");
+        }
+        let clean_opt = |v: &Value| {
+            v.as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let profile = match self.http.send_member_get(
+            &format!("/guilds/{guild}/members/{user_id}"),
+            self.scope_retry_backoff,
+        ) {
+            MemberGetOutcome::Ok(val) => {
+                if val["user"]["id"].as_str() != Some(user_id.to_string().as_str()) {
+                    return Err("member_lookup_invalid");
+                }
+                GuildMemberProfile {
+                    user_id,
+                    username: clean_opt(&val["user"]["username"]),
+                    global_name: clean_opt(&val["user"]["global_name"]),
+                    server_nick: clean_opt(&val["nick"]),
+                    is_bot: val["user"]["bot"] == true,
+                    in_guild: true,
+                }
+            }
+            MemberGetOutcome::NotFound => GuildMemberProfile {
+                user_id,
+                username: None,
+                global_name: None,
+                server_nick: None,
+                is_bot: false,
+                in_guild: false,
+            },
+            MemberGetOutcome::Denied => return Err("member_lookup_denied"),
+            MemberGetOutcome::RateLimited(body) => {
+                let until = crate::discord_projection::retry_ms_from_response(&body)
+                    .and_then(|delay| now.checked_add(Duration::from_millis(delay)))
+                    .unwrap_or(now + Duration::from_secs(120));
+                self.hold_until(until);
+                return Err("member_lookup_rate_limited");
+            }
+            MemberGetOutcome::Transient => return Err("member_lookup_transient"),
+        };
+        let fetched_epoch = crate::live_trace::now_epoch_secs();
+        if let Ok(mut cache) = self.member_cache.lock() {
+            cache.retain(|_, (exp, _, _)| *exp > now);
+            if cache.len() >= MAX_MEMBER_PROFILE_CACHE_ENTRIES
+                && let Some(oldest) = cache
+                    .iter()
+                    .min_by_key(|(_, (exp, _, _))| *exp)
+                    .map(|(k, _)| *k)
+            {
+                cache.remove(&oldest);
+            }
+            cache.insert(
+                key,
+                (
+                    now + MEMBER_PROFILE_CACHE_TTL,
+                    fetched_epoch,
+                    profile.clone(),
+                ),
+            );
+        }
+        Ok((profile, false, fetched_epoch))
+    }
+
     /// Verify via Discord REST that a configured `trusted_delegates` user is
     /// a non-bot member of `guild`.
     pub(crate) fn verify_human_guild_member(
@@ -2860,16 +3090,16 @@ impl DiscordPreview {
         self.send_json_or_multipart(&expected, attachments)
     }
 
-    /// Single attempt for a controlled collaboration first reply with explicit
-    /// Discord `flags`, at most one peer mention, optional `replied_user` ping,
-    /// and optional text attachments.
+    /// Single attempt for a reserved final reply with explicit Discord `flags`,
+    /// deduplicated `allowed_mentions.users` (capped at 10, `parse: []`), optional
+    /// `replied_user` ping, and optional text attachments.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn final_collab_reply_with_ping(
+    pub(crate) fn final_reply_with_mentions(
         &self,
         channel: u64,
         id: u64,
         flags: u64,
-        mention_bot: Option<u64>,
+        mention_users: &[u64],
         notify_replied_user: bool,
         attachments: &[CodeAttachment],
         request: &Value,
@@ -2884,12 +3114,12 @@ impl DiscordPreview {
         {
             return None;
         }
-        let mut expected = crate::discord_projection::post_collab_with_options(
+        let mut expected = crate::discord_projection::post_reply_with_mentions(
             channel,
             id,
             answer,
             flags,
-            mention_bot,
+            mention_users,
             notify_replied_user,
         );
         expected["body"]["nonce"] = json!(format!("bb:r:{id}"));
@@ -3216,6 +3446,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            member_cache: Mutex::new(BTreeMap::new()),
             last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -3327,6 +3558,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            member_cache: Mutex::new(BTreeMap::new()),
             last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -3361,6 +3593,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            member_cache: Mutex::new(BTreeMap::new()),
             last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -3414,6 +3647,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            member_cache: Mutex::new(BTreeMap::new()),
             last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -3484,6 +3718,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            member_cache: Mutex::new(BTreeMap::new()),
             last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -3567,6 +3802,7 @@ mod tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            member_cache: Mutex::new(BTreeMap::new()),
             last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: DEFAULT_SCOPE_RETRY_BACKOFF,
@@ -3960,6 +4196,7 @@ mod scope_tests {
             cooldown: Mutex::new(None),
             thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
             scope_cache: Mutex::new(BTreeMap::new()),
+            member_cache: Mutex::new(BTreeMap::new()),
             last_post_errors: Mutex::new(BTreeMap::new()),
             scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
             scope_retry_backoff: Duration::from_millis(1),
@@ -5082,5 +5319,81 @@ mod scope_tests {
         .unwrap();
         assert!(!api_400.respond_interaction_ephemeral_v2("1234", "tok", &card));
         assert_eq!(calls_400.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fetch_guild_member_profile_caches_handles_404_and_403_and_precedence() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct MemberMw {
+            calls: Arc<AtomicUsize>,
+        }
+        impl ureq::middleware::Middleware for MemberMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let path = req.uri().path();
+                if path.ends_with("/users/@me") {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(br#"{"id":"11","bot":true}"#.to_vec()))
+                        .unwrap());
+                }
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (status, body) = match path {
+                    "/api/v10/guilds/3/members/101" => (
+                        200,
+                        r#"{"nick":"Nick In Guild","user":{"id":"101","username":"uname","global_name":"GlobalName","bot":false}}"#,
+                    ),
+                    "/api/v10/guilds/3/members/102" => (
+                        200,
+                        r#"{"nick":null,"user":{"id":"102","username":"uname2","global_name":"Global2","bot":false}}"#,
+                    ),
+                    "/api/v10/guilds/3/members/103" => (404, r#"{"code":10007}"#),
+                    "/api/v10/guilds/3/members/104" => (403, r#"{"code":50001}"#),
+                    _ => (404, r#"{}"#),
+                };
+                Ok(ureq::http::Response::builder()
+                    .status(status)
+                    .body(ureq::Body::builder().data(body.as_bytes().to_vec()))
+                    .unwrap())
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(MemberMw {
+                calls: Arc::clone(&calls),
+            }),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap()
+        .with_scope_tuning(Duration::from_secs(60), Duration::ZERO);
+
+        let (p1, cached1, _) = api.fetch_guild_member_profile(3, 101, false).unwrap();
+        assert!(!cached1);
+        assert!(p1.in_guild);
+        assert_eq!(p1.display_name(), Some("Nick In Guild"));
+        let (p1b, cached1b, _) = api.fetch_guild_member_profile(3, 101, false).unwrap();
+        assert!(cached1b);
+        assert_eq!(p1b, p1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let (_, cached1c, _) = api.fetch_guild_member_profile(3, 101, true).unwrap();
+        assert!(!cached1c);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let (p2, _, _) = api.fetch_guild_member_profile(3, 102, false).unwrap();
+        assert_eq!(p2.display_name(), Some("Global2"));
+
+        let (p3, _, _) = api.fetch_guild_member_profile(3, 103, false).unwrap();
+        assert!(!p3.in_guild);
+        assert_eq!(p3.display_name(), None);
+
+        assert_eq!(
+            api.fetch_guild_member_profile(3, 104, false).unwrap_err(),
+            "member_lookup_denied"
+        );
     }
 }

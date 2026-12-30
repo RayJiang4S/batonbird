@@ -208,46 +208,77 @@ pub(crate) fn send_standalone_with_options(
     } else {
         mention_owner.filter(|id| *id != 0)
     };
-    let eff_mention = eff_owner.or(mention_bot.filter(|id| *id != 0));
-    let suffix_utf16 = eff_owner
-        .map(|uid| {
-            crate::lane_runtime::owner_subtext_mention(uid)
-                .encode_utf16()
-                .count()
-                + 1
-        })
+    let users = eff_owner.as_slice();
+    send_standalone_with_mentions(
+        api,
+        channel,
+        plan,
+        base_flags,
+        mention_bot,
+        users,
+        reply_anchor,
+    )
+}
+
+/// Send a standalone or reply-anchored final message using `DeliveryPlan`:
+/// - `mention_users` receives bottom `-# <@missing...>` subtext ONLY for UIDs
+///   not already inline in **segment 0** (UTF-16 budget reserved on segment 0)
+///   and populates segment 0 `allowed_mentions.users`.
+/// - `mention_bot` keeps peer bot mention semantics on segment 0 only (without
+///   appending a bottom subtext line).
+/// - Continuations (`idx >= 1`) stay L3 silent with `allowed_mentions.parse: []`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_standalone_with_mentions(
+    api: &DiscordPreview,
+    channel: Id,
+    plan: &DeliveryPlan,
+    base_flags: u64,
+    mention_bot: Option<u64>,
+    mention_users: &[u64],
+    reply_anchor: Option<(Id, bool)>,
+) -> Result<Vec<Id>> {
+    let eff_users = crate::lane_runtime::dedup_mention_users(mention_users);
+    let mut seg0_allowed = eff_users.clone();
+    if let Some(bot_id) = mention_bot.filter(|id| *id != 0)
+        && !seg0_allowed.contains(&bot_id)
+        && seg0_allowed.len() < crate::lane_runtime::MAX_USER_MENTIONS
+    {
+        seg0_allowed.push(bot_id);
+    }
+    let suffix_utf16 = crate::lane_runtime::users_subtext_mention(&eff_users)
+        .map(|s| s.encode_utf16().count() + 1)
         .unwrap_or(0);
 
     if let Some(ref pkg) = plan.overflow {
         let sum_text =
-            crate::lane_runtime::append_owner_subtext_mention(&pkg.summary_text, eff_owner);
+            crate::lane_runtime::append_user_subtext_mentions(&pkg.summary_text, &eff_users);
         if sum_text.encode_utf16().count() <= 2000 {
             let seg_flags = segment_flags(base_flags, 0, &sum_text);
             let sent = if let Some((anchor, ping)) = reply_anchor {
-                api.send_reply_segment_with_mention(
+                api.send_reply_segment_with_mentions(
                     channel,
                     anchor,
                     &sum_text,
                     seg_flags,
                     ping,
-                    eff_mention,
+                    &seg0_allowed,
                     std::slice::from_ref(&pkg.attachment),
                 )
                 .or_else(|| {
-                    api.send_standalone_segment(
+                    api.send_standalone_segment_with_mentions(
                         channel,
                         &sum_text,
                         seg_flags,
-                        eff_mention,
+                        &seg0_allowed,
                         std::slice::from_ref(&pkg.attachment),
                     )
                 })
             } else {
-                api.send_standalone_segment(
+                api.send_standalone_segment_with_mentions(
                     channel,
                     &sum_text,
                     seg_flags,
-                    eff_mention,
+                    &seg0_allowed,
                     std::slice::from_ref(&pkg.attachment),
                 )
             };
@@ -261,11 +292,11 @@ pub(crate) fn send_standalone_with_options(
         2000usize.saturating_sub(suffix_utf16),
     )
     .map_err(|_| "split_reply_failed")?;
-    let parts = crate::lane_runtime::append_owner_subtext_to_first_segment(raw_parts, eff_owner);
+    let parts = crate::lane_runtime::append_user_subtext_to_first_segment(raw_parts, &eff_users);
     let mut sent_ids = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
         let seg_flags = segment_flags(base_flags, idx, part);
-        let seg_mention = if idx == 0 { eff_mention } else { None };
+        let seg_mentions: &[u64] = if idx == 0 { &seg0_allowed } else { &[] };
         let seg_att: &[CodeAttachment] = if idx == 0 && plan.overflow.is_none() {
             &plan.inline.attachments
         } else {
@@ -274,36 +305,56 @@ pub(crate) fn send_standalone_with_options(
         let sent = if idx == 0
             && let Some((anchor, ping)) = reply_anchor
         {
-            api.send_reply_segment_with_mention(
+            api.send_reply_segment_with_mentions(
                 channel,
                 anchor,
                 part,
                 seg_flags,
                 ping,
-                seg_mention,
+                seg_mentions,
                 seg_att,
             )
             .or_else(|| {
                 (!seg_att.is_empty()).then(|| {
-                    api.send_reply_segment_with_mention(
+                    api.send_reply_segment_with_mentions(
                         channel,
                         anchor,
                         part,
                         seg_flags,
                         ping,
-                        seg_mention,
+                        seg_mentions,
                         &[],
                     )
                 })?
             })
-            .or_else(|| api.send_standalone_segment(channel, part, seg_flags, seg_mention, &[]))
+            .or_else(|| {
+                api.send_standalone_segment_with_mentions(
+                    channel,
+                    part,
+                    seg_flags,
+                    seg_mentions,
+                    &[],
+                )
+            })
         } else {
-            api.send_standalone_segment(channel, part, seg_flags, seg_mention, seg_att)
-                .or_else(|| {
-                    (!seg_att.is_empty()).then(|| {
-                        api.send_standalone_segment(channel, part, seg_flags, seg_mention, &[])
-                    })?
-                })
+            api.send_standalone_segment_with_mentions(
+                channel,
+                part,
+                seg_flags,
+                seg_mentions,
+                seg_att,
+            )
+            .or_else(|| {
+                (!seg_att.is_empty()).then(|| {
+                    api.send_standalone_segment_with_mentions(
+                        channel,
+                        part,
+                        seg_flags,
+                        seg_mentions,
+                        &[],
+                    )
+                })?
+            })
         }
         .ok_or("discord_send_failed")?;
         sent_ids.push(sent);

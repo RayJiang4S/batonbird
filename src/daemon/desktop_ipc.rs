@@ -7,14 +7,15 @@ use crate::{
     discord::{ReservedFollowup, ReservedHomeSegment, ReservedReply},
     discord_projection::{
         FLAG_SUPPRESS_EMBEDS, FLAG_SUPPRESS_NOTIFICATIONS, SplitReplyError, post_collab_with_flags,
-        post_collab_with_options, post_followup_with_flags, post_with_options, split_reply_typed,
+        post_followup_with_flags, post_reply_with_mentions, post_with_options, split_reply_typed,
         split_reply_typed_with_first_limit,
     },
     lane_runtime::{
-        Result, append_owner_subtext_mention, append_owner_subtext_to_first_segment,
-        discord_jump_url, ensure_mention_prefix, extract_deterministic_summary,
-        format_bridge_receipt, format_home_collab_header, leading_terminal_prefix,
-        owner_subtext_mention, parse_collab_handoff, strip_peer_bot_mentions, wire_text,
+        MAX_USER_MENTIONS, Result, append_user_subtext_mentions,
+        append_user_subtext_to_first_segment, dedup_mention_users, discord_jump_url,
+        ensure_mention_prefix, extract_deterministic_summary, format_bridge_receipt,
+        format_home_collab_header, leading_terminal_prefix, parse_collab_handoff,
+        strip_peer_bot_mentions, users_subtext_mention, wire_text,
     },
     presentation::{
         CodeAttachment, RenderContext, RenderEngine, render_for_discord_delivery_with_options,
@@ -76,6 +77,18 @@ pub(crate) fn resolve_desktop_target_route<'a>(
                 .ok_or("desktop_route_not_found");
         }
         let target_alias = raw.to_ascii_lowercase();
+        if target_alias == "shared" {
+            let mut matches = daemon.routes.iter().filter(|r| {
+                r.spec.mode.is_live()
+                    && r.bot.actor_key == bot
+                    && matches!(r.spec.surface, RouteSurfaceSpec::SharedLocked { .. })
+            });
+            let first = matches.next().ok_or("desktop_route_not_found")?;
+            if matches.next().is_some() {
+                return Err("ambiguous_channel");
+            }
+            return Ok(first);
+        }
         return daemon
             .routes
             .iter()
@@ -97,15 +110,22 @@ pub(crate) fn resolve_desktop_target_route<'a>(
             .find(|r| r.spec.mode.is_live() && r.spec.lane_key == item.lane_key)
             .ok_or("desktop_route_not_found");
     }
-    daemon
+    if let Some(solo) = daemon.routes.iter().find(|r| {
+        r.spec.mode.is_live()
+            && r.bot.actor_key == bot
+            && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+    }) {
+        return Ok(solo);
+    }
+    let mut live_for_bot = daemon
         .routes
         .iter()
-        .find(|r| {
-            r.spec.mode.is_live()
-                && r.bot.actor_key == bot
-                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
-        })
-        .ok_or("desktop_route_not_found")
+        .filter(|r| r.spec.mode.is_live() && r.bot.actor_key == bot);
+    let first = live_for_bot.next().ok_or("desktop_route_not_found")?;
+    if live_for_bot.next().is_some() {
+        return Err("ambiguous_channel");
+    }
+    Ok(first)
 }
 
 fn clear_soft_stale_for_desktop_actor(ctx: &DesktopIpcContext, actor: &str) {
@@ -510,6 +530,12 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             search,
             last,
         } => handle_handoff_export(ctx, &target, engine.as_deref(), search.as_deref(), last),
+        DesktopIpcRequest::Members {
+            actor,
+            channel,
+            include_bots,
+            refresh,
+        } => handle_members(ctx, &actor, channel.as_deref(), include_bots, refresh),
         DesktopIpcRequest::CloneRename { clone_id, name } => {
             super::clone::handle_clone_rename(ctx, &clone_id, &name)
         }
@@ -540,6 +566,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             text,
             react,
             mention_bot,
+            mention_users,
             mention_owner,
             badge_only,
             silent,
@@ -549,7 +576,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             let Some(hub) = ctx.hub.as_ref() else {
                 return json!({"ok": false, "error": "desktop_hub_missing"});
             };
-            handle_desktop_send_ex(
+            handle_desktop_send_with_mentions(
                 ctx,
                 hub,
                 &bot,
@@ -558,6 +585,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
                 text.as_deref(),
                 react.as_deref(),
                 mention_bot,
+                &mention_users,
                 mention_owner,
                 badge_only,
                 silent,
@@ -567,6 +595,399 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             .unwrap_or_else(|e| json!({"ok": false, "error": e}))
         }
     }
+}
+
+const MAX_MEMBERS_LOOKUP: usize = 32;
+const MEMBER_LOOKUP_CONCURRENCY: usize = 4;
+
+#[derive(Clone)]
+struct MemberCandidate {
+    uid: u64,
+    is_owner: bool,
+    is_delegate: bool,
+    is_allowed_sender: bool,
+    is_bot: bool,
+    actor_key: Option<String>,
+}
+
+fn push_member_candidate(list: &mut Vec<MemberCandidate>, cand: MemberCandidate) {
+    if cand.uid == 0 {
+        return;
+    }
+    if let Some(existing) = list.iter_mut().find(|c| c.uid == cand.uid) {
+        existing.is_owner |= cand.is_owner;
+        existing.is_delegate |= cand.is_delegate;
+        existing.is_allowed_sender |= cand.is_allowed_sender;
+        existing.is_bot |= cand.is_bot;
+        if existing.actor_key.is_none() {
+            existing.actor_key = cand.actor_key;
+        }
+    } else {
+        list.push(cand);
+    }
+}
+
+fn resolve_members_target<'a>(
+    ctx: &'a DesktopIpcContext,
+    actor: &str,
+    channel_arg: Option<&str>,
+) -> Result<(
+    &'a Arc<DiscordPreview>,
+    CompiledRoute,
+    Option<super::clone::CloneRecord>,
+    &'static str,
+)> {
+    let trimmed_ch = channel_arg.map(str::trim).filter(|s| !s.is_empty());
+    // 1. Active clone ID directly.
+    if let Some(rec) = ctx.clones.get(actor)
+        && rec.status == super::clone::CloneStatus::Active
+    {
+        if let Some(ch_raw) = trimmed_ch {
+            let matches_clone = ch_raw
+                .parse::<u64>()
+                .map(|n| n == rec.thread_id)
+                .unwrap_or_else(|_| ch_raw.eq_ignore_ascii_case(&rec.clone_id));
+            if !matches_clone {
+                return Err("route_not_found");
+            }
+        }
+        let api = ctx
+            .clients
+            .get(&rec.owner_bot)
+            .ok_or("desktop_bot_unknown")?;
+        let synth =
+            super::clone::synthesize_compiled_route(&ctx.daemon, &rec).ok_or("route_not_found")?;
+        return Ok((api, synth, Some(rec), "clone_thread"));
+    }
+    // 2. Desktop clone actor.
+    if let Some((rec, owner_api, synth, _)) =
+        resolve_desktop_clone_target(ctx, actor, trimmed_ch, None)
+    {
+        return Ok((owner_api, synth, Some(rec), "clone_thread"));
+    }
+    // 3. Configured bot actor (optionally targeting one of its active clones or routes).
+    let api = ctx.clients.get(actor).ok_or("actor_not_found")?;
+    if let Some(ch_raw) = trimmed_ch {
+        let matched_clone = ctx.clones.list(Some(actor), false).into_iter().find(|c| {
+            ch_raw
+                .parse::<u64>()
+                .map(|n| n == c.thread_id)
+                .unwrap_or_else(|_| ch_raw.eq_ignore_ascii_case(&c.clone_id))
+        });
+        if let Some(rec) = matched_clone {
+            let synth = super::clone::synthesize_compiled_route(&ctx.daemon, &rec)
+                .ok_or("route_not_found")?;
+            return Ok((api, synth, Some(rec), "clone_thread"));
+        }
+    }
+    let route =
+        resolve_desktop_target_route(&ctx.daemon, actor, trimmed_ch, None).map_err(|e| {
+            if e == "ambiguous_channel" {
+                e
+            } else {
+                "route_not_found"
+            }
+        })?;
+    let surface_label = match route.spec.surface {
+        RouteSurfaceSpec::PrivateSolo => "private_solo",
+        RouteSurfaceSpec::SharedLocked { .. } => "shared_locked",
+        RouteSurfaceSpec::PrivateCollab { .. } => "private_collab",
+    };
+    Ok((api, route.clone(), None, surface_label))
+}
+
+/// Read-only scoped member lookup (`batonbird members`, Scheme 1A).
+/// Resolves route-authorized members via targeted `GET /guilds/{guild}/members/{uid}`
+/// REST calls without requiring privileged `GUILD_MEMBERS` intent.
+fn handle_members(
+    ctx: &DesktopIpcContext,
+    actor: &str,
+    channel_arg: Option<&str>,
+    include_bots: bool,
+    refresh: bool,
+) -> Value {
+    let actor = actor.trim();
+    if actor.is_empty() {
+        return json!({"ok": false, "error": "missing_actor"});
+    }
+    let (api, route, clone_rec, surface_label) =
+        match resolve_members_target(ctx, actor, channel_arg) {
+            Ok(v) => v,
+            Err(e) => return json!({"ok": false, "error": e}),
+        };
+    let owner_uid = ctx.daemon.config.owner.get();
+    let guild_id = ctx.daemon.config.guild.get();
+    let self_bot_uid = route.bot.bot.get();
+    let mut candidates: Vec<MemberCandidate> = Vec::new();
+    match &clone_rec {
+        Some(rec) => {
+            push_member_candidate(
+                &mut candidates,
+                MemberCandidate {
+                    uid: owner_uid,
+                    is_owner: true,
+                    is_delegate: false,
+                    is_allowed_sender: true,
+                    is_bot: false,
+                    actor_key: None,
+                },
+            );
+            if let Some(owner_solo) = ctx.daemon.routes.iter().find(|r| {
+                r.spec.mode.is_live()
+                    && r.bot.actor_key == rec.owner_bot
+                    && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            }) {
+                for did in ctx.daemon.delegates_for_route(owner_solo) {
+                    push_member_candidate(
+                        &mut candidates,
+                        MemberCandidate {
+                            uid: did,
+                            is_owner: false,
+                            is_delegate: true,
+                            is_allowed_sender: true,
+                            is_bot: false,
+                            actor_key: None,
+                        },
+                    );
+                }
+            }
+            if include_bots {
+                push_member_candidate(
+                    &mut candidates,
+                    MemberCandidate {
+                        uid: self_bot_uid,
+                        is_owner: false,
+                        is_delegate: false,
+                        is_allowed_sender: false,
+                        is_bot: true,
+                        actor_key: Some(rec.owner_bot.clone()),
+                    },
+                );
+            }
+        }
+        None => match &route.spec.surface {
+            RouteSurfaceSpec::PrivateSolo => {
+                push_member_candidate(
+                    &mut candidates,
+                    MemberCandidate {
+                        uid: owner_uid,
+                        is_owner: true,
+                        is_delegate: false,
+                        is_allowed_sender: true,
+                        is_bot: false,
+                        actor_key: None,
+                    },
+                );
+                for did in ctx.daemon.delegates_for_route(&route) {
+                    push_member_candidate(
+                        &mut candidates,
+                        MemberCandidate {
+                            uid: did,
+                            is_owner: false,
+                            is_delegate: true,
+                            is_allowed_sender: true,
+                            is_bot: false,
+                            actor_key: None,
+                        },
+                    );
+                }
+                if include_bots {
+                    push_member_candidate(
+                        &mut candidates,
+                        MemberCandidate {
+                            uid: self_bot_uid,
+                            is_owner: false,
+                            is_delegate: false,
+                            is_allowed_sender: false,
+                            is_bot: true,
+                            actor_key: Some(route.bot.actor_key.clone()),
+                        },
+                    );
+                }
+            }
+            RouteSurfaceSpec::SharedLocked {
+                allowed_senders, ..
+            } => {
+                for sid in allowed_senders {
+                    let uid = sid.get();
+                    push_member_candidate(
+                        &mut candidates,
+                        MemberCandidate {
+                            uid,
+                            is_owner: uid == owner_uid,
+                            is_delegate: false,
+                            is_allowed_sender: true,
+                            is_bot: false,
+                            actor_key: None,
+                        },
+                    );
+                }
+                if !candidates.iter().any(|c| c.uid == owner_uid) {
+                    push_member_candidate(
+                        &mut candidates,
+                        MemberCandidate {
+                            uid: owner_uid,
+                            is_owner: true,
+                            is_delegate: false,
+                            is_allowed_sender: false,
+                            is_bot: false,
+                            actor_key: None,
+                        },
+                    );
+                }
+                if include_bots {
+                    push_member_candidate(
+                        &mut candidates,
+                        MemberCandidate {
+                            uid: self_bot_uid,
+                            is_owner: false,
+                            is_delegate: false,
+                            is_allowed_sender: false,
+                            is_bot: true,
+                            actor_key: Some(route.bot.actor_key.clone()),
+                        },
+                    );
+                }
+            }
+            RouteSurfaceSpec::PrivateCollab { .. } => {
+                push_member_candidate(
+                    &mut candidates,
+                    MemberCandidate {
+                        uid: owner_uid,
+                        is_owner: true,
+                        is_delegate: false,
+                        is_allowed_sender: true,
+                        is_bot: false,
+                        actor_key: None,
+                    },
+                );
+                if let Some(cr) = &route.collab {
+                    for &bid in &cr.allowed_bots {
+                        if bid == self_bot_uid && !include_bots {
+                            continue;
+                        }
+                        let ak = ctx
+                            .daemon
+                            .bots
+                            .values()
+                            .find(|b| b.bot.get() == bid)
+                            .map(|b| b.actor_key.clone())
+                            .or_else(|| {
+                                cr.peers
+                                    .iter()
+                                    .find(|(_, p)| p.transport_bot_id == bid)
+                                    .map(|(k, _)| k.clone())
+                            });
+                        push_member_candidate(
+                            &mut candidates,
+                            MemberCandidate {
+                                uid: bid,
+                                is_owner: false,
+                                is_delegate: false,
+                                is_allowed_sender: true,
+                                is_bot: true,
+                                actor_key: ak,
+                            },
+                        );
+                    }
+                }
+            }
+        },
+    }
+    let truncated = candidates.len() > MAX_MEMBERS_LOOKUP;
+    candidates.truncate(MAX_MEMBERS_LOOKUP);
+
+    let mut members_out: Vec<Value> = Vec::with_capacity(candidates.len());
+    let mut all_cached = !candidates.is_empty();
+    let mut latest_epoch = 0i64;
+    type MemberFetchOutcome =
+        std::result::Result<(crate::preview::GuildMemberProfile, bool, i64), &'static str>;
+    for chunk in candidates.chunks(MEMBER_LOOKUP_CONCURRENCY) {
+        let results: Vec<(&MemberCandidate, MemberFetchOutcome)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|cand| {
+                    scope.spawn(move || {
+                        (
+                            cand,
+                            api.fetch_guild_member_profile(guild_id, cand.uid, refresh),
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for (cand, res) in results {
+            match res {
+                Ok((profile, from_cache, ep)) => {
+                    all_cached &= from_cache;
+                    latest_epoch = latest_epoch.max(ep);
+                    let display = profile
+                        .display_name()
+                        .map(str::to_owned)
+                        .or_else(|| cand.actor_key.clone())
+                        .unwrap_or_else(|| cand.uid.to_string());
+                    let mut obj = json!({
+                        "uid": cand.uid.to_string(),
+                        "mention": format!("<@{}>", cand.uid),
+                        "username": profile.username,
+                        "global_name": profile.global_name,
+                        "server_nick": profile.server_nick,
+                        "display_name": display,
+                        "is_owner": cand.is_owner,
+                        "is_delegate": cand.is_delegate,
+                        "is_allowed_sender": cand.is_allowed_sender,
+                        "is_bot": cand.is_bot || profile.is_bot,
+                        "in_guild": profile.in_guild,
+                    });
+                    if let Some(ref ak) = cand.actor_key {
+                        obj["actor_key"] = json!(ak);
+                    }
+                    members_out.push(obj);
+                }
+                Err(err @ ("member_lookup_denied" | "member_lookup_rate_limited")) => {
+                    return json!({"ok": false, "error": err});
+                }
+                Err(_) => {
+                    all_cached = false;
+                    let mut obj = json!({
+                        "uid": cand.uid.to_string(),
+                        "mention": format!("<@{}>", cand.uid),
+                        "username": Value::Null,
+                        "global_name": Value::Null,
+                        "server_nick": Value::Null,
+                        "display_name": cand.actor_key.clone().unwrap_or_else(|| cand.uid.to_string()),
+                        "is_owner": cand.is_owner,
+                        "is_delegate": cand.is_delegate,
+                        "is_allowed_sender": cand.is_allowed_sender,
+                        "is_bot": cand.is_bot,
+                        "in_guild": Value::Null,
+                        "lookup_error": "transient",
+                    });
+                    if let Some(ref ak) = cand.actor_key {
+                        obj["actor_key"] = json!(ak);
+                    }
+                    members_out.push(obj);
+                }
+            }
+        }
+    }
+    if latest_epoch == 0 {
+        latest_epoch = crate::live_trace::now_epoch_secs();
+    }
+    json!({
+        "ok": true,
+        "actor": actor,
+        "lane_key": route.spec.lane_key,
+        "channel_id": route.spec.channel.get().to_string(),
+        "surface": surface_label,
+        "trust_domain": route.spec.trust_domain,
+        "source": "route_config+discord_member_rest",
+        "cached": all_cached,
+        "fetched_at_epoch": latest_epoch,
+        "truncated": truncated,
+        "members": members_out,
+    })
 }
 
 fn handle_handoff_export(
@@ -774,6 +1195,7 @@ pub(crate) fn handle_desktop_send(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_desktop_send_ex(
     ctx: &DesktopIpcContext,
@@ -784,6 +1206,41 @@ pub(crate) fn handle_desktop_send_ex(
     text_opt: Option<&str>,
     react_opt: Option<&str>,
     mention_bot_opt: Option<u64>,
+    mention_owner_opt: bool,
+    badge_only: bool,
+    silent_opt: bool,
+    plain: bool,
+    is_reply: bool,
+) -> Result<Value> {
+    handle_desktop_send_with_mentions(
+        ctx,
+        hub,
+        bot,
+        channel_arg,
+        reply_to_arg,
+        text_opt,
+        react_opt,
+        mention_bot_opt,
+        &[],
+        mention_owner_opt,
+        badge_only,
+        silent_opt,
+        plain,
+        is_reply,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_desktop_send_with_mentions(
+    ctx: &DesktopIpcContext,
+    hub: &DesktopHub,
+    bot: &str,
+    channel_arg: Option<&str>,
+    reply_to_arg: Option<u64>,
+    text_opt: Option<&str>,
+    react_opt: Option<&str>,
+    mention_bot_opt: Option<u64>,
+    mention_users_opt: &[u64],
     mention_owner_opt: bool,
     badge_only: bool,
     silent_opt: bool,
@@ -870,20 +1327,61 @@ pub(crate) fn handle_desktop_send_ex(
         (plan.inline.text, plan.inline.attachments, plan.overflow)
     };
 
-    // Enforce whitelist on explicit mention_bot for collab routes and strict L3 silence.
+    // Resolve explicit human `--mention` targets (L1 by default, L2 with `--badge-only`,
+    // stripped under `--silent`) and keep `--mention-bot` strictly for L3 peer-bot handoffs.
     let owner_uid = ctx.daemon.config.owner.get();
     let strict_silent = silent_opt && !badge_only;
+    let mut raw_humans: Vec<u64> = Vec::new();
+    if mention_owner_opt || (badge_only && mention_users_opt.is_empty()) {
+        raw_humans.push(owner_uid);
+    }
+    for &uid in mention_users_opt {
+        if uid != 0 && !raw_humans.contains(&uid) {
+            raw_humans.push(uid);
+        }
+    }
+    if raw_humans.len() > MAX_USER_MENTIONS {
+        return Err("too_many_mentions");
+    }
+    if !raw_humans.is_empty() {
+        let mut allowed_humans = std::collections::BTreeSet::from([owner_uid]);
+        match &scope_route.spec.surface {
+            RouteSurfaceSpec::PrivateSolo => {
+                allowed_humans.extend(ctx.daemon.delegates_for_route(scope_route));
+            }
+            RouteSurfaceSpec::SharedLocked {
+                allowed_senders, ..
+            } => {
+                allowed_humans.extend(allowed_senders.iter().map(|id| id.get()));
+            }
+            RouteSurfaceSpec::PrivateCollab { .. } => {}
+        }
+        let configured_bot_ids: std::collections::BTreeSet<u64> =
+            ctx.daemon.bots.values().map(|b| b.bot.get()).collect();
+        if raw_humans
+            .iter()
+            .any(|uid| configured_bot_ids.contains(uid) || !allowed_humans.contains(uid))
+        {
+            return Err("mention_target_not_allowed");
+        }
+    }
+    let effective_human_mentions: Vec<u64> = if strict_silent {
+        Vec::new()
+    } else {
+        raw_humans
+    };
+    let has_human_mention = !effective_human_mentions.is_empty();
     let want_owner_badge = (mention_owner_opt || badge_only) && !strict_silent;
-    let mut allowed_mention = mention_bot_opt.filter(|id| *id != 0);
-    if strict_silent && allowed_mention == Some(owner_uid) {
-        allowed_mention = None;
+    let mut allowed_bot_mention = mention_bot_opt.filter(|id| *id != 0);
+    if strict_silent && allowed_bot_mention == Some(owner_uid) {
+        allowed_bot_mention = None;
     }
     let is_collab = route.collab.is_some();
     if let Some(cr) = &route.collab
-        && let Some(mid) = allowed_mention
+        && let Some(mid) = allowed_bot_mention
         && !cr.allowed_bots.contains(&mid)
     {
-        allowed_mention = None;
+        allowed_bot_mention = None;
     }
     let terminal_prefix = leading_terminal_prefix(&formatted);
     let is_terminal = terminal_prefix.is_some();
@@ -915,15 +1413,17 @@ pub(crate) fn handle_desktop_send_ex(
     {
         let (parsed_target, _) = parse_collab_handoff(&formatted, cr);
         let target_peer = parsed_target.or_else(|| {
-            allowed_mention.and_then(|uid| cr.peers.values().find(|p| p.transport_bot_id == uid))
+            allowed_bot_mention
+                .and_then(|uid| cr.peers.values().find(|p| p.transport_bot_id == uid))
         });
         let initiator_bot = item.sender_is_bot.then_some(item.sender_id);
         let out_mention = if terminal_prefix == Some("[完结]") {
             initiator_bot
         } else {
-            allowed_mention.or_else(|| target_peer.map(|p| p.transport_bot_id))
+            allowed_bot_mention.or_else(|| target_peer.map(|p| p.transport_bot_id))
         };
         let home_base_flags = if !want_owner_badge
+            && !has_human_mention
             && (item.sender_is_bot || (!is_terminal && out_mention.is_some()))
         {
             base_flags | FLAG_SUPPRESS_NOTIFICATIONS
@@ -1059,43 +1559,57 @@ pub(crate) fn handle_desktop_send_ex(
         && let Some(orig) = Id::new(item.msg_id)
         && let Some(sender_id) = Id::new(item.sender_id)
     {
-        // L1 human reply uses native `replied_user: true` with zero `@owner` text clutter.
-        // L2 `--badge-only` reply sets `flags |= 4096`, `replied_user: false`, and bottom `-# <@owner>`.
-        // L3 `--silent` reply sets `flags |= 4096`, `replied_user: false`, zero owner mention.
-        let use_l2_owner_reply = badge_only && !item.sender_is_bot;
+        // L1 human reply uses native `replied_user: true` with zero `@sender` text clutter.
+        // Additional `--mention <uid>` humans are appended in a bottom `-# <@missing...>` line
+        // on segment 0 only when not already inline in segment 0.
+        // L2 `--badge-only [--mention ...]` sets `flags |= 4096`, `replied_user: false`.
+        // L3 `--silent` sets `flags |= 4096`, `replied_user: false`, zero human mentions.
+        let use_l2_human_reply = badge_only && !item.sender_is_bot;
         let use_l1_replied_user = ctx.daemon.config.notify_replied_user
             && !item.sender_is_bot
             && !silent_opt
             && !badge_only;
+        let reply_human_mentions: Vec<u64> = if use_l1_replied_user {
+            effective_human_mentions
+                .iter()
+                .copied()
+                .filter(|&uid| uid != item.sender_id)
+                .collect()
+        } else {
+            effective_human_mentions.clone()
+        };
         let reply_bot_mention = if is_collab {
             if terminal_prefix == Some("[完结]") && item.sender_is_bot {
                 Some(item.sender_id)
             } else {
-                allowed_mention
+                allowed_bot_mention
             }
-        } else if use_l2_owner_reply {
-            Some(owner_uid)
         } else {
-            allowed_mention
+            allowed_bot_mention
         };
-        let suffix_utf16 = if use_l2_owner_reply {
-            owner_subtext_mention(owner_uid).encode_utf16().count() + 1
-        } else {
-            0
-        };
-        let prepared_text = if use_l2_owner_reply || use_l1_replied_user {
+        let mut seg0_mentions = dedup_mention_users(&reply_human_mentions);
+        if let Some(bid) = reply_bot_mention.filter(|id| *id != 0)
+            && !seg0_mentions.contains(&bid)
+            && seg0_mentions.len() < MAX_USER_MENTIONS
+        {
+            seg0_mentions.push(bid);
+        }
+        let suffix_utf16 = users_subtext_mention(&reply_human_mentions)
+            .map(|s| s.encode_utf16().count() + 1)
+            .unwrap_or(0);
+        let prepared_text = if use_l2_human_reply || use_l1_replied_user || has_human_mention {
             formatted.clone()
         } else {
-            ensure_mention_prefix(&formatted, allowed_mention)
+            ensure_mention_prefix(&formatted, allowed_bot_mention)
         };
         let mut overflow_fallback_text: Option<String> = None;
         let (parts, reply_attachments) = if let Some(ref pkg) = overflow_pkg {
-            let sum_text = if use_l2_owner_reply {
-                append_owner_subtext_mention(&pkg.summary_text, Some(owner_uid))
-            } else if use_l1_replied_user {
+            let sum_text = if !reply_human_mentions.is_empty() {
+                append_user_subtext_mentions(&pkg.summary_text, &reply_human_mentions)
+            } else if use_l2_human_reply || use_l1_replied_user {
                 pkg.summary_text.clone()
             } else {
-                ensure_mention_prefix(&pkg.summary_text, allowed_mention)
+                ensure_mention_prefix(&pkg.summary_text, allowed_bot_mention)
             };
             if sum_text.encode_utf16().count() <= 2000 {
                 overflow_fallback_text = Some(prepared_text.clone());
@@ -1106,11 +1620,7 @@ pub(crate) fn handle_desktop_send_ex(
                     2000usize.saturating_sub(suffix_utf16),
                 )
                 .map_err(SplitReplyError::as_code)?;
-                let segs = if use_l2_owner_reply {
-                    append_owner_subtext_to_first_segment(raw_parts, Some(owner_uid))
-                } else {
-                    raw_parts
-                };
+                let segs = append_user_subtext_to_first_segment(raw_parts, &reply_human_mentions);
                 (segs, attachments.clone())
             }
         } else {
@@ -1119,16 +1629,16 @@ pub(crate) fn handle_desktop_send_ex(
                 2000usize.saturating_sub(suffix_utf16),
             )
             .map_err(SplitReplyError::as_code)?;
-            let segs = if use_l2_owner_reply {
-                append_owner_subtext_to_first_segment(raw_parts, Some(owner_uid))
-            } else {
-                raw_parts
-            };
+            let segs = append_user_subtext_to_first_segment(raw_parts, &reply_human_mentions);
             (segs, attachments.clone())
         };
 
-        let reply_base_flags = if (item.sender_is_bot && !mention_owner_opt)
-            || (!want_owner_badge && !is_terminal && is_collab && allowed_mention.is_some())
+        let reply_base_flags = if (item.sender_is_bot && !has_human_mention)
+            || (!has_human_mention
+                && !want_owner_badge
+                && !is_terminal
+                && is_collab
+                && allowed_bot_mention.is_some())
         {
             base_flags | FLAG_SUPPRESS_NOTIFICATIONS
         } else {
@@ -1140,13 +1650,13 @@ pub(crate) fn handle_desktop_send_ex(
             let seg_ping =
                 idx == 0 && use_l1_replied_user && (seg_flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
             let receipt_res = if idx == 0 {
-                if is_collab || reply_bot_mention.is_some() {
-                    let req = post_collab_with_options(
+                if is_collab || !seg0_mentions.is_empty() {
+                    let req = post_reply_with_mentions(
                         ch.get(),
                         orig.get(),
                         part,
                         seg_flags,
-                        reply_bot_mention,
+                        &seg0_mentions,
                         seg_ping,
                     );
                     ReservedReply {
@@ -1158,12 +1668,12 @@ pub(crate) fn handle_desktop_send_ex(
                         question: &item.content,
                         answer: part,
                     }
-                    .deliver_collab_with_ping(
+                    .deliver_with_mentions_and_ping(
                         api,
                         &json!({"bot": route.bot.bot.get(), "request": req}),
                         item.sender_is_bot,
                         seg_flags,
-                        reply_bot_mention,
+                        &seg0_mentions,
                         seg_ping,
                         &reply_attachments,
                         || super::check::check_route_scope(&ctx.daemon, api, scope_route),
@@ -1222,17 +1732,21 @@ pub(crate) fn handle_desktop_send_ex(
                             2000usize.saturating_sub(suffix_utf16),
                         )
                         .map_err(SplitReplyError::as_code)?;
-                        let fb_parts = if use_l2_owner_reply {
-                            append_owner_subtext_to_first_segment(raw_fb, Some(owner_uid))
-                        } else {
-                            raw_fb
-                        };
+                        let fb_parts =
+                            append_user_subtext_to_first_segment(raw_fb, &reply_human_mentions);
                         for (fb_idx, fb_part) in fb_parts.iter().enumerate() {
                             let fb_flags =
                                 super::turn::segment_flags(reply_base_flags, fb_idx, fb_part);
-                            let fb_mention = if fb_idx == 0 { reply_bot_mention } else { None };
+                            let fb_mentions: &[u64] =
+                                if fb_idx == 0 { &seg0_mentions } else { &[] };
                             let mid = api
-                                .send_standalone_segment(ch, fb_part, fb_flags, fb_mention, &[])
+                                .send_standalone_segment_with_mentions(
+                                    ch,
+                                    fb_part,
+                                    fb_flags,
+                                    fb_mentions,
+                                    &[],
+                                )
                                 .ok_or("discord_send_failed")?;
                             sent_ids.push(mid);
                         }
@@ -1301,26 +1815,34 @@ pub(crate) fn handle_desktop_send_ex(
             .filter(|i| i.msg_id == orig.get() && i.channel == ch.get());
         let sender_is_bot = cached_match
             .map(|i| i.sender_is_bot)
-            .unwrap_or(is_collab && !mention_owner_opt);
-        let use_l2_owner_reply = badge_only && !sender_is_bot;
+            .unwrap_or(is_collab && !has_human_mention);
+        let use_l2_human_reply = badge_only && !sender_is_bot;
         let use_l1_replied_user =
             ctx.daemon.config.notify_replied_user && !sender_is_bot && !silent_opt && !badge_only;
-        let reply_owner_mention = use_l2_owner_reply.then_some(owner_uid);
-        let reply_bot_mention = if use_l2_owner_reply || use_l1_replied_user {
-            None
-        } else if is_collab && terminal_prefix == Some("[完结]") && sender_is_bot {
-            cached_match.map(|i| i.sender_id).or(allowed_mention)
+        let reply_human_mentions: Vec<u64> = if use_l1_replied_user {
+            let sender_uid = cached_match.map(|i| i.sender_id);
+            effective_human_mentions
+                .iter()
+                .copied()
+                .filter(|&uid| Some(uid) != sender_uid)
+                .collect()
         } else {
-            allowed_mention
+            effective_human_mentions.clone()
         };
-        let prepared_text = if use_l2_owner_reply || use_l1_replied_user {
+        let reply_bot_mention = if is_collab && terminal_prefix == Some("[完结]") && sender_is_bot
+        {
+            cached_match.map(|i| i.sender_id).or(allowed_bot_mention)
+        } else {
+            allowed_bot_mention
+        };
+        let prepared_text = if use_l2_human_reply || use_l1_replied_user || has_human_mention {
             formatted.clone()
         } else {
             ensure_mention_prefix(&formatted, reply_bot_mention)
         };
         let reply_plan = crate::presentation::DeliveryPlan {
             overflow: overflow_pkg.map(|mut pkg| {
-                if !use_l2_owner_reply && !use_l1_replied_user {
+                if !use_l2_human_reply && !use_l1_replied_user && !has_human_mention {
                     pkg.summary_text = ensure_mention_prefix(&pkg.summary_text, reply_bot_mention);
                 }
                 pkg
@@ -1330,39 +1852,43 @@ pub(crate) fn handle_desktop_send_ex(
                 attachments,
             },
         };
-        let reply_base_flags = if (sender_is_bot && !mention_owner_opt)
-            || (!want_owner_badge
+        let reply_base_flags = if (sender_is_bot && !has_human_mention)
+            || (!has_human_mention
+                && !want_owner_badge
                 && !use_l1_replied_user
-                && !use_l2_owner_reply
+                && !use_l2_human_reply
                 && reply_bot_mention.is_some())
         {
             base_flags | FLAG_SUPPRESS_NOTIFICATIONS
         } else {
             base_flags
         };
-        sent_ids.extend(super::turn::send_standalone_with_options(
+        sent_ids.extend(super::turn::send_standalone_with_mentions(
             api,
             ch,
             &reply_plan,
             reply_base_flags,
             reply_bot_mention,
-            reply_owner_mention,
+            &reply_human_mentions,
             Some((orig, use_l1_replied_user)),
         )?);
     } else {
         // Proactive send (no target reply message ID).
-        // L1 (`--mention owner`) & L2 (`--badge-only`) append bottom `-# <@owner_id>` on segment 0.
-        // Peer bot `--mention-bot <uid>` keeps leading `<@bot_id> ` prefix unchanged.
-        let proactive_owner_mention = want_owner_badge.then_some(owner_uid);
-        let proactive_bot_mention = if proactive_owner_mention.is_some() {
-            None
+        // Human `--mention <owner|uid[,uid...]>` stays L1 (`flags: 0`, or L2 with `--badge-only`),
+        // appending `-# <@missing...>` only for UIDs not already inline in segment 0.
+        // Peer bot `--mention-bot <uid>` keeps L3 silent + leading `<@bot_id> ` prefix unchanged.
+        let proactive_bot_mention = allowed_bot_mention;
+        let prepared_text = if has_human_mention {
+            formatted.clone()
         } else {
-            allowed_mention
+            ensure_mention_prefix(&formatted, proactive_bot_mention)
         };
-        let prepared_text = ensure_mention_prefix(&formatted, proactive_bot_mention);
         let proactive_plan = crate::presentation::DeliveryPlan {
             overflow: overflow_pkg.map(|mut pkg| {
-                pkg.summary_text = ensure_mention_prefix(&pkg.summary_text, proactive_bot_mention);
+                if !has_human_mention {
+                    pkg.summary_text =
+                        ensure_mention_prefix(&pkg.summary_text, proactive_bot_mention);
+                }
                 pkg
             }),
             inline: crate::presentation::RenderedMessage {
@@ -1370,18 +1896,18 @@ pub(crate) fn handle_desktop_send_ex(
                 attachments,
             },
         };
-        let proactive_base_flags = if proactive_bot_mention.is_some() {
+        let proactive_base_flags = if !has_human_mention && proactive_bot_mention.is_some() {
             base_flags | FLAG_SUPPRESS_NOTIFICATIONS
         } else {
             base_flags
         };
-        sent_ids.extend(super::turn::send_standalone_with_options(
+        sent_ids.extend(super::turn::send_standalone_with_mentions(
             api,
             ch,
             &proactive_plan,
             proactive_base_flags,
             proactive_bot_mention,
-            proactive_owner_mention,
+            &effective_human_mentions,
             None,
         )?);
     }
@@ -6988,6 +7514,393 @@ mod tests {
             obs.last_user_input_epoch,
             crate::daemon::quota::parse_iso8601_utc_epoch("2026-12-30T02:30:00Z")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn members_and_multi_mention_send_enforce_scope_l1_l2_l3_and_segment0_dedup() {
+        use crate::preview::PreviewHttp;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-members-mention-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_raw = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "host-bot", "bot": 20, "display_name": "Host", "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "peer-bot", "bot": 40, "display_name": "Peer", "keychain_service": "s", "keychain_account": "b"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "host-solo",
+                    "channel": 200,
+                    "bot_actor": "host-bot",
+                    "mode": "active",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q1"), "conversation": "11111111-1111-4111-8111-111111111111"}
+                },
+                {
+                    "lane_key": "host-shared",
+                    "channel": 201,
+                    "bot_actor": "host-bot",
+                    "trust_domain": "shared_room",
+                    "mode": "active",
+                    "surface": {"kind": "shared_locked", "allowed_senders": [77, 88], "require_mention": true},
+                    "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q2"), "conversation": "22222222-2222-4222-8222-222222222222"}
+                },
+                {
+                    "lane_key": "host-collab",
+                    "channel": 202,
+                    "bot_actor": "host-bot",
+                    "mode": "active",
+                    "surface": {"kind": "private_collab", "peers": ["peer-bot"], "deliver_to_home": false},
+                    "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q3"), "conversation": "33333333-3333-4333-8333-333333333333"}
+                }
+            ]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                crate::daemon_config::DaemonConfig::from_json_bytes(
+                    &serde_json::to_vec(&cfg_raw).unwrap(),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        let posted: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seq = Arc::new(AtomicU64::new(9000));
+        struct MembersSendMw {
+            posted: Arc<Mutex<Vec<(String, Value)>>>,
+            seq: Arc<AtomicU64>,
+        }
+        impl ureq::middleware::Middleware for MembersSendMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let path = req.uri().path().to_owned();
+                let method = req.method().as_str().to_owned();
+                if method == "POST" {
+                    use std::io::Read;
+                    let mut buf = Vec::new();
+                    let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                    let val: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+                    self.posted.lock().unwrap().push((path, val));
+                    let id = self.seq.fetch_add(1, Ordering::SeqCst);
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(
+                            ureq::Body::builder().data(
+                                serde_json::to_vec(
+                                    &json!({"id": id.to_string(), "channel_id": "201"}),
+                                )
+                                .unwrap(),
+                            ),
+                        )
+                        .unwrap());
+                }
+                let body = match path.as_str() {
+                    "/api/v10/users/@me" => json!({"id": "20", "bot": true}),
+                    "/api/v10/guilds/3" => {
+                        json!({"id": "3", "owner_id": "1", "roles": [{"id": "3", "permissions": "0"}]})
+                    }
+                    "/api/v10/guilds/3/members/20" => {
+                        json!({"user": {"id": "20", "username": "host", "bot": true}, "roles": [], "communication_disabled_until": null})
+                    }
+                    "/api/v10/guilds/3/members/40" => {
+                        json!({"user": {"id": "40", "username": "peer", "bot": true}, "roles": [], "communication_disabled_until": null})
+                    }
+                    "/api/v10/guilds/3/members/1" => {
+                        json!({"nick": "OwnerNick", "user": {"id": "1", "username": "owneru", "global_name": "OwnerG", "bot": false}})
+                    }
+                    "/api/v10/guilds/3/members/77" => {
+                        json!({"nick": "AliceServer", "user": {"id": "77", "username": "alice", "global_name": "AliceG", "bot": false}})
+                    }
+                    "/api/v10/guilds/3/members/88" => {
+                        json!({"nick": null, "user": {"id": "88", "username": "bob", "global_name": "BobG", "bot": false}})
+                    }
+                    "/api/v10/channels/200" => {
+                        json!({"id": "200", "guild_id": "3", "type": 0, "permission_overwrites": [{"id": "3", "type": 0, "allow": "0", "deny": "1024"}, {"id": "1", "type": 1, "allow": "68608", "deny": "0"}, {"id": "20", "type": 1, "allow": "68608", "deny": "0"}]})
+                    }
+                    "/api/v10/channels/202" => {
+                        json!({"id": "202", "guild_id": "3", "type": 0, "permission_overwrites": [{"id": "3", "type": 0, "allow": "0", "deny": "1024"}, {"id": "1", "type": 1, "allow": "68608", "deny": "0"}, {"id": "20", "type": 1, "allow": "68608", "deny": "0"}, {"id": "40", "type": 1, "allow": "68608", "deny": "0"}]})
+                    }
+                    _ => json!({}),
+                };
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(serde_json::to_vec(&body).unwrap()))
+                    .unwrap())
+            }
+        }
+        let api = Arc::new(
+            DiscordPreview::connect(
+                PreviewHttp::fixture(MembersSendMw {
+                    posted: Arc::clone(&posted),
+                    seq,
+                }),
+                Id::new(20).unwrap(),
+                |_| false,
+            )
+            .unwrap()
+            .with_scope_tuning(
+                std::time::Duration::from_secs(60),
+                std::time::Duration::ZERO,
+            ),
+        );
+        let mut clients = BTreeMap::new();
+        clients.insert("host-bot".to_owned(), Arc::clone(&api));
+        let hub = Arc::new(DesktopHub::new(BTreeMap::new()));
+        let ctx = Arc::new(DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: Some(Arc::clone(&hub)),
+            telemetry: Arc::new(DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("desktop.sock"),
+            clients,
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::new(
+                super::super::clone::CloneRegistry::open(&daemon.config.state_dir).unwrap(),
+            ),
+            conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+            overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+                &daemon.config.state_dir,
+            )),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+                std::time::Duration::from_secs(60),
+                None,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(
+                super::super::ask::AskStore::open(&daemon.config.state_dir).unwrap(),
+            ),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::open(&daemon.config.state_dir).unwrap()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        });
+
+        // 1. `members` via `shared` alias returns allowed_senders + unlisted owner with string Snowflakes.
+        let m_shared = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Members {
+                actor: "host-bot".to_owned(),
+                channel: Some("shared".to_owned()),
+                include_bots: false,
+                refresh: false,
+            },
+        );
+        assert_eq!(m_shared["ok"], true, "{m_shared}");
+        assert_eq!(m_shared["channel_id"], "201");
+        assert_eq!(m_shared["surface"], "shared_locked");
+        assert_eq!(m_shared["cached"], false);
+        let arr = m_shared["members"].as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["uid"], "77");
+        assert_eq!(arr[0]["display_name"], "AliceServer");
+        assert_eq!(arr[0]["is_allowed_sender"], true);
+        assert_eq!(arr[0]["is_owner"], false);
+        assert_eq!(arr[1]["uid"], "88");
+        assert_eq!(arr[1]["display_name"], "BobG");
+        assert_eq!(arr[2]["uid"], "1");
+        assert_eq!(arr[2]["is_owner"], true);
+        assert_eq!(arr[2]["is_allowed_sender"], false);
+
+        // Second call hits 300s cache.
+        let m_cached = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Members {
+                actor: "host-bot".to_owned(),
+                channel: Some("shared".to_owned()),
+                include_bots: false,
+                refresh: false,
+            },
+        );
+        assert_eq!(m_cached["cached"], true);
+
+        // Foreign channel fails closed.
+        let m_foreign = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Members {
+                actor: "host-bot".to_owned(),
+                channel: Some("99999".to_owned()),
+                include_bots: false,
+                refresh: false,
+            },
+        );
+        assert_eq!(m_foreign["ok"], false);
+        assert_eq!(m_foreign["error"], "route_not_found");
+
+        // PrivateCollab lists owner + peer bot actor_key.
+        let m_collab = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Members {
+                actor: "host-bot".to_owned(),
+                channel: Some("collab".to_owned()),
+                include_bots: false,
+                refresh: false,
+            },
+        );
+        assert_eq!(m_collab["ok"], true);
+        assert_eq!(m_collab["members"][1]["actor_key"], "peer-bot");
+
+        // 2. Multi-user L1 `--mention 77,88` sends flags=0 (push fix!) and deduplicates inline `<@77>`.
+        let r_l1 = handle_desktop_send_with_mentions(
+            &ctx,
+            &hub,
+            "host-bot",
+            Some("shared"),
+            None,
+            Some("Heads up <@77>"),
+            None,
+            None,
+            &[77, 88],
+            false,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r_l1["ok"], true);
+
+        // 3. Long multi-segment message where `<@88>` lands on segment 1 still appends `-# <@88>` on segment 0!
+        let long_msg = format!("{} <@88>", "a".repeat(2050));
+        let _ = handle_desktop_send_with_mentions(
+            &ctx,
+            &hub,
+            "host-bot",
+            Some("shared"),
+            None,
+            Some(&long_msg),
+            None,
+            None,
+            &[77, 88],
+            false,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+
+        // 4. L2 `--badge-only --mention 77,88` sets flags=4096 while preserving allowed_mentions.users.
+        let _ = handle_desktop_send_with_mentions(
+            &ctx,
+            &hub,
+            "host-bot",
+            Some("shared"),
+            None,
+            Some("Quiet badge"),
+            None,
+            None,
+            &[77, 88],
+            false,
+            true,
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+
+        // 5. L3 `--silent --mention 77,88` strips all human mentions.
+        let _ = handle_desktop_send_with_mentions(
+            &ctx,
+            &hub,
+            "host-bot",
+            Some("shared"),
+            None,
+            Some("Fully silent"),
+            None,
+            None,
+            &[77, 88],
+            false,
+            false,
+            true,
+            true,
+            false,
+        )
+        .unwrap();
+
+        // 6. Unauthorized UID or configured bot ID rejected fail-closed.
+        assert_eq!(
+            handle_desktop_send_with_mentions(
+                &ctx,
+                &hub,
+                "host-bot",
+                Some("shared"),
+                None,
+                Some("nope"),
+                None,
+                None,
+                &[999],
+                false,
+                false,
+                false,
+                true,
+                false,
+            )
+            .unwrap_err(),
+            "mention_target_not_allowed"
+        );
+        assert_eq!(
+            handle_desktop_send_with_mentions(
+                &ctx,
+                &hub,
+                "host-bot",
+                Some("shared"),
+                None,
+                Some("nope"),
+                None,
+                None,
+                &[40],
+                false,
+                false,
+                false,
+                true,
+                false,
+            )
+            .unwrap_err(),
+            "mention_target_not_allowed"
+        );
+
+        let sent = posted.lock().unwrap();
+        // [0]: L1 proactive multi-user
+        assert_eq!(sent[0].1["flags"], 0);
+        assert_eq!(sent[0].1["allowed_mentions"]["users"], json!(["77", "88"]));
+        assert_eq!(sent[0].1["content"], "Heads up <@77>\n-# <@88>");
+        // [1], [2]: long multi-segment
+        assert_eq!(sent[1].1["flags"], 0);
+        assert_eq!(sent[1].1["allowed_mentions"]["users"], json!(["77", "88"]));
+        assert!(
+            sent[1].1["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("\n-# <@77> <@88>")
+        );
+        assert_eq!(sent[2].1["flags"], 4096);
+        assert!(sent[2].1["allowed_mentions"].get("users").is_none());
+        // [3]: L2 badge-only
+        assert_eq!(sent[3].1["flags"], 4096);
+        assert_eq!(sent[3].1["allowed_mentions"]["users"], json!(["77", "88"]));
+        // [4]: L3 silent
+        assert_eq!(sent[4].1["flags"], 4096);
+        assert!(sent[4].1["allowed_mentions"].get("users").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

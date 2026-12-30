@@ -584,21 +584,48 @@ pub fn ensure_mention_prefix(text: &str, mention_bot: Option<u64>) -> String {
     }
 }
 
+/// Hard upper bound for explicit human user mentions on a single `send`/`reply`.
+pub const MAX_USER_MENTIONS: usize = 10;
+
+/// Keep non-zero user IDs in first-seen order, deduplicated and capped at `MAX_USER_MENTIONS`.
+pub fn dedup_mention_users(ids: &[u64]) -> Vec<u64> {
+    let mut out = Vec::with_capacity(ids.len().min(MAX_USER_MENTIONS));
+    for &id in ids {
+        if id != 0 && !out.contains(&id) {
+            out.push(id);
+            if out.len() >= MAX_USER_MENTIONS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Low-key gray subtext line mentioning the owner (`-# <@owner_id>`).
 pub fn owner_subtext_mention(owner_id: u64) -> String {
     format!("-# <@{owner_id}>")
 }
 
-/// Append a bottom `-# <@owner_id>` subtext mention unless `<@owner_id>` is already present.
-pub fn append_owner_subtext_mention(text: &str, owner_id: Option<u64>) -> String {
-    let Some(uid) = owner_id.filter(|id| *id != 0) else {
+/// Low-key gray subtext line mentioning one or more users (`-# <@u1> <@u2>`).
+pub fn users_subtext_mention(user_ids: &[u64]) -> Option<String> {
+    let deduped = dedup_mention_users(user_ids);
+    if deduped.is_empty() {
+        return None;
+    }
+    let tags: Vec<String> = deduped.into_iter().map(|id| format!("<@{id}>")).collect();
+    Some(format!("-# {}", tags.join(" ")))
+}
+
+/// Append a single bottom `-# <@missing...>` subtext line for every deduped UID
+/// whose `<@uid>` tag does not already appear in `text`.
+pub fn append_user_subtext_mentions(text: &str, user_ids: &[u64]) -> String {
+    let missing: Vec<u64> = dedup_mention_users(user_ids)
+        .into_iter()
+        .filter(|uid| !text.contains(&format!("<@{uid}>")))
+        .collect();
+    let Some(sub) = users_subtext_mention(&missing) else {
         return text.to_owned();
     };
-    let tag = format!("<@{uid}>");
-    if text.contains(&tag) {
-        return text.to_owned();
-    }
-    let sub = owner_subtext_mention(uid);
     let trimmed = text.trim_end();
     if trimmed.is_empty() {
         sub
@@ -607,15 +634,34 @@ pub fn append_owner_subtext_mention(text: &str, owner_id: Option<u64>) -> String
     }
 }
 
-/// Append `-# <@owner_id>` to segment 0 only (callers reserve UTF-16 budget on segment 0).
-pub fn append_owner_subtext_to_first_segment(
+/// Append missing user subtext mentions to segment 0 only (callers reserve UTF-16 budget).
+pub fn append_user_subtext_to_first_segment(
     mut parts: Vec<String>,
-    owner_id: Option<u64>,
+    user_ids: &[u64],
 ) -> Vec<String> {
     if let Some(first) = parts.first_mut() {
-        *first = append_owner_subtext_mention(first, owner_id);
+        *first = append_user_subtext_mentions(first, user_ids);
     }
     parts
+}
+
+/// Append a bottom `-# <@owner_id>` subtext mention unless `<@owner_id>` is already present.
+pub fn append_owner_subtext_mention(text: &str, owner_id: Option<u64>) -> String {
+    match owner_id.filter(|id| *id != 0) {
+        Some(uid) => append_user_subtext_mentions(text, &[uid]),
+        None => text.to_owned(),
+    }
+}
+
+/// Append `-# <@owner_id>` to segment 0 only (callers reserve UTF-16 budget on segment 0).
+pub fn append_owner_subtext_to_first_segment(
+    parts: Vec<String>,
+    owner_id: Option<u64>,
+) -> Vec<String> {
+    match owner_id.filter(|id| *id != 0) {
+        Some(uid) => append_user_subtext_to_first_segment(parts, &[uid]),
+        None => parts,
+    }
 }
 
 pub use crate::discord_interactions::*;
@@ -4866,5 +4912,27 @@ let ignored = 1;
             en_fail.contains("voice transcription failed: http_429; raw audio kept as fallback")
         );
         assert!(en_fail.contains("(No accompanying text; see the attachments above.)"));
+    }
+
+    #[test]
+    fn user_subtext_mentions_dedup_inline_and_cap_at_ten() {
+        let mut ids: Vec<u64> = (1..=12).collect();
+        ids.push(2);
+        ids.push(0);
+        let deduped = dedup_mention_users(&ids);
+        assert_eq!(deduped, (1..=10).collect::<Vec<u64>>());
+
+        assert_eq!(
+            append_user_subtext_mentions("Hello <@22>!", &[22, 33, 22, 44]),
+            "Hello <@22>!\n-# <@33> <@44>"
+        );
+        assert_eq!(
+            append_user_subtext_mentions("Hi <@22> and <@33>", &[22, 33]),
+            "Hi <@22> and <@33>"
+        );
+        let parts = vec!["part0 <@22>".to_owned(), "part1 <@33>".to_owned()];
+        let out = append_user_subtext_to_first_segment(parts, &[22, 33]);
+        assert_eq!(out[0], "part0 <@22>\n-# <@33>");
+        assert_eq!(out[1], "part1 <@33>");
     }
 }

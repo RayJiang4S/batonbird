@@ -119,8 +119,8 @@ mod tests {
 
 use crate::{
     discord_projection::{
-        FLAG_SUPPRESS_NOTIFICATIONS, followup_id_with_options, post, post_collab_with_options,
-        post_followup_with_flags, post_with_options, reply_id_with_options,
+        FLAG_SUPPRESS_NOTIFICATIONS, followup_id_with_options, post, post_followup_with_flags,
+        post_reply_with_mentions, post_with_options, reply_id_with_options,
     },
     presentation::CodeAttachment,
     preview::DiscordPreview,
@@ -316,12 +316,41 @@ impl ReservedReply<'_> {
         attachments: &[CodeAttachment],
         authorized: impl Fn() -> bool,
     ) -> Result<Value, &'static str> {
+        let single = mention_bot.filter(|b| *b != 0);
+        self.deliver_with_mentions_and_ping(
+            api,
+            frame,
+            sender_is_bot,
+            flags,
+            single.as_slice(),
+            notify_replied_user,
+            attachments,
+            authorized,
+        )
+    }
+
+    /// Deliver a reply with explicit Discord `flags`, deduplicated
+    /// `allowed_mentions.users` (capped at 10, `parse: []`), optional
+    /// `replied_user` ping (only for non-bot human senders without
+    /// `SUPPRESS_NOTIFICATIONS`), and optional text attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deliver_with_mentions_and_ping(
+        self,
+        api: &DiscordPreview,
+        frame: &Value,
+        sender_is_bot: bool,
+        flags: u64,
+        mention_users: &[u64],
+        notify_replied_user: bool,
+        attachments: &[CodeAttachment],
+        authorized: impl Fn() -> bool,
+    ) -> Result<Value, &'static str> {
         let ch = self.channel.get();
         let id = self.original.get();
         let effective_ping =
             notify_replied_user && !sender_is_bot && (flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
         let mut request =
-            post_collab_with_options(ch, id, self.answer, flags, mention_bot, effective_ping);
+            post_reply_with_mentions(ch, id, self.answer, flags, mention_users, effective_ping);
         if id <= ch
             || !api.matches(&json!({"bot":self.bot.to_string()}))
             || frame != &json!({"bot":self.bot.get(),"request":request})
@@ -333,11 +362,11 @@ impl ReservedReply<'_> {
         request["body"]["nonce"] = json!(format!("bb:r:{id}"));
         request["body"]["enforce_nonce"] = json!(true);
         let expected_names: Vec<&str> = attachments.iter().map(|a| a.filename.as_str()).collect();
-        let raw = api.final_collab_reply_with_ping(
+        let raw = api.final_reply_with_mentions(
             ch,
             id,
             flags,
-            mention_bot,
+            mention_users,
             effective_ping,
             attachments,
             &request,
@@ -2311,7 +2340,7 @@ mod receipts {
             answer: "ack",
         };
         let f2 =
-            json!({"bot":7,"request":post_collab_with_options(11, 22, "ack", 0, Some(77), false)});
+            json!({"bot":7,"request":post_reply_with_mentions(11, 22, "ack", 0, &[77], false)});
         r2.deliver_collab_with_ping(&api, &f2, true, 0, Some(77), true, &[], || true)
             .unwrap();
         assert_eq!(

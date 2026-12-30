@@ -365,6 +365,7 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
             let mut reply_to = None;
             let mut react = None;
             let mut mention_bot = None;
+            let mut mention_users: Vec<u64> = Vec::new();
             let mut mention_owner = false;
             let mut badge_only = false;
             let mut silent = false;
@@ -392,24 +393,43 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
                     }
                     "--mention-bot" => {
                         i += 1;
-                        mention_bot = Some(
-                            args.get(i)
-                                .ok_or("bad_arg")?
-                                .parse::<u64>()
-                                .map_err(|_| "bad_arg")?,
-                        );
+                        let uid = args
+                            .get(i)
+                            .ok_or("bad_arg")?
+                            .parse::<u64>()
+                            .map_err(|_| "bad_arg")?;
+                        if uid == 0 {
+                            return Err("bad_arg");
+                        }
+                        mention_bot = Some(uid);
                     }
                     "--mention" => {
                         i += 1;
-                        let val = args.get(i).ok_or("bad_arg")?;
-                        if val.eq_ignore_ascii_case("owner") {
-                            mention_owner = true;
-                        } else {
-                            let uid = val.parse::<u64>().map_err(|_| "bad_arg")?;
-                            if uid == 0 {
+                        let raw = args.get(i).ok_or("bad_arg")?;
+                        if raw.is_empty() {
+                            return Err("bad_arg");
+                        }
+                        for part in raw.split(',') {
+                            let tok = part.trim();
+                            if tok.is_empty() {
                                 return Err("bad_arg");
                             }
-                            mention_bot = Some(uid);
+                            if tok.eq_ignore_ascii_case("owner") {
+                                mention_owner = true;
+                            } else {
+                                let uid = tok.parse::<u64>().map_err(|_| "bad_arg")?;
+                                if uid == 0 {
+                                    return Err("bad_arg");
+                                }
+                                if !mention_users.contains(&uid) {
+                                    mention_users.push(uid);
+                                }
+                            }
+                        }
+                        if mention_users.len() + usize::from(mention_owner)
+                            > crate::lane_runtime::MAX_USER_MENTIONS
+                        {
+                            return Err("too_many_mentions");
                         }
                     }
                     "--badge-only" => badge_only = true,
@@ -452,6 +472,7 @@ pub(crate) fn parse_cli_ipc_command(args: &[String]) -> Result<(PathBuf, Desktop
                     text,
                     react,
                     mention_bot,
+                    mention_users,
                     mention_owner,
                     badge_only,
                     silent,
@@ -1723,6 +1744,109 @@ pub(crate) fn format_handoff_export_human(resp: &Value) -> String {
         .unwrap_or("")
         .trim_end()
         .to_owned()
+}
+
+pub(crate) fn parse_cli_members_args(
+    args: &[String],
+) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
+    let actor = args
+        .get(1)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or("missing_actor")?
+        .to_owned();
+    let mut socket = default_desktop_socket_path();
+    let mut channel: Option<String> = None;
+    let mut include_bots = false;
+    let mut refresh = false;
+    let mut as_json = false;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--channel" => {
+                i += 1;
+                let ch = args.get(i).ok_or("bad_arg")?.trim();
+                if ch.is_empty() {
+                    return Err("bad_arg");
+                }
+                channel = Some(ch.to_owned());
+            }
+            "--include-bots" => include_bots = true,
+            "--refresh" => refresh = true,
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((
+        socket,
+        DesktopIpcRequest::Members {
+            actor,
+            channel,
+            include_bots,
+            refresh,
+        },
+        as_json,
+    ))
+}
+
+pub(crate) fn format_members_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "members: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let actor = resp["actor"].as_str().unwrap_or("-");
+    let channel_id = resp["channel_id"].as_str().unwrap_or("-");
+    let surface = resp["surface"].as_str().unwrap_or("-");
+    let cached = resp["cached"].as_bool().unwrap_or(false);
+    let mut lines = vec![format!(
+        "members: actor={actor} channel_id={channel_id} surface={surface} cached={cached}"
+    )];
+    if let Some(arr) = resp["members"].as_array() {
+        for m in arr {
+            let uid = m["uid"].as_str().unwrap_or("-");
+            let display = m["display_name"].as_str().unwrap_or("-");
+            let mut tags: Vec<&str> = Vec::new();
+            if m["is_owner"] == true {
+                tags.push("owner");
+            }
+            if m["is_delegate"] == true {
+                tags.push("delegate");
+            }
+            if m["is_bot"] == true {
+                tags.push("bot");
+            }
+            if m["is_allowed_sender"] == true {
+                tags.push("allowed_sender");
+            }
+            match m["in_guild"].as_bool() {
+                Some(false) => tags.push("not_in_guild"),
+                None => tags.push("lookup_transient"),
+                Some(true) => {}
+            }
+            let tag_str = if tags.is_empty() {
+                "-".to_owned()
+            } else {
+                tags.join(",")
+            };
+            if let Some(ak) = m["actor_key"].as_str().filter(|s| !s.is_empty()) {
+                lines.push(format!("  {uid}  {display}  [{tag_str}]  actor={ak}"));
+            } else {
+                lines.push(format!("  {uid}  {display}  [{tag_str}]"));
+            }
+        }
+    }
+    if resp["truncated"] == true {
+        lines.push("  (truncated: capped at 32 candidates)".to_owned());
+    }
+    lines.join("\n")
 }
 
 pub(crate) fn parse_cli_wake_command(
@@ -3139,10 +3263,11 @@ mod tests {
             reply_uid,
             DesktopIpcRequest::Send {
                 mention_owner: false,
-                mention_bot: Some(12345),
+                mention_bot: None,
+                ref mention_users,
                 is_reply: true,
                 ..
-            }
+            } if mention_users == &[12345]
         ));
 
         let (_, tr_set, _) =
@@ -3825,5 +3950,104 @@ mod tests {
                 ..
             } if clone_id == "c1" && handoff.as_deref() == Some("Done step 1")
         ));
+    }
+
+    #[test]
+    fn members_cli_and_multi_mention_send_flags_parse() {
+        let a = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, req_m, as_json) = parse_cli_members_args(&a(&[
+            "members",
+            "host-bot",
+            "--channel",
+            "shared",
+            "--include-bots",
+            "--refresh",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(as_json);
+        assert!(matches!(
+            req_m,
+            DesktopIpcRequest::Members {
+                ref actor,
+                ref channel,
+                include_bots: true,
+                refresh: true,
+            } if actor == "host-bot" && channel.as_deref() == Some("shared")
+        ));
+        assert_eq!(
+            parse_cli_members_args(&a(&["members"])).unwrap_err(),
+            "missing_actor"
+        );
+        let human = format_members_human(&serde_json::json!({
+            "ok": true,
+            "actor": "host-bot",
+            "channel_id": "200",
+            "surface": "shared_locked",
+            "cached": true,
+            "truncated": false,
+            "members": [
+                {"uid": "1", "display_name": "Owner", "is_owner": true, "is_delegate": false, "is_allowed_sender": true, "is_bot": false, "in_guild": true},
+                {"uid": "77", "display_name": "Member", "is_owner": false, "is_delegate": false, "is_allowed_sender": true, "is_bot": false, "in_guild": false}
+            ]
+        }));
+        assert!(human.contains("actor=host-bot channel_id=200"));
+        assert!(human.contains("Owner  [owner,allowed_sender]"));
+        assert!(human.contains("not_in_guild"));
+
+        let (_, req_multi) = parse_cli_ipc_command(&a(&[
+            "send",
+            "host-bot",
+            "--channel",
+            "shared",
+            "--mention",
+            "owner,77,88",
+            "--mention",
+            "77",
+            "--badge-only",
+            "--text",
+            "Update",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            req_multi,
+            DesktopIpcRequest::Send {
+                mention_owner: true,
+                mention_bot: None,
+                ref mention_users,
+                badge_only: true,
+                ..
+            } if mention_users == &[77, 88]
+        ));
+        assert_eq!(
+            parse_cli_ipc_command(&a(&[
+                "send",
+                "host-bot",
+                "--mention",
+                "1,2,3,4,5,6,7,8,9,10,11",
+                "--text",
+                "hi",
+            ]))
+            .unwrap_err(),
+            "too_many_mentions"
+        );
+        assert_eq!(
+            parse_cli_ipc_command(&a(&[
+                "send",
+                "host-bot",
+                "--mention-bot",
+                "40",
+                "--badge-only",
+                "--text",
+                "hi",
+            ]))
+            .unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_ipc_command(&a(&["send", "host-bot", "--mention", "0", "--text", "hi"]))
+                .unwrap_err(),
+            "bad_arg"
+        );
     }
 }

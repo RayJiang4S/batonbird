@@ -191,6 +191,44 @@ pub fn post_collab_with_flags(
     post_collab_with_options(channel, anchor, text, flags, mention_bot, false)
 }
 
+/// Compose a reply with explicit Discord message `flags`, deduplicated explicit
+/// `allowed_mentions.users` (capped at 10, `parse: []`), and controlled
+/// `allowed_mentions.replied_user` (forced `false` when `SUPPRESS_NOTIFICATIONS` is set).
+pub fn post_reply_with_mentions(
+    channel: u64,
+    anchor: u64,
+    text: &str,
+    flags: u64,
+    mention_users: &[u64],
+    notify_replied_user: bool,
+) -> Value {
+    let replied_user = notify_replied_user && (flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
+    let mut users: Vec<String> = Vec::with_capacity(mention_users.len().min(10));
+    let mut seen: Vec<u64> = Vec::with_capacity(mention_users.len().min(10));
+    for &id in mention_users {
+        if id != 0 && !seen.contains(&id) {
+            seen.push(id);
+            users.push(id.to_string());
+            if users.len() >= 10 {
+                break;
+            }
+        }
+    }
+    let allowed_mentions = if users.is_empty() {
+        json!({"parse":[], "replied_user":replied_user})
+    } else {
+        json!({"parse":[], "users":users, "replied_user":replied_user})
+    };
+    json!({
+        "method":"POST", "path":format!("/channels/{channel}/messages"),
+        "body":{
+            "content":text, "flags":flags,
+            "allowed_mentions":allowed_mentions,
+            "message_reference":{"channel_id":channel.to_string(),"message_id":anchor.to_string(),"fail_if_not_exists":true}
+        }
+    })
+}
+
 /// Compose a controlled collaboration reply with explicit Discord message `flags`,
 /// optional single peer mention, and controlled `allowed_mentions.replied_user`
 /// (forced `false` when `SUPPRESS_NOTIFICATIONS` is set).
@@ -202,19 +240,12 @@ pub fn post_collab_with_options(
     mention_bot: Option<u64>,
     notify_replied_user: bool,
 ) -> Value {
-    let replied_user = notify_replied_user && (flags & FLAG_SUPPRESS_NOTIFICATIONS == 0);
-    let allowed_mentions = match mention_bot.filter(|id| *id != 0) {
-        Some(bot) => json!({"parse":[], "users":[bot.to_string()], "replied_user":replied_user}),
-        None => json!({"parse":[], "replied_user":replied_user}),
-    };
-    json!({
-        "method":"POST", "path":format!("/channels/{channel}/messages"),
-        "body":{
-            "content":text, "flags":flags,
-            "allowed_mentions":allowed_mentions,
-            "message_reference":{"channel_id":channel.to_string(),"message_id":anchor.to_string(),"fail_if_not_exists":true}
+    match mention_bot.filter(|id| *id != 0) {
+        Some(bot) => {
+            post_reply_with_mentions(channel, anchor, text, flags, &[bot], notify_replied_user)
         }
-    })
+        None => post_reply_with_mentions(channel, anchor, text, flags, &[], notify_replied_user),
+    }
 }
 
 /// Compose a follow-up segment of a multipart reply without a message_reference.

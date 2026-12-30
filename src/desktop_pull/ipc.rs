@@ -55,6 +55,8 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         mention_bot: Option<u64>,
         #[serde(default)]
+        mention_users: Vec<u64>,
+        #[serde(default)]
         mention_owner: bool,
         #[serde(default)]
         badge_only: bool,
@@ -228,6 +230,15 @@ pub enum DesktopIpcRequest {
         search: Option<String>,
         #[serde(default)]
         last: Option<usize>,
+    },
+    Members {
+        actor: String,
+        #[serde(default)]
+        channel: Option<String>,
+        #[serde(default)]
+        include_bots: bool,
+        #[serde(default)]
+        refresh: bool,
     },
     CloneRename {
         clone_id: String,

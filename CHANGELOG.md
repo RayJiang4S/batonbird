@@ -2,6 +2,20 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.21.0`
+
+- **Scoped read-only channel member lookup (`batonbird members`, `src/preview/http.rs`, `src/desktop_pull/ipc.rs`, `src/daemon/cli.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/mod.rs`)**:
+  - Add `batonbird members <actor> [--channel <id|alias>] [--include-bots] [--refresh] [--json] [--socket <path>]` resolving only the caller's authorized route or clone members (`shared_locked`: `allowed_senders` plus `owner`; `private_solo`/clone: `owner` plus `trusted_delegates`; `private_collab`: `owner` plus `allowed_bots`).
+  - Use targeted `GET /guilds/{guild}/members/{uid}` calls with a 300s in-memory cache (`--refresh` bypasses cache, concurrency `<= 4`, capped at `32` lookups, `404` surfaced as `in_guild: false`) so zero privileged `GUILD_MEMBERS` intent is required.
+  - Return minimized profile fields (`uid` and `channel_id` as string Snowflakes, `mention`, `username`, `global_name`, `server_nick`, computed `display_name`, role flags, `in_guild`) and fail closed on foreign channels before issuing any Discord REST call.
+  - Extend `resolve_desktop_target_route` with the `--channel shared` alias (returning `ambiguous_channel` when an actor owns multiple `shared_locked` routes) and single-route auto-selection when `--channel` is omitted.
+- **Multi-user human `--mention` & L1 push fix (`src/lane_runtime.rs`, `src/discord_projection.rs`, `src/preview/http.rs`, `src/gateway/wire/discord.rs`, `src/daemon/turn.rs`, `src/daemon/cli.rs`, `src/daemon/desktop_ipc.rs`)**:
+  - Decouple human `--mention` (`mention_users: Vec<u64>`) from peer-bot `--mention-bot <uid>`, fixing the bug where `--mention <non-owner-uid>` was routed through `mention_bot` and silently suppressed with `flags: 4096` (blocking mobile push notifications).
+  - Accept repeatable and comma-separated `--mention <owner|uid[,uid...]>` with order-preserving deduplication, hard cap of `10`, and fail-closed route allowlist validation (`mention_target_not_allowed` for unauthorized or configured bot IDs).
+  - Preserve L1/L2/L3 hygiene: default `--mention` sends L1 (`flags: 0`), `--badge-only [--mention ...]` sends L2 (`flags: 4096`, defaulting to `owner`), `--silent` strips all human mentions (L3), and `--mention-bot` stays L3 silent for `private_collab` peer handoffs.
+  - Apply segment-0 inline `<@uid>` deduplication and UTF-16 budget reservation so tags pushed to continuation segments still receive a single bottom `-# <@missing...>` subtext line on segment 0 while continuations stay silent with `allowed_mentions.parse: []`.
+- Update `docs/daemon.md`, `skills/batonbird/SKILL.md`, and add unit tests covering member profile caching/precedence, `members` scoping and `--channel shared` resolution, multi-user CLI parsing, segment-0 mention deduplication, L1/L2/L3 notification flags, and fail-closed mention allowlists.
+
 ## `v0.20.8`
 
 - **Resilient Discord interaction callbacks & instant cold `/model` rendering (`src/preview/http.rs`, `src/daemon/slash_model.rs`)**:

@@ -264,6 +264,9 @@ pub struct AttachmentMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InboundOrigin {
     SoloOwner,
+    SoloDelegate {
+        sender_id: Id,
+    },
     CollabOwner,
     CollabPeer {
         actor_key: String,
@@ -641,6 +644,149 @@ pub fn parse_attachment_meta(item: &Value) -> Option<AttachmentMeta> {
         size,
         url: url.to_owned(),
     })
+}
+
+/// Return `true` only when `self_bot` appears explicitly in Discord's `mentions` array.
+/// Default Replies (Ping ON) include the target bot in `mentions`; Replies with Ping OFF do not.
+pub fn verify_explicit_bot_mention(message: &Value, self_bot: Id) -> bool {
+    let self_bot_str = self_bot.to_string();
+    message["mentions"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|u| u["id"].as_str() == Some(self_bot_str.as_str()))
+    })
+}
+
+/// Select an inbound message on a `PrivateSolo` channel from either the primary
+/// `owner` (no mention required) or a configured `trusted_delegates` human
+/// (strictly requiring an explicit `@self_bot` mention).
+pub fn select_solo_or_delegate_inbound(
+    f: &Value,
+    guild: Id,
+    channel: Id,
+    owner: Id,
+    self_bot: Id,
+    delegates: &std::collections::BTreeSet<u64>,
+    min_id: u64,
+) -> Option<InboundMessage> {
+    if f["t"] != "MESSAGE_CREATE" {
+        return None;
+    }
+    let d = &f["d"];
+    let id: Id = d["id"].as_str()?.parse().ok()?;
+    if id.get() <= min_id {
+        return None;
+    }
+    if d["guild_id"] != guild.to_string()
+        || d["channel_id"] != channel.to_string()
+        || d["author"].get("bot").is_some_and(|b| b != false)
+        || d.get("webhook_id").is_some()
+        || !d["edited_timestamp"].is_null()
+    {
+        return None;
+    }
+    let author_id: Id = d["author"]["id"].as_str()?.parse().ok()?;
+    let origin = if author_id == owner {
+        InboundOrigin::SoloOwner
+    } else if delegates.contains(&author_id.get()) {
+        if !verify_explicit_bot_mention(d, self_bot) {
+            return None;
+        }
+        InboundOrigin::SoloDelegate {
+            sender_id: author_id,
+        }
+    } else {
+        return None;
+    };
+    let msg_type = d["type"].as_u64()?;
+    let reference_id = match msg_type {
+        0 => {
+            if d.get("message_reference").is_some() {
+                return None;
+            }
+            None
+        }
+        19 => {
+            let ref_obj = d.get("message_reference")?.as_object()?;
+            if ref_obj
+                .get("channel_id")
+                .is_some_and(|c| c != &channel.to_string())
+                || ref_obj
+                    .get("guild_id")
+                    .is_some_and(|g| g != &guild.to_string())
+            {
+                return None;
+            }
+            let ref_id: Id = ref_obj.get("message_id")?.as_str()?.parse().ok()?;
+            if ref_id.get() >= id.get() {
+                return None;
+            }
+            Some(ref_id)
+        }
+        _ => return None,
+    };
+    let arr = d["attachments"].as_array()?;
+    let mut attachments = Vec::with_capacity(arr.len());
+    for item in arr {
+        attachments.push(parse_attachment_meta(item)?);
+    }
+    let content = d["content"].as_str()?.to_owned();
+    if (content.trim().is_empty() && attachments.is_empty())
+        || content.contains('\0')
+        || content.encode_utf16().count() > 2000
+    {
+        return None;
+    }
+    Some(InboundMessage {
+        channel,
+        id,
+        content,
+        msg_type,
+        reference_id,
+        attachments,
+        origin,
+    })
+}
+
+pub fn resolve_delegate_display_label(
+    configured_label: Option<&str>,
+    authoritative: &Value,
+    sender_id: Id,
+) -> String {
+    configured_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            authoritative
+                .pointer("/author/global_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            authoritative
+                .pointer("/author/username")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("user:{sender_id}"))
+}
+
+pub fn format_delegate_prompt_prefix(
+    sender_id: Id,
+    speaker_label: &str,
+    owner_id: Id,
+    locale: crate::i18n::Locale,
+) -> String {
+    match locale {
+        crate::i18n::Locale::En => format!(
+            "[TRUSTED_DELEGATE | speaker={speaker_label}(uid={sender_id}) | channel_owner=Owner(uid={owner_id})]\n(Notice: this message is from a trusted delegate stepping in via @mention, NOT the primary channel owner. Assist directly, but keep primary-owner approvals and personal preference changes gated to the owner.)"
+        ),
+        crate::i18n::Locale::ZhCn => format!(
+            "[受托协管人介入 | 发言人={speaker_label}(uid={sender_id}) | 原频道主人=Owner(uid={owner_id})]\n（提示：本消息由受托协管人通过 @Bot 临时介入代处理，并非频道原主人本人发言；请协助处理当前技术/协作问题，但涉及原主人专属高风险审批或修改原主人个人长期偏好时仍需原主人确认。）"
+        ),
+    }
 }
 
 pub fn select_solo_inbound(
@@ -1374,10 +1520,28 @@ pub fn format_quote_block_named(
     bot: Id,
     bot_label: Option<&str>,
 ) -> String {
+    let empty = std::collections::BTreeMap::new();
+    format_quote_block_with_delegates(quote, owner, bot, bot_label, &empty)
+}
+
+pub fn format_quote_block_with_delegates(
+    quote: &Value,
+    owner: Id,
+    bot: Id,
+    bot_label: Option<&str>,
+    delegate_labels: &std::collections::BTreeMap<u64, Option<String>>,
+) -> String {
     let author_id = quote["author"]["id"].as_str().unwrap_or("");
     let is_bot = quote["author"]["bot"] == true || author_id == bot.to_string();
     let role = if author_id == owner.to_string() {
         "我(用户)".to_owned()
+    } else if !is_bot
+        && let Ok(uid) = author_id.parse::<u64>()
+        && let Some(cfg_lbl) = delegate_labels.get(&uid)
+        && let Some(uid_nz) = Id::new(uid)
+    {
+        let lbl = resolve_delegate_display_label(cfg_lbl.as_deref(), quote, uid_nz);
+        format!("{lbl}(协管人)")
     } else if is_bot {
         let from_author = quote["author"]["global_name"]
             .as_str()
@@ -3923,5 +4087,194 @@ let ignored = 1;
         });
         let q_plain = format_quote_block_named(&plain, owner, bot, None);
         assert!(q_plain.ends_with("Plain text quote"));
+    }
+
+    #[test]
+    fn select_solo_or_delegate_inbound_enforces_explicit_mention_and_formats_identity() {
+        let guild = Id::new(3).unwrap();
+        let ch = Id::new(100).unwrap();
+        let owner = Id::new(1).unwrap();
+        let bot = Id::new(20).unwrap();
+        let delegate = Id::new(77).unwrap();
+        let delegates = std::collections::BTreeSet::from([delegate.get()]);
+
+        let mk_msg = |id: &str,
+                      author: &str,
+                      msg_type: u64,
+                      is_bot: bool,
+                      mentions: Value,
+                      ref_msg: Option<Value>| {
+            let mut d = json!({
+                "id": id,
+                "guild_id": "3",
+                "channel_id": "100",
+                "author": {"id": author, "bot": is_bot, "global_name": "Helper"},
+                "type": msg_type,
+                "content": "please check",
+                "attachments": [],
+                "mentions": mentions,
+                "edited_timestamp": null
+            });
+            if msg_type == 19 {
+                d["message_reference"] =
+                    json!({"guild_id": "3", "channel_id": "100", "message_id": "50"});
+            }
+            if let Some(rm) = ref_msg {
+                d["referenced_message"] = rm;
+            }
+            json!({"t": "MESSAGE_CREATE", "d": d})
+        };
+
+        // Owner posts without mention -> accepted as SoloOwner.
+        let owner_ev = select_solo_or_delegate_inbound(
+            &mk_msg("200", "1", 0, false, json!([]), None),
+            guild,
+            ch,
+            owner,
+            bot,
+            &delegates,
+            100,
+        )
+        .unwrap();
+        assert!(matches!(owner_ev.origin, InboundOrigin::SoloOwner));
+
+        // Delegate plain chat, reply to owner, or reply to bot with Ping OFF -> rejected.
+        assert!(
+            select_solo_or_delegate_inbound(
+                &mk_msg("201", "77", 0, false, json!([]), None),
+                guild,
+                ch,
+                owner,
+                bot,
+                &delegates,
+                100,
+            )
+            .is_none()
+        );
+        assert!(
+            select_solo_or_delegate_inbound(
+                &mk_msg(
+                    "202",
+                    "77",
+                    19,
+                    false,
+                    json!([]),
+                    Some(json!({"id": "50", "author": {"id": "1"}})),
+                ),
+                guild,
+                ch,
+                owner,
+                bot,
+                &delegates,
+                100,
+            )
+            .is_none()
+        );
+        assert!(
+            select_solo_or_delegate_inbound(
+                &mk_msg(
+                    "203",
+                    "77",
+                    19,
+                    false,
+                    json!([]),
+                    Some(json!({"id": "50", "author": {"id": "20"}})),
+                ),
+                guild,
+                ch,
+                owner,
+                bot,
+                &delegates,
+                100,
+            )
+            .is_none()
+        );
+
+        // Delegate explicit @Bot and Reply-to-bot (Ping ON -> mentions contains bot) -> accepted.
+        let del_ev = select_solo_or_delegate_inbound(
+            &mk_msg("204", "77", 0, false, json!([{"id": "20"}]), None),
+            guild,
+            ch,
+            owner,
+            bot,
+            &delegates,
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            del_ev.origin,
+            InboundOrigin::SoloDelegate {
+                sender_id: delegate
+            }
+        );
+        let del_reply_ev = select_solo_or_delegate_inbound(
+            &mk_msg(
+                "205",
+                "77",
+                19,
+                false,
+                json!([{"id": "20"}]),
+                Some(json!({"id": "50", "author": {"id": "20"}})),
+            ),
+            guild,
+            ch,
+            owner,
+            bot,
+            &delegates,
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            del_reply_ev.origin,
+            InboundOrigin::SoloDelegate {
+                sender_id: delegate
+            }
+        );
+
+        // Stranger or bot with @Bot -> rejected.
+        assert!(
+            select_solo_or_delegate_inbound(
+                &mk_msg("206", "99", 0, false, json!([{"id": "20"}]), None),
+                guild,
+                ch,
+                owner,
+                bot,
+                &delegates,
+                100,
+            )
+            .is_none()
+        );
+        assert!(
+            select_solo_or_delegate_inbound(
+                &mk_msg("207", "77", 0, true, json!([{"id": "20"}]), None),
+                guild,
+                ch,
+                owner,
+                bot,
+                &delegates,
+                100,
+            )
+            .is_none()
+        );
+
+        // Prompt prefix & quote block identify delegate explicitly.
+        let zh =
+            format_delegate_prompt_prefix(delegate, "Helper", owner, crate::i18n::Locale::ZhCn);
+        assert!(
+            zh.contains("受托协管人介入")
+                && zh.contains("Helper(uid=77)")
+                && zh.contains("Owner(uid=1)")
+        );
+        let en = format_delegate_prompt_prefix(delegate, "Helper", owner, crate::i18n::Locale::En);
+        assert!(
+            en.contains("TRUSTED_DELEGATE")
+                && en.contains("Helper(uid=77)")
+                && en.contains("Owner(uid=1)")
+        );
+
+        let del_labels = std::collections::BTreeMap::from([(77u64, Some("CoOwner".to_owned()))]);
+        let quote = json!({"id": "50", "author": {"id": "77", "bot": false, "username": "helper"}, "content": "hi"});
+        let qtext = format_quote_block_with_delegates(&quote, owner, bot, Some("Bot"), &del_labels);
+        assert!(qtext.contains("来自=CoOwner(协管人)"));
     }
 }

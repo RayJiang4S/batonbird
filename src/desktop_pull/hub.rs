@@ -251,6 +251,7 @@ pub(super) struct PendingAutoReply {
     pub(super) pushed_at: Instant,
     pub(super) reply_gen_at_push: u64,
     pub(super) matched_step: Option<u64>,
+    pub(super) reply_user_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -374,6 +375,9 @@ fn rehydrate_persisted_in_flight_locked(inner: &mut HubInner, bot: &str, now: In
                 pushed_at: now,
                 reply_gen_at_push,
                 matched_step: None,
+                reply_user_id: meta
+                    .reply_user_id
+                    .or((item.sender_id != 0).then_some(item.sender_id)),
             });
         }
     }
@@ -673,6 +677,7 @@ impl DesktopHub {
                                 fingerprint: fp,
                                 prefix_fingerprint,
                                 matched_user_step: None,
+                                reply_user_id: (item.sender_id != 0).then_some(item.sender_id),
                             },
                         );
                     }
@@ -689,6 +694,7 @@ impl DesktopHub {
                         pushed_at: now,
                         reply_gen_at_push,
                         matched_step: None,
+                        reply_user_id: (item.sender_id != 0).then_some(item.sender_id),
                     });
                 }
                 inner.sidecar_inflight_pushes.insert(
@@ -1010,6 +1016,22 @@ impl DesktopHub {
         fingerprint: u64,
         truncated_prefix_fp: Option<u64>,
     ) -> Option<(u64, u64, u64)> {
+        self.match_pushed_inbound_user_input_with_sender(
+            actor,
+            step_index,
+            fingerprint,
+            truncated_prefix_fp,
+        )
+        .map(|(msg_id, channel, reply_gen, _)| (msg_id, channel, reply_gen))
+    }
+
+    pub fn match_pushed_inbound_user_input_with_sender(
+        &self,
+        actor: &str,
+        step_index: u64,
+        fingerprint: u64,
+        truncated_prefix_fp: Option<u64>,
+    ) -> Option<(u64, u64, u64, Option<u64>)> {
         let now = Instant::now();
         let mut inner = self.inner.lock().ok()?;
         let q = inner.auto_reply_pushes.get_mut(actor)?;
@@ -1019,6 +1041,7 @@ impl DesktopHub {
                 existing.msg_id,
                 existing.channel,
                 existing.reply_gen_at_push,
+                existing.reply_user_id,
             ));
         }
         let found_idx = q
@@ -1036,10 +1059,11 @@ impl DesktopHub {
         let msg_id = found.msg_id;
         let channel = found.channel;
         let reply_gen_at_push = found.reply_gen_at_push;
+        let reply_user_id = found.reply_user_id;
         if let Some(queue) = inner.queues.get_mut(actor) {
             let _ = queue.set_in_flight_matched_user_step(actor, msg_id, step_index);
         }
-        Some((msg_id, channel, reply_gen_at_push))
+        Some((msg_id, channel, reply_gen_at_push, reply_user_id))
     }
 
     pub fn sidecar_report_states(&self, states: Vec<SidecarConvState>) -> Value {
@@ -2020,6 +2044,10 @@ impl DesktopHub {
             {
                 let _ = queue.set_in_flight_matched_user_step(bot, msg_id, step_index);
             } else {
+                let reply_user_id = queue
+                    .in_flight(bot)
+                    .filter(|it| it.msg_id == msg_id && it.sender_id != 0)
+                    .map(|it| it.sender_id);
                 let _ = queue.set_in_flight_auto_reply(
                     bot,
                     PersistedAutoReplyMeta {
@@ -2028,6 +2056,7 @@ impl DesktopHub {
                         fingerprint,
                         prefix_fingerprint,
                         matched_user_step: Some(step_index),
+                        reply_user_id,
                     },
                 );
             }

@@ -3314,6 +3314,7 @@ fn sidecar_idle_grace_auto_heals_orphan_in_flight_without_clearing_live_claims()
                 pushed_at: Instant::now(),
                 reply_gen_at_push: 0,
                 matched_step: None,
+                reply_user_id: None,
             });
     }
     let _ = hub.sidecar_report_states(vec![idle_state.clone()]);
@@ -3368,6 +3369,7 @@ fn persisted_auto_reply_meta_roundtrips_and_clears_on_complete_or_requeue() {
         fingerprint: 0xdead_beef,
         prefix_fingerprint: Some((256, 0x1234)),
         matched_user_step: None,
+        reply_user_id: None,
     };
     assert!(q.set_in_flight_auto_reply("lead", meta.clone()).unwrap());
     assert!(q.set_in_flight_matched_user_step("lead", 5001, 42).unwrap());
@@ -3416,6 +3418,7 @@ fn hub_rehydrates_unmatched_auto_reply_push_and_resumes_in_flight_trace_preservi
             fingerprint: normalize_inbound_fingerprint("resume me"),
             prefix_fingerprint: None,
             matched_user_step: None,
+            reply_user_id: None,
         },
     )
     .unwrap();

@@ -26,7 +26,9 @@ use crate::{
     lane_runtime::{
         AgyTurnSpec, InboundMessage, InboundOrigin, ProgressHandle, Result,
         attachment_only_failure_notice, build_prompt_in, download_attachments, ensure_private_dir,
-        format_quote_block_named, run_agy_turn_with_session, verify_authoritative_matches,
+        format_delegate_prompt_prefix, format_quote_block_with_delegates,
+        resolve_delegate_display_label, run_agy_turn_with_session, verify_authoritative_matches,
+        verify_explicit_bot_mention,
     },
     live_trace::now_epoch_secs,
     neon::{MODEL, PLANNER, default_planner_for_agy_model, is_valid_effort},
@@ -1495,12 +1497,45 @@ pub fn build_clone_identity_prompt_with_policy(
     }
 }
 
-/// Match an owner `MESSAGE_CREATE` frame targeting an active Clone Thread owned by `bot_actor`.
+/// Match an owner or authorized `trusted_delegates` (`@self_bot`) `MESSAGE_CREATE`
+/// frame targeting an active Clone Thread owned by `bot_actor`.
 pub fn select_clone_thread_inbound(
     frame: &Value,
     clones: &CloneRegistry,
     guild: Id,
     owner: Id,
+    bot_actor: &str,
+) -> Option<(CloneRecord, InboundMessage)> {
+    select_clone_thread_inbound_inner(frame, None, clones, guild, owner, None, bot_actor)
+}
+
+pub fn select_clone_thread_inbound_with_delegates(
+    frame: &Value,
+    daemon: &ValidatedDaemon,
+    clones: &CloneRegistry,
+    guild: Id,
+    owner: Id,
+    bot_id: Id,
+    bot_actor: &str,
+) -> Option<(CloneRecord, InboundMessage)> {
+    select_clone_thread_inbound_inner(
+        frame,
+        Some(daemon),
+        clones,
+        guild,
+        owner,
+        Some(bot_id),
+        bot_actor,
+    )
+}
+
+fn select_clone_thread_inbound_inner(
+    frame: &Value,
+    daemon: Option<&ValidatedDaemon>,
+    clones: &CloneRegistry,
+    guild: Id,
+    owner: Id,
+    bot_id: Option<Id>,
     bot_actor: &str,
 ) -> Option<(CloneRecord, InboundMessage)> {
     if frame["t"] != "MESSAGE_CREATE" {
@@ -1518,10 +1553,22 @@ pub fn select_clone_thread_inbound(
     if d["author"]["bot"] == true
         || d.get("webhook_id").is_some()
         || !d["edited_timestamp"].is_null()
-        || d["author"]["id"].as_str()?.parse::<u64>().ok()? != owner.get()
     {
         return None;
     }
+    let author_id = d["author"]["id"].as_str()?.parse::<Id>().ok()?;
+    let origin = if author_id == owner {
+        InboundOrigin::SoloOwner
+    } else if let (Some(dm), Some(bid)) = (daemon, bot_id)
+        && dm.is_delegate_for_clone(author_id.get(), &rec.owner_bot, &rec.trust_domain)
+        && verify_explicit_bot_mention(d, bid)
+    {
+        InboundOrigin::SoloDelegate {
+            sender_id: author_id,
+        }
+    } else {
+        return None;
+    };
     let msg_id = d["id"].as_str()?.parse::<u64>().ok()?;
     if msg_id <= rec.watermark.max(rec.thread_id) {
         return None;
@@ -1550,7 +1597,7 @@ pub fn select_clone_thread_inbound(
         msg_type,
         reference_id,
         attachments,
-        origin: InboundOrigin::SoloOwner,
+        origin,
     };
     Some((rec, msg))
 }
@@ -1564,6 +1611,9 @@ pub(crate) enum CloneTurnNotifyMode {
     /// Owner posted directly in the Clone Thread: L1 reply (`flags = 0`, `replied_user`)
     /// and L1 failure (`<@owner>`).
     OwnerDirect { reply_to: Id },
+    /// Trusted delegate posted `@Bot` in the Clone Thread: L1 reply back to delegate,
+    /// failure alerts the delegate (not owner), and Cockpit uses `ClearStaleOnly`.
+    DelegateDirect { reply_to: Id, sender_id: Id },
     /// Owner resolved an interactive `ask` prompt or a peer `escalate` woke the clone:
     /// non-silent standalone reply (`flags = 0`, no reply anchor) and L1 failure (`<@owner>`).
     OwnerInteractive,
@@ -1580,13 +1630,15 @@ impl CloneTurnNotifyMode {
     pub(crate) fn reply_base_flags(self) -> u64 {
         match self {
             Self::BackgroundSilent { .. } | Self::BackgroundHandback => FLAG_SUPPRESS_NOTIFICATIONS,
-            Self::OwnerDirect { .. } | Self::OwnerInteractive => 0,
+            Self::OwnerDirect { .. } | Self::DelegateDirect { .. } | Self::OwnerInteractive => 0,
         }
     }
 
     pub(crate) fn reply_anchor(self, notify_replied_user: bool) -> Option<(Id, bool)> {
         match self {
-            Self::OwnerDirect { reply_to } => Some((reply_to, notify_replied_user)),
+            Self::OwnerDirect { reply_to } | Self::DelegateDirect { reply_to, .. } => {
+                Some((reply_to, notify_replied_user))
+            }
             Self::OwnerInteractive | Self::BackgroundSilent { .. } | Self::BackgroundHandback => {
                 None
             }
@@ -1604,11 +1656,18 @@ impl CloneTurnNotifyMode {
         )
     }
 
+    pub(crate) fn failure_mention_user(self, owner_uid: u64) -> Option<u64> {
+        match self {
+            Self::DelegateDirect { sender_id, .. } => Some(sender_id.get()),
+            _ => self.failure_alert_owner().then_some(owner_uid),
+        }
+    }
+
     pub(crate) fn failure_flags(self) -> u64 {
-        if self.failure_alert_owner() {
-            0
-        } else {
-            FLAG_SUPPRESS_NOTIFICATIONS
+        match self {
+            Self::DelegateDirect { .. } => 0,
+            _ if self.failure_alert_owner() => 0,
+            _ => FLAG_SUPPRESS_NOTIFICATIONS,
         }
     }
 
@@ -1622,7 +1681,8 @@ impl CloneTurnNotifyMode {
             Self::BackgroundHandback => {
                 super::cockpit::CockpitCompletionPolicy::RefreshExistingOnly
             }
-            Self::BackgroundSilent {
+            Self::DelegateDirect { .. }
+            | Self::BackgroundSilent {
                 alert_owner_on_failure: false,
             } => super::cockpit::CockpitCompletionPolicy::ClearStaleOnly,
         }
@@ -2077,18 +2137,16 @@ pub(crate) fn execute_clone_turn(
                     Some(reason),
                 );
             }
-            let owner_uid = notify_mode
-                .failure_alert_owner()
-                .then_some(daemon.config.owner.get());
+            let mention_uid = notify_mode.failure_mention_user(daemon.config.owner.get());
             let notice = crate::lane_runtime::append_owner_subtext_mention(
                 crate::lane_runtime::failure_notice_in(reason, daemon.default_locale),
-                owner_uid,
+                mention_uid,
             );
             let _ = api.send_standalone_segment(
                 thread_ch,
                 &notice,
                 notify_mode.failure_flags(),
-                owner_uid,
+                mention_uid,
                 &[],
             );
             return Err(reason);
@@ -2205,6 +2263,10 @@ pub(crate) fn spawn_owner_clone_turn(
     rec: CloneRecord,
     msg: InboundMessage,
 ) {
+    let (sender_id, is_delegate) = match msg.origin {
+        InboundOrigin::SoloDelegate { sender_id } => (sender_id, true),
+        _ => (daemon.config.owner, false),
+    };
     let cid = rec.clone_id.clone();
     let _ = thread::Builder::new()
         .name(format!("clone-msg-{cid}"))
@@ -2214,6 +2276,26 @@ pub(crate) fn spawn_owner_clone_turn(
             };
             if !verify_authoritative_matches(&authoritative, &msg) {
                 return;
+            }
+            if authoritative["author"]["id"].as_str() != Some(sender_id.to_string().as_str())
+                || authoritative["author"]["bot"] == true
+            {
+                return;
+            }
+            let Some(owner_bot_id) = daemon.bots.get(&rec.owner_bot).map(|b| b.bot) else {
+                return;
+            };
+            if is_delegate && !verify_explicit_bot_mention(&authoritative, owner_bot_id) {
+                return;
+            }
+            if is_delegate {
+                let _ = super::emit(json!({
+                    "delegate_turn_started": msg.id,
+                    "clone_id": cid,
+                    "bot": rec.owner_bot,
+                    "channel": msg.channel,
+                    "sender_id": sender_id,
+                }));
             }
             let state_dir = clone_state_dir(&daemon, &cid);
             let saved = if msg.attachments.is_empty() {
@@ -2237,25 +2319,41 @@ pub(crate) fn spawn_owner_clone_turn(
                 return;
             }
             let bot_label = format!("🧬 {}", rec.name);
-            let Some(owner_bot_id) = daemon.bots.get(&rec.owner_bot).map(|b| b.bot) else {
-                return;
-            };
+            let del_labels = daemon.delegate_label_map();
             let quote = msg.reference_id.and_then(|ref_id| {
                 let ref_msg = api.fetch_message_optional(msg.channel, ref_id)?;
-                Some(format_quote_block_named(
+                Some(format_quote_block_with_delegates(
                     &ref_msg,
                     daemon.config.owner,
                     owner_bot_id,
                     Some(&bot_label),
+                    &del_labels,
                 ))
             });
-            let prompt = build_prompt_in(
+            let raw_prompt = build_prompt_in(
                 &msg.content,
                 quote.as_deref(),
                 &saved,
                 daemon.default_locale,
             );
-            if session_pool.has_active_turn(&cid)
+            let prompt = if is_delegate {
+                let speaker = resolve_delegate_display_label(
+                    daemon.delegate_label(sender_id.get()),
+                    &authoritative,
+                    sender_id,
+                );
+                let prefix = format_delegate_prompt_prefix(
+                    sender_id,
+                    &speaker,
+                    daemon.config.owner,
+                    daemon.default_locale,
+                );
+                format!("{prefix}\n\n{raw_prompt}")
+            } else {
+                raw_prompt
+            };
+            if !is_delegate
+                && session_pool.has_active_turn(&cid)
                 && super::codex_app_server::can_attempt_owner_steer(
                     true,
                     &rec.trust_domain,
@@ -2276,6 +2374,14 @@ pub(crate) fn spawn_owner_clone_turn(
                 return;
             }
             clones.update_watermark(&cid, msg.id.get());
+            let notify_mode = if is_delegate {
+                CloneTurnNotifyMode::DelegateDirect {
+                    reply_to: msg.id,
+                    sender_id,
+                }
+            } else {
+                CloneTurnNotifyMode::OwnerDirect { reply_to: msg.id }
+            };
             let _ = execute_clone_turn(
                 &daemon,
                 &clones,
@@ -2289,7 +2395,7 @@ pub(crate) fn spawn_owner_clone_turn(
                 msg.id.get(),
                 &prompt,
                 None,
-                CloneTurnNotifyMode::OwnerDirect { reply_to: msg.id },
+                notify_mode,
             );
         });
 }
@@ -2306,6 +2412,10 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
     let Some(desktop_actor) = rec.desktop_actor.clone() else {
         return;
     };
+    let (sender_id, is_delegate) = match msg.origin {
+        InboundOrigin::SoloDelegate { sender_id } => (sender_id, true),
+        _ => (daemon.config.owner, false),
+    };
     let cid = rec.clone_id.clone();
     let _ = thread::Builder::new()
         .name(format!("clone-dpx-{cid}"))
@@ -2315,6 +2425,27 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
             };
             if !verify_authoritative_matches(&authoritative, &msg) {
                 return;
+            }
+            if authoritative["author"]["id"].as_str() != Some(sender_id.to_string().as_str())
+                || authoritative["author"]["bot"] == true
+            {
+                return;
+            }
+            let Some(owner_bot_id) = daemon.bots.get(&rec.owner_bot).map(|b| b.bot) else {
+                return;
+            };
+            if is_delegate && !verify_explicit_bot_mention(&authoritative, owner_bot_id) {
+                return;
+            }
+            if is_delegate {
+                let _ = super::emit(json!({
+                    "delegate_turn_started": msg.id,
+                    "clone_id": cid,
+                    "bot": rec.owner_bot,
+                    "channel": msg.channel,
+                    "sender_id": sender_id,
+                    "desktop_proxy": true,
+                }));
             }
             let state_dir = clone_state_dir(&daemon, &cid);
             let saved = if msg.attachments.is_empty() {
@@ -2338,24 +2469,39 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 return;
             }
             let bot_label = format!("🧬 {}", rec.name);
-            let Some(owner_bot_id) = daemon.bots.get(&rec.owner_bot).map(|b| b.bot) else {
-                return;
-            };
+            let del_labels = daemon.delegate_label_map();
             let quote = msg.reference_id.and_then(|ref_id| {
                 let ref_msg = api.fetch_message_optional(msg.channel, ref_id)?;
-                Some(format_quote_block_named(
+                Some(format_quote_block_with_delegates(
                     &ref_msg,
                     daemon.config.owner,
                     owner_bot_id,
                     Some(&bot_label),
+                    &del_labels,
                 ))
             });
-            let prompt = build_prompt_in(
+            let raw_prompt = build_prompt_in(
                 &msg.content,
                 quote.as_deref(),
                 &saved,
                 daemon.default_locale,
             );
+            let (prompt, sender_label) = if is_delegate {
+                let speaker = resolve_delegate_display_label(
+                    daemon.delegate_label(sender_id.get()),
+                    &authoritative,
+                    sender_id,
+                );
+                let prefix = format_delegate_prompt_prefix(
+                    sender_id,
+                    &speaker,
+                    daemon.config.owner,
+                    daemon.default_locale,
+                );
+                (format!("{prefix}\n\n{raw_prompt}"), speaker)
+            } else {
+                (raw_prompt, "Owner".to_owned())
+            };
             clones.update_watermark(&cid, msg.id.get());
             let (_, transcript_path, ws_opt) = resolve_clone_desktop_meta(&daemon, &rec)
                 .unwrap_or((PathBuf::new(), None, Some(rec.cwd.clone())));
@@ -2369,10 +2515,10 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 msg_id: msg.id.get(),
                 reference_id: msg.reference_id.map(Id::get),
                 received_epoch: now_epoch_secs(),
-                sender_id: daemon.config.owner.get(),
+                sender_id: sender_id.get(),
                 sender_is_bot: false,
                 sender_actor: None,
-                sender_label: "Owner".to_owned(),
+                sender_label,
                 content: msg.content,
                 prompt,
                 is_collab: false,
@@ -4480,6 +4626,84 @@ mod tests {
             )
             .is_none()
         );
+
+        // Authorized delegate with explicit @bot wakes active clone; no mention or restricted domain rejects.
+        reg.revive("clone-lead-main-abcd1234").unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "trusted_delegates": [{"user": 77, "all_private_solo": true}],
+            "bots": [
+                {"actor_key": "lead-main", "bot": 40, "keychain_service": "s", "keychain_account": "a"}
+            ],
+            "routes": [{
+                "lane_key": "lead-solo",
+                "channel": 100,
+                "bot_actor": "lead-main",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q"),
+                    "conversation": "11111111-1111-1111-1111-111111111111"
+                }
+            }]
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let del_no_mention = json!({
+            "t": "MESSAGE_CREATE",
+            "d": {
+                "id": "9011",
+                "guild_id": "3",
+                "channel_id": "9001",
+                "author": {"id": "77", "bot": false},
+                "content": "just watching",
+                "mentions": []
+            }
+        });
+        assert!(
+            select_clone_thread_inbound_with_delegates(
+                &del_no_mention,
+                &daemon,
+                &reg,
+                Id::new(3).unwrap(),
+                Id::new(1).unwrap(),
+                Id::new(40).unwrap(),
+                "lead-main",
+            )
+            .is_none()
+        );
+        let del_with_mention = json!({
+            "t": "MESSAGE_CREATE",
+            "d": {
+                "id": "9012",
+                "guild_id": "3",
+                "channel_id": "9001",
+                "author": {"id": "77", "bot": false},
+                "content": "<@40> help check",
+                "mentions": [{"id": "40"}]
+            }
+        });
+        let del_matched = select_clone_thread_inbound_with_delegates(
+            &del_with_mention,
+            &daemon,
+            &reg,
+            Id::new(3).unwrap(),
+            Id::new(1).unwrap(),
+            Id::new(40).unwrap(),
+            "lead-main",
+        )
+        .unwrap();
+        assert_eq!(
+            del_matched.1.origin,
+            InboundOrigin::SoloDelegate {
+                sender_id: Id::new(77).unwrap()
+            }
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6077,6 +6301,21 @@ mod tests {
         assert_eq!(bg_handback.reply_anchor(true), None);
         assert!(!bg_handback.failure_alert_owner());
         assert_eq!(bg_handback.failure_flags(), FLAG_SUPPRESS_NOTIFICATIONS);
+
+        let del = Id::new(77).unwrap();
+        let delegate_direct = CloneTurnNotifyMode::DelegateDirect {
+            reply_to: mid,
+            sender_id: del,
+        };
+        assert_eq!(delegate_direct.reply_base_flags(), 0);
+        assert_eq!(delegate_direct.reply_anchor(true), Some((mid, true)));
+        assert!(!delegate_direct.failure_alert_owner());
+        assert_eq!(delegate_direct.failure_mention_user(1), Some(77));
+        assert_eq!(delegate_direct.failure_flags(), 0);
+        assert_eq!(
+            delegate_direct.cockpit_success_policy(),
+            super::super::cockpit::CockpitCompletionPolicy::ClearStaleOnly
+        );
 
         assert_eq!(
             owner_direct.cockpit_success_policy(),

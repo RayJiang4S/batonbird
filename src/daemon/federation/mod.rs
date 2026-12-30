@@ -661,6 +661,16 @@ impl FederationManager {
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default(),
+                    "trusted_delegate_count": val["trusted_delegate_count"].as_u64().unwrap_or(0),
+                    "trusted_delegates": val["trusted_delegates"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .take(8)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default(),
                     "draining": val["draining"].as_bool().unwrap_or(false),
                     "rebind_count": val["rebind_count"].as_u64().unwrap_or(0),
                 })
@@ -1085,6 +1095,7 @@ pub(crate) fn handle_federation_rpc(
                 trace_reg.as_deref(),
             );
             let trusted_admin_bots = ctx.daemon.config.trusted_admin_bot_strings();
+            let trusted_delegates = ctx.daemon.config.trusted_delegate_user_strings();
             (
                 200,
                 json!({
@@ -1107,6 +1118,8 @@ pub(crate) fn handle_federation_rpc(
                     "active_actors": ops.active_actors,
                     "trusted_admin_bot_count": trusted_admin_bots.len(),
                     "trusted_admin_bots": trusted_admin_bots,
+                    "trusted_delegate_count": trusted_delegates.len(),
+                    "trusted_delegates": trusted_delegates,
                     "draining": ctx.telemetry.is_draining(),
                     "rebind_count": fed.listener_snapshot().rebind_count,
                     "runtime_stats": super::telemetry::runtime_counters_snapshot(),

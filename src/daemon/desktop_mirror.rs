@@ -460,7 +460,12 @@ fn record_desktop_auto_reply_cockpit(
     channel: u64,
     first_sent_id: Option<Id>,
     summary: Option<&str>,
+    is_delegate: bool,
 ) {
+    if is_delegate {
+        let _ = super::cockpit::clear_stale_failure_for_channel(channel);
+        return;
+    }
     if let Some(rec) = clones.and_then(|cs| {
         clone_id
             .and_then(|cid| cs.get(cid))
@@ -1110,6 +1115,7 @@ enum MirrorTurnKind {
         msg_id: u64,
         channel: u64,
         from_async_wakeup: bool,
+        reply_user_id: Option<u64>,
     },
 }
 
@@ -1239,7 +1245,7 @@ pub struct DesktopMirrorState {
     owner_id: Option<u64>,
     mirror_enabled: bool,
     auto_reply_enabled: bool,
-    async_auto_reply_anchor: Option<(u64, u64)>,
+    async_auto_reply_anchor: Option<(u64, u64, Option<u64>)>,
     reader: crate::desktop_pull::IncrementalTranscriptReader,
     in_user_turn: bool,
     turn_kind: Option<MirrorTurnKind>,
@@ -1440,7 +1446,10 @@ impl DesktopMirrorState {
             return;
         }
         let Some(MirrorTurnKind::DiscordAutoReply {
-            msg_id, channel, ..
+            msg_id,
+            channel,
+            reply_user_id,
+            ..
         }) = self.turn_kind
         else {
             self.auto_reply_idle_since = None;
@@ -1478,7 +1487,7 @@ impl DesktopMirrorState {
                         target_ch,
                         reply_to,
                         &notice,
-                        self.owner_id,
+                        reply_user_id.or(self.owner_id),
                         self.workspace_root.as_deref(),
                         self.home_dir.as_deref(),
                         locale,
@@ -1854,6 +1863,7 @@ impl DesktopMirrorState {
             };
         }
 
+        let item_reply_user_id = (item.sender_id != 0).then_some(item.sender_id);
         let has_pending_async = !pending_task_ids.is_empty() || !pending_subagent_ids.is_empty();
         if let Some((resp_step, raw)) = last_final_response {
             if resp_step <= self.last_mirrored_step {
@@ -1862,7 +1872,8 @@ impl DesktopMirrorState {
                     self.pending_subagent_ids = pending_subagent_ids;
                     self.has_async_delegation = has_async_delegation;
                     self.awaiting_async_finish = true;
-                    self.async_auto_reply_anchor = Some((item.msg_id, item.channel));
+                    self.async_auto_reply_anchor =
+                        Some((item.msg_id, item.channel, item_reply_user_id));
                     self.async_anchor_at = Some(now);
                     return StartupAutoReplyRecovery::ResumedActive {
                         item: Box::new(item),
@@ -1882,7 +1893,8 @@ impl DesktopMirrorState {
                 self.pending_subagent_ids = pending_subagent_ids;
                 self.has_async_delegation = has_async_delegation;
                 self.awaiting_async_finish = true;
-                self.async_auto_reply_anchor = Some((item.msg_id, item.channel));
+                self.async_auto_reply_anchor =
+                    Some((item.msg_id, item.channel, item_reply_user_id));
                 self.async_anchor_at = Some(now);
                 return StartupAutoReplyRecovery::ResumedActive {
                     item: Box::new(item),
@@ -1908,7 +1920,7 @@ impl DesktopMirrorState {
                     target_ch,
                     reply_to,
                     &cleaned_raw,
-                    self.owner_id,
+                    item_reply_user_id.or(self.owner_id),
                     self.workspace_root.as_deref(),
                     self.home_dir.as_deref(),
                     locale,
@@ -1933,6 +1945,9 @@ impl DesktopMirrorState {
                     self.workspace_root.as_deref(),
                     80,
                 );
+                let is_delegate_reply = item_reply_user_id.is_some()
+                    && self.owner_id.is_some()
+                    && item_reply_user_id != self.owner_id;
                 record_desktop_auto_reply_cockpit(
                     clones,
                     self.clone_id.as_deref(),
@@ -1940,6 +1955,7 @@ impl DesktopMirrorState {
                     item.channel,
                     sent_ids.first().copied(),
                     summary.as_deref(),
+                    is_delegate_reply,
                 );
                 super::telemetry::record_mirror_sent();
                 let _ = super::emit(serde_json::json!({
@@ -1955,7 +1971,8 @@ impl DesktopMirrorState {
                     self.pending_subagent_ids = pending_subagent_ids;
                     self.has_async_delegation = has_async_delegation;
                     self.awaiting_async_finish = true;
-                    self.async_auto_reply_anchor = Some((item.msg_id, item.channel));
+                    self.async_auto_reply_anchor =
+                        Some((item.msg_id, item.channel, item_reply_user_id));
                     self.async_anchor_at = Some(now);
                     self.async_replies_mirrored = self.async_replies_mirrored.saturating_add(1);
                 }
@@ -1984,8 +2001,9 @@ impl DesktopMirrorState {
             msg_id: item.msg_id,
             channel: item.channel,
             from_async_wakeup: false,
+            reply_user_id: item_reply_user_id,
         });
-        self.async_auto_reply_anchor = Some((item.msg_id, item.channel));
+        self.async_auto_reply_anchor = Some((item.msg_id, item.channel, item_reply_user_id));
         self.async_anchor_at = Some(now);
         self.pending_task_ids = pending_task_ids;
         self.pending_subagent_ids = pending_subagent_ids;
@@ -2141,8 +2159,8 @@ impl DesktopMirrorState {
                                     .map(|(_, pfp)| pfp)
                             })
                             .flatten();
-                        if let Some((msg_id, ch, push_reply_gen)) = h
-                            .match_pushed_inbound_user_input_ex(
+                        if let Some((msg_id, ch, push_reply_gen, reply_user_id)) = h
+                            .match_pushed_inbound_user_input_with_sender(
                                 actor,
                                 step_index,
                                 fp,
@@ -2163,10 +2181,11 @@ impl DesktopMirrorState {
                                     msg_id,
                                     channel: ch,
                                     from_async_wakeup: false,
+                                    reply_user_id,
                                 });
                                 self.turn_start_reply_gen = current_reply_gen.max(push_reply_gen);
                                 self.async_anchor_at = Some(now);
-                                self.async_auto_reply_anchor = Some((msg_id, ch));
+                                self.async_auto_reply_anchor = Some((msg_id, ch, reply_user_id));
                             }
                             continue;
                         }
@@ -2295,7 +2314,10 @@ impl DesktopMirrorState {
                         || content.contains("stopped due to user force cancellation")
                     {
                         if let Some(MirrorTurnKind::DiscordAutoReply {
-                            msg_id, channel, ..
+                            msg_id,
+                            channel,
+                            reply_user_id,
+                            ..
                         }) = self.turn_kind
                             && let (Some(h), Some(actor)) = (hub, self.actor_key.as_deref())
                         {
@@ -2313,7 +2335,7 @@ impl DesktopMirrorState {
                                         target_ch,
                                         reply_to,
                                         crate::i18n::desktop_auto_reply_cancelled_notice(locale),
-                                        self.owner_id,
+                                        reply_user_id.or(self.owner_id),
                                         self.workspace_root.as_deref(),
                                         self.home_dir.as_deref(),
                                         locale,
@@ -2523,12 +2545,13 @@ impl DesktopMirrorState {
                     if owned_async {
                         self.in_user_turn = true;
                         self.turn_kind = if self.auto_reply_enabled
-                            && let Some((msg_id, ch)) = self.async_auto_reply_anchor
+                            && let Some((msg_id, ch, reply_user_id)) = self.async_auto_reply_anchor
                         {
                             Some(MirrorTurnKind::DiscordAutoReply {
                                 msg_id,
                                 channel: ch,
                                 from_async_wakeup: true,
+                                reply_user_id,
                             })
                         } else {
                             Some(MirrorTurnKind::AsyncContinuation)
@@ -2649,7 +2672,10 @@ impl DesktopMirrorState {
                     let status = val["status"].as_str();
                     if matches!(status, Some("CANCELED" | "CANCELLED" | "ERROR" | "FAILED")) {
                         if let Some(MirrorTurnKind::DiscordAutoReply {
-                            msg_id, channel, ..
+                            msg_id,
+                            channel,
+                            reply_user_id,
+                            ..
                         }) = self.turn_kind
                         {
                             if let (Some(h), Some(actor)) = (hub, self.actor_key.as_deref()) {
@@ -2682,7 +2708,7 @@ impl DesktopMirrorState {
                                             target_ch,
                                             reply_to,
                                             &notice,
-                                            self.owner_id,
+                                            reply_user_id.or(self.owner_id),
                                             self.workspace_root.as_deref(),
                                             self.home_dir.as_deref(),
                                             locale,
@@ -2804,7 +2830,10 @@ impl DesktopMirrorState {
                         continue;
                     }
                     if let MirrorTurnKind::DiscordAutoReply {
-                        msg_id, channel, ..
+                        msg_id,
+                        channel,
+                        reply_user_id,
+                        ..
                     } = kind
                     {
                         if step_index > self.last_mirrored_step {
@@ -2819,7 +2848,7 @@ impl DesktopMirrorState {
                                     target_ch,
                                     reply_to,
                                     &cleaned_raw,
-                                    self.owner_id,
+                                    reply_user_id.or(self.owner_id),
                                     self.workspace_root.as_deref(),
                                     self.home_dir.as_deref(),
                                     locale,
@@ -2848,6 +2877,9 @@ impl DesktopMirrorState {
                                     self.workspace_root.as_deref(),
                                     80,
                                 );
+                                let is_delegate_reply = reply_user_id.is_some()
+                                    && self.owner_id.is_some()
+                                    && reply_user_id != self.owner_id;
                                 record_desktop_auto_reply_cockpit(
                                     clones,
                                     self.clone_id.as_deref(),
@@ -2855,6 +2887,7 @@ impl DesktopMirrorState {
                                     channel,
                                     sent_ids.first().copied(),
                                     summary.as_deref(),
+                                    is_delegate_reply,
                                 );
                                 super::telemetry::record_mirror_sent();
                                 let _ = super::emit(serde_json::json!({
@@ -2868,7 +2901,9 @@ impl DesktopMirrorState {
                                 self.last_mirrored_step = step_index;
                                 cursors.advance(&self.target_key, step_index);
                                 sent_in_tick = true;
-                                if self.async_auto_reply_anchor == Some((msg_id, channel)) {
+                                if self.async_auto_reply_anchor
+                                    == Some((msg_id, channel, reply_user_id))
+                                {
                                     self.async_replies_mirrored =
                                         self.async_replies_mirrored.saturating_add(1);
                                 }
@@ -3009,11 +3044,17 @@ mod tests {
                     .status(200)
                     .body(Body::builder().data(br#"{"id":"40","bot":true}"#.to_vec()))?);
             }
+            let resp_ch = path
+                .strip_prefix("/api/v10/channels/")
+                .and_then(|rest| rest.split('/').next())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("100")
+                .to_owned();
             let payload: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
             self.calls.lock().unwrap().push((method, path, payload));
             let mut id_g = self.next_id.lock().unwrap();
-            *id_g += 1;
-            let body = json!({"id": id_g.to_string(), "channel_id": "100"}).to_string();
+            *id_g = (*id_g).max(resp_ch.parse::<u64>().unwrap_or(0)) + 1;
+            let body = json!({"id": id_g.to_string(), "channel_id": resp_ch}).to_string();
             Ok(Response::builder()
                 .status(200)
                 .body(Body::builder().data(body.into_bytes()))?)
@@ -5453,6 +5494,115 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         );
         mirror.tick_with_context(&api, &cursors, 0, Locale::En, None, None);
         assert_eq!(calls.lock().unwrap().len(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delegate_auto_reply_mentions_delegate_and_skips_owner_cockpit_unread() {
+        let dir = temp_dir("delegate-auto-reply");
+        let tp = dir.join("transcript.jsonl");
+        let q_dir = dir.join("q");
+        fs::write(&tp, "").unwrap();
+        let mut q = crate::desktop_pull::DesktopQueue::open(&q_dir).unwrap();
+        let mut item = crate::desktop_pull::DesktopQueueItem {
+            seq: 0,
+            bot: "desk-del".to_owned(),
+            lane_key: "desk-del-solo".to_owned(),
+            guild: 3,
+            channel: 777001,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 9501,
+            reference_id: None,
+            sender_id: 77,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Helper".to_owned(),
+            content: "check status".to_owned(),
+            prompt: "[TRUSTED_DELEGATE]\ncheck status".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 9501,
+            hop: 0,
+            effective_max_hops: 0,
+            one_way_wakeup: false,
+            received_epoch: crate::live_trace::now_epoch_secs(),
+            trace_channel: 777001,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        item.prompt = "delegate prompt body".to_owned();
+        q.enqueue(item).unwrap();
+        let mut queues = BTreeMap::new();
+        queues.insert("desk-del".to_owned(), q);
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        let stopping = std::sync::atomic::AtomicBool::new(false);
+        let delivered = hub.sidecar_poll(
+            &[crate::desktop_pull::SidecarWatchTarget {
+                actor: "desk-del".to_owned(),
+                conversation_id: "11111111-1111-1111-1111-111111111111".to_owned(),
+                delivery: "push".to_owned(),
+                as_user_human: true,
+                as_user_model: Some("gemini-4-neon-high".to_owned()),
+                as_user_model_source: Some("config".to_owned()),
+            }],
+            Locale::En,
+            Duration::ZERO,
+            Some("0.19.0"),
+            &stopping,
+        );
+        let items = delivered["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["as_user"], true);
+        assert_eq!(
+            hub.in_flight_auto_reply("desk-del")
+                .and_then(|m| m.reply_user_id),
+            Some(77)
+        );
+
+        let _ = super::super::cockpit::mark_channel_seen_in_global_for_test(777001);
+        let cursors = MirrorCursorStore::open(&dir.join("state")).unwrap();
+        let mut mirror = DesktopMirrorState::new(
+            "route:desk-del".to_owned(),
+            Id::new(777001).unwrap(),
+            tp.clone(),
+            Some(dir.clone()),
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("desk-del".to_owned()), None, Some(1))
+        .with_mirror_enabled(false)
+        .with_auto_reply_enabled(true);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+
+        append_line(
+            &tp,
+            r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"📱 Discord\ndelegate prompt body"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"All clear."}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::En, Some(&hub), None);
+
+        let reqs = calls.lock().unwrap();
+        let posts: Vec<_> = reqs
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.ends_with("/messages"))
+            .collect();
+        assert_eq!(posts.len(), 1, "expected 1 POST in {reqs:?}");
+        assert_eq!(posts[0].2["message_reference"]["message_id"], "9501");
+        assert_eq!(posts[0].2["allowed_mentions"]["replied_user"], true);
+        let body_str = posts[0].2.to_string();
+        assert!(
+            !body_str.contains("<@1>") && !body_str.contains("\"1\""),
+            "delegate auto-reply must not mention owner id 1: {body_str}"
+        );
+        assert_eq!(
+            super::super::cockpit::recent_completions_count_for_channel(777001),
+            0,
+            "delegate reply must not populate Owner unread inbox"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

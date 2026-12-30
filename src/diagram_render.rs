@@ -3,8 +3,7 @@
 //! diagrams into high-DPI dark-theme PNG images with strict fail-open bounds.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{OnceLock, mpsc};
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -25,6 +24,10 @@ const MAX_PNG_BYTES: usize = 2 * 1024 * 1024;
 const RENDER_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(debug_assertions)]
 const RENDER_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(not(debug_assertions))]
+const SLOT_WAIT_TIMEOUT: Duration = Duration::from_millis(750);
+#[cfg(debug_assertions)]
+const SLOT_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_RENDERS: usize = 4;
 const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
@@ -37,36 +40,38 @@ const CJK_SANS_FAMILIES: &str = "Hiragino Sans GB, PingFang SC, Microsoft YaHei 
 const CJK_MONO_FAMILIES: &str = "Menlo, Monaco, Cascadia Mono, Consolas, Hiragino Sans GB, PingFang SC, Microsoft YaHei UI, Microsoft YaHei, Noto Sans CJK SC, DejaVu Sans Mono, Liberation Mono, monospace";
 
 static FONT_RESOLVER: OnceLock<usvg::FontdbResolver> = OnceLock::new();
-static ACTIVE_RENDERS: AtomicUsize = AtomicUsize::new(0);
+static RENDER_SLOTS: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
 
 fn font_resolver() -> &'static usvg::FontdbResolver {
     FONT_RESOLVER.get_or_init(usvg::FontdbResolver::system)
+}
+
+fn render_slots() -> &'static (Mutex<usize>, Condvar) {
+    RENDER_SLOTS.get_or_init(|| (Mutex::new(0), Condvar::new()))
 }
 
 struct RenderSlotGuard;
 
 impl Drop for RenderSlotGuard {
     fn drop(&mut self) {
-        ACTIVE_RENDERS.fetch_sub(1, Ordering::AcqRel);
+        let (lock, cvar) = render_slots();
+        let mut active = lock.lock().unwrap_or_else(|p| p.into_inner());
+        *active = active.saturating_sub(1);
+        cvar.notify_one();
     }
 }
 
-fn acquire_render_slot() -> bool {
-    let mut cur = ACTIVE_RENDERS.load(Ordering::Acquire);
-    loop {
-        if cur >= MAX_CONCURRENT_RENDERS {
-            return false;
-        }
-        match ACTIVE_RENDERS.compare_exchange_weak(
-            cur,
-            cur + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
-        }
+fn acquire_render_slot() -> Option<RenderSlotGuard> {
+    let (lock, cvar) = render_slots();
+    let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut active, _) = cvar
+        .wait_timeout_while(guard, SLOT_WAIT_TIMEOUT, |n| *n >= MAX_CONCURRENT_RENDERS)
+        .unwrap_or_else(|p| p.into_inner());
+    if *active >= MAX_CONCURRENT_RENDERS {
+        return None;
     }
+    *active += 1;
+    Some(RenderSlotGuard)
 }
 
 fn run_bounded_render<F>(f: F) -> Option<Vec<u8>>
@@ -74,19 +79,16 @@ where
     F: FnOnce() -> Option<Vec<u8>> + Send + 'static,
 {
     let _ = font_resolver();
-    if !acquire_render_slot() {
-        return None;
-    }
+    let slot = acquire_render_slot()?;
     let (tx, rx) = mpsc::sync_channel(1);
     let spawned = thread::Builder::new()
         .name("bb-diagram".to_owned())
         .spawn(move || {
-            let _slot = RenderSlotGuard;
+            let _slot = slot;
             let result = catch_unwind(AssertUnwindSafe(f)).ok().flatten();
             let _ = tx.send(result);
         });
     if spawned.is_err() {
-        ACTIVE_RENDERS.fetch_sub(1, Ordering::AcqRel);
         return None;
     }
     let png = rx.recv_timeout(RENDER_TIMEOUT).ok().flatten()?;
@@ -982,5 +984,20 @@ sequenceDiagram
 
         let one_line = ["Client --> Server"];
         assert!(!is_2d_box_diagram(&one_line));
+    }
+
+    #[test]
+    fn concurrent_renders_above_slot_cap_queue_cleanly_without_dropping() {
+        let src = "flowchart TD\n    A[Start] --> B[End]";
+        let handles: Vec<_> = (0..8)
+            .map(|_| thread::spawn(move || render_mermaid_to_png(src)))
+            .collect();
+        for h in handles {
+            let png = h
+                .join()
+                .expect("worker thread panicked")
+                .expect("queued render should succeed");
+            assert_valid_png(&png);
+        }
     }
 }

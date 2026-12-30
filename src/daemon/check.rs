@@ -113,6 +113,7 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         .unwrap_or(0);
     let cockpit_enabled = daemon.config.cockpit.as_ref().is_some_and(|c| c.enabled);
     let trusted_admin_bots = daemon.config.trusted_admin_bot_strings();
+    let trusted_delegates = daemon.config.trusted_delegate_audit_json();
     json!({
         "bots": daemon.bots.len(),
         "enabled_bots": daemon.enabled_bots().len(),
@@ -129,6 +130,8 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "clone_to_root_policy": daemon.config.peer_bus.clone_to_root_policy.as_str(),
         "trusted_admin_bot_count": trusted_admin_bots.len(),
         "trusted_admin_bots": trusted_admin_bots,
+        "trusted_delegate_count": trusted_delegates.len(),
+        "trusted_delegates": trusted_delegates,
         "lifecycle_hooks_count": daemon.config.lifecycle_hooks.len(),
         "legacy_guard": true,
         "external_volumes_checked": probes_checked,
@@ -158,6 +161,7 @@ pub(crate) fn check_solo_channel_scope_diagnosed(
     bot: u64,
 ) -> std::result::Result<(), ScopeCheckFailure> {
     let trusted_admin_bots = daemon.config.trusted_admin_bot_set();
+    let allowed_delegates = daemon.delegates_for_solo_channel(channel);
     api.check_gateway_scope_with_policy(
         daemon.config.guild.get(),
         channel,
@@ -166,6 +170,7 @@ pub(crate) fn check_solo_channel_scope_diagnosed(
         crate::gateway::audience::AudiencePolicy {
             guild_owner: daemon.config.effective_guild_owner().get(),
             trusted_admin_bots: &trusted_admin_bots,
+            allowed_delegates: &allowed_delegates,
         },
     )
 }
@@ -193,7 +198,19 @@ pub(crate) fn check_cockpit_scope(
     let Some(bot) = daemon.bots.get(ck.bot.trim()) else {
         return false;
     };
-    match check_solo_channel_scope_diagnosed(daemon, api, ck.channel.get(), bot.bot.get()) {
+    let trusted_admin_bots = daemon.config.trusted_admin_bot_set();
+    let empty_delegates = std::collections::BTreeSet::new();
+    match api.check_gateway_scope_with_policy(
+        daemon.config.guild.get(),
+        ck.channel.get(),
+        daemon.config.owner.get(),
+        bot.bot.get(),
+        crate::gateway::audience::AudiencePolicy {
+            guild_owner: daemon.config.effective_guild_owner().get(),
+            trusted_admin_bots: &trusted_admin_bots,
+            allowed_delegates: &empty_delegates,
+        },
+    ) {
         Ok(()) => true,
         Err(err) => {
             report_scope_denied("cockpit", ck.channel.get(), bot.bot.get(), &err);
@@ -209,21 +226,31 @@ pub(crate) fn check_route_scope_diagnosed(
 ) -> std::result::Result<(), ScopeCheckFailure> {
     let guild_owner = daemon.config.effective_guild_owner().get();
     let trusted_admin_bots = daemon.config.trusted_admin_bot_set();
-    let policy = crate::gateway::audience::AudiencePolicy {
-        guild_owner,
-        trusted_admin_bots: &trusted_admin_bots,
-    };
+    let empty_delegates = std::collections::BTreeSet::new();
     match &route.spec.surface {
-        RouteSurfaceSpec::PrivateSolo => api.check_gateway_scope_with_policy(
-            daemon.config.guild.get(),
-            route.spec.channel.get(),
-            daemon.config.owner.get(),
-            route.bot.bot.get(),
-            policy,
-        ),
+        RouteSurfaceSpec::PrivateSolo => {
+            let allowed_delegates = daemon.delegates_for_route(route);
+            let policy = crate::gateway::audience::AudiencePolicy {
+                guild_owner,
+                trusted_admin_bots: &trusted_admin_bots,
+                allowed_delegates: &allowed_delegates,
+            };
+            api.check_gateway_scope_with_policy(
+                daemon.config.guild.get(),
+                route.spec.channel.get(),
+                daemon.config.owner.get(),
+                route.bot.bot.get(),
+                policy,
+            )
+        }
         RouteSurfaceSpec::PrivateCollab { .. } => {
             let Some(cr) = route.collab.as_ref() else {
                 return Err(ScopeCheckFailure::InvalidInput);
+            };
+            let policy = crate::gateway::audience::AudiencePolicy {
+                guild_owner,
+                trusted_admin_bots: &trusted_admin_bots,
+                allowed_delegates: &empty_delegates,
             };
             api.check_collab_scope_with_policy(
                 daemon.config.guild.get(),
@@ -294,6 +321,12 @@ pub(crate) fn live_check(config_path: &Path) -> Result<Value> {
             })
             .ok_or("identity")?;
         clients.insert(bot.actor_key.clone(), api);
+    }
+    if !daemon.config.trusted_delegates.is_empty() {
+        let api = clients.values().next().ok_or("identity")?;
+        for delegate in &daemon.config.trusted_delegates {
+            api.verify_human_guild_member(daemon.config.guild.get(), delegate.user.get())?;
+        }
     }
     for route in &daemon.routes {
         if !route.spec.mode.is_live() {
@@ -565,6 +598,8 @@ mod tests {
         assert_eq!(out["shadow_routes"], 1);
         assert_eq!(out["trusted_admin_bot_count"], 0);
         assert_eq!(out["trusted_admin_bots"], json!([]));
+        assert_eq!(out["trusted_delegate_count"], 0);
+        assert_eq!(out["trusted_delegates"], json!([]));
         assert_eq!(out["lifecycle_hooks_count"], 0);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -694,6 +729,8 @@ mod tests {
         let summary = summarize_counts(&pinned, 0);
         assert_eq!(summary["trusted_admin_bot_count"], 1);
         assert_eq!(summary["trusted_admin_bots"], json!(["88"]));
+        assert_eq!(summary["trusted_delegate_count"], 0);
+        assert_eq!(summary["trusted_delegates"], json!([]));
         assert_eq!(summary["lifecycle_hooks_count"], 0);
     }
 }

@@ -25,6 +25,7 @@ static EMPTY_ADMIN_BOTS: LazyLock<BTreeSet<u64>> = LazyLock::new(BTreeSet::new);
 pub(crate) struct AudiencePolicy<'a> {
     pub(crate) guild_owner: u64,
     pub(crate) trusted_admin_bots: &'a BTreeSet<u64>,
+    pub(crate) allowed_delegates: &'a BTreeSet<u64>,
 }
 
 impl<'a> AudiencePolicy<'a> {
@@ -32,6 +33,7 @@ impl<'a> AudiencePolicy<'a> {
         Self {
             guild_owner,
             trusted_admin_bots: &EMPTY_ADMIN_BOTS,
+            allowed_delegates: &EMPTY_ADMIN_BOTS,
         }
     }
 }
@@ -244,6 +246,15 @@ pub(crate) fn channel_with_policy_diagnosed(
         || policy.trusted_admin_bots.contains(&channel)
         || policy.trusted_admin_bots.contains(&owner)
         || policy.trusted_admin_bots.contains(&guild_owner)
+        || policy.allowed_delegates.contains(&0)
+        || policy.allowed_delegates.contains(&guild)
+        || policy.allowed_delegates.contains(&channel)
+        || policy.allowed_delegates.contains(&owner)
+        || policy.allowed_delegates.contains(&bot)
+        || policy
+            .allowed_delegates
+            .iter()
+            .any(|id| policy.trusted_admin_bots.contains(id))
     {
         return Err(ScopeDenyReason::InvalidInputs);
     }
@@ -362,7 +373,7 @@ pub(crate) fn channel_with_policy_diagnosed(
                 }
                 1
             }
-            1 if key == owner => continue,
+            1 if key == owner || policy.allowed_delegates.contains(&key) => continue,
             1 if key == bot => 2,
             _ => {
                 return Err(ScopeDenyReason::ExtraOverwrite {
@@ -474,6 +485,7 @@ pub(crate) fn private_collab_channel_with_policy_diagnosed(
         || policy.trusted_admin_bots.contains(&channel)
         || policy.trusted_admin_bots.contains(&owner)
         || policy.trusted_admin_bots.contains(&guild_owner)
+        || !policy.allowed_delegates.is_empty()
     {
         return Err(ScopeDenyReason::InvalidInputs);
     }
@@ -1262,10 +1274,12 @@ mod tests {
         let policy_one = AudiencePolicy {
             guild_owner: 33,
             trusted_admin_bots: &pinned_one,
+            allowed_delegates: &EMPTY_ADMIN_BOTS,
         };
         let policy_two = AudiencePolicy {
             guild_owner: 33,
             trusted_admin_bots: &pinned_two,
+            allowed_delegates: &EMPTY_ADMIN_BOTS,
         };
 
         // Default empty policy rejects any ADMIN role with UnpinnedAdminRole.
@@ -1528,6 +1542,7 @@ mod tests {
         let collab_policy = AudiencePolicy {
             guild_owner: 77,
             trusted_admin_bots: &pinned_one,
+            allowed_delegates: &EMPTY_ADMIN_BOTS,
         };
         let collab_srv = json!({
             "id": "11",
@@ -1647,6 +1662,102 @@ mod tests {
             )
             .unwrap_err(),
             ScopeDenyReason::ManageThreadsOverwrite { role_id: 501 }
+        );
+    }
+
+    #[test]
+    fn allowed_delegates_permits_only_declared_member_overwrite_and_blocks_admin() {
+        let delegates = BTreeSet::from([77]);
+        let policy_with_delegate = AudiencePolicy {
+            guild_owner: 33,
+            trusted_admin_bots: &EMPTY_ADMIN_BOTS,
+            allowed_delegates: &delegates,
+        };
+        let mut data = fixture(11, 22, 33, 44);
+        data[2]["permission_overwrites"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "77", "type": 1, "allow": ACCESS.to_string(), "deny": "0"}));
+
+        // Strict policy without delegate rejects extra member overwrite.
+        assert_eq!(
+            channel_with_policy_diagnosed(
+                11,
+                22,
+                33,
+                44,
+                AudiencePolicy::strict(33),
+                &data[0],
+                &data[1],
+                &data[2]
+            )
+            .unwrap_err(),
+            ScopeDenyReason::ExtraOverwrite {
+                target_id: 77,
+                target_type: 1
+            }
+        );
+
+        // Policy declaring delegate 77 succeeds.
+        assert!(
+            channel_with_policy_diagnosed(
+                11,
+                22,
+                33,
+                44,
+                policy_with_delegate,
+                &data[0],
+                &data[1],
+                &data[2]
+            )
+            .is_ok()
+        );
+
+        // Undeclared extra human 78 still fails closed.
+        let mut extra = data.clone();
+        extra[2]["permission_overwrites"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "78", "type": 1, "allow": VIEW.to_string(), "deny": "0"}));
+        assert_eq!(
+            channel_with_policy_diagnosed(
+                11,
+                22,
+                33,
+                44,
+                policy_with_delegate,
+                &extra[0],
+                &extra[1],
+                &extra[2]
+            )
+            .unwrap_err(),
+            ScopeDenyReason::ExtraOverwrite {
+                target_id: 78,
+                target_type: 1
+            }
+        );
+
+        // Delegate overwrite granting ADMIN still fails closed.
+        let mut bad_admin = fixture(11, 22, 33, 44);
+        bad_admin[2]["permission_overwrites"]
+            .as_array_mut()
+            .unwrap()
+            .push(
+                json!({"id": "77", "type": 1, "allow": (ACCESS | ADMIN).to_string(), "deny": "0"}),
+            );
+        assert_eq!(
+            channel_with_policy_diagnosed(
+                11,
+                22,
+                33,
+                44,
+                policy_with_delegate,
+                &bad_admin[0],
+                &bad_admin[1],
+                &bad_admin[2]
+            )
+            .unwrap_err(),
+            ScopeDenyReason::AdminOverwrite
         );
     }
 }

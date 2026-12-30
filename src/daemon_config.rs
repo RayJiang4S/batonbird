@@ -806,6 +806,25 @@ impl Default for WatchdogConfig {
 }
 
 pub const MAX_TRUSTED_ADMIN_BOTS: usize = 2;
+pub const MAX_TRUSTED_DELEGATES: usize = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedDelegateSpec {
+    pub user: Id,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub all_private_solo: bool,
+    #[serde(default)]
+    pub lanes: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_clone_threads: bool,
+    #[serde(default = "default_true")]
+    pub allow_readonly_slash: bool,
+    #[serde(default)]
+    pub allow_ops_slash: bool,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -819,6 +838,8 @@ pub struct DaemonConfig {
     pub guild_owner: Option<Id>,
     #[serde(default)]
     pub trusted_admin_bots: Vec<Id>,
+    #[serde(default)]
+    pub trusted_delegates: Vec<TrustedDelegateSpec>,
     #[serde(default = "default_true")]
     pub notify_replied_user: bool,
     pub state_dir: PathBuf,
@@ -867,6 +888,38 @@ impl DaemonConfig {
         self.trusted_admin_bot_set()
             .into_iter()
             .map(|id| id.to_string())
+            .collect()
+    }
+
+    /// Canonical sorted decimal string list of configured delegate human IDs.
+    pub fn trusted_delegate_user_strings(&self) -> Vec<String> {
+        self.trusted_delegates
+            .iter()
+            .map(|d| d.user.get())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect()
+    }
+
+    /// Sanitized audit representation of configured `trusted_delegates`.
+    pub fn trusted_delegate_audit_json(&self) -> Vec<Value> {
+        self.trusted_delegates
+            .iter()
+            .map(|d| {
+                let mut obj = serde_json::json!({
+                    "user": d.user.get().to_string(),
+                    "scope": if d.all_private_solo { "all_private_solo" } else { "lanes" },
+                    "lanes": d.lanes,
+                    "allow_clone_threads": d.allow_clone_threads,
+                    "allow_readonly_slash": d.allow_readonly_slash,
+                    "allow_ops_slash": d.allow_ops_slash,
+                });
+                if let Some(label) = d.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    obj["label"] = serde_json::json!(label);
+                }
+                obj
+            })
             .collect()
     }
 
@@ -1392,6 +1445,68 @@ impl ValidatedDaemon {
             }
         }
 
+        if cfg.trusted_delegates.len() > MAX_TRUSTED_DELEGATES {
+            return Err("daemon_trusted_delegates_config");
+        }
+        if !cfg.trusted_delegates.is_empty() {
+            let mut forbidden_ids: BTreeSet<u64> = BTreeSet::new();
+            forbidden_ids.insert(cfg.owner.get());
+            forbidden_ids.insert(cfg.guild.get());
+            forbidden_ids.extend(bot_ids.iter().copied());
+            forbidden_ids.extend(trusted_admin_set.iter().copied());
+            for r in &routes {
+                forbidden_ids.insert(r.spec.channel.get());
+                if let RouteSurfaceSpec::PrivateCollab { external_peers, .. } = &r.spec.surface {
+                    for peer in external_peers {
+                        forbidden_ids.insert(peer.bot.get());
+                    }
+                }
+            }
+            if let Some(ref ck) = cfg.cockpit {
+                forbidden_ids.insert(ck.channel.get());
+            }
+            let route_by_key: BTreeMap<&str, &CompiledRoute> = routes
+                .iter()
+                .map(|r| (r.spec.lane_key.as_str(), r))
+                .collect();
+            let mut seen_delegates = BTreeSet::new();
+            for d in &cfg.trusted_delegates {
+                if !seen_delegates.insert(d.user.get()) || forbidden_ids.contains(&d.user.get()) {
+                    return Err("daemon_trusted_delegates_config");
+                }
+                if let Some(raw_label) = d.label.as_deref() {
+                    let trimmed = raw_label.trim();
+                    if trimmed.is_empty()
+                        || trimmed.chars().count() > 32
+                        || raw_label
+                            .chars()
+                            .any(|c| c.is_control() || matches!(c, '[' | ']' | '|'))
+                    {
+                        return Err("daemon_trusted_delegates_config");
+                    }
+                }
+                let valid_scope = (d.all_private_solo && d.lanes.is_empty())
+                    || (!d.all_private_solo && !d.lanes.is_empty());
+                if !valid_scope {
+                    return Err("daemon_trusted_delegates_config");
+                }
+                let mut seen_lanes = BTreeSet::new();
+                for lane_key in &d.lanes {
+                    if !seen_lanes.insert(lane_key.as_str()) {
+                        return Err("daemon_trusted_delegates_config");
+                    }
+                    let Some(target_route) = route_by_key.get(lane_key.as_str()) else {
+                        return Err("daemon_trusted_delegates_config");
+                    };
+                    if !matches!(target_route.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                        || is_restricted_shared_domain(&target_route.spec.trust_domain)
+                    {
+                        return Err("daemon_trusted_delegates_config");
+                    }
+                }
+            }
+        }
+
         // Validate optional zero-trust federation config only when enabled.
         if let Some(ref fed) = cfg.federation
             && fed.enabled
@@ -1791,6 +1906,9 @@ impl ValidatedDaemon {
         if self.config.trusted_admin_bots != fresh.config.trusted_admin_bots {
             restart_required.push("trusted_admin_bots".to_owned());
         }
+        if self.config.trusted_delegates != fresh.config.trusted_delegates {
+            restart_required.push("trusted_delegates".to_owned());
+        }
         if self.config.bots != fresh.config.bots {
             restart_required.push("bots".to_owned());
         }
@@ -2032,6 +2150,117 @@ impl ValidatedDaemon {
 
     pub fn enabled_bots(&self) -> Vec<&BotSpec> {
         self.bots.values().filter(|b| b.enabled).collect()
+    }
+
+    pub fn delegate_spec(&self, user_id: u64) -> Option<&TrustedDelegateSpec> {
+        self.config
+            .trusted_delegates
+            .iter()
+            .find(|d| d.user.get() == user_id)
+    }
+
+    pub fn delegate_label(&self, user_id: u64) -> Option<&str> {
+        self.delegate_spec(user_id)?
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn delegate_label_map(&self) -> BTreeMap<u64, Option<String>> {
+        self.config
+            .trusted_delegates
+            .iter()
+            .map(|d| {
+                (
+                    d.user.get(),
+                    d.label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                )
+            })
+            .collect()
+    }
+
+    fn delegate_matches_route(d: &TrustedDelegateSpec, route: &CompiledRoute) -> bool {
+        matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            && !is_restricted_shared_domain(&route.spec.trust_domain)
+            && (d.all_private_solo || d.lanes.iter().any(|l| l == &route.spec.lane_key))
+    }
+
+    pub fn delegates_for_route(&self, route: &CompiledRoute) -> BTreeSet<u64> {
+        if !matches!(route.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            || is_restricted_shared_domain(&route.spec.trust_domain)
+        {
+            return BTreeSet::new();
+        }
+        self.config
+            .trusted_delegates
+            .iter()
+            .filter(|d| Self::delegate_matches_route(d, route))
+            .map(|d| d.user.get())
+            .collect()
+    }
+
+    pub fn delegates_for_solo_channel(&self, channel_id: u64) -> BTreeSet<u64> {
+        self.routes
+            .iter()
+            .find(|r| {
+                r.spec.mode.is_live()
+                    && r.spec.channel.get() == channel_id
+                    && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            })
+            .map(|r| self.delegates_for_route(r))
+            .unwrap_or_default()
+    }
+
+    pub fn is_delegate_for_route(&self, user_id: u64, route: &CompiledRoute) -> bool {
+        self.delegate_spec(user_id)
+            .is_some_and(|d| Self::delegate_matches_route(d, route))
+    }
+
+    pub fn is_delegate_for_clone(&self, user_id: u64, owner_bot: &str, trust_domain: &str) -> bool {
+        if is_restricted_shared_domain(trust_domain) {
+            return false;
+        }
+        let Some(d) = self.delegate_spec(user_id) else {
+            return false;
+        };
+        if !d.allow_clone_threads {
+            return false;
+        }
+        self.routes.iter().any(|r| {
+            r.spec.mode.is_live()
+                && r.bot.actor_key == owner_bot
+                && Self::delegate_matches_route(d, r)
+        })
+    }
+
+    pub fn is_delegate_readonly_slash_allowed(&self, user_id: u64) -> bool {
+        self.delegate_spec(user_id)
+            .is_some_and(|d| d.allow_readonly_slash)
+    }
+
+    pub fn is_delegate_ops_slash_allowed_for_route(
+        &self,
+        user_id: u64,
+        route: &CompiledRoute,
+    ) -> bool {
+        self.delegate_spec(user_id)
+            .is_some_and(|d| d.allow_ops_slash && Self::delegate_matches_route(d, route))
+    }
+
+    pub fn is_delegate_ops_slash_allowed_for_clone(
+        &self,
+        user_id: u64,
+        owner_bot: &str,
+        trust_domain: &str,
+    ) -> bool {
+        self.delegate_spec(user_id)
+            .is_some_and(|d| d.allow_ops_slash)
+            && self.is_delegate_for_clone(user_id, owner_bot, trust_domain)
     }
 
     pub fn collect_external_volume_probes(&self) -> Vec<PathBuf> {
@@ -4127,6 +4356,167 @@ mod tests {
                 .unwrap_err(),
                 "daemon_desktop_model_invalid",
                 "lp model={bad_model}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_delegates_validation_enforces_bounds_scope_and_forbids_bots_or_shared() {
+        let base = || {
+            json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "guild_owner": 77,
+                "trusted_admin_bots": [88],
+                "state_dir": crate::platform::paths::test_abs_path("/tmp/bb-del-state"),
+                "cockpit": {"enabled": true, "bot": "a", "channel": 900},
+                "bots": [
+                    {"actor_key": "a", "bot": 10, "keychain_service": "s", "keychain_account": "a"},
+                    {"actor_key": "b", "bot": 11, "keychain_service": "s", "keychain_account": "b"}
+                ],
+                "routes": [
+                    {
+                        "lane_key": "a-solo",
+                        "channel": 100,
+                        "bot_actor": "a",
+                        "surface": {"kind": "private_solo"},
+                        "runtime": {
+                            "kind": "desktop_pull",
+                            "queue_dir": crate::platform::paths::test_abs_path("/tmp/bb-del-qa"),
+                            "conversation": "11111111-1111-1111-1111-111111111111"
+                        }
+                    },
+                    {
+                        "lane_key": "b-solo",
+                        "channel": 101,
+                        "bot_actor": "b",
+                        "surface": {"kind": "private_solo"},
+                        "runtime": {
+                            "kind": "desktop_pull",
+                            "queue_dir": crate::platform::paths::test_abs_path("/tmp/bb-del-qb"),
+                            "conversation": "22222222-2222-2222-2222-222222222222"
+                        }
+                    },
+                    {
+                        "lane_key": "shared",
+                        "channel": 102,
+                        "bot_actor": "a",
+                        "trust_domain": "family_restricted",
+                        "surface": {"kind": "shared_locked", "allowed_senders": [1, 77], "require_mention": true},
+                        "runtime": {
+                            "kind": "desktop_pull",
+                            "queue_dir": crate::platform::paths::test_abs_path("/tmp/bb-del-qs"),
+                            "conversation": "33333333-3333-3333-3333-333333333333"
+                        }
+                    },
+                    {
+                        "lane_key": "collab",
+                        "channel": 103,
+                        "bot_actor": "a",
+                        "surface": {
+                            "kind": "private_collab",
+                            "peers": ["b"],
+                            "external_peers": [{"actor_key": "ext", "bot": 99}]
+                        },
+                        "runtime": {
+                            "kind": "desktop_pull",
+                            "queue_dir": crate::platform::paths::test_abs_path("/tmp/bb-del-qc"),
+                            "conversation": "44444444-4444-4444-4444-444444444444"
+                        }
+                    }
+                ]
+            })
+        };
+
+        // Guild owner (distinct from owner) is explicitly allowed as delegate.
+        let mut ok_doc = base();
+        ok_doc["trusted_delegates"] = json!([{
+            "user": 77,
+            "label": "Co-Owner",
+            "lanes": ["a-solo"],
+            "allow_ops_slash": false
+        }]);
+        let d = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&ok_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(d.delegate_label(77), Some("Co-Owner"));
+        assert!(d.is_delegate_for_route(77, &d.routes[0]));
+        assert!(!d.is_delegate_for_route(77, &d.routes[1]));
+        assert!(d.is_delegate_for_clone(77, "a", "personal"));
+        assert!(!d.is_delegate_for_clone(77, "b", "personal"));
+        assert!(!d.is_delegate_for_clone(77, "a", "family_restricted"));
+        assert!(d.is_delegate_readonly_slash_allowed(77));
+        assert!(!d.is_delegate_ops_slash_allowed_for_route(77, &d.routes[0]));
+        assert_eq!(d.delegates_for_solo_channel(100), BTreeSet::from([77]));
+        assert!(d.delegates_for_solo_channel(101).is_empty());
+
+        // Reload reports restart_required when trusted_delegates changes.
+        let mut changed = base();
+        changed["trusted_delegates"] = json!([{
+            "user": 77,
+            "all_private_solo": true,
+            "allow_ops_slash": true
+        }]);
+        let d2 = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&changed).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert!(d2.is_delegate_for_route(77, &d2.routes[1]));
+        assert!(d2.is_delegate_ops_slash_allowed_for_route(77, &d2.routes[1]));
+        assert!(
+            d.apply_hot_reload(&d2)
+                .restart_required
+                .contains(&"trusted_delegates".to_owned())
+        );
+
+        let bad_cases = vec![
+            // Too many delegates (> 4).
+            json!([
+                {"user": 201, "all_private_solo": true},
+                {"user": 202, "all_private_solo": true},
+                {"user": 203, "all_private_solo": true},
+                {"user": 204, "all_private_solo": true},
+                {"user": 205, "all_private_solo": true}
+            ]),
+            // Duplicate delegate ID.
+            json!([
+                {"user": 77, "all_private_solo": true},
+                {"user": 77, "lanes": ["a-solo"]}
+            ]),
+            // Owner, guild, local bot, admin bot, external peer bot, channel, cockpit channel forbidden.
+            json!([{"user": 1, "all_private_solo": true}]),
+            json!([{"user": 3, "all_private_solo": true}]),
+            json!([{"user": 10, "all_private_solo": true}]),
+            json!([{"user": 88, "all_private_solo": true}]),
+            json!([{"user": 99, "all_private_solo": true}]),
+            json!([{"user": 100, "all_private_solo": true}]),
+            json!([{"user": 900, "all_private_solo": true}]),
+            // Bad label chars / length.
+            json!([{"user": 77, "label": "bad[label]", "all_private_solo": true}]),
+            json!([{"user": 77, "label": "bad|label", "all_private_solo": true}]),
+            json!([{"user": 77, "label": "bad\nlabel", "all_private_solo": true}]),
+            json!([{"user": 77, "label": "   ", "all_private_solo": true}]),
+            json!([{"user": 77, "label": "x".repeat(33), "all_private_solo": true}]),
+            // Scope mutual exclusion & lane target restrictions.
+            json!([{"user": 77}]),
+            json!([{"user": 77, "all_private_solo": true, "lanes": ["a-solo"]}]),
+            json!([{"user": 77, "lanes": ["a-solo", "a-solo"]}]),
+            json!([{"user": 77, "lanes": ["missing"]}]),
+            json!([{"user": 77, "lanes": ["shared"]}]),
+            json!([{"user": 77, "lanes": ["collab"]}]),
+        ];
+        for bad in bad_cases {
+            let mut doc = base();
+            doc["trusted_delegates"] = bad.clone();
+            assert_eq!(
+                ValidatedDaemon::compile(
+                    DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap()
+                )
+                .unwrap_err(),
+                "daemon_trusted_delegates_config",
+                "bad={bad}"
             );
         }
     }

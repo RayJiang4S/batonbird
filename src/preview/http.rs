@@ -29,6 +29,7 @@ pub(crate) struct ScopeCacheKey {
     pub(crate) bot: u64,
     pub(crate) allowed_bots: Vec<u64>,
     pub(crate) trusted_admin_bots: Vec<u64>,
+    pub(crate) allowed_delegates: Vec<u64>,
 }
 
 pub(crate) enum ScopeGetOutcome {
@@ -2319,6 +2320,38 @@ impl DiscordPreview {
         self.gateway_scope_checked(guild, channel, bot).ok()
     }
 
+    /// Verify via Discord REST that a configured `trusted_delegates` user is
+    /// a non-bot member of `guild`.
+    pub(crate) fn verify_human_guild_member(
+        &self,
+        guild: u64,
+        user_id: u64,
+    ) -> Result<(), &'static str> {
+        if guild == 0 || user_id == 0 {
+            return Err("delegate_member_invalid");
+        }
+        if self.blocked_until().is_some() {
+            return Err("delegate_check_rate_limited");
+        }
+        match self.http.send_scope_get(
+            &format!("/guilds/{guild}/members/{user_id}"),
+            self.scope_retry_backoff,
+        ) {
+            ScopeGetOutcome::Ok(val) => {
+                if val["user"]["id"].as_str() != Some(user_id.to_string().as_str()) {
+                    return Err("delegate_member_invalid");
+                }
+                if val["user"]["bot"] == true {
+                    return Err("delegate_is_bot");
+                }
+                Ok(())
+            }
+            ScopeGetOutcome::Denied => Err("delegate_not_in_guild"),
+            ScopeGetOutcome::RateLimited(_) => Err("delegate_check_rate_limited"),
+            ScopeGetOutcome::Transient => Err("delegate_check_transient"),
+        }
+    }
+
     /// Read-only permission check with a bounded safe TTL cache and single
     /// transient retry on read-only scope GETs. Any denial or audit mismatch
     /// clears cached entries for `(guild, channel)` and fails closed.
@@ -2363,6 +2396,7 @@ impl DiscordPreview {
             bot,
             allowed_bots: Vec::new(),
             trusted_admin_bots: policy.trusted_admin_bots.iter().copied().collect(),
+            allowed_delegates: policy.allowed_delegates.iter().copied().collect(),
         };
         if self.scope_cache_hit(&key) {
             return Ok(());
@@ -2455,6 +2489,7 @@ impl DiscordPreview {
             bot: self_bot,
             allowed_bots: allowed_bots.iter().copied().collect(),
             trusted_admin_bots: policy.trusted_admin_bots.iter().copied().collect(),
+            allowed_delegates: Vec::new(),
         };
         if self.scope_cache_hit(&key) {
             return Ok(());
@@ -3869,6 +3904,7 @@ mod scope_tests {
                 AudiencePolicy {
                     guild_owner: 1,
                     trusted_admin_bots: &pinned_88,
+                    allowed_delegates: &empty,
                 },
             )
             .is_ok()
@@ -3883,6 +3919,7 @@ mod scope_tests {
                 AudiencePolicy {
                     guild_owner: 1,
                     trusted_admin_bots: &pinned_88,
+                    allowed_delegates: &empty,
                 },
             )
             .is_ok()
@@ -3899,6 +3936,7 @@ mod scope_tests {
                 AudiencePolicy {
                     guild_owner: 1,
                     trusted_admin_bots: &empty,
+                    allowed_delegates: &empty,
                 },
             )
             .unwrap_err(),
@@ -3920,6 +3958,7 @@ mod scope_tests {
                 AudiencePolicy {
                     guild_owner: 1,
                     trusted_admin_bots: &pinned_99,
+                    allowed_delegates: &empty,
                 },
             )
             .unwrap_err(),
@@ -3941,11 +3980,66 @@ mod scope_tests {
                 AudiencePolicy {
                     guild_owner: 1,
                     trusted_admin_bots: &pinned_88,
+                    allowed_delegates: &empty,
                 },
             )
             .is_ok()
         );
         assert_eq!(hits.load(Ordering::Acquire), 4);
+
+        // Changing allowed_delegates misses cache and re-fetches cleanly.
+        let del_77 = BTreeSet::from([77]);
+        assert!(
+            api.check_gateway_scope_with_policy(
+                3,
+                50,
+                1,
+                2,
+                AudiencePolicy {
+                    guild_owner: 1,
+                    trusted_admin_bots: &pinned_88,
+                    allowed_delegates: &del_77,
+                },
+            )
+            .is_ok()
+        );
+        assert_eq!(hits.load(Ordering::Acquire), 5);
+    }
+
+    #[test]
+    fn verify_human_guild_member_accepts_human_and_rejects_bot_or_missing() {
+        struct MemberMw;
+        impl Middleware for MemberMw {
+            fn handle(
+                &self,
+                req: Request<SendBody<'_>>,
+                _: MiddlewareNext<'_>,
+            ) -> std::result::Result<Response<Body>, ureq::Error> {
+                let (st, body) = match req.uri().path() {
+                    "/api/v10/users/@me" => (200, r#"{"id":"2","bot":true}"#),
+                    "/api/v10/guilds/3/members/77" => (200, r#"{"user":{"id":"77","bot":false}}"#),
+                    "/api/v10/guilds/3/members/88" => (200, r#"{"user":{"id":"88","bot":true}}"#),
+                    _ => (404, r#"{"message":"Unknown Member"}"#),
+                };
+                Ok(Response::builder()
+                    .status(st)
+                    .body(Body::builder().data(body.as_bytes().to_vec()))
+                    .unwrap())
+            }
+        }
+        let api = DiscordPreview::connect(
+            PreviewHttp::fixture(MemberMw),
+            NonZeroU64::new(2).unwrap(),
+            |_| false,
+        )
+        .unwrap()
+        .with_scope_tuning(Duration::from_secs(60), Duration::ZERO);
+        assert!(api.verify_human_guild_member(3, 77).is_ok());
+        assert_eq!(api.verify_human_guild_member(3, 88), Err("delegate_is_bot"));
+        assert_eq!(
+            api.verify_human_guild_member(3, 99),
+            Err("delegate_not_in_guild")
+        );
     }
 
     #[test]

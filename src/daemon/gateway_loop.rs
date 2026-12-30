@@ -5,7 +5,8 @@ use super::{
     quota::QuotaStore,
     slash::{
         SlashContext, build_guild_command_defs_with_prefix, handle_component_interaction,
-        handle_slash_interaction, is_component_interaction_authorized, parse_slash_interaction,
+        handle_slash_interaction, is_component_interaction_authorized_for_daemon,
+        parse_slash_interaction,
     },
     telemetry::DaemonTelemetry,
 };
@@ -22,7 +23,7 @@ use crate::{
         build_clone_archive_v2_card, build_spawn_clone_modal, ensure_private_dir,
         load_keychain_token, load_watermark, parse_button_interaction, parse_modal_interaction,
         parse_owner_brake_reaction, probe_external_volume_dir, save_watermark,
-        select_collab_inbound, select_shared_inbound, select_solo_inbound,
+        select_collab_inbound, select_shared_inbound, select_solo_or_delegate_inbound,
     },
     multi_gateway::PollOutcome,
     preview::{DiscordPreview, PreviewHttp},
@@ -736,13 +737,18 @@ fn dispatch_inbound_message(
         let matched = match &r.collab {
             Some(cr) => select_collab_inbound(frame, cr, floor),
             None => match &r.spec.surface {
-                RouteSurfaceSpec::PrivateSolo => select_solo_inbound(
-                    frame,
-                    daemon.config.guild,
-                    r.spec.channel,
-                    daemon.config.owner,
-                    floor,
-                ),
+                RouteSurfaceSpec::PrivateSolo => {
+                    let delegates = daemon.delegates_for_route(r);
+                    select_solo_or_delegate_inbound(
+                        frame,
+                        daemon.config.guild,
+                        r.spec.channel,
+                        daemon.config.owner,
+                        spec.bot.bot,
+                        &delegates,
+                        floor,
+                    )
+                }
                 RouteSurfaceSpec::SharedLocked {
                     allowed_senders,
                     require_mention,
@@ -912,21 +918,26 @@ fn dispatch_inbound_message(
             return true;
         }
     }
-    if let Some((rec, event)) = super::clone::select_clone_thread_inbound(
+    if let Some((rec, event)) = super::clone::select_clone_thread_inbound_with_delegates(
         frame,
+        daemon,
         &spec.clones,
         daemon.config.guild,
         daemon.config.owner,
+        spec.bot.bot,
         &spec.bot.actor_key,
     ) {
         if !dedupe.try_claim(event.id.get()) {
             return false;
         }
-        super::cockpit::mark_channel_seen(event.channel.get());
-        if let Some(m) = collab_ledger
-            && let Ok(mut ledger) = m.lock()
-        {
-            let _ = ledger.refresh_auto_turns_from_solo_owner();
+        let is_owner = matches!(event.origin, crate::lane_runtime::InboundOrigin::SoloOwner);
+        if is_owner {
+            super::cockpit::mark_channel_seen(event.channel.get());
+            if let Some(m) = collab_ledger
+                && let Ok(mut ledger) = m.lock()
+            {
+                let _ = ledger.refresh_auto_turns_from_solo_owner();
+            }
         }
         if rec.desktop_actor.is_some()
             && let Some(ref hub) = spec.desktop_hub
@@ -1242,7 +1253,12 @@ fn run_bot_gateway(
                 let locale = daemon
                     .locale_setting
                     .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
-                if !is_component_interaction_authorized(&parsed, &spec.bot.readonly_slash_viewers) {
+                if !is_component_interaction_authorized_for_daemon(
+                    &daemon,
+                    Some(&spec.clones),
+                    &spec.bot.readonly_slash_viewers,
+                    &parsed,
+                ) {
                     let _ = spec.api.respond_interaction_ephemeral(
                         &parsed.interaction_id,
                         &parsed.token,

@@ -615,3 +615,45 @@ batonbird wake cancel <id> [--socket <path>] [--json]
   (never auto-reviving archived clones).
 - **Visibility**: pending wakes appear conditionally at the bottom of `/jobs`
   `Overview` only when non-empty (Live Cockpit stays uncluttered).
+
+## Trusted Delegates (`v0.19.0`)
+
+Keep `PrivateSolo` routes fully intact (mention-free primary owner chat, Clone
+Threads, federation, and desktop `auto` replies) while letting up to `4`
+verified human co-operators step in explicitly via `@Bot`:
+
+```json
+"trusted_delegates": [
+  {
+    "user": 123456789012345678,
+    "label": "CoOperator",
+    "all_private_solo": true,
+    "allow_clone_threads": true,
+    "allow_readonly_slash": true,
+    "allow_ops_slash": false
+  }
+]
+```
+
+- **Scope**: specify either `"all_private_solo": true` or a non-empty `"lanes"`
+  list targeting non-restricted `PrivateSolo` routes (mutually exclusive;
+  changes are marked `restart_required` on `batonbird reload`).
+- **Trigger & identity**: the primary `owner` remains mention-free; delegates
+  must explicitly mention `@Bot` (default Replies with Ping ON trigger; Ping-OFF
+  replies referencing the bot stay quiet). Headless and desktop turns prepend a
+  structured delegate speaker header, and `desktop_reply_mode: "auto"` replies
+  target and mention the delegate rather than the owner.
+- **Boundaries**: `allow_clone_threads` (default `true`) covers active
+  non-restricted clones under authorized routes; `allow_readonly_slash`
+  (default `true`) grants `/status`, `/quota`, and `/jobs`; `allow_ops_slash`
+  (default `false`) opts in `/stop`, `/compact`, `/model`, `/cmd`, and matching
+  controls strictly on delegated routes/clones. Delegates never `Steer` an
+  active turn, never resolve `batonbird ask` approvals, never trigger
+  `reaction_hooks`, lifecycle/destructive buttons, collab brakes/turn resets,
+  or Live Cockpit Smart Auto-Read (`ClearStaleOnly` on replies).
+- **Auditing**: `--offline-check`, `--check` (verifying each delegate is a
+  non-bot guild member), `batonbird status --json`, and `/v1/federation/health`
+  surface `trusted_delegate_count` and `trusted_delegates`. For non-`guild_owner`
+  delegates, `AudiencePolicy` permits only declared delegate member overwrites
+  on the corresponding `PrivateSolo` channels (still forbidding `ADMIN`
+  overwrites and undeclared humans).

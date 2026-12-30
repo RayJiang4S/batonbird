@@ -2,6 +2,7 @@
 //! `/quota`, `/stop`), startup Guild Bulk Overwrite definitions, persistent
 //! `<state_dir>/runtime-overrides.json`, and shared 60s TTL quota cache.
 use super::{
+    clone::CloneRegistry,
     engines::ActiveEngine,
     model_catalog::ModelCatalogStore,
     slash_model::{effective_lane_model_and_pool, respond_model_panel_with_swr_in},
@@ -365,6 +366,54 @@ pub(crate) fn is_readonly_slash_command(command_name: &str) -> bool {
     matches!(command_name, "status" | "quota" | "jobs")
 }
 
+pub(crate) fn is_ops_slash_command(command_name: &str) -> bool {
+    matches!(command_name, "stop" | "compact" | "model" | "cmd")
+}
+
+pub(crate) fn is_channel_delegated_for_ops(
+    daemon: &ValidatedDaemon,
+    clones: Option<&CloneRegistry>,
+    user_id: u64,
+    channel_id: u64,
+) -> bool {
+    if let Some(c) = clones.and_then(|reg| reg.find_active_by_thread_id(channel_id)) {
+        return daemon.is_delegate_ops_slash_allowed_for_clone(
+            user_id,
+            &c.owner_bot,
+            &c.trust_domain,
+        );
+    }
+    daemon
+        .routes
+        .iter()
+        .find(|r| r.spec.mode.is_live() && r.spec.channel.get() == channel_id)
+        .is_some_and(|r| daemon.is_delegate_ops_slash_allowed_for_route(user_id, r))
+}
+
+pub(crate) fn is_lane_key_delegated_for_ops(
+    daemon: &ValidatedDaemon,
+    clones: Option<&CloneRegistry>,
+    user_id: u64,
+    lane_key: &str,
+) -> bool {
+    if let Some(c) = clones
+        .and_then(|reg| reg.get(lane_key))
+        .filter(|c| c.status == crate::daemon::clone::CloneStatus::Active)
+    {
+        return daemon.is_delegate_ops_slash_allowed_for_clone(
+            user_id,
+            &c.owner_bot,
+            &c.trust_domain,
+        );
+    }
+    daemon
+        .routes
+        .iter()
+        .find(|r| r.spec.mode.is_live() && r.spec.lane_key == lane_key)
+        .is_some_and(|r| daemon.is_delegate_ops_slash_allowed_for_route(user_id, r))
+}
+
+#[cfg(test)]
 pub(crate) fn is_slash_interaction_authorized(
     parsed: &ParsedSlashInteraction,
     readonly_viewers: &[Id],
@@ -379,6 +428,33 @@ pub(crate) fn is_slash_interaction_authorized(
         is_readonly_slash_command(&parsed.command_name)
             && readonly_viewers.iter().any(|v| v.get() == uid)
     })
+}
+
+pub(crate) fn is_slash_interaction_authorized_for_ctx(
+    ctx: &SlashContext<'_>,
+    parsed: &ParsedSlashInteraction,
+) -> bool {
+    if parsed.is_owner {
+        return true;
+    }
+    let Some(uid) = parsed.user_id else {
+        return false;
+    };
+    if parsed.kind == SlashInteractionKind::Command
+        && is_readonly_slash_command(&parsed.command_name)
+    {
+        return ctx.readonly_slash_viewers.iter().any(|v| v.get() == uid)
+            || ctx.daemon.is_delegate_readonly_slash_allowed(uid);
+    }
+    if is_ops_slash_command(&parsed.command_name) {
+        return is_channel_delegated_for_ops(
+            ctx.daemon,
+            ctx.clones.map(std::sync::Arc::as_ref),
+            uid,
+            parsed.channel_id,
+        );
+    }
+    false
 }
 
 pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
@@ -409,6 +485,21 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
     }
 }
 
+pub(crate) fn ops_component_lane_key(action: &ButtonAction) -> Option<&str> {
+    match action {
+        ButtonAction::StopTurn { lane_key, .. }
+        | ButtonAction::ModelSelect { lane_key, .. }
+        | ButtonAction::ModelEngine { lane_key, .. }
+        | ButtonAction::ModelEffort { lane_key, .. }
+        | ButtonAction::ModelReset { lane_key }
+        | ButtonAction::ModelFastToggle { lane_key }
+        | ButtonAction::LaneCompact { lane_key }
+        | ButtonAction::LaneRotate { lane_key } => Some(lane_key.as_str()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn is_component_interaction_authorized(
     parsed: &ParsedButtonInteraction,
     readonly_viewers: &[Id],
@@ -416,6 +507,25 @@ pub(crate) fn is_component_interaction_authorized(
     parsed.is_owner
         || (is_readonly_component_action(&parsed.action)
             && readonly_viewers.iter().any(|v| v.get() == parsed.user_id))
+}
+
+pub(crate) fn is_component_interaction_authorized_for_daemon(
+    daemon: &ValidatedDaemon,
+    clones: Option<&CloneRegistry>,
+    readonly_viewers: &[Id],
+    parsed: &ParsedButtonInteraction,
+) -> bool {
+    if parsed.is_owner {
+        return true;
+    }
+    if is_readonly_component_action(&parsed.action) {
+        return readonly_viewers.iter().any(|v| v.get() == parsed.user_id)
+            || daemon.is_delegate_readonly_slash_allowed(parsed.user_id);
+    }
+    if let Some(lane_key) = ops_component_lane_key(&parsed.action) {
+        return is_lane_key_delegated_for_ops(daemon, clones, parsed.user_id, lane_key);
+    }
+    false
 }
 
 /// Full-guild single-entry route lookup:
@@ -1733,7 +1843,7 @@ pub(crate) fn handle_slash_interaction(ctx: &SlashContext<'_>, parsed: ParsedSla
         .daemon
         .locale_setting
         .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
-    if !is_slash_interaction_authorized(&parsed, ctx.readonly_slash_viewers) {
+    if !is_slash_interaction_authorized_for_ctx(ctx, &parsed) {
         match parsed.kind {
             SlashInteractionKind::Command => {
                 let _ = ctx.api.respond_interaction_ephemeral(
@@ -2400,7 +2510,12 @@ pub(crate) fn handle_component_interaction(
         .daemon
         .locale_setting
         .resolve_interaction(parsed.locale.as_deref(), parsed.guild_locale.as_deref());
-    if !is_component_interaction_authorized(&parsed, ctx.readonly_slash_viewers) {
+    if !is_component_interaction_authorized_for_daemon(
+        ctx.daemon,
+        ctx.clones.map(std::sync::Arc::as_ref),
+        ctx.readonly_slash_viewers,
+        &parsed,
+    ) {
         let _ = ctx.api.respond_interaction_ephemeral(
             &parsed.interaction_id,
             &parsed.token,
@@ -4348,6 +4463,213 @@ pub(crate) mod tests {
                 owner_bot: "ops".to_owned(),
             }
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trusted_delegates_slash_and_component_auth_enforces_readonly_ops_and_owner_locks() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-slash-del-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "trusted_delegates": [
+                {"user": 77, "lanes": ["a-solo"], "allow_readonly_slash": true, "allow_ops_slash": false},
+                {"user": 78, "lanes": ["a-solo"], "allow_readonly_slash": true, "allow_ops_slash": true}
+            ],
+            "bots": [
+                {"actor_key": "a", "bot": 10, "keychain_service": "s", "keychain_account": "a"},
+                {"actor_key": "b", "bot": 11, "keychain_service": "s", "keychain_account": "b"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "a-solo",
+                    "channel": 100,
+                    "bot_actor": "a",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("qa"),
+                        "conversation": "11111111-1111-1111-1111-111111111111"
+                    }
+                },
+                {
+                    "lane_key": "b-solo",
+                    "channel": 101,
+                    "bot_actor": "b",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("qb"),
+                        "conversation": "22222222-2222-2222-2222-222222222222"
+                    }
+                }
+            ]
+        });
+        let daemon = ValidatedDaemon::compile(
+            crate::daemon_config::DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mk_slash =
+            |uid: u64, ch: u64, cmd: &str, kind: SlashInteractionKind| ParsedSlashInteraction {
+                interaction_id: "1".to_owned(),
+                application_id: "2".to_owned(),
+                token: "tok".to_owned(),
+                channel_id: ch,
+                user_id: Some(uid),
+                is_owner: uid == 1,
+                kind,
+                command_name: cmd.to_owned(),
+                string_options: std::collections::BTreeMap::new(),
+                bool_options: std::collections::BTreeMap::new(),
+                focused_value: String::new(),
+                locale: None,
+                guild_locale: None,
+            };
+        let mk_btn = |uid: u64, ch: u64, action: ButtonAction| ParsedButtonInteraction {
+            interaction_id: "1".to_owned(),
+            application_id: "2".to_owned(),
+            token: "tok".to_owned(),
+            guild_id: 3,
+            channel_id: ch,
+            message_id: 9,
+            user_id: uid,
+            is_owner: uid == 1,
+            locale: None,
+            guild_locale: None,
+            message_flags: 0,
+            original_content: String::new(),
+            action,
+        };
+
+        let ctx_stub = |uid: u64, ch: u64, cmd: &str, kind: SlashInteractionKind| {
+            let p = mk_slash(uid, ch, cmd, kind);
+            if p.is_owner {
+                return true;
+            }
+            let Some(u) = p.user_id else {
+                return false;
+            };
+            if p.kind == SlashInteractionKind::Command && is_readonly_slash_command(&p.command_name)
+            {
+                return daemon.is_delegate_readonly_slash_allowed(u);
+            }
+            if is_ops_slash_command(&p.command_name) {
+                return is_channel_delegated_for_ops(&daemon, None, u, p.channel_id);
+            }
+            false
+        };
+
+        // Read-only delegate (77): allowed status/quota/jobs, denied stop/model/compact/cmd.
+        assert!(ctx_stub(77, 100, "status", SlashInteractionKind::Command));
+        assert!(ctx_stub(77, 100, "quota", SlashInteractionKind::Command));
+        assert!(ctx_stub(77, 100, "jobs", SlashInteractionKind::Command));
+        assert!(!ctx_stub(77, 100, "stop", SlashInteractionKind::Command));
+        assert!(!ctx_stub(77, 100, "model", SlashInteractionKind::Command));
+        assert!(!ctx_stub(
+            77,
+            100,
+            "model",
+            SlashInteractionKind::Autocomplete
+        ));
+
+        // Ops delegate (78): allowed ops on delegated lane a-solo (100), denied on b-solo (101).
+        assert!(ctx_stub(78, 100, "stop", SlashInteractionKind::Command));
+        assert!(ctx_stub(78, 100, "model", SlashInteractionKind::Command));
+        assert!(ctx_stub(
+            78,
+            100,
+            "model",
+            SlashInteractionKind::Autocomplete
+        ));
+        assert!(ctx_stub(78, 100, "compact", SlashInteractionKind::Command));
+        assert!(ctx_stub(78, 100, "cmd", SlashInteractionKind::Command));
+        assert!(!ctx_stub(78, 101, "stop", SlashInteractionKind::Command));
+        assert!(!ctx_stub(78, 101, "model", SlashInteractionKind::Command));
+
+        // Component buttons: ops delegate allowed StopTurn/ModelSelect on a-solo, denied on b-solo.
+        assert!(is_component_interaction_authorized_for_daemon(
+            &daemon,
+            None,
+            &[],
+            &mk_btn(
+                78,
+                100,
+                ButtonAction::StopTurn {
+                    lane_key: "a-solo".to_owned(),
+                    msg_id: 5
+                }
+            )
+        ));
+        assert!(!is_component_interaction_authorized_for_daemon(
+            &daemon,
+            None,
+            &[],
+            &mk_btn(
+                78,
+                101,
+                ButtonAction::StopTurn {
+                    lane_key: "b-solo".to_owned(),
+                    msg_id: 5
+                }
+            )
+        ));
+        assert!(!is_component_interaction_authorized_for_daemon(
+            &daemon,
+            None,
+            &[],
+            &mk_btn(
+                77,
+                100,
+                ButtonAction::StopTurn {
+                    lane_key: "a-solo".to_owned(),
+                    msg_id: 5
+                }
+            )
+        ));
+
+        // High-risk / lifecycle / cockpit actions remain permanently Owner-only even for ops delegate.
+        for locked in [
+            ButtonAction::AskAnswer {
+                token: "t".to_owned(),
+                value: "yes".to_owned(),
+            },
+            ButtonAction::CloneArchive {
+                clone_id: "c1".to_owned(),
+            },
+            ButtonAction::OpenCloneModal {
+                owner_bot: "a".to_owned(),
+            },
+            ButtonAction::CockpitClearRecent,
+            ButtonAction::JobsDispatch {
+                view: "overview".to_owned(),
+                owner: "all".to_owned(),
+                job_id: "j1".to_owned(),
+            },
+        ] {
+            assert!(!is_component_interaction_authorized_for_daemon(
+                &daemon,
+                None,
+                &[],
+                &mk_btn(78, 100, locked.clone())
+            ));
+            assert!(is_component_interaction_authorized_for_daemon(
+                &daemon,
+                None,
+                &[],
+                &mk_btn(1, 100, locked)
+            ));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

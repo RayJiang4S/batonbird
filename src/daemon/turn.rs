@@ -27,11 +27,12 @@ use crate::{
         TURN_MARKER_RETENTION_SECS, apply_collab_directive, attachment_only_failure_notice,
         build_collab_escalation_components, build_prompt_in, discord_jump_url,
         download_attachments, extract_deterministic_summary, format_bridge_receipt,
-        format_escalation_notice, format_failure_wakeup_notice, format_home_collab_header,
-        format_quote_block_named, leading_terminal_prefix, parse_collab_handoff,
-        peer_display_label, prune_turn_phase_markers, reserve_turn_phase,
-        run_agy_turn_with_session, save_watermark, strip_peer_bot_mentions,
-        verify_authoritative_matches, verify_peer_target, wire_text,
+        format_delegate_prompt_prefix, format_escalation_notice, format_failure_wakeup_notice,
+        format_home_collab_header, format_quote_block_with_delegates, leading_terminal_prefix,
+        parse_collab_handoff, peer_display_label, prune_turn_phase_markers, reserve_turn_phase,
+        resolve_delegate_display_label, run_agy_turn_with_session, save_watermark,
+        strip_peer_bot_mentions, verify_authoritative_matches, verify_explicit_bot_mention,
+        verify_peer_target, wire_text,
     },
     live_trace::now_epoch_secs,
     presentation::{
@@ -1238,12 +1239,14 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         } => Some((actor_key.clone(), *bot_id, *is_notify)),
         _ => None,
     };
+    let is_solo_delegate = matches!(msg.origin, InboundOrigin::SoloDelegate { .. });
     let (sender_id, sender_is_bot, shared_require_mention) = match &msg.origin {
         InboundOrigin::CollabPeer { bot_id, .. } => (*bot_id, true, false),
         InboundOrigin::SharedHuman {
             sender_id,
             require_mention,
         } => (*sender_id, false, *require_mention),
+        InboundOrigin::SoloDelegate { sender_id } => (*sender_id, false, false),
         InboundOrigin::SoloOwner | InboundOrigin::CollabOwner => (owner, false, false),
     };
     let authoritative = if sender_is_bot {
@@ -1256,6 +1259,9 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     .ok_or("validation")?;
     if !verify_authoritative_matches(&authoritative, &msg) || !active() {
         return Err("validation");
+    }
+    if is_solo_delegate && !verify_explicit_bot_mention(&authoritative, bot_id) {
+        return Ok(());
     }
     if (sender_is_bot || shared_require_mention)
         && !verify_peer_target(
@@ -1279,6 +1285,15 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     }
     bump_watermark(&ctx.watermark, &ctx.state_dir, msg.id);
 
+    if is_solo_delegate {
+        let _ = super::emit(json!({
+            "delegate_turn_started": msg.id,
+            "lane": ctx.route.spec.lane_key,
+            "bot": ctx.route.bot.actor_key,
+            "channel": msg.channel,
+            "sender_id": sender_id,
+        }));
+    }
     if matches!(msg.origin, InboundOrigin::SoloOwner)
         && let Some(ledger_mutex) = &ctx.collab_ledger
         && let Ok(mut ledger) = ledger_mutex.lock()
@@ -1347,7 +1362,14 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
             .display_name
             .as_deref()
             .or(Some(ctx.route.bot.actor_key.as_str()));
-        Some(format_quote_block_named(&quote, owner, bot_id, bot_label))
+        let del_labels = ctx.daemon.delegate_label_map();
+        Some(format_quote_block_with_delegates(
+            &quote,
+            owner,
+            bot_id,
+            bot_label,
+            &del_labels,
+        ))
     });
     let downloaded = download_attachments(&ctx.state_dir, msg.id, &msg.attachments);
     if let Some(notice) =
@@ -1370,12 +1392,24 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         }));
         return Ok(());
     }
-    let base_prompt = build_prompt_in(
+    let raw_base_prompt = build_prompt_in(
         &msg.content,
         quote_block.as_deref(),
         &downloaded,
         ctx.daemon.default_locale,
     );
+    let base_prompt = if is_solo_delegate {
+        let speaker = resolve_delegate_display_label(
+            ctx.daemon.delegate_label(sender_id.get()),
+            &authoritative,
+            sender_id,
+        );
+        let prefix =
+            format_delegate_prompt_prefix(sender_id, &speaker, owner, ctx.daemon.default_locale);
+        format!("{prefix}\n\n{raw_base_prompt}")
+    } else {
+        raw_base_prompt
+    };
     let prompt = match (collab_route, &peer_sender, &admitted_turn) {
         (Some(_route), Some((actor_key, bid, _)), Some(admitted)) => {
             let env = format_peer_envelope(
@@ -1866,7 +1900,14 @@ fn enqueue_desktop_pull_turn(
                 .display_name
                 .as_deref()
                 .or(Some(ctx.route.bot.actor_key.as_str()));
-            Some(format_quote_block_named(&quote, owner, bot_id, bot_label))
+            let del_labels = ctx.daemon.delegate_label_map();
+            Some(format_quote_block_with_delegates(
+                &quote,
+                owner,
+                bot_id,
+                bot_label,
+                &del_labels,
+            ))
         });
         let downloaded = download_attachments(&ctx.state_dir, msg.id, &msg.attachments);
         if let Some(notice) =
@@ -1889,12 +1930,29 @@ fn enqueue_desktop_pull_turn(
             }));
             return Ok(());
         }
-        let base_prompt = build_prompt_in(
+        let is_solo_delegate = matches!(msg.origin, InboundOrigin::SoloDelegate { .. });
+        let raw_base_prompt = build_prompt_in(
             &msg.content,
             quote_block.as_deref(),
             &downloaded,
             ctx.daemon.default_locale,
         );
+        let base_prompt = if is_solo_delegate {
+            let speaker = resolve_delegate_display_label(
+                ctx.daemon.delegate_label(sender_id.get()),
+                authoritative,
+                sender_id,
+            );
+            let prefix = format_delegate_prompt_prefix(
+                sender_id,
+                &speaker,
+                owner,
+                ctx.daemon.default_locale,
+            );
+            format!("{prefix}\n\n{raw_base_prompt}")
+        } else {
+            raw_base_prompt
+        };
         let prompt = match (collab_route, &peer_sender, &admitted_turn) {
             (Some(_route), Some((actor_key, bid, _)), Some(admitted)) => {
                 let env = format_peer_envelope(
@@ -1930,20 +1988,11 @@ fn enqueue_desktop_pull_turn(
                 actor_key,
                 route.peer_names.get(actor_key).map(String::as_str),
             ),
-            _ if sender_id != owner => authoritative
-                .pointer("/author/global_name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    authoritative
-                        .pointer("/author/username")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("user:{sender_id}")),
+            _ if sender_id != owner => resolve_delegate_display_label(
+                ctx.daemon.delegate_label(sender_id.get()),
+                authoritative,
+                sender_id,
+            ),
             _ => "Owner".to_owned(),
         };
         let bridge_url = discord_jump_url(guild, msg.channel, msg.id);
@@ -3057,17 +3106,21 @@ fn deliver_inline_turn(
         }));
     }
     if matches!(ctx.route.spec.surface, RouteSurfaceSpec::PrivateSolo) {
-        let reply_summary = deliver_parts
-            .first()
-            .and_then(|p| super::cockpit::extract_cockpit_summary(p, 36));
-        super::cockpit::record_recent_completion(
-            &ctx.route.bot.actor_key,
-            msg.channel.get(),
-            first_reply_id.map(Id::get),
-            false,
-            true,
-            reply_summary.as_deref(),
-        );
+        if matches!(msg.origin, InboundOrigin::SoloDelegate { .. }) {
+            let _ = super::cockpit::clear_stale_failure_for_channel(msg.channel.get());
+        } else {
+            let reply_summary = deliver_parts
+                .first()
+                .and_then(|p| super::cockpit::extract_cockpit_summary(p, 36));
+            super::cockpit::record_recent_completion(
+                &ctx.route.bot.actor_key,
+                msg.channel.get(),
+                first_reply_id.map(Id::get),
+                false,
+                true,
+                reply_summary.as_deref(),
+            );
+        }
     }
     mark("sent")?;
     if let Some(last) = prev_reply_id {

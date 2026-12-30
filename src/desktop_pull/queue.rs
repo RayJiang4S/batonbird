@@ -58,6 +58,8 @@ pub struct PersistedAutoReplyMeta {
     pub prefix_fingerprint: Option<(usize, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_user_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_user_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

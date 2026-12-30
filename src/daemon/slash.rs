@@ -51,6 +51,7 @@ pub use super::quota::{
     parse_grok_cache_json, parse_iso8601_utc_epoch, pool_for_model, read_codex_rollout_quota,
 };
 use super::quota::{LOW_QUOTA_PCT, WARN_QUOTA_PCT, format_pool_detail_value_in, pool_min_pct};
+use super::slash_model::build_engine_switch_confirm_v2_in;
 pub use super::slash_model::{
     apply_engine_switch, apply_model_command, build_model_autocomplete_choices,
     build_model_autocomplete_choices_in, build_model_panel, build_model_panel_in,
@@ -473,6 +474,8 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
         | ButtonAction::CollabClose { .. }
         | ButtonAction::ModelSelect { .. }
         | ButtonAction::ModelEngine { .. }
+        | ButtonAction::ModelEngineConfirm { .. }
+        | ButtonAction::ModelEngineCancel { .. }
         | ButtonAction::ModelEffort { .. }
         | ButtonAction::ModelReset { .. }
         | ButtonAction::ModelFastToggle { .. }
@@ -493,6 +496,8 @@ pub(crate) fn ops_component_lane_key(action: &ButtonAction) -> Option<&str> {
         ButtonAction::StopTurn { lane_key, .. }
         | ButtonAction::ModelSelect { lane_key, .. }
         | ButtonAction::ModelEngine { lane_key, .. }
+        | ButtonAction::ModelEngineConfirm { lane_key, .. }
+        | ButtonAction::ModelEngineCancel { lane_key }
         | ButtonAction::ModelEffort { lane_key, .. }
         | ButtonAction::ModelReset { lane_key }
         | ButtonAction::ModelFastToggle { lane_key }
@@ -510,6 +515,8 @@ fn button_action_audit_tag(action: &ButtonAction) -> &'static str {
         ButtonAction::QuotaRefresh { .. } => "quota_refresh",
         ButtonAction::ModelSelect { .. } => "model_select",
         ButtonAction::ModelEngine { .. } => "model_engine",
+        ButtonAction::ModelEngineConfirm { .. } => "model_engine_confirm",
+        ButtonAction::ModelEngineCancel { .. } => "model_engine_cancel",
         ButtonAction::ModelEffort { .. } => "model_effort",
         ButtonAction::ModelReset { .. } => "model_reset",
         ButtonAction::ModelFastToggle { .. } => "model_fast_toggle",
@@ -2855,6 +2862,29 @@ pub(crate) fn handle_component_interaction(
                 return;
             };
             let in_flight = lane_in_flight(ctx.telemetry, ctx.clones, &target.spec.lane_key);
+            let cur_ov = ctx.overrides.get(&target.spec.lane_key);
+            let cur_eng = super::overrides::effective_engine_for_route(&target, cur_ov.as_ref());
+            if !matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
+                && new_eng != cur_eng
+            {
+                let quota = ctx.quota_store.cached_latest().map(|(q, _)| q);
+                let confirm_v2 = build_engine_switch_confirm_v2_in(
+                    &target,
+                    cur_ov.as_ref(),
+                    quota.as_ref(),
+                    cur_eng,
+                    new_eng,
+                    in_flight,
+                    locale,
+                );
+                let _ = ctx.api.respond_interaction_update_v2(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    crate::components_v2::FLAG_EPHEMERAL,
+                    &confirm_v2,
+                );
+                return;
+            }
             let notice =
                 apply_engine_switch(ctx.daemon, &target, ctx.overrides, in_flight, new_eng);
             sync_clone_override(ctx.clones, ctx.overrides, &target.spec.lane_key);
@@ -2866,6 +2896,101 @@ pub(crate) fn handle_component_interaction(
                 &target,
                 in_flight,
                 Some(&notice),
+                true,
+                locale,
+            );
+        }
+        ButtonAction::ModelEngineConfirm { lane_key, engine } => {
+            let Some(target) = find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, &lane_key)
+            else {
+                if let Some(RouteOwner::RemoteNode {
+                    node_id, online, ..
+                }) = resolve_lane_route_owner(ctx, &lane_key)
+                {
+                    proxy_remote_component(
+                        ctx,
+                        &node_id,
+                        online,
+                        "model_engine_confirm",
+                        &lane_key,
+                        &engine,
+                        &parsed.interaction_id,
+                        &parsed.application_id,
+                        &parsed.token,
+                        true,
+                        locale,
+                    );
+                    return;
+                }
+                let _ = ctx.api.respond_interaction_ephemeral(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    locale.pick("Target lane not found.", "未找到目标车道。"),
+                );
+                return;
+            };
+            let Some(new_eng) = ActiveEngine::parse(&engine) else {
+                let _ = ctx.api.respond_interaction_ephemeral(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    locale.pick("Unsupported engine.", "不支持的引擎标识。"),
+                );
+                return;
+            };
+            let in_flight = lane_in_flight(ctx.telemetry, ctx.clones, &target.spec.lane_key);
+            let notice =
+                apply_engine_switch(ctx.daemon, &target, ctx.overrides, in_flight, new_eng);
+            sync_clone_override(ctx.clones, ctx.overrides, &target.spec.lane_key);
+            respond_model_panel_with_swr_in(
+                ctx,
+                &parsed.interaction_id,
+                &parsed.application_id,
+                &parsed.token,
+                &target,
+                in_flight,
+                Some(&notice),
+                true,
+                locale,
+            );
+        }
+        ButtonAction::ModelEngineCancel { lane_key } => {
+            let Some(target) = find_route_or_clone_by_lane_key(ctx.daemon, ctx.clones, &lane_key)
+            else {
+                if let Some(RouteOwner::RemoteNode {
+                    node_id, online, ..
+                }) = resolve_lane_route_owner(ctx, &lane_key)
+                {
+                    proxy_remote_component(
+                        ctx,
+                        &node_id,
+                        online,
+                        "model_engine_cancel",
+                        &lane_key,
+                        "",
+                        &parsed.interaction_id,
+                        &parsed.application_id,
+                        &parsed.token,
+                        true,
+                        locale,
+                    );
+                    return;
+                }
+                let _ = ctx.api.respond_interaction_ephemeral(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    locale.pick("Target lane not found.", "未找到目标车道。"),
+                );
+                return;
+            };
+            let in_flight = lane_in_flight(ctx.telemetry, ctx.clones, &target.spec.lane_key);
+            respond_model_panel_with_swr_in(
+                ctx,
+                &parsed.interaction_id,
+                &parsed.application_id,
+                &parsed.token,
+                &target,
+                in_flight,
+                None,
                 true,
                 locale,
             );
@@ -4364,6 +4489,13 @@ pub(crate) mod tests {
             ButtonAction::ModelEngine {
                 lane_key: "l".to_owned(),
                 engine: "codex".to_owned(),
+            },
+            ButtonAction::ModelEngineConfirm {
+                lane_key: "l".to_owned(),
+                engine: "codex".to_owned(),
+            },
+            ButtonAction::ModelEngineCancel {
+                lane_key: "l".to_owned(),
             },
             ButtonAction::ModelEffort {
                 lane_key: "l".to_owned(),

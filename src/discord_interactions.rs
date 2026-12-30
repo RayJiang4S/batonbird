@@ -81,6 +81,13 @@ pub enum ButtonAction {
         lane_key: String,
         engine: String,
     },
+    ModelEngineConfirm {
+        lane_key: String,
+        engine: String,
+    },
+    ModelEngineCancel {
+        lane_key: String,
+    },
     ModelEffort {
         lane_key: String,
         effort: String,
@@ -397,6 +404,26 @@ pub fn parse_button_interaction(
         ButtonAction::ModelEngine {
             lane_key: lane.to_owned(),
             engine: engine.to_owned(),
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:model_eng_ok:") {
+        let (lane, engine) = rest.split_once(':')?;
+        if !valid_lane_key(lane)
+            || lane.contains("..")
+            || lane.contains('/')
+            || !matches!(engine, "agy" | "codex" | "grok")
+        {
+            return None;
+        }
+        ButtonAction::ModelEngineConfirm {
+            lane_key: lane.to_owned(),
+            engine: engine.to_owned(),
+        }
+    } else if let Some(lane) = custom_id.strip_prefix("bb:model_eng_no:") {
+        if !valid_lane_key(lane) || lane.contains("..") || lane.contains('/') {
+            return None;
+        }
+        ButtonAction::ModelEngineCancel {
+            lane_key: lane.to_owned(),
         }
     } else if let Some(rest) = custom_id.strip_prefix("bb:model_eff:") {
         let (lane, effort) = rest.rsplit_once(':')?;
@@ -1022,5 +1049,43 @@ mod tests {
             )
             .is_none()
         );
+
+        let eng_ok = parse_button_interaction(
+            &btn_frame(2, "bb:model_eng_ok:batonbird-solo:codex", json!([]), "1"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            eng_ok.action,
+            ButtonAction::ModelEngineConfirm {
+                lane_key: "batonbird-solo".to_owned(),
+                engine: "codex".to_owned(),
+            }
+        );
+        let eng_no = parse_button_interaction(
+            &btn_frame(2, "bb:model_eng_no:batonbird-solo", json!([]), "1"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            eng_no.action,
+            ButtonAction::ModelEngineCancel {
+                lane_key: "batonbird-solo".to_owned(),
+            }
+        );
+        for bad in [
+            "bb:model_eng_ok:batonbird-solo:unknown",
+            "bb:model_eng_ok:../bad:codex",
+            "bb:model_eng_no:",
+            "bb:model_eng_no:../bad",
+        ] {
+            assert!(
+                parse_button_interaction(&btn_frame(2, bad, json!([]), "1"), guild, owner)
+                    .is_none(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 }

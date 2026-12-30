@@ -124,6 +124,22 @@ fn emit_trace_op_failed(op: &str, channel: NonZeroU64, resp: &Value, fallback: b
     let _ = crate::daemon::emit(obj);
 }
 
+fn emit_interaction_callback_failed(op: &str, resp: &Value, elapsed_ms: u128, attempts: u8) {
+    let err = extract_http_error(resp);
+    let mut obj = json!({
+        "interaction_callback_failed": op,
+        "attempts": attempts,
+        "elapsed_ms": elapsed_ms,
+    });
+    if let Some(status) = err.status {
+        obj["status"] = json!(status);
+    }
+    if let Some(code) = err.discord_code {
+        obj["discord_code"] = json!(code);
+    }
+    let _ = crate::daemon::emit(obj);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScopeFetchError {
     InvalidInput,
@@ -333,6 +349,22 @@ impl PreviewHttp {
     /// Single non-retried POST using the 10s cold-start TLS write agent.
     fn send_post(&self, path: &str, body: Vec<u8>) -> Option<Value> {
         self.send_with_post_agent("POST", path, body)
+    }
+
+    /// POST a Discord interaction callback, retrying once on a separate
+    /// connection pool when attempt 1 hits a transport/stale-EOF error
+    /// (no HTTP status) within 1500ms. Never retries HTTP status responses.
+    fn send_interaction_callback(&self, path: &str, body: &[u8]) -> (Option<Value>, u8) {
+        let started = Instant::now();
+        let first =
+            self.send_with_agent(&self.agent, "POST", path, "application/json", body.to_vec());
+        if first.is_some() || started.elapsed() >= Duration::from_millis(1500) {
+            return (first, 1);
+        }
+        let retry_agent = self.scope_agent.as_ref().unwrap_or(&self.agent);
+        let second =
+            self.send_with_agent(retry_agent, "POST", path, "application/json", body.to_vec());
+        (second, 2)
     }
 
     fn send_multipart(
@@ -1758,6 +1790,26 @@ impl DiscordPreview {
             .filter(|id| *id > anchor)
     }
 
+    fn post_interaction_callback(&self, op: &str, path: &str, bytes: &[u8]) -> bool {
+        let started = Instant::now();
+        let attempts = std::cell::Cell::new(0u8);
+        let resp = self.guarded(|| {
+            let (res, used) = self.http.send_interaction_callback(path, bytes);
+            attempts.set(used);
+            res
+        });
+        let ok = resp["status"] == 204 || resp["status"] == 200;
+        if !ok {
+            emit_interaction_callback_failed(
+                op,
+                &resp,
+                started.elapsed().as_millis(),
+                attempts.get().max(1),
+            );
+        }
+        ok
+    }
+
     /// Respond to a Discord component interaction with `UPDATE_MESSAGE` (`type: 7`).
     pub fn respond_interaction_update(
         &self,
@@ -1781,8 +1833,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("update", &path, &bytes)
     }
 
     /// Collapse an interactive Embed message back to plain 1-line subtext with
@@ -1809,8 +1860,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("update_clear", &path, &bytes)
     }
 
     /// Atomically bulk-overwrite all guild slash/context commands for this bot.
@@ -1842,8 +1892,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("autocomplete", &path, &bytes)
     }
 
     /// Acknowledge a slash command with an ephemeral deferred response (`type: 5`, `flags: 64`).
@@ -1863,8 +1912,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("deferred_ephemeral", &path, &bytes)
     }
 
     /// Edit the original deferred interaction response via Discord webhook PATCH.
@@ -1922,8 +1970,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("ephemeral_with_components", &path, &bytes)
     }
 
     /// Acknowledge a component interaction silently (`DEFERRED_UPDATE_MESSAGE`, `type: 6`).
@@ -1936,8 +1983,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("deferred_update", &path, &bytes)
     }
 
     /// Edit the original deferred interaction response with components via webhook PATCH.
@@ -1987,8 +2033,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("ephemeral_embed", &path, &bytes)
     }
 
     /// Update an existing interaction message in place with embeds and components (`type: 7`).
@@ -2015,8 +2060,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("update_embed", &path, &bytes)
     }
 
     /// Edit the original deferred interaction response with embeds and components via webhook PATCH.
@@ -2068,8 +2112,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("ephemeral_v2", &path, &bytes)
     }
 
     /// Update an existing Components V2 message in place (`type: 7`).
@@ -2098,8 +2141,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("update_v2", &path, &bytes)
     }
 
     /// Post a standalone Components V2 message (for interactive prompts,
@@ -2179,8 +2221,7 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/interactions/{interaction_id}/{token}/callback");
-        let status = &self.guarded(|| self.http.send("POST", &path, bytes))["status"];
-        status == 204 || status == 200
+        self.post_interaction_callback("modal", &path, &bytes)
     }
 
     /// Edit the original deferred interaction response with Components V2 (`PATCH @original`).
@@ -2205,7 +2246,18 @@ impl DiscordPreview {
             return false;
         };
         let path = format!("/webhooks/{application_id}/{token}/messages/@original");
-        self.guarded(|| self.http.send_with_post_agent("PATCH", &path, bytes))["status"] == 200
+        let started = Instant::now();
+        let resp = self.guarded(|| self.http.send_with_post_agent("PATCH", &path, bytes));
+        let ok = resp["status"] == 200;
+        if !ok {
+            emit_interaction_callback_failed(
+                "patch_original_v2",
+                &resp,
+                started.elapsed().as_millis(),
+                1,
+            );
+        }
+        ok
     }
 
     /// Fetch a message authoritatively over `scope_agent` (5s timeout, up to 3
@@ -4963,5 +5015,72 @@ mod scope_tests {
                 discord_code: Some(50001),
             })
         );
+    }
+
+    #[test]
+    fn interaction_callback_retries_once_on_transport_error_and_fails_fast_on_400() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct FlakyCallbackMw {
+            calls: Arc<AtomicUsize>,
+            fail_mode: &'static str,
+        }
+        impl ureq::middleware::Middleware for FlakyCallbackMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                if req.uri().path().ends_with("/users/@me") {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(br#"{"id":"11","bot":true}"#.to_vec()))
+                        .unwrap());
+                }
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_mode == "eof_then_ok" && n == 0 {
+                    return Err(ureq::Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "stale socket",
+                    )));
+                }
+                if self.fail_mode == "http_400" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(400)
+                        .body(ureq::Body::builder().data(br#"{"code":50035}"#.to_vec()))
+                        .unwrap());
+                }
+                Ok(ureq::http::Response::builder()
+                    .status(204)
+                    .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                    .unwrap())
+            }
+        }
+
+        let card = crate::components_v2::collapsed_subtext("-# ok");
+        let calls_ok = Arc::new(AtomicUsize::new(0));
+        let api_ok = DiscordPreview::connect(
+            PreviewHttp::fixture(FlakyCallbackMw {
+                calls: Arc::clone(&calls_ok),
+                fail_mode: "eof_then_ok",
+            }),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        assert!(api_ok.respond_interaction_ephemeral_v2("1234", "tok", &card));
+        assert_eq!(calls_ok.load(Ordering::SeqCst), 2);
+
+        let calls_400 = Arc::new(AtomicUsize::new(0));
+        let api_400 = DiscordPreview::connect(
+            PreviewHttp::fixture(FlakyCallbackMw {
+                calls: Arc::clone(&calls_400),
+                fail_mode: "http_400",
+            }),
+            NonZeroU64::new(11).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        assert!(!api_400.respond_interaction_ephemeral_v2("1234", "tok", &card));
+        assert_eq!(calls_400.load(Ordering::SeqCst), 1);
     }
 }

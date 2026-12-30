@@ -2501,7 +2501,11 @@ pub(crate) fn spawn_owner_clone_turn(
                     &[],
                 );
                 clones.update_watermark(&cid, msg.id.get());
-                let _ = super::emit(json!({"clone_attachment_rejected": cid, "msg_id": msg.id}));
+                let _ = super::emit(json!({
+                    "clone_attachment_rejected": cid,
+                    "msg_id": msg.id,
+                    "failures": crate::lane_runtime::summarize_attachment_failures(&saved),
+                }));
                 return;
             }
             let bot_label = format!("🧬 {}", rec.name);
@@ -2742,7 +2746,11 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                     &[],
                 );
                 clones.update_watermark(&cid, msg.id.get());
-                let _ = super::emit(json!({"clone_attachment_rejected": cid, "msg_id": msg.id}));
+                let _ = super::emit(json!({
+                    "clone_attachment_rejected": cid,
+                    "msg_id": msg.id,
+                    "failures": crate::lane_runtime::summarize_attachment_failures(&saved),
+                }));
                 return;
             }
             let bot_label = format!("🧬 {}", rec.name);

@@ -940,6 +940,7 @@ fn dispatch_inbound_message(
                                     "steer_attachment_rejected": event.id,
                                     "lane": lane_key_bg,
                                     "bot": actor_bg,
+                                    "failures": crate::lane_runtime::summarize_attachment_failures(&saved),
                                 }));
                                 return;
                             }
@@ -1918,6 +1919,8 @@ fn run_bot_gateway(
                     | ButtonAction::QuotaRefresh { .. }
                     | ButtonAction::ModelSelect { .. }
                     | ButtonAction::ModelEngine { .. }
+                    | ButtonAction::ModelEngineConfirm { .. }
+                    | ButtonAction::ModelEngineCancel { .. }
                     | ButtonAction::ModelEffort { .. }
                     | ButtonAction::ModelReset { .. }
                     | ButtonAction::ModelFastToggle { .. }

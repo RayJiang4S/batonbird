@@ -1437,6 +1437,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
             "attachment_rejected": msg.id,
             "lane": ctx.route.spec.lane_key,
             "channel": msg.channel,
+            "failures": crate::lane_runtime::summarize_attachment_failures(&downloaded),
         }));
         return Ok(());
     }
@@ -2078,6 +2079,7 @@ fn enqueue_desktop_pull_turn(
                 "attachment_rejected": msg.id,
                 "lane": ctx.route.spec.lane_key,
                 "channel": msg.channel,
+                "failures": crate::lane_runtime::summarize_attachment_failures(&downloaded),
             }));
             return Ok(());
         }

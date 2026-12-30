@@ -2,6 +2,21 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.20.8`
+
+- **Resilient Discord interaction callbacks & instant cold `/model` rendering (`src/preview/http.rs`, `src/daemon/slash_model.rs`)**:
+  - Retry Discord interaction callback `POST` requests once on a fresh connection pool when attempt 1 fails with a transport/stale-EOF error (no HTTP status) within `1500ms`; never retry HTTP `4xx`/`429`/`5xx` statuses.
+  - Emit sanitized `interaction_callback_failed` diagnostics (`op`, `attempts`, `elapsed_ms`, `status`, `discord_code`; zero tokens or bodies) on failed interaction callbacks and `patch_original_v2`.
+  - Render cold-cache `/model` panels immediately with the fetching-quota placeholder instead of deferring (`type: 5`), then patch live quota balances in-place in the background.
+- **Discord CDN attachment download retries, diagnostics & accurate error copy (`src/lane_runtime.rs`, `src/daemon/clone.rs`, `src/daemon/turn.rs`, `src/daemon/gateway_loop.rs`)**:
+  - Retry idempotent Discord CDN attachment `GET` downloads up to 3 times (`400ms -> 1200ms -> 2500ms`) with a fresh `.proxy(None)` agent on transport/timeout/mid-stream errors, HTTP `408`, short `429` (`Retry-After <= 5s`), and `5xx`; fail fast on non-transient `4xx`, limit/budget errors, empty files, and disallowed hosts.
+  - Emit sanitized `attachment_download_failed` logs (reason class, HTTP status, attempts, elapsed ms, byte size, voice flag; zero URLs/queries) and attach compact `failures` summaries to `clone_attachment_rejected`, `attachment_rejected`, and `steer_attachment_rejected`.
+  - Only show `20 files / 25 MiB / 100 MiB / compress or split` guidance when a limit error actually occurred; pure network failures show a concise resend message instead.
+- **Stateless in-place two-step cross-engine switch confirmation (`src/discord_interactions.rs`, `src/daemon/slash_model.rs`, `src/daemon/slash.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/federation/control.rs`)**:
+  - Clicking another engine button (`AGY` / `Codex` / `Grok`) on a headless route or clone now swaps in an ephemeral amber confirmation card (`bb:model_eng_ok:` / `bb:model_eng_no:`) previewing the target default model, quota pool, and saved-vs-fresh session handoff impact before persisting any change; same-engine model and effort changes remain one-click.
+  - Supported seamlessly across both local routes and remote same-owner federation nodes.
+- Add unit tests covering interaction callback stale-EOF retry and `400` fail-fast, CDN attachment retries (`503`/`429`) and `403` fail-fast, limit-vs-network failure notice copy, `bb:model_eng_ok:` / `bb:model_eng_no:` parsing, and cross-engine confirmation card rendering.
+
 ## `v0.20.7`
 
 - **Plain Desktop App vs CLI runtime badges (`src/daemon/engines/adapter.rs`, `src/daemon/slash_model.rs`)**:

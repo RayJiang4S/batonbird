@@ -1199,7 +1199,12 @@ pub(crate) fn handle_control_rpc(
                     };
                     (false, card)
                 }
-                "model_engine" | "model_select" | "model_effort" | "model_reset"
+                "model_engine"
+                | "model_engine_confirm"
+                | "model_engine_cancel"
+                | "model_select"
+                | "model_effort"
+                | "model_reset"
                 | "model_fast_toggle" => {
                     let Some(target) = slash::find_route_or_clone_by_lane_key(
                         &ctx.daemon,
@@ -1216,15 +1221,62 @@ pub(crate) fn handle_control_rpc(
                             else {
                                 return (400, json!({"ok": false, "error": "unsupported_engine"}));
                             };
-                            slash_model::apply_engine_switch(
+                            let cur_ov = ctx.overrides.get(&target.spec.lane_key);
+                            let cur_eng = crate::daemon::overrides::effective_engine_for_route(
+                                &target,
+                                cur_ov.as_ref(),
+                            );
+                            if !matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
+                                && eng != cur_eng
+                            {
+                                let quota = fed
+                                    .quota_store()
+                                    .and_then(|s| s.cached_latest().map(|(q, _)| q));
+                                let confirm_v2 = slash_model::build_engine_switch_confirm_v2_in(
+                                    &target,
+                                    cur_ov.as_ref(),
+                                    quota.as_ref(),
+                                    cur_eng,
+                                    eng,
+                                    in_flight,
+                                    locale,
+                                );
+                                return (
+                                    200,
+                                    json!({
+                                        "ok": true,
+                                        "update_message": true,
+                                        "v2_payload": tag_card_node_footer(
+                                            confirm_v2,
+                                            &fed.config.node_id,
+                                            locale,
+                                        ),
+                                    }),
+                                );
+                            }
+                            Some(slash_model::apply_engine_switch(
                                 &ctx.daemon,
                                 &target,
                                 &ctx.overrides,
                                 in_flight,
                                 eng,
-                            )
+                            ))
                         }
-                        "model_select" => slash_model::apply_model_command(
+                        "model_engine_confirm" => {
+                            let Some(eng) = crate::daemon::engines::ActiveEngine::parse(value)
+                            else {
+                                return (400, json!({"ok": false, "error": "unsupported_engine"}));
+                            };
+                            Some(slash_model::apply_engine_switch(
+                                &ctx.daemon,
+                                &target,
+                                &ctx.overrides,
+                                in_flight,
+                                eng,
+                            ))
+                        }
+                        "model_engine_cancel" => None,
+                        "model_select" => Some(slash_model::apply_model_command(
                             &ctx.daemon,
                             &target,
                             &ctx.overrides,
@@ -1233,8 +1285,8 @@ pub(crate) fn handle_control_rpc(
                             Some(value),
                             None,
                             None,
-                        ),
-                        "model_effort" => slash_model::apply_model_command(
+                        )),
+                        "model_effort" => Some(slash_model::apply_model_command(
                             &ctx.daemon,
                             &target,
                             &ctx.overrides,
@@ -1243,8 +1295,8 @@ pub(crate) fn handle_control_rpc(
                             None,
                             Some(value),
                             None,
-                        ),
-                        "model_reset" => slash_model::apply_model_command(
+                        )),
+                        "model_reset" => Some(slash_model::apply_model_command(
                             &ctx.daemon,
                             &target,
                             &ctx.overrides,
@@ -1253,7 +1305,7 @@ pub(crate) fn handle_control_rpc(
                             Some("reset"),
                             None,
                             None,
-                        ),
+                        )),
                         _ => {
                             let cur_fast = ctx
                                 .overrides
@@ -1263,7 +1315,7 @@ pub(crate) fn handle_control_rpc(
                                     DaemonRuntimeSpec::Codex { fast, .. } => *fast,
                                     _ => false,
                                 });
-                            slash_model::apply_model_command(
+                            Some(slash_model::apply_model_command(
                                 &ctx.daemon,
                                 &target,
                                 &ctx.overrides,
@@ -1272,14 +1324,16 @@ pub(crate) fn handle_control_rpc(
                                 None,
                                 None,
                                 Some(!cur_fast),
-                            )
+                            ))
                         }
                     };
-                    slash::sync_clone_override(
-                        Some(&ctx.clones),
-                        &ctx.overrides,
-                        &target.spec.lane_key,
-                    );
+                    if notice.is_some() {
+                        slash::sync_clone_override(
+                            Some(&ctx.clones),
+                            &ctx.overrides,
+                            &target.spec.lane_key,
+                        );
+                    }
                     let quota = fed
                         .quota_store()
                         .and_then(|s| s.cached_latest().map(|(q, _)| q));
@@ -1290,7 +1344,7 @@ pub(crate) fn handle_control_rpc(
                         &ctx.model_catalog,
                         quota.as_ref(),
                         in_flight,
-                        Some(&notice),
+                        notice.as_deref(),
                         now_epoch_secs(),
                         locale,
                     );

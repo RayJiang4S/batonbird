@@ -48,6 +48,8 @@ pub const KEEP_ATTACHMENT_TURNS: usize = 20;
 pub const MAX_RETAINED_ATTACHMENT_DIR_BYTES: u64 = 256 * 1024 * 1024;
 pub const ATTACHMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const ATTACHMENT_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
+pub const ATTACHMENT_RETRY_BACKOFF_MS: [u64; 3] = [400, 1200, 2500];
+pub const ATTACHMENT_MAX_RETRY_AFTER_SECS: u64 = 5;
 const ATTACHMENT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 pub const PROGRESS_CARD_DELAY: Duration = Duration::from_secs(3);
 pub const TYPING_INTERVAL: Duration = Duration::from_secs(8);
@@ -1363,6 +1365,81 @@ impl AttachmentError {
             (Self::IoFailed, Locale::ZhCn) => "附件落盘失败".to_owned(),
         }
     }
+
+    pub fn reason_tag(&self) -> String {
+        match self {
+            Self::CountLimitExceeded => "count_limit_exceeded".to_owned(),
+            Self::EmptyFile => "empty_file".to_owned(),
+            Self::FileTooLarge => "file_too_large".to_owned(),
+            Self::TotalBudgetExceeded => "total_budget_exceeded".to_owned(),
+            Self::DisallowedUrl => "disallowed_url".to_owned(),
+            Self::RequestBuildFailed => "request_build_failed".to_owned(),
+            Self::DownloadFailed => "download_failed".to_owned(),
+            Self::HttpStatus(code) => format!("http_{code}"),
+            Self::IoFailed => "io_failed".to_owned(),
+        }
+    }
+}
+
+pub fn summarize_attachment_failures(
+    downloaded: &[(
+        AttachmentMeta,
+        std::result::Result<PathBuf, AttachmentError>,
+    )],
+) -> Value {
+    let mut failed_count = 0usize;
+    let mut reasons = Vec::new();
+    for (_, res) in downloaded {
+        if let Err(err) = res {
+            failed_count += 1;
+            if reasons.len() < 8 {
+                let tag = err.reason_tag();
+                if !reasons.contains(&tag) {
+                    reasons.push(tag);
+                }
+            }
+        }
+    }
+    json!({
+        "failed_count": failed_count,
+        "reasons": reasons,
+    })
+}
+
+fn classify_ureq_error(err: &ureq::Error) -> &'static str {
+    match err {
+        ureq::Error::Timeout(_) => "timeout",
+        ureq::Error::Io(_) => "io",
+        ureq::Error::HostNotFound => "dns",
+        ureq::Error::Protocol(_) => "protocol",
+        other => {
+            let msg = other.to_string().to_ascii_lowercase();
+            if msg.contains("tls") || msg.contains("ssl") || msg.contains("cert") {
+                "tls"
+            } else {
+                "transport"
+            }
+        }
+    }
+}
+
+fn attachment_retry_delay(
+    status: Option<u16>,
+    retry_after_header: Option<&str>,
+    fallback_ms: u64,
+) -> Duration {
+    if status == Some(429)
+        && let Some(raw) = retry_after_header
+        && let Ok(secs) = raw.trim().parse::<u64>()
+        && secs <= ATTACHMENT_MAX_RETRY_AFTER_SECS
+    {
+        return Duration::from_secs(secs);
+    }
+    Duration::from_millis(fallback_ms)
+}
+
+fn is_retryable_attachment_http_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..=599).contains(&status)
 }
 
 fn stream_reader_to_private_file<R: io::Read>(
@@ -1419,6 +1496,18 @@ fn stream_reader_to_private_file<R: io::Read>(
     Ok(written)
 }
 
+fn build_attachment_download_agent() -> Agent {
+    Agent::config_builder()
+        .https_only(true)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_connect(Some(ATTACHMENT_CONNECT_TIMEOUT))
+        .timeout_global(Some(ATTACHMENT_DOWNLOAD_TIMEOUT))
+        .build()
+        .into()
+}
+
 pub fn download_attachments(
     state_dir: &Path,
     turn_id: Id,
@@ -1427,6 +1516,28 @@ pub fn download_attachments(
     AttachmentMeta,
     std::result::Result<PathBuf, AttachmentError>,
 )> {
+    download_attachments_with_agent_factory(
+        state_dir,
+        turn_id,
+        attachments,
+        build_attachment_download_agent,
+        &ATTACHMENT_RETRY_BACKOFF_MS,
+    )
+}
+
+fn download_attachments_with_agent_factory<F>(
+    state_dir: &Path,
+    turn_id: Id,
+    attachments: &[AttachmentMeta],
+    mut make_agent: F,
+    backoff_ms: &[u64],
+) -> Vec<(
+    AttachmentMeta,
+    std::result::Result<PathBuf, AttachmentError>,
+)>
+where
+    F: FnMut() -> Agent,
+{
     if attachments.is_empty() {
         return Vec::new();
     }
@@ -1439,15 +1550,7 @@ pub fn download_attachments(
             .map(|a| (a, Err(AttachmentError::IoFailed)))
             .collect();
     }
-    let agent: Agent = Agent::config_builder()
-        .https_only(true)
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_connect(Some(ATTACHMENT_CONNECT_TIMEOUT))
-        .timeout_global(Some(ATTACHMENT_DOWNLOAD_TIMEOUT))
-        .build()
-        .into();
+    let mut agent = make_agent();
     let mut results = Vec::with_capacity(attachments.len());
     let mut used_bytes: u64 = 0;
     let mut any_saved = false;
@@ -1475,36 +1578,111 @@ pub fn download_attachments(
         let safe_name = sanitize_filename(&meta.filename);
         let dest = turn_dir.join(format!("{idx}-{safe_name}"));
         let remaining_budget = MAX_TOTAL_ATTACHMENT_BYTES.saturating_sub(used_bytes);
-        let outcome = (|| -> std::result::Result<(PathBuf, u64), AttachmentError> {
-            let req = ureq::http::Request::builder()
+        let started = Instant::now();
+        let mut last_err = AttachmentError::DownloadFailed;
+        let mut last_reason: &'static str = "transport";
+        let mut last_status: Option<u16> = None;
+        let mut attempts_used: u8 = 0;
+        let mut saved_bytes: Option<u64> = None;
+
+        for attempt in 0..=backoff_ms.len() {
+            attempts_used = (attempt + 1) as u8;
+            if attempt > 0 {
+                let _ = fs::remove_file(&dest);
+                agent = make_agent();
+            }
+            let Ok(req) = ureq::http::Request::builder()
                 .method("GET")
                 .uri(&meta.url)
                 .body(())
-                .map_err(|_| AttachmentError::RequestBuildFailed)?;
-            let mut resp = agent
-                .run(req)
-                .map_err(|_| AttachmentError::DownloadFailed)?;
-            let status = resp.status().as_u16();
-            if status != 200 {
-                return Err(AttachmentError::HttpStatus(status));
+            else {
+                last_err = AttachmentError::RequestBuildFailed;
+                last_reason = "request_build";
+                break;
+            };
+            let mut retry_after_owned: Option<String> = None;
+            let attempt_res = match agent.run(req) {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    if status != 200 {
+                        last_status = Some(status);
+                        last_reason = "http_status";
+                        retry_after_owned = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        Err((
+                            AttachmentError::HttpStatus(status),
+                            is_retryable_attachment_http_status(status),
+                        ))
+                    } else {
+                        last_status = Some(200);
+                        let mut reader = resp.body_mut().as_reader();
+                        match stream_reader_to_private_file(
+                            &mut reader,
+                            &dest,
+                            MAX_ATTACHMENT_BYTES,
+                            remaining_budget,
+                        ) {
+                            Ok(written) => Ok(written),
+                            Err(e) => {
+                                let retryable = matches!(e, AttachmentError::DownloadFailed);
+                                last_reason = if retryable { "stream" } else { "file_error" };
+                                Err((e, retryable))
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_status = None;
+                    last_reason = classify_ureq_error(&err);
+                    Err((AttachmentError::DownloadFailed, true))
+                }
+            };
+            match attempt_res {
+                Ok(written) => {
+                    saved_bytes = Some(written);
+                    break;
+                }
+                Err((err, retryable)) => {
+                    last_err = err;
+                    if !retryable || attempt >= backoff_ms.len() {
+                        break;
+                    }
+                    let delay = attachment_retry_delay(
+                        last_status,
+                        retry_after_owned.as_deref(),
+                        backoff_ms[attempt],
+                    );
+                    if !delay.is_zero() {
+                        thread::sleep(delay);
+                    }
+                }
             }
-            let mut reader = resp.body_mut().as_reader();
-            let written = stream_reader_to_private_file(
-                &mut reader,
-                &dest,
-                MAX_ATTACHMENT_BYTES,
-                remaining_budget,
-            )?;
-            Ok((dest, written))
-        })();
-        match outcome {
-            Ok((path, written)) => {
+        }
+
+        match saved_bytes {
+            Some(written) => {
                 used_bytes = used_bytes.saturating_add(written);
                 any_saved = true;
-                results.push((meta.clone(), Ok(path)));
+                results.push((meta.clone(), Ok(dest)));
             }
-            Err(err) => {
-                results.push((meta.clone(), Err(err)));
+            None => {
+                let mut log = json!({
+                    "attachment_download_failed": true,
+                    "turn_id": turn_id.get(),
+                    "reason": last_reason,
+                    "attempts": attempts_used,
+                    "elapsed_ms": started.elapsed().as_millis(),
+                    "size_bytes": meta.size,
+                    "is_voice": meta.is_voice_message,
+                });
+                if let Some(code) = last_status {
+                    log["status"] = json!(code);
+                }
+                let _ = crate::daemon::emit(log);
+                results.push((meta.clone(), Err(last_err)));
             }
         }
     }
@@ -1696,14 +1874,32 @@ pub fn attachment_only_failure_notice(
             Locale::ZhCn => format!("- …其余 {extra} 个附件同样失败"),
         });
     }
-    lines.push(match locale {
-        Locale::En => format!(
-            "Limits: up to {MAX_ATTACHMENTS} files, {single_mib} MiB per file, {total_mib} MiB per turn. Please compress or split and resend."
-        ),
-        Locale::ZhCn => format!(
-            "当前上限：单条最多 {MAX_ATTACHMENTS} 个、单文件 {single_mib} MiB、单轮总计 {total_mib} MiB。请压缩或分批重发。"
-        ),
+    let any_limit_error = downloaded.iter().any(|(_, r)| {
+        matches!(
+            r,
+            Err(AttachmentError::CountLimitExceeded
+                | AttachmentError::FileTooLarge
+                | AttachmentError::TotalBudgetExceeded)
+        )
     });
+    if any_limit_error {
+        lines.push(match locale {
+            Locale::En => format!(
+                "Limits: up to {MAX_ATTACHMENTS} files, {single_mib} MiB per file, {total_mib} MiB per turn. Please compress or split and resend."
+            ),
+            Locale::ZhCn => format!(
+                "当前上限：单条最多 {MAX_ATTACHMENTS} 个、单文件 {single_mib} MiB、单轮总计 {total_mib} MiB。请压缩或分批重发。"
+            ),
+        });
+    } else {
+        lines.push(match locale {
+            Locale::En => {
+                "A temporary network hiccup prevented downloading the attachment. Please resend it."
+                    .to_owned()
+            }
+            Locale::ZhCn => "网络抖动导致附件下载失败，请直接重发该语音或附件。".to_owned(),
+        });
+    }
     Some(lines.join("\n"))
 }
 
@@ -4207,6 +4403,116 @@ let ignored = 1;
         let notice_en = attachment_only_failure_notice("", &failed, Locale::En).unwrap();
         assert!(notice_en.contains("20 files"));
         assert!(notice_en.contains("and 1 more"));
+
+        let net_failed = vec![(
+            mk(9, "voice-message.ogg"),
+            Err(AttachmentError::DownloadFailed),
+        )];
+        let net_zh = attachment_only_failure_notice("", &net_failed, Locale::ZhCn).unwrap();
+        assert!(net_zh.contains("网络抖动导致附件下载失败"));
+        assert!(!net_zh.contains("25 MiB"));
+        let net_en = attachment_only_failure_notice("", &net_failed, Locale::En).unwrap();
+        assert!(net_en.contains("temporary network hiccup"));
+        assert!(!net_en.contains("25 MiB"));
+        let sum = summarize_attachment_failures(&net_failed);
+        assert_eq!(sum["failed_count"], 1);
+        assert_eq!(sum["reasons"], json!(["download_failed"]));
+    }
+
+    #[test]
+    fn download_attachments_retries_transient_503_and_429_and_fails_fast_on_403() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SeqMw {
+            calls: Arc<AtomicUsize>,
+            script: Vec<u16>,
+        }
+        impl ureq::middleware::Middleware for SeqMw {
+            fn handle(
+                &self,
+                _req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+                let code = self.script.get(idx).copied().unwrap_or(200);
+                if code == 200 {
+                    Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(b"ogg-bytes".to_vec()))
+                        .unwrap())
+                } else if code == 429 {
+                    Ok(ureq::http::Response::builder()
+                        .status(429)
+                        .header("retry-after", "0")
+                        .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                        .unwrap())
+                } else {
+                    Ok(ureq::http::Response::builder()
+                        .status(code)
+                        .body(ureq::Body::builder().data(Vec::<u8>::new()))
+                        .unwrap())
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-dl-retry-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let meta = AttachmentMeta {
+            id: Id::new(1).unwrap(),
+            filename: "voice-message.ogg".to_owned(),
+            content_type: Some("audio/ogg".to_owned()),
+            size: 9,
+            url: "https://cdn.discordapp.com/attachments/1/2/voice-message.ogg".to_owned(),
+            duration_secs: Some(3),
+            is_voice_message: true,
+        };
+
+        let calls_ok = Arc::new(AtomicUsize::new(0));
+        let res_ok = download_attachments_with_agent_factory(
+            &dir,
+            Id::new(801).unwrap(),
+            std::slice::from_ref(&meta),
+            || {
+                Agent::config_builder()
+                    .http_status_as_error(false)
+                    .middleware(SeqMw {
+                        calls: Arc::clone(&calls_ok),
+                        script: vec![503, 429, 200],
+                    })
+                    .build()
+                    .into()
+            },
+            &[0, 0, 0],
+        );
+        assert!(res_ok[0].1.is_ok(), "{res_ok:?}");
+        assert_eq!(calls_ok.load(Ordering::SeqCst), 3);
+
+        let calls_403 = Arc::new(AtomicUsize::new(0));
+        let res_403 = download_attachments_with_agent_factory(
+            &dir,
+            Id::new(802).unwrap(),
+            &[meta],
+            || {
+                Agent::config_builder()
+                    .http_status_as_error(false)
+                    .middleware(SeqMw {
+                        calls: Arc::clone(&calls_403),
+                        script: vec![403, 200],
+                    })
+                    .build()
+                    .into()
+            },
+            &[0, 0, 0],
+        );
+        assert_eq!(res_403[0].1, Err(AttachmentError::HttpStatus(403)));
+        assert_eq!(calls_403.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

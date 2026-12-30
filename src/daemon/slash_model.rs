@@ -669,6 +669,158 @@ fn build_engine_row_in(
     })
 }
 
+fn has_saved_session_for_engine(
+    route: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+    engine: ActiveEngine,
+) -> bool {
+    let key = engine.as_str();
+    if ov.is_some_and(|o| o.fresh_engines.contains(key)) {
+        return false;
+    }
+    if ov.is_some_and(|o| o.engine_sessions.contains_key(key)) {
+        return true;
+    }
+    match (engine, &route.spec.runtime) {
+        (ActiveEngine::Agy, DaemonRuntimeSpec::Agy { conversation, .. }) => {
+            clean_session_id(conversation).is_some()
+        }
+        (
+            ActiveEngine::Codex,
+            DaemonRuntimeSpec::Codex {
+                session_id: Some(s),
+                ..
+            },
+        ) => clean_session_id(s).is_some(),
+        _ => false,
+    }
+}
+
+/// Build a stateless ephemeral confirmation card shown before switching a
+/// headless route/clone across engines (`AGY <-> Codex <-> Grok`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_engine_switch_confirm_v2_in(
+    target: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+    quota: Option<&QuotaSnapshot>,
+    cur_engine: ActiveEngine,
+    new_engine: ActiveEngine,
+    in_flight: bool,
+    locale: Locale,
+) -> Value {
+    let (def_model, def_effort) = default_model_and_effort_for_engine(target, new_engine);
+    let pool = new_engine.adapter().quota_pool_for_model(&def_model);
+    let pool_val = match quota {
+        Some(q) => format_pool_detail_value_in(q, pool, now_epoch_secs(), locale),
+        None => locale
+            .pick("⚪ Fetching live quota…", "⚪ 正在获取实时额度…")
+            .to_owned(),
+    };
+    let has_saved = has_saved_session_for_engine(target, ov, new_engine);
+    let context_line = match (locale, has_saved) {
+        (Locale::En, true) => format!(
+            "Context: resuming the saved {} session; your current {} session stays intact.",
+            new_engine.display_name(),
+            cur_engine.display_name()
+        ),
+        (Locale::En, false) => format!(
+            "Context: opening a fresh {} session with cross-engine handoff; your current {} session stays intact.",
+            new_engine.display_name(),
+            cur_engine.display_name()
+        ),
+        (Locale::ZhCn, true) => format!(
+            "上下文影响：将续接已保留的 {} 会话；原 {} 会话完整保留，随时可切回。",
+            new_engine.display_name(),
+            cur_engine.display_name()
+        ),
+        (Locale::ZhCn, false) => format!(
+            "上下文影响：将开启 {} 新会话并注入跨引擎交接摘要；原 {} 会话完整保留不删。",
+            new_engine.display_name(),
+            cur_engine.display_name()
+        ),
+    };
+    let title = match locale {
+        Locale::En => format!(
+            "⚠️ Confirm Engine Switch: {} {} → {} {}",
+            cur_engine.icon(),
+            cur_engine.display_name(),
+            new_engine.icon(),
+            new_engine.display_name()
+        ),
+        Locale::ZhCn => format!(
+            "⚠️ 确认切换引擎：{} {} → {} {}",
+            cur_engine.icon(),
+            cur_engine.display_name(),
+            new_engine.icon(),
+            new_engine.display_name()
+        ),
+    };
+    let mut parts = vec![
+        format!(
+            "**{}**\n`{def_model} · {def_effort}`",
+            locale.pick("Target Default Model", "目标默认模型")
+        ),
+        format!(
+            "**{}**\n{pool_val}",
+            locale.pick("Target Quota Pool", "目标额度池")
+        ),
+        context_line,
+    ];
+    if in_flight {
+        parts.push(
+            locale
+                .pick(
+                    "⏳ A turn is currently running; use `/stop` to apply immediately.",
+                    "⏳ 当前正在执行中，如需立即生效可先敲 `/stop`。",
+                )
+                .to_owned(),
+        );
+    }
+    let footer = locale.pick(
+        "No changes made yet · Applies only after confirmation · Only visible to you",
+        "尚未切换 · 点击确认后才写入 · 仅自己可见",
+    );
+    let confirm_label = match locale {
+        Locale::En => format!(
+            "✅ Switch to {} {}",
+            new_engine.icon(),
+            new_engine.display_name()
+        ),
+        Locale::ZhCn => format!(
+            "✅ 确认切到 {} {}",
+            new_engine.icon(),
+            new_engine.display_name()
+        ),
+    };
+    let row = json!({
+        "type": 1,
+        "components": [
+            {
+                "type": 2,
+                "style": 1,
+                "label": confirm_label,
+                "custom_id": format!("bb:model_eng_ok:{}:{}", target.spec.lane_key, new_engine.as_str())
+            },
+            {
+                "type": 2,
+                "style": 2,
+                "label": locale.pick("Cancel", "取消"),
+                "custom_id": format!("bb:model_eng_no:{}", target.spec.lane_key)
+            }
+        ]
+    });
+    crate::components_v2::card_container_v2(
+        COLOR_AMBER,
+        None,
+        &title,
+        &parts.join("\n\n"),
+        None,
+        Vec::new(),
+        Some(footer),
+        &[row],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_model_v2_panel_in(
     target: &CompiledRoute,
@@ -1676,14 +1828,28 @@ pub(crate) fn respond_model_panel_with_swr_in(
             );
         }
         None => {
-            let deferred = if is_component_update {
-                ctx.api
-                    .respond_interaction_deferred_update(interaction_id, token)
+            let v2 = build_model_v2_panel_in(
+                target,
+                updated_ov.as_ref(),
+                ctx.model_catalog,
+                None,
+                in_flight,
+                notice,
+                now_epoch_secs(),
+                locale,
+            );
+            let sent = if is_component_update {
+                ctx.api.respond_interaction_update_v2(
+                    interaction_id,
+                    token,
+                    crate::components_v2::FLAG_EPHEMERAL,
+                    &v2,
+                )
             } else {
                 ctx.api
-                    .respond_interaction_deferred_ephemeral(interaction_id, token)
+                    .respond_interaction_ephemeral_v2(interaction_id, token, &v2)
             };
-            if !deferred {
+            if !sent {
                 return;
             }
             spawn_model_panel_refresh(
@@ -2429,6 +2595,70 @@ mod tests {
             1,
             "{plain_busy_desc}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_switch_confirm_card_previews_session_quota_and_buttons() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-eng-confirm-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let daemon = sample_daemon(&dir);
+        let solo = find_route_by_lane_key(&daemon, "batonbird-solo").unwrap();
+        let snap = QuotaSnapshot {
+            fetched_epoch: now_epoch_secs(),
+            codex_detected: true,
+            codex_primary: Some(QuotaBucket {
+                remaining_pct: 80,
+                reset_time: None,
+                reset_epoch: None,
+                window_mins: Some(300),
+            }),
+            ..QuotaSnapshot::default()
+        };
+
+        let fresh_zh = build_engine_switch_confirm_v2_in(
+            solo,
+            None,
+            Some(&snap),
+            ActiveEngine::Agy,
+            ActiveEngine::Codex,
+            true,
+            Locale::ZhCn,
+        );
+        let fresh_s = fresh_zh.to_string();
+        assert!(crate::components_v2::count_v2_components(&fresh_zh) <= 40);
+        assert!(fresh_s.chars().count() < 4000);
+        assert!(fresh_s.contains("bb:model_eng_ok:batonbird-solo:codex"));
+        assert!(fresh_s.contains("bb:model_eng_no:batonbird-solo"));
+        assert!(fresh_s.contains("开启 Codex 新会话"));
+        assert!(fresh_s.contains("80%"));
+        assert!(fresh_s.contains("⏳"));
+
+        let mut saved_ov = LaneRuntimeOverride::default();
+        saved_ov
+            .engine_sessions
+            .insert("codex".to_owned(), "sess-codex-1".to_owned());
+        let saved_en = build_engine_switch_confirm_v2_in(
+            solo,
+            Some(&saved_ov),
+            None,
+            ActiveEngine::Agy,
+            ActiveEngine::Codex,
+            false,
+            Locale::En,
+        );
+        let saved_s = saved_en.to_string();
+        assert!(saved_s.contains("resuming the saved Codex session"));
+        assert!(saved_s.contains("Fetching live quota"));
+        assert!(!saved_s.contains("⏳"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

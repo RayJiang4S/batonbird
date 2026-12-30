@@ -2,6 +2,18 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.20.5`
+
+- **Hermetic `sidecar install` manifest pinning (`src/daemon/sidecar.rs`)**:
+  - Pin `--socket <resolved>` in `sidecar.json` `args` and `env.BATONBIRD_HOME` whenever `BATONBIRD_HOME` (absolute path), `BATONBIRD_DESKTOP_SOCKET`, or explicit `--socket` is set during `batonbird sidecar install`, preventing child sidecars spawned by an older Antigravity `language_server` process from falling back to the wrong default endpoint.
+  - Keep default single-home installs minimal (`args: ["sidecar", "run"]`, no `env` block) and append `socket=<path>` to human-readable install output when pinned.
+- **Delivery-aware desktop offline watchdog alerts (`src/i18n.rs`, `src/daemon/watchdog.rs`)**:
+  - Add `watchdog_desktop_offline_for_delivery` so `delivery: "push"` (Sidecar) routes advise checking the Antigravity client and `batonbird sidecar status` (re-running `sidecar install --enable` if `BATONBIRD_HOME` changed) instead of the legacy `batonbird wait <actor> --replace` command; `pull` alerts remain unchanged.
+- **Multi-node `same_owner` Live Cockpit Idle Overview (`src/daemon/cockpit.rs`, `src/discord_interactions.rs`, `src/daemon/gateway_loop.rs`)**:
+  - Populate `CockpitSameOwnerNode.idle_groups` from the existing in-memory `TopologyRegistry` (zero new federation wire RPCs) and group local + `same_owner` remote idle channels inside the collapsible Idle drawer when remote same-owner nodes have idle entries (keeping single-node output and `cross_owner_peer` isolation unchanged).
+  - Support `<node_id>:<actor>` browse keys in `bb:cockpit_browse_clones` so remote same-owner idle clone directories render clickable thread links ephemerally.
+- Add unit tests covering hermetic `sidecar install` pinning, delivery-aware watchdog alert copy, multi-node `same_owner` Idle Overview rendering and `cross_owner_peer` isolation, `<node_id>:<actor>` component parsing, and remote idle clone ephemeral browsing.
+
 ## `v0.20.4`
 
 - **Resilient authoritative inbound readback & fail-visible notices (`src/preview/http.rs`, `src/daemon/turn.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/clone.rs`)**:

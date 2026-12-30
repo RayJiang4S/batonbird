@@ -56,7 +56,7 @@ const MAX_RECENT_SUMMARY_CHARS: usize = 36;
 const MAX_RUNNING_GROUPS: usize = 8;
 const MAX_CLONES_PER_GROUP: usize = 6;
 const MAX_TOTAL_RUNNING_LINES: usize = 18;
-const MAX_IDLE_OWNER_ROWS: usize = 16;
+const MAX_IDLE_OWNER_ROWS: usize = 24;
 const INLINE_IDLE_CLONES_TOTAL_MAX: usize = 6;
 const INLINE_IDLE_CLONES_PER_OWNER_MAX: usize = 3;
 const MAX_BODY_CHARS: usize = 1500;
@@ -1061,6 +1061,7 @@ pub(crate) struct CockpitSameOwnerNode {
     pub(crate) pending_ask_count: u64,
     pub(crate) offline_waiters_count: usize,
     pub(crate) degraded_lanes_count: usize,
+    pub(crate) idle_groups: Vec<CockpitIdleGroup>,
     pub(crate) topology_conflict: Option<String>,
     pub(crate) error: Option<String>,
 }
@@ -1653,6 +1654,78 @@ pub(crate) fn collect_cockpit_snapshot(
             let error = probed
                 .and_then(|n| n["error"].as_str().map(str::to_owned))
                 .or_else(|| (!reachable).then(|| "tunnel_disconnected".to_owned()));
+            let remote_idle_groups: Vec<CockpitIdleGroup> = topo
+                .map(|t| {
+                    let bot_online: BTreeMap<&str, bool> = t
+                        .snapshot
+                        .bots
+                        .iter()
+                        .map(|b| (b.actor_key.as_str(), b.online))
+                        .collect();
+                    let bot_display: BTreeMap<&str, &str> = t
+                        .snapshot
+                        .bots
+                        .iter()
+                        .map(|b| (b.actor_key.as_str(), b.display_name.as_str()))
+                        .collect();
+                    let mut map: BTreeMap<String, CockpitIdleGroup> = BTreeMap::new();
+                    for r in &t.snapshot.routes {
+                        let entry =
+                            map.entry(r.bot_actor.clone())
+                                .or_insert_with(|| CockpitIdleGroup {
+                                    owner_bot: r.bot_actor.clone(),
+                                    owner_display: bot_display
+                                        .get(r.bot_actor.as_str())
+                                        .copied()
+                                        .unwrap_or(&r.display_name)
+                                        .to_owned(),
+                                    main_channel_id: Some(r.channel_id),
+                                    owner_online: reachable
+                                        && bot_online
+                                            .get(r.bot_actor.as_str())
+                                            .copied()
+                                            .unwrap_or(true),
+                                    main_busy: r.in_flight,
+                                    idle_clones: Vec::new(),
+                                });
+                        entry.main_busy |= r.in_flight;
+                        if entry.main_channel_id.is_none() {
+                            entry.main_channel_id = Some(r.channel_id);
+                        }
+                    }
+                    for c in t.snapshot.clones.iter().filter(|c| !c.in_flight) {
+                        let entry =
+                            map.entry(c.owner_bot.clone())
+                                .or_insert_with(|| CockpitIdleGroup {
+                                    owner_bot: c.owner_bot.clone(),
+                                    owner_display: bot_display
+                                        .get(c.owner_bot.as_str())
+                                        .copied()
+                                        .unwrap_or(&c.owner_bot)
+                                        .to_owned(),
+                                    main_channel_id: Some(c.parent_channel),
+                                    owner_online: reachable
+                                        && bot_online
+                                            .get(c.owner_bot.as_str())
+                                            .copied()
+                                            .unwrap_or(true),
+                                    main_busy: false,
+                                    idle_clones: Vec::new(),
+                                });
+                        entry.idle_clones.push(CockpitIdleClone {
+                            clone_id: c.clone_id.clone(),
+                            thread_id: c.thread_id,
+                        });
+                    }
+                    map.into_values()
+                        .filter(|g| !g.main_busy || !g.idle_clones.is_empty())
+                        .map(|mut g| {
+                            g.idle_clones.sort_by_key(|c| c.thread_id);
+                            g
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             same_owner_nodes.push(CockpitSameOwnerNode {
                 node_id: cfg_node.node_id.clone(),
                 reachable,
@@ -1665,6 +1738,7 @@ pub(crate) fn collect_cockpit_snapshot(
                 pending_ask_count,
                 offline_waiters_count,
                 degraded_lanes_count,
+                idle_groups: remote_idle_groups,
                 topology_conflict: conflict,
                 error,
             });
@@ -1730,6 +1804,7 @@ fn clone_last_active_epoch(rec: &super::clone::CloneRecord) -> i64 {
 
 /// Render an ephemeral (`flags: 64`) clickable directory of all currently idle
 /// Clone Threads under `owner_bot`, ordered by most recent activity.
+#[cfg(test)]
 pub(crate) fn render_idle_clones_ephemeral(
     daemon: &ValidatedDaemon,
     clones: &CloneRegistry,
@@ -1738,6 +1813,87 @@ pub(crate) fn render_idle_clones_ephemeral(
     owner_bot: &str,
     locale: Locale,
 ) -> String {
+    render_idle_clones_ephemeral_with_federation(
+        daemon,
+        clones,
+        hub,
+        trace_registry,
+        None,
+        owner_bot,
+        locale,
+    )
+}
+
+pub(crate) fn render_idle_clones_ephemeral_with_federation(
+    daemon: &ValidatedDaemon,
+    clones: &CloneRegistry,
+    hub: Option<&DesktopHub>,
+    trace_registry: Option<&ActiveTraceRegistry>,
+    federation: Option<&super::federation::FederationManager>,
+    owner_bot: &str,
+    locale: Locale,
+) -> String {
+    if let Some((node_id, remote_owner)) = owner_bot.split_once(':') {
+        let Some(proj) = federation.and_then(|fed| {
+            fed.topology
+                .same_owner_snapshots()
+                .into_iter()
+                .find(|p| p.node_id == node_id)
+        }) else {
+            return match locale {
+                Locale::En => format!("🖥️ `{node_id}` is not currently available."),
+                Locale::ZhCn => format!("🖥️ `{node_id}` 当前不可用或未同步拓扑。"),
+            };
+        };
+        let display = proj
+            .snapshot
+            .bots
+            .iter()
+            .find(|b| b.actor_key == remote_owner)
+            .map(|b| b.display_name.as_str())
+            .unwrap_or(remote_owner);
+        let mut idle: Vec<_> = proj
+            .snapshot
+            .clones
+            .iter()
+            .filter(|c| c.owner_bot == remote_owner && !c.in_flight)
+            .collect();
+        if idle.is_empty() {
+            return match locale {
+                Locale::En => {
+                    format!("🖥️ **{node_id}** › 🧬 **{display}** currently has no idle clones.")
+                }
+                Locale::ZhCn => {
+                    format!("🖥️ **{node_id}** › 🧬 **{display}** 当前没有空闲分身。")
+                }
+            };
+        }
+        idle.sort_by_key(|c| c.thread_id);
+        let mut lines = Vec::with_capacity(idle.len() + 1);
+        lines.push(match locale {
+            Locale::En => format!(
+                "🖥️ **{node_id}** › 🧬 **{display}** · Idle Clones ({})",
+                idle.len()
+            ),
+            Locale::ZhCn => format!(
+                "🖥️ **{node_id}** › 🧬 **{display}** · 空闲分身目录（{} 个）",
+                idle.len()
+            ),
+        });
+        for c in &idle {
+            let rt_label = if c.is_desktop_proxy {
+                locale.pick("desktop", "桌面")
+            } else {
+                c.engine.as_str()
+            };
+            let line = match sanitize_note(&c.name, 40) {
+                Some(name) => format!("• <#{}> · {name} ({rt_label})", c.thread_id),
+                None => format!("• <#{}> ({rt_label})", c.thread_id),
+            };
+            lines.push(line);
+        }
+        return join_lines_within_char_budget(&lines, MAX_EPHEMERAL_CLONES_CHARS, locale);
+    }
     let mut busy_clone_ids: BTreeSet<String> = clones.in_flight_ids().into_iter().collect();
     if let Some(tr) = trace_registry {
         for entry in tr.list() {
@@ -2368,74 +2524,143 @@ pub(crate) fn render_cockpit_v2(
             extra.push(block);
         }
     }
-    let idle_mains = snap.idle_groups.iter().filter(|g| !g.main_busy).count();
-    let total_idle_clones: usize = snap.idle_groups.iter().map(|g| g.idle_clones.len()).sum();
-    let allow_inline_clones = total_idle_clones <= INLINE_IDLE_CLONES_TOTAL_MAX;
+    let format_idle_group_line = |g: &CockpitIdleGroup, allow_inline_clones: bool| -> String {
+        let dot = if g.main_busy {
+            "🔄"
+        } else if g.owner_online {
+            "🟢"
+        } else {
+            "⚫"
+        };
+        let head = match g.main_channel_id {
+            Some(id) => format!("<#{id}>"),
+            None => format!("**{}**", g.owner_display),
+        };
+        let m = g.idle_clones.len();
+        let state_text = if m == 0 {
+            if g.main_busy {
+                locale.pick("running", "运行中").to_owned()
+            } else if g.owner_online {
+                locale.pick("idle", "空闲").to_owned()
+            } else {
+                locale.pick("offline", "离线").to_owned()
+            }
+        } else if allow_inline_clones && m <= INLINE_IDLE_CLONES_PER_OWNER_MAX {
+            let sep = locale.pick(", ", "、");
+            let links = g
+                .idle_clones
+                .iter()
+                .map(|c| format!("<#{}>", c.thread_id))
+                .collect::<Vec<_>>()
+                .join(sep);
+            match (locale, g.main_busy) {
+                (Locale::En, false) => format!("idle · {m} clones: {links}"),
+                (Locale::En, true) => format!("running · {m} idle: {links}"),
+                (Locale::ZhCn, false) => format!("空闲 · {m} 分身：{links}"),
+                (Locale::ZhCn, true) => format!("运行中 · {m} 空闲：{links}"),
+            }
+        } else {
+            match (locale, g.main_busy) {
+                (Locale::En, false) => format!("idle · {m} clones"),
+                (Locale::En, true) => format!("running · {m} idle"),
+                (Locale::ZhCn, false) => format!("空闲 · {m} 分身"),
+                (Locale::ZhCn, true) => format!("运行中 · {m} 空闲"),
+            }
+        };
+        format!("{dot} {head} · {state_text}")
+    };
 
-    let mut idle_lines: Vec<String> = snap
+    let has_remote_idle_nodes = snap
+        .same_owner_nodes
+        .iter()
+        .any(|n| !n.idle_groups.is_empty());
+    let is_multinode_idle = !snap.same_owner_nodes.is_empty() && has_remote_idle_nodes;
+    let idle_mains = snap.idle_groups.iter().filter(|g| !g.main_busy).count()
+        + snap
+            .same_owner_nodes
+            .iter()
+            .flat_map(|n| n.idle_groups.iter())
+            .filter(|g| !g.main_busy)
+            .count();
+    let total_idle_clones: usize = snap
         .idle_groups
         .iter()
-        .take(MAX_IDLE_OWNER_ROWS)
-        .map(|g| {
-            let dot = if g.main_busy {
-                "🔄"
-            } else if g.owner_online {
-                "🟢"
-            } else {
-                "⚫"
-            };
-            let head = match g.main_channel_id {
-                Some(id) => format!("<#{id}>"),
-                None => format!("**{}**", g.owner_display),
-            };
-            let m = g.idle_clones.len();
-            let state_text = if m == 0 {
-                if g.main_busy {
-                    locale.pick("running", "运行中").to_owned()
-                } else if g.owner_online {
-                    locale.pick("idle", "空闲").to_owned()
+        .map(|g| g.idle_clones.len())
+        .sum::<usize>()
+        + snap
+            .same_owner_nodes
+            .iter()
+            .flat_map(|n| n.idle_groups.iter())
+            .map(|g| g.idle_clones.len())
+            .sum::<usize>();
+    let allow_inline_clones = total_idle_clones <= INLINE_IDLE_CLONES_TOTAL_MAX;
+
+    let mut idle_lines: Vec<String> = Vec::new();
+    if !is_multinode_idle {
+        idle_lines.extend(
+            snap.idle_groups
+                .iter()
+                .take(MAX_IDLE_OWNER_ROWS)
+                .map(|g| format_idle_group_line(g, allow_inline_clones)),
+        );
+        if snap.idle_groups.len() > MAX_IDLE_OWNER_ROWS {
+            let more = snap.idle_groups.len() - MAX_IDLE_OWNER_ROWS;
+            idle_lines.push(match locale {
+                Locale::En => format!("…and {more} more owner(s)"),
+                Locale::ZhCn => format!("…另有 {more} 个主通道"),
+            });
+        }
+    } else {
+        let mut shown_rows = 0usize;
+        let mut hidden_rows = 0usize;
+        if !snap.idle_groups.is_empty() {
+            idle_lines.push(locale.pick("🖥️ **Local**", "🖥️ **本机节点**").to_owned());
+            for g in &snap.idle_groups {
+                if shown_rows >= MAX_IDLE_OWNER_ROWS {
+                    hidden_rows = hidden_rows.saturating_add(1);
                 } else {
-                    locale.pick("offline", "离线").to_owned()
+                    idle_lines.push(format_idle_group_line(g, allow_inline_clones));
+                    shown_rows = shown_rows.saturating_add(1);
                 }
-            } else if allow_inline_clones && m <= INLINE_IDLE_CLONES_PER_OWNER_MAX {
-                let sep = locale.pick(", ", "、");
-                let links = g
-                    .idle_clones
-                    .iter()
-                    .map(|c| format!("<#{}>", c.thread_id))
-                    .collect::<Vec<_>>()
-                    .join(sep);
-                match (locale, g.main_busy) {
-                    (Locale::En, false) => format!("idle · {m} clones: {links}"),
-                    (Locale::En, true) => format!("running · {m} idle: {links}"),
-                    (Locale::ZhCn, false) => format!("空闲 · {m} 分身：{links}"),
-                    (Locale::ZhCn, true) => format!("运行中 · {m} 空闲：{links}"),
+            }
+        }
+        for sn in &snap.same_owner_nodes {
+            if sn.idle_groups.is_empty() {
+                continue;
+            }
+            if shown_rows >= MAX_IDLE_OWNER_ROWS {
+                hidden_rows = hidden_rows.saturating_add(sn.idle_groups.len());
+                continue;
+            }
+            if !idle_lines.is_empty() {
+                idle_lines.push(String::new());
+            }
+            idle_lines.push(format!("🖥️ **{}**", sn.node_id));
+            for g in &sn.idle_groups {
+                if shown_rows >= MAX_IDLE_OWNER_ROWS {
+                    hidden_rows = hidden_rows.saturating_add(1);
+                } else {
+                    idle_lines.push(format_idle_group_line(g, allow_inline_clones));
+                    shown_rows = shown_rows.saturating_add(1);
                 }
-            } else {
-                match (locale, g.main_busy) {
-                    (Locale::En, false) => format!("idle · {m} clones"),
-                    (Locale::En, true) => format!("running · {m} idle"),
-                    (Locale::ZhCn, false) => format!("空闲 · {m} 分身"),
-                    (Locale::ZhCn, true) => format!("运行中 · {m} 空闲"),
-                }
-            };
-            format!("{dot} {head} · {state_text}")
-        })
-        .collect();
-    if snap.idle_groups.len() > MAX_IDLE_OWNER_ROWS {
-        let more = snap.idle_groups.len() - MAX_IDLE_OWNER_ROWS;
-        idle_lines.push(match locale {
-            Locale::En => format!("…and {more} more owner(s)"),
-            Locale::ZhCn => format!("…另有 {more} 个主通道"),
-        });
+            }
+        }
+        if hidden_rows > 0 {
+            idle_lines.push(match locale {
+                Locale::En => format!("…and {hidden_rows} more owner(s)"),
+                Locale::ZhCn => format!("…另有 {hidden_rows} 个主通道"),
+            });
+        }
     }
+    let body_slack = MAX_BODY_CHARS.saturating_sub(body.chars().count());
+    let idle_char_budget = (MAX_IDLE_CHARS + body_slack / 2).min(1100);
     let idle_text = if idle_lines.is_empty() {
         locale.pick("None idle.", "无空闲会话。").to_owned()
     } else {
-        join_lines_within_char_budget(&idle_lines, MAX_IDLE_CHARS, locale)
+        join_lines_within_char_budget(&idle_lines, idle_char_budget, locale)
     };
 
-    let idle_select_options: Vec<Value> = snap
+    let mut idle_select_options: Vec<Value> = snap
         .idle_groups
         .iter()
         .filter(|g| {
@@ -2457,6 +2682,33 @@ pub(crate) fn render_cockpit_v2(
             })
         })
         .collect();
+    if idle_select_options.len() < MAX_SELECT_OPTIONS {
+        for sn in &snap.same_owner_nodes {
+            for g in &sn.idle_groups {
+                if idle_select_options.len() >= MAX_SELECT_OPTIONS {
+                    break;
+                }
+                let val = format!("{}:{}", sn.node_id, g.owner_bot);
+                if g.idle_clones.is_empty() || g.owner_bot.is_empty() || val.len() > 100 {
+                    continue;
+                }
+                let count = g.idle_clones.len();
+                let raw_label = match locale {
+                    Locale::En => {
+                        let noun = if count == 1 { "clone" } else { "clones" };
+                        format!("[{}] {} ({count} {noun})", sn.node_id, g.owner_display)
+                    }
+                    Locale::ZhCn => {
+                        format!("[{}] {}（{count} 分身）", sn.node_id, g.owner_display)
+                    }
+                };
+                idle_select_options.push(json!({
+                    "label": clip_chars_with_ellipsis(&raw_label, 100),
+                    "value": val,
+                }));
+            }
+        }
+    }
     let mut idle_components = vec![components_v2::text_display(idle_text)];
     if !idle_select_options.is_empty() {
         idle_components.push(json!({
@@ -2478,15 +2730,16 @@ pub(crate) fn render_cockpit_v2(
             format!("🟢 空闲总览（{idle_mains} 主 · {total_idle_clones} 分身）")
         }
     };
+    let idle_desc = if is_multinode_idle {
+        locale.pick("Grouped by node & main channel", "按节点与主频道聚合")
+    } else {
+        locale.pick("Grouped by main channel", "按主频道聚合")
+    };
     if let Some(block) = components_v2::collapsible_with_id(
         COCKPIT_DRAWER_ID_IDLE,
         vec![CollapsibleItem {
             label: idle_label,
-            description: Some(
-                locale
-                    .pick("Grouped by main channel", "按主频道聚合")
-                    .to_owned(),
-            ),
+            description: Some(idle_desc.to_owned()),
             expanded: false,
             components: idle_components,
         }],
@@ -5173,6 +5426,7 @@ mod tests {
                     pending_ask_count: 1,
                     offline_waiters_count: 0,
                     degraded_lanes_count: 0,
+                    idle_groups: Vec::new(),
                     topology_conflict: None,
                     error: None,
                 },
@@ -5188,6 +5442,7 @@ mod tests {
                     pending_ask_count: 0,
                     offline_waiters_count: 0,
                     degraded_lanes_count: 0,
+                    idle_groups: Vec::new(),
                     topology_conflict: None,
                     error: Some("tunnel_disconnected".to_owned()),
                 },
@@ -5590,5 +5845,204 @@ mod tests {
         assert_eq!(updated.message_id, Some(7));
         assert!(updated.ok);
         assert_eq!(updated.summary.as_deref(), Some("final handback"));
+    }
+
+    #[test]
+    fn cockpit_multinode_idle_overview_groups_same_owner_nodes_and_excludes_cross_owner() {
+        let mut snap = CockpitSnapshot {
+            guild_id: 3,
+            bots_online: 1,
+            bots_total: 1,
+            federation_enabled: true,
+            federation_listener_bound: true,
+            idle_groups: vec![CockpitIdleGroup {
+                owner_bot: "local-ops".to_owned(),
+                owner_display: "Local Ops".to_owned(),
+                main_channel_id: Some(101),
+                owner_online: true,
+                main_busy: false,
+                idle_clones: Vec::new(),
+            }],
+            same_owner_nodes: vec![CockpitSameOwnerNode {
+                node_id: "node-win".to_owned(),
+                reachable: true,
+                healthy: true,
+                version: "0.20.5".to_owned(),
+                bots_online: 1,
+                bots_total: 1,
+                active_routes: Vec::new(),
+                active_clones: Vec::new(),
+                pending_ask_count: 0,
+                offline_waiters_count: 0,
+                degraded_lanes_count: 0,
+                idle_groups: vec![CockpitIdleGroup {
+                    owner_bot: "win-ops".to_owned(),
+                    owner_display: "Win Ops".to_owned(),
+                    main_channel_id: Some(202),
+                    owner_online: true,
+                    main_busy: false,
+                    idle_clones: vec![CockpitIdleClone {
+                        clone_id: "c-win-1".to_owned(),
+                        thread_id: 303,
+                    }],
+                }],
+                topology_conflict: None,
+                error: None,
+            }],
+            remote_nodes: vec![CockpitRemoteNode {
+                node_id: "partner-mac".to_owned(),
+                reachable: true,
+                healthy: true,
+                version: "0.20.5".to_owned(),
+                bots_online: 1,
+                bots_total: 1,
+                desktop_online: 1,
+                desktop_total: 1,
+                active_routes: 0,
+                active_clones: 0,
+                active_count: 0,
+                pending_ask_count: 0,
+                offline_waiters_count: 0,
+                api_retry_waiters_count: 0,
+                degraded_lanes_count: 0,
+                error: None,
+            }],
+            ..CockpitSnapshot::default()
+        };
+
+        let card = render_cockpit_v2(&snap, Locale::ZhCn, None);
+        assert!(components_v2::count_v2_components(&card) <= components_v2::MAX_V2_COMPONENTS);
+        assert!(test_total_v2_text_chars(&card) < 4000);
+        let s = card.to_string();
+        assert!(s.contains("空闲总览（2 主 · 1 分身）"), "{s}");
+        assert!(s.contains("按节点与主频道聚合"), "{s}");
+        assert!(s.contains("🖥️ **本机节点**"), "{s}");
+        assert!(s.contains("🖥️ **node-win**"), "{s}");
+        assert!(s.contains("<#101>"), "{s}");
+        assert!(s.contains("<#202>"), "{s}");
+        assert!(s.contains("<#303>"), "{s}");
+        assert!(s.contains("node-win:win-ops"), "{s}");
+
+        // Cross-owner partner node must never appear inside the Idle Overview drawer (id=1002).
+        let idle_drawer = card[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_u64() == Some(1002))
+            .unwrap()
+            .to_string();
+        assert!(!idle_drawer.contains("partner-mac"), "{idle_drawer}");
+
+        // Single-node mode keeps compact single-node copy unchanged.
+        snap.same_owner_nodes.clear();
+        let single_idle = render_cockpit_v2(&snap, Locale::ZhCn, None)[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"].as_u64() == Some(1002))
+            .unwrap()
+            .to_string();
+        assert!(single_idle.contains("空闲总览（1 主 · 0 分身）"));
+        assert!(!single_idle.contains("🖥️ **本机节点**"));
+
+        // Remote ephemeral browser reads directly from TopologyRegistry.
+        let dir = temp_dir("remote-idle-ephemeral");
+        let cfg_doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [{"actor_key": "local-ops", "bot": 10, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "local-ops-solo",
+                "channel": 101,
+                "bot_actor": "local-ops",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q"), "conversation": "11111111-2222-3333-4444-555555555555"}
+            }],
+            "federation": {
+                "enabled": true,
+                "node_id": "hub",
+                "listen_addr": "127.0.0.1:0",
+                "nodes": [{
+                    "node_id": "node-win",
+                    "trust_tier": "same_owner",
+                    "secret_env": "BB_TEST_SECRET",
+                    "allowed_trust_domains": ["personal"]
+                }]
+            }
+        });
+        let cfg: crate::daemon_config::DaemonConfig = serde_json::from_value(cfg_doc).unwrap();
+        let daemon = ValidatedDaemon::compile(cfg).unwrap();
+        let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+        let fed = super::super::federation::FederationManager::open_with_config(
+            daemon.config.federation.clone().unwrap(),
+            &daemon.config.state_dir,
+            BTreeMap::from([("node-win".to_owned(), b"test-secret-bytes-123456".to_vec())]),
+        )
+        .unwrap();
+        let node_cfg = fed.same_owner_nodes()[0].clone();
+        fed.topology
+            .register_snapshot(
+                &daemon,
+                &clones,
+                &node_cfg,
+                crate::daemon::federation::control::NodeTopologySnapshot {
+                    node_id: "node-win".to_owned(),
+                    version: "0.20.5".to_owned(),
+                    bots: vec![crate::daemon::federation::control::RemoteBotSummary {
+                        actor_key: "win-ops".to_owned(),
+                        bot_id: 22,
+                        display_name: "Win Ops".to_owned(),
+                        online: true,
+                    }],
+                    routes: Vec::new(),
+                    clones: vec![
+                        crate::daemon::federation::control::RemoteCloneSummary {
+                            clone_id: "c-win-1".to_owned(),
+                            name: "Triage".to_owned(),
+                            owner_bot: "win-ops".to_owned(),
+                            thread_id: 303,
+                            parent_channel: 202,
+                            trust_domain: "personal".to_owned(),
+                            engine: "agy".to_owned(),
+                            is_desktop_proxy: false,
+                            in_flight: false,
+                        },
+                        crate::daemon::federation::control::RemoteCloneSummary {
+                            clone_id: "c-win-busy".to_owned(),
+                            name: "Busy".to_owned(),
+                            owner_bot: "win-ops".to_owned(),
+                            thread_id: 304,
+                            parent_channel: 202,
+                            trust_domain: "personal".to_owned(),
+                            engine: "agy".to_owned(),
+                            is_desktop_proxy: false,
+                            in_flight: true,
+                        },
+                    ],
+                    active_routes: 0,
+                    active_clones: 1,
+                    pending_ask_count: 0,
+                    offline_waiters_count: 0,
+                    degraded_lanes_count: 0,
+                    updated_epoch: 100,
+                },
+            )
+            .unwrap();
+        let ephem = render_idle_clones_ephemeral_with_federation(
+            &daemon,
+            &clones,
+            None,
+            None,
+            Some(&fed),
+            "node-win:win-ops",
+            Locale::ZhCn,
+        );
+        assert!(ephem.contains("node-win"), "{ephem}");
+        assert!(ephem.contains("<#303>"), "{ephem}");
+        assert!(ephem.contains("Triage"), "{ephem}");
+        assert!(!ephem.contains("<#304>"), "{ephem}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

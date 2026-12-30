@@ -1759,11 +1759,12 @@ fn run_bot_gateway(
                     }
                     ButtonAction::CockpitBrowseClones { owner_bot } => {
                         let trace_reg = super::trace_observer::global_trace_registry();
-                        let content = super::cockpit::render_idle_clones_ephemeral(
+                        let content = super::cockpit::render_idle_clones_ephemeral_with_federation(
                             &daemon,
                             &spec.clones,
                             spec.desktop_hub.as_deref(),
                             trace_reg.as_deref(),
+                            spec.ipc_ctx.federation.as_deref(),
                             &owner_bot,
                             locale,
                         );

@@ -845,11 +845,46 @@ fn write_atomic_file(path: &Path, bytes: &[u8], _mode: u32) -> Result<()> {
     crate::platform::fs::write_private_file_atomic(path, bytes).map_err(|_| "sidecar_write")
 }
 
+/// Resolve hermetic pinning values for `sidecar.json` so child processes
+/// spawned by an older Antigravity `language_server` never fall back to the
+/// wrong default socket/home path.
+fn resolve_install_sidecar_pinning(
+    explicit_socket: Option<&Path>,
+    env_socket: Option<&Path>,
+    env_batonbird_home: Option<&Path>,
+) -> (Option<PathBuf>, Option<PathBuf>) {
+    let pinned_home = env_batonbird_home
+        .filter(|p| p.is_absolute())
+        .map(Path::to_path_buf);
+    let pinned_socket = if let Some(sock) = explicit_socket {
+        Some(sock.to_path_buf())
+    } else if let Some(sock) = env_socket {
+        Some(sock.to_path_buf())
+    } else {
+        pinned_home
+            .as_ref()
+            .map(|home| home.join("state").join("desktop.sock"))
+    };
+    (pinned_socket, pinned_home)
+}
+
+#[cfg(test)]
 pub(crate) fn install_sidecar(
     gemini_config_dir: &Path,
     bin_path: &Path,
     name: &str,
     socket: Option<&Path>,
+    enable: bool,
+) -> Result<Value> {
+    install_sidecar_with_env(gemini_config_dir, bin_path, name, socket, None, enable)
+}
+
+pub(crate) fn install_sidecar_with_env(
+    gemini_config_dir: &Path,
+    bin_path: &Path,
+    name: &str,
+    socket: Option<&Path>,
+    batonbird_home: Option<&Path>,
     enable: bool,
 ) -> Result<Value> {
     if !is_valid_sidecar_name(name) {
@@ -865,13 +900,19 @@ pub(crate) fn install_sidecar(
         args.push("--socket".to_owned());
         args.push(sock.to_string_lossy().into_owned());
     }
-    let manifest = json!({
+    let mut manifest = json!({
         "display_name": "BatonBird Desktop Bridge",
         "description": "Push inbound Discord and peer messages via agentapi and report live conversation runState.",
         "command": bin_path.to_string_lossy(),
         "args": args,
         "restart_policy": "always",
     });
+    let pinned_home = batonbird_home
+        .filter(|p| p.is_absolute())
+        .map(|p| p.to_string_lossy().into_owned());
+    if let Some(ref home_str) = pinned_home {
+        manifest["env"] = json!({ "BATONBIRD_HOME": home_str });
+    }
     let manifest_path = sidecar_dir.join("sidecar.json");
     let mut manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|_| "sidecar_encode")?;
     manifest_bytes.push(b'\n');
@@ -900,14 +941,21 @@ pub(crate) fn install_sidecar(
         config_updated = true;
     }
 
-    Ok(json!({
+    let mut resp = json!({
         "ok": true,
         "name": name,
         "manifest": manifest_path,
         "command": bin_path,
         "enabled": config_updated,
         "config_path": config_path,
-    }))
+    });
+    if let Some(sock) = socket {
+        resp["socket"] = json!(sock.to_string_lossy());
+    }
+    if let Some(home_str) = pinned_home {
+        resp["batonbird_home"] = json!(home_str);
+    }
+    Ok(resp)
 }
 
 pub(crate) fn run_sidecar_loop(
@@ -1165,14 +1213,34 @@ pub(crate) fn run_sidecar_command(cmd: SidecarCommand, stopping: &AtomicBool) ->
             let home = crate::platform::paths::user_home_dir().ok_or("home_missing")?;
             let gemini_config = home.join(".gemini/config");
             let bin = std::env::current_exe().map_err(|_| "current_exe")?;
-            let resp = install_sidecar(&gemini_config, &bin, &name, socket.as_deref(), enable)?;
+            let env_socket = std::env::var_os("BATONBIRD_DESKTOP_SOCKET")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            let env_home = crate::platform::paths::batonbird_home();
+            let (pinned_socket, pinned_home) = resolve_install_sidecar_pinning(
+                socket.as_deref(),
+                env_socket.as_deref(),
+                env_home.as_deref(),
+            );
+            let resp = install_sidecar_with_env(
+                &gemini_config,
+                &bin,
+                &name,
+                pinned_socket.as_deref(),
+                pinned_home.as_deref(),
+                enable,
+            )?;
             if as_json {
                 super::emit(resp)?;
             } else {
                 let mut out = io::stdout().lock();
+                let sock_suffix = resp["socket"]
+                    .as_str()
+                    .map(|s| format!(" socket={s}"))
+                    .unwrap_or_default();
                 writeln!(
                     out,
-                    "installed sidecar '{}' at {} (enabled={})",
+                    "installed sidecar '{}' at {} (enabled={}){sock_suffix}",
                     name,
                     resp["manifest"].as_str().unwrap_or(""),
                     resp["enabled"].as_bool().unwrap_or(false)
@@ -1836,6 +1904,73 @@ mod win_compat_tests {
         let spilled = spill_agentapi_content_if_needed(&long, &dir, 42, 100);
         assert!(spilled.contains("msg-42.md"));
         assert_eq!(fs::read_to_string(dir.join("msg-42.md")).unwrap(), long);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_sidecar_pins_batonbird_home_and_socket_hermetically() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-sidecar-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = dir.join("gemini-cfg");
+        let bin = dir.join("bin").join("batonbird-daemon");
+        let custom_home = dir.join("custom-home");
+        let custom_sock = dir.join("override.sock");
+        let env_sock = dir.join("env.sock");
+
+        // 1. Default install keeps minimal args and no env block.
+        let (s1, h1) = resolve_install_sidecar_pinning(None, None, None);
+        assert!(s1.is_none() && h1.is_none());
+        let r1 = install_sidecar_with_env(&cfg, &bin, "def", s1.as_deref(), h1.as_deref(), false)
+            .unwrap();
+        let m1: Value =
+            serde_json::from_slice(&fs::read(r1["manifest"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(m1["args"], json!(["sidecar", "run"]));
+        assert!(m1.get("env").is_none());
+
+        // 2. Custom BATONBIRD_HOME without --socket pins both args.--socket and env.BATONBIRD_HOME.
+        let (s2, h2) = resolve_install_sidecar_pinning(None, None, Some(&custom_home));
+        let expected_home_sock = custom_home.join("state").join("desktop.sock");
+        assert_eq!(s2.as_deref(), Some(expected_home_sock.as_path()));
+        assert_eq!(h2.as_deref(), Some(custom_home.as_path()));
+        let r2 = install_sidecar_with_env(&cfg, &bin, "home", s2.as_deref(), h2.as_deref(), false)
+            .unwrap();
+        let m2: Value =
+            serde_json::from_slice(&fs::read(r2["manifest"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(
+            m2["args"],
+            json!([
+                "sidecar",
+                "run",
+                "--socket",
+                expected_home_sock.to_string_lossy()
+            ])
+        );
+        assert_eq!(
+            m2["env"]["BATONBIRD_HOME"],
+            json!(custom_home.to_string_lossy())
+        );
+        assert_eq!(r2["socket"], json!(expected_home_sock.to_string_lossy()));
+
+        // 3. Explicit --socket overrides derived socket while preserving env.BATONBIRD_HOME.
+        let (s3, h3) = resolve_install_sidecar_pinning(
+            Some(&custom_sock),
+            Some(&env_sock),
+            Some(&custom_home),
+        );
+        assert_eq!(s3.as_deref(), Some(custom_sock.as_path()));
+        assert_eq!(h3.as_deref(), Some(custom_home.as_path()));
+
+        // 4. BATONBIRD_DESKTOP_SOCKET pins socket even without BATONBIRD_HOME.
+        let (s4, h4) = resolve_install_sidecar_pinning(None, Some(&env_sock), None);
+        assert_eq!(s4.as_deref(), Some(env_sock.as_path()));
+        assert!(h4.is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

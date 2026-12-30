@@ -557,6 +557,7 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
                     continue;
                 }
                 let online = st["waiter_online"].as_bool().unwrap_or(false);
+                let is_push = st["desktop_delivery"].as_str() == Some("push");
                 let has_in_flight = !st["in_flight"].is_null();
                 let active_trace = st["active_trace"].as_bool().unwrap_or(false);
                 let transcript =
@@ -607,11 +608,12 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
                             send_silent_alert(
                                 api,
                                 ch,
-                                &i18n::watchdog_desktop_offline(
+                                &i18n::watchdog_desktop_offline_for_delivery(
                                     ctx.daemon.default_locale,
                                     label,
                                     bot,
                                     mins,
+                                    is_push,
                                 ),
                             );
                         }

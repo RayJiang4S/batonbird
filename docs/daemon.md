@@ -820,3 +820,23 @@ annotation inside `[User Attachments]`).
   cards explain that the desktop model is still generating. `desktop_pull/trace.rs`
   also matches `trace_observer.rs` wait-target priority (concrete running
   background task labels ahead of anonymous `send_message` markers).
+
+## Hermetic Sidecar Pinning & Multi-Node Idle Overview (`v0.20.5`)
+
+- **Hermetic `sidecar install` pinning**: When `BATONBIRD_HOME` (absolute
+  path), `BATONBIRD_DESKTOP_SOCKET`, or explicit `--socket` is supplied to
+  `batonbird sidecar install`, the generated `sidecar.json` pins both
+  `args: ["sidecar", "run", "--socket", "<path>"]` and `env.BATONBIRD_HOME`
+  (when `BATONBIRD_HOME` is set), isolating the child process from stale parent
+  environment variables in a long-running Antigravity client. Default
+  single-home installs remain minimal (`args: ["sidecar", "run"]`, no `env`).
+- **Delivery-aware desktop offline watchdog copy**: Local watchdog offline
+  alerts check `desktop_delivery` — `push` routes point operators to the
+  Antigravity client and `batonbird sidecar status`, while `pull` routes keep
+  the `batonbird wait <actor> --replace` hint.
+- **Multi-node `same_owner` Cockpit Idle Overview**: The Live Cockpit Idle
+  drawer groups local and `same_owner` remote idle main channels and clone
+  threads using the existing in-memory `TopologyRegistry` (zero new wire RPCs).
+  Remote idle clone directories are browsable via `<node_id>:<actor>` in
+  `bb:cockpit_browse_clones`, while `cross_owner_peer` nodes remain strictly
+  confined to the Federation summary drawer.

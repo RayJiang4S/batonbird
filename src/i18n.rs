@@ -338,6 +338,27 @@ pub fn watchdog_desktop_offline(locale: Locale, label: &str, bot: &str, mins: i6
     }
 }
 
+pub fn watchdog_desktop_offline_for_delivery(
+    locale: Locale,
+    label: &str,
+    bot: &str,
+    mins: i64,
+    is_push: bool,
+) -> String {
+    if is_push {
+        match locale {
+            Locale::En => format!(
+                "⚠️ **Desktop Sidecar listener offline**: {label} (`{bot}`) has been offline for ~{mins}m. Check that the Antigravity client is running and run `batonbird sidecar status` (re-run `batonbird sidecar install --enable` if `BATONBIRD_HOME` changed)."
+            ),
+            Locale::ZhCn => format!(
+                "⚠️ **桌面 Sidecar 监听掉线告警**：{label}（`{bot}`）已离线约 {mins} 分钟，请检查 Antigravity 客户端是否在线并运行 `batonbird sidecar status`（如修改过 `BATONBIRD_HOME` 请重跑 `batonbird sidecar install --enable`）。"
+            ),
+        }
+    } else {
+        watchdog_desktop_offline(locale, label, bot, mins)
+    }
+}
+
 pub fn watchdog_headless_failures(locale: Locale, lane_key: &str, streak: u64) -> String {
     match locale {
         Locale::En => format!(
@@ -1236,6 +1257,16 @@ mod tests {
         );
         assert!(watchdog_desktop_offline(Locale::En, "Bot", "b", 5).contains("~5m"));
         assert!(watchdog_desktop_offline(Locale::ZhCn, "Bot", "b", 5).contains("5 分钟"));
+        for loc in [Locale::En, Locale::ZhCn] {
+            let push_msg = watchdog_desktop_offline_for_delivery(loc, "Bot", "b", 5, true);
+            assert!(push_msg.contains("batonbird sidecar status"), "{push_msg}");
+            assert!(!push_msg.contains("batonbird wait"), "{push_msg}");
+            let pull_msg = watchdog_desktop_offline_for_delivery(loc, "Bot", "b", 5, false);
+            assert!(
+                pull_msg.contains("batonbird wait b --replace"),
+                "{pull_msg}"
+            );
+        }
         assert!(watchdog_quota_redline(Locale::En, "Codex", 10).contains("10%"));
         assert!(watchdog_quota_redline(Locale::ZhCn, "Codex", 10).contains("额度红线"));
         for en_msg in [

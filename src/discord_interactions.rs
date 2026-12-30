@@ -164,6 +164,17 @@ fn valid_owner_actor_key(s: &str) -> bool {
         })
 }
 
+fn valid_cockpit_browse_target(s: &str) -> bool {
+    if s.len() > 100 {
+        return false;
+    }
+    if let Some((node_id, actor)) = s.split_once(':') {
+        valid_owner_actor_key(node_id) && valid_owner_actor_key(actor)
+    } else {
+        valid_owner_actor_key(s)
+    }
+}
+
 fn valid_quota_view(s: &str) -> bool {
     matches!(s, "overview" | "agy" | "codex" | "grok")
 }
@@ -271,7 +282,7 @@ pub fn parse_button_interaction(
                 job_id: value.to_owned(),
             }
         } else if custom_id == "bb:cockpit_browse_clones" {
-            if !valid_owner_actor_key(value) {
+            if !valid_cockpit_browse_target(value) {
                 return None;
             }
             ButtonAction::CockpitBrowseClones {
@@ -894,6 +905,34 @@ mod tests {
             )
             .is_none()
         );
+        let remote_browse = parse_button_interaction(
+            &btn_frame(
+                3,
+                "bb:cockpit_browse_clones",
+                json!(["node-win:worker"]),
+                "1",
+            ),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            remote_browse.action,
+            ButtonAction::CockpitBrowseClones {
+                owner_bot: "node-win:worker".to_owned(),
+            }
+        );
+        for bad in ["node:a:b", "node-win:../bad", ":worker", "node-win:"] {
+            assert!(
+                parse_button_interaction(
+                    &btn_frame(3, "bb:cockpit_browse_clones", json!([bad]), "1"),
+                    guild,
+                    owner,
+                )
+                .is_none(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 
     #[test]

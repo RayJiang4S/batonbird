@@ -16,7 +16,7 @@ use super::{
 use crate::{
     collab::is_restricted_shared_domain,
     daemon_config::{CompiledRoute, DaemonRuntimeSpec, RouteSurfaceSpec, ValidatedDaemon},
-    desktop_pull::read_latest_transcript_model_info,
+    desktop_pull::{TranscriptModelObservation, read_latest_transcript_model_observation},
     i18n::Locale,
     lane_runtime::Result,
     live_trace::now_epoch_secs,
@@ -334,6 +334,34 @@ fn resolve_desktop_model_selection(
     Ok((resolved, label))
 }
 
+fn desktop_route_lww_state(
+    route: &CompiledRoute,
+    ov: Option<&LaneRuntimeOverride>,
+    desktop_model: Option<&str>,
+) -> (
+    Option<String>,
+    &'static str,
+    Option<TranscriptModelObservation>,
+) {
+    let eff_tp = super::overrides::effective_route_desktop_transcript_path(route, ov);
+    let ov_model = ov.and_then(|o| {
+        o.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| crate::neon::is_valid_desktop_model(m))
+            .map(|m| (m, o.updated_epoch))
+    });
+    let observed = eff_tp
+        .as_deref()
+        .and_then(read_latest_transcript_model_observation);
+    let (eff_model, eff_source) = super::desktop_ipc::resolve_desktop_effective_model(
+        ov_model,
+        desktop_model,
+        observed.as_ref(),
+    );
+    (eff_model, eff_source, observed)
+}
+
 pub(crate) fn effective_lane_model_and_pool(
     route: &CompiledRoute,
     ov: Option<&LaneRuntimeOverride>,
@@ -342,29 +370,23 @@ pub(crate) fn effective_lane_model_and_pool(
 ) -> (String, String, Option<String>, QuotaPool, Option<bool>) {
     match &route.spec.runtime {
         DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => {
-            let eff_tp = super::overrides::effective_route_desktop_transcript_path(route, ov);
             let eff_conv = super::overrides::effective_route_desktop_conversation(route, ov)
                 .unwrap_or_default();
-            let configured_target = ov
-                .and_then(|o| o.model.as_deref())
-                .map(str::trim)
-                .filter(|m| crate::neon::is_valid_desktop_model(m))
-                .or_else(|| {
-                    desktop_model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|m| crate::neon::is_valid_desktop_model(m))
-                });
-            let observed = eff_tp
-                .as_deref()
-                .and_then(read_latest_transcript_model_info);
-            let (label, pool) = match (configured_target, observed) {
+            let (eff_model, eff_source, observed) =
+                desktop_route_lww_state(route, ov, desktop_model.as_deref());
+            let obs_info = observed.as_ref().map(|o| &o.info);
+            let (label, pool) = match (eff_model.as_deref(), obs_info) {
                 (Some(target_m), Some(obs)) => {
                     let pool = pool_for_model(target_m, "desktop_pull");
-                    let target_label = catalog.format_effective_label(target_m, None, None);
-                    if desktop_models_match(target_m, &obs.model) {
-                        (target_label, pool)
+                    if eff_source == "transcript" {
+                        (
+                            catalog.format_effective_label(&obs.model, None, obs.effort.as_deref()),
+                            pool,
+                        )
+                    } else if desktop_models_match(target_m, &obs.model) {
+                        (catalog.format_effective_label(target_m, None, None), pool)
                     } else {
+                        let target_label = catalog.format_effective_label(target_m, None, None);
                         let obs_label =
                             catalog.format_effective_label(&obs.model, None, obs.effort.as_deref());
                         let dual = match locale {
@@ -649,7 +671,18 @@ pub fn build_model_v2_panel_in(
         now_epoch,
         locale,
     );
-    let override_active = has_active_override(target, ov);
+    let desktop_lww = match &target.spec.runtime {
+        DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => Some(desktop_route_lww_state(
+            target,
+            ov,
+            desktop_model.as_deref(),
+        )),
+        _ => None,
+    };
+    let override_active = match desktop_lww.as_ref() {
+        Some((_, eff_source, _)) => *eff_source == "override",
+        None => has_active_override(target, ov),
+    };
     let menu = crate::components_v2::overflow_menu(vec![crate::components_v2::MenuActionGroup {
         label: Some(locale.pick("Model Actions", "模型维护").to_owned()),
         items: vec![crate::components_v2::MenuActionItem {
@@ -783,7 +816,18 @@ pub fn build_model_panel_in(
     let catalog = model_catalog.cached_agy();
     let (rt_desc, model_label, _, pool, fast_opt) =
         effective_lane_model_and_pool(target, ov, &catalog, locale);
-    let override_active = has_active_override(target, ov);
+    let desktop_lww = match &target.spec.runtime {
+        DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => Some(desktop_route_lww_state(
+            target,
+            ov,
+            desktop_model.as_deref(),
+        )),
+        _ => None,
+    };
+    let override_active = match desktop_lww.as_ref() {
+        Some((_, eff_source, _)) => *eff_source == "override",
+        None => has_active_override(target, ov),
+    };
     let title = match locale {
         Locale::En => format!("{} · Model Settings", human_bot_title(&target.bot)),
         Locale::ZhCn => format!("{} · 模型配置", human_bot_title(&target.bot)),
@@ -837,8 +881,8 @@ pub fn build_model_panel_in(
         desc_parts.push(
             locale
                 .pick(
-                    "Sidecar applies your selection on the next Discord push without changing the Antigravity client's global UI dropdown.",
-                    "切换后将由 Sidecar 在下一次 Discord 推送时服务端生效（不改动 Antigravity 客户端底部全局下拉框显示）。",
+                    "Last-writer-wins sync: switching here applies on the next Discord push, and switching in the Antigravity client takes effect automatically after you send a turn there.",
+                    "双向按最新时间生效（LWW）：在此切换将于下次 Discord 推送生效；在 Antigravity 客户端切换并发出一条消息后，Discord 后续消息也会自动跟随。",
                 )
                 .to_owned(),
         );
@@ -873,15 +917,10 @@ pub fn build_model_panel_in(
         embed["description"] = json!(desc_parts.join("\n"));
     }
 
-    if let DaemonRuntimeSpec::DesktopPull { desktop_model, .. } = &target.spec.runtime {
-        let cur_target = ov
-            .and_then(|o| o.model.as_deref())
-            .filter(|m| crate::neon::is_valid_desktop_model(m))
-            .or_else(|| {
-                desktop_model
-                    .as_deref()
-                    .filter(|m| crate::neon::is_valid_desktop_model(m))
-            })
+    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+        let cur_target = desktop_lww
+            .as_ref()
+            .and_then(|(m, _, _)| m.as_deref())
             .unwrap_or(MODEL);
         let (cur_base, cur_eff_opt) = super::model_catalog::split_model_effort_suffix(cur_target);
         let desktop_groups: Vec<ModelGroup> = catalog
@@ -1187,32 +1226,30 @@ pub fn apply_model_command(
                     target.spec.lane_key
                 )
             }
-            DaemonRuntimeSpec::DesktopPull {
-                transcript_path,
-                desktop_model,
-                ..
-            } => {
-                let target_m = current
-                    .as_ref()
-                    .and_then(|o| o.model.as_deref())
-                    .filter(|m| crate::neon::is_valid_desktop_model(m))
-                    .or_else(|| {
-                        desktop_model
-                            .as_deref()
-                            .filter(|m| crate::neon::is_valid_desktop_model(m))
-                    });
-                let target_label = target_m
+            DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => {
+                let (eff_model, eff_source, observed) =
+                    desktop_route_lww_state(target, current.as_ref(), desktop_model.as_deref());
+                let target_label = eff_model
+                    .as_deref()
                     .map(|m| catalog.format_effective_label(m, None, None))
                     .unwrap_or_else(|| "未配置".to_owned());
-                let latest = transcript_path
-                    .as_deref()
-                    .and_then(read_latest_transcript_model_info)
-                    .map(|info| {
-                        catalog.format_effective_label(&info.model, None, info.effort.as_deref())
+                let latest = observed
+                    .as_ref()
+                    .map(|obs| {
+                        catalog.format_effective_label(
+                            &obs.info.model,
+                            None,
+                            obs.info.effort.as_deref(),
+                        )
                     })
                     .unwrap_or_else(|| "未知".to_owned());
+                let eff_hint = if eff_source == "transcript" {
+                    "当前跟随客户端实跑"
+                } else {
+                    "下次推送生效"
+                };
                 format!(
-                    "**当前桌面车道模型配置** (`{}`)\n- 目标模型：`{target_label}`（下次推送生效）\n- 上轮 transcript 实跑：`{latest}`\n-# 恢复默认敲 `/model reset`",
+                    "**当前桌面车道模型配置** (`{}`)\n- 当前生效目标：`{target_label}`（{eff_hint}）\n- 上轮 transcript 实跑：`{latest}`\n-# 恢复默认敲 `/model reset`",
                     target.spec.lane_key
                 )
             }
@@ -1240,15 +1277,9 @@ pub fn apply_model_command(
                 Err(_) => "写入覆盖状态失败，请检查 state_dir 权限。".to_owned(),
             };
         }
-        let cur_target = current
-            .as_ref()
-            .and_then(|o| o.model.as_deref())
-            .filter(|m| crate::neon::is_valid_desktop_model(m))
-            .or_else(|| {
-                desktop_model
-                    .as_deref()
-                    .filter(|m| crate::neon::is_valid_desktop_model(m))
-            });
+        let (cur_eff, _, _) =
+            desktop_route_lww_state(target, current.as_ref(), desktop_model.as_deref());
+        let cur_target = cur_eff.as_deref();
         let (resolved_id, display_label) =
             match resolve_desktop_model_selection(catalog, model_arg, effort_arg, cur_target) {
                 Ok(v) => v,
@@ -2073,6 +2104,37 @@ mod tests {
             "desktop model panel should render Select row"
         );
         assert!(comps.to_string().contains("bb:model_sel:lead-main-solo"));
+
+        // When a newer USER_INPUT in the desktop transcript supersedes an older
+        // /model override, the panel must show the observed model cleanly with
+        // no stale "overridden" badge or dual-label mismatch.
+        std::fs::write(
+            &tr,
+            "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T03:00:00Z\",\"content\":\"hi\"}\n\
+             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T03:00:05Z\",\"model\":\"gemini-4-neon-high\"}\n",
+        )
+        .unwrap();
+        let older_ov = LaneRuntimeOverride {
+            model: Some("gemini-4-carbon-high".to_owned()),
+            updated_epoch: crate::daemon::quota::parse_iso8601_utc_epoch("2026-12-30T02:00:00Z")
+                .unwrap(),
+            ..Default::default()
+        };
+        let (_, lww_label, _, _, _) =
+            effective_lane_model_and_pool(route, Some(&older_ov), &catalog, Locale::ZhCn);
+        assert!(lww_label.contains("Gemini Neon"), "got {lww_label}");
+        assert!(!lww_label.contains("下次生效"), "got {lww_label}");
+        let (lww_embed, _) = build_model_panel_in(
+            route,
+            Some(&older_ov),
+            &store,
+            None,
+            false,
+            None,
+            now_epoch_secs(),
+            Locale::ZhCn,
+        );
+        assert!(!lww_embed.to_string().contains("已切换"), "got {lww_embed}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

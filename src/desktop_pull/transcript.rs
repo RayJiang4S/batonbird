@@ -1161,6 +1161,14 @@ pub struct TranscriptModelInfo {
     pub effort: Option<String>,
 }
 
+/// Detected model paired with the Unix epoch of the newest `USER_INPUT`
+/// record (`created_at`) for bidirectional last-writer-wins reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TranscriptModelObservation {
+    pub info: TranscriptModelInfo,
+    pub last_user_input_epoch: Option<i64>,
+}
+
 pub(super) fn strip_model_effort_suffix(model: &str) -> &str {
     for eff in crate::neon::VALID_EFFORTS {
         if let Some(base) = model
@@ -1495,7 +1503,7 @@ struct LargeTranscriptModelCacheEntry {
     modified: Option<SystemTime>,
     head_64: [u8; 64],
     ann_sig: Option<(u64, Option<SystemTime>)>,
-    result: Option<TranscriptModelInfo>,
+    result: Option<TranscriptModelObservation>,
 }
 
 static LARGE_TRANSCRIPT_MODEL_CACHE: OnceLock<
@@ -1561,15 +1569,15 @@ pub(super) fn upgrade_desktop_orchestrator(
     }
 }
 
-/// Read the latest effective model and effort from an Antigravity
-/// `transcript.jsonl` using a bounded 768 KiB tail scan plus reverse chunked
-/// fallback for large files when `<USER_SETTINGS_CHANGE>` ages past the tail.
-/// Recognizes both CLI `Orchestrator (Neon / Carbon)` / `gemini-flash-worker-*`
-/// turns and desktop Plan/Execute Orchestrator sessions signaled by native
-/// `SYSTEM_MESSAGE` (`Plan mode is off/on`) transitions after the latest
-/// `<USER_SETTINGS_CHANGE>`, while preserving exact single-model labels when
-/// no transition occurred.
-pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelInfo> {
+/// Read the latest effective model, effort, and newest `USER_INPUT.created_at`
+/// epoch from an Antigravity `transcript.jsonl` using a bounded 768 KiB tail
+/// scan plus reverse chunked fallback for large files when
+/// `<USER_SETTINGS_CHANGE>` ages past the tail.
+///
+/// Only `USER_INPUT` timestamps are recorded (never `SYSTEM_MESSAGE` or
+/// `PLANNER_RESPONSE`) so background wakeups cannot masquerade as a newer user
+/// model choice in last-writer-wins sync.
+pub fn read_latest_transcript_model_observation(path: &Path) -> Option<TranscriptModelObservation> {
     let (ann_plan_exec, ann_sig) = read_annotation_plan_execute_with_sig(path);
     let mut file = File::open(path).ok()?;
     let meta = file.metadata().ok()?;
@@ -1617,6 +1625,8 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
     let mut nearest_orchestrator: Option<String> = None;
     let mut nearest_desktop_planner: Option<String> = None;
     let mut latest_settings: Option<(TranscriptModelInfo, bool /*after_latest_planner*/)> = None;
+    let mut saw_latest_user_input = false;
+    let mut last_user_input_epoch: Option<i64> = None;
     let mut saw_plan_exec_after_settings = false;
 
     for line in text.lines().rev() {
@@ -1624,7 +1634,8 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
         if trimmed.is_empty()
             || (!trimmed.contains("PLANNER_RESPONSE")
                 && !trimmed.contains("USER_SETTINGS_CHANGE")
-                && !trimmed.contains("Plan mode is "))
+                && !trimmed.contains("Plan mode is ")
+                && !(!saw_latest_user_input && trimmed.contains("\"USER_INPUT\"")))
         {
             continue;
         }
@@ -1655,8 +1666,15 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
                     saw_plan_exec_after_settings = true;
                 }
             }
-            Some("USER_INPUT") if latest_settings.is_none() => {
-                if let Some(content) = val["content"].as_str()
+            Some("USER_INPUT") => {
+                if !saw_latest_user_input {
+                    saw_latest_user_input = true;
+                    last_user_input_epoch = val["created_at"]
+                        .as_str()
+                        .and_then(crate::daemon::quota::parse_iso8601_utc_epoch);
+                }
+                if latest_settings.is_none()
+                    && let Some(content) = val["content"].as_str()
                     && let Some(info) = parse_user_settings_model_selection(content)
                 {
                     latest_settings = Some((info, latest_planner_model.is_none()));
@@ -1666,6 +1684,7 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
         }
         if let Some(ref latest) = latest_planner_model
             && latest_settings.is_some()
+            && saw_latest_user_input
             && (!is_orchestrator_worker_model(latest) || nearest_orchestrator.is_some())
         {
             break;
@@ -1721,7 +1740,8 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
                 let has_settings = trimmed.contains("USER_SETTINGS_CHANGE");
                 let has_plan_mode =
                     !saw_plan_exec_after_settings && trimmed.contains("Plan mode is ");
-                if !has_settings && !has_plan_mode {
+                let has_user_input = !saw_latest_user_input && trimmed.contains("\"USER_INPUT\"");
+                if !has_settings && !has_plan_mode && !has_user_input {
                     continue;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
@@ -1730,13 +1750,20 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
                 if has_plan_mode && is_desktop_plan_execute_system_message(&val) {
                     saw_plan_exec_after_settings = true;
                 }
-                if has_settings
-                    && val["type"].as_str() == Some("USER_INPUT")
-                    && let Some(content) = val["content"].as_str()
-                    && let Some(info) = parse_user_settings_model_selection(content)
-                {
-                    latest_settings = Some((info, false));
-                    break;
+                if val["type"].as_str() == Some("USER_INPUT") {
+                    if !saw_latest_user_input {
+                        saw_latest_user_input = true;
+                        last_user_input_epoch = val["created_at"]
+                            .as_str()
+                            .and_then(crate::daemon::quota::parse_iso8601_utc_epoch);
+                    }
+                    if has_settings
+                        && let Some(content) = val["content"].as_str()
+                        && let Some(info) = parse_user_settings_model_selection(content)
+                    {
+                        latest_settings = Some((info, false));
+                        break;
+                    }
                 }
             }
             cursor = chunk_start;
@@ -1745,7 +1772,7 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
 
     let effective_plan_exec = ann_plan_exec.unwrap_or(saw_plan_exec_after_settings);
 
-    let result = if let Some((sel, true)) = latest_settings {
+    let result_info = if let Some((sel, true)) = latest_settings {
         Some(upgrade_desktop_orchestrator(
             sel,
             ann_plan_exec.unwrap_or(false),
@@ -1796,6 +1823,11 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
         None
     };
 
+    let result = result_info.map(|info| TranscriptModelObservation {
+        info,
+        last_user_input_epoch,
+    });
+
     if let Some(h) = head_64 {
         let cache = LARGE_TRANSCRIPT_MODEL_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
         if let Ok(mut guard) = cache.lock() {
@@ -1816,6 +1848,18 @@ pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelI
     }
 
     result
+}
+
+/// Read the latest effective model and effort from an Antigravity
+/// `transcript.jsonl` using a bounded 768 KiB tail scan plus reverse chunked
+/// fallback for large files when `<USER_SETTINGS_CHANGE>` ages past the tail.
+/// Recognizes both CLI `Orchestrator (Neon / Carbon)` / `gemini-flash-worker-*`
+/// turns and desktop Plan/Execute Orchestrator sessions signaled by native
+/// `SYSTEM_MESSAGE` (`Plan mode is off/on`) transitions after the latest
+/// `<USER_SETTINGS_CHANGE>`, while preserving exact single-model labels when
+/// no transition occurred.
+pub fn read_latest_transcript_model_info(path: &Path) -> Option<TranscriptModelInfo> {
+    read_latest_transcript_model_observation(path).map(|obs| obs.info)
 }
 
 /// Read the latest `model` recorded in an Antigravity `transcript.jsonl` using

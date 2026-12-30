@@ -740,11 +740,18 @@ annotation inside `[User Attachments]`).
 - **Desktop target model switching**: `/model` supports validated Antigravity
   desktop model selection (`is_valid_desktop_model`) on `desktop_pull` lanes and
   desktop-proxy clones, persisting overrides in `runtime-overrides.json` with
-  Sidecar precedence `override > config > transcript > unresolved` (applied on
-  the next Discord push without modifying the client UI dropdown). Cross-engine
+  Sidecar uses bidirectional timestamped last-writer-wins (LWW) resolution:
+  if a runtime override exists, a valid non-tiered transcript observation wins
+  only when its newest `USER_INPUT.created_at` epoch is strictly newer than the
+  override's `updated_epoch` (ignoring `SYSTEM_MESSAGE`/`PLANNER_RESPONSE`
+  timestamps); otherwise valid non-tiered transcript observations supersede
+  static `config.desktop_model` so UI model switches stick, while static
+  `config` rescues fresh or `-tiered-` drifted sessions. Cross-engine
   switching remains disabled for desktop lanes. `/status` displays dual target
-  vs last-run transcript labels when they diverge and incorporates Sidecar's
-  authoritative `RUN_STATE_RUNNING` / `RUN_STATE_CANCELLING` state.
+  vs last-run transcript labels only when an active override or config target
+  diverges from the latest run (clearing stale `"overridden"` badges once a
+  newer desktop `USER_INPUT` wins) and incorporates Sidecar's authoritative
+  `RUN_STATE_RUNNING` / `RUN_STATE_CANCELLING` state.
 - **Headless restart auto-recovery**: Interrupted headless `PrivateSolo`
   owner/delegate turns and headless clone turns persist a `0600`
   `restart-pending.json` record (with exact `msg_type`). On startup catchup,

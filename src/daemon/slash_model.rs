@@ -758,13 +758,16 @@ fn build_catalog_select_options(
     cur_id: &str,
     quota: Option<&QuotaSnapshot>,
     locale: Locale,
+    empty_effort_label: Option<&str>,
 ) -> Vec<Value> {
     let mut opts: Vec<Value> = models
         .iter()
         .take(25)
         .map(|g| {
             let effort_text = if g.efforts.is_empty() {
-                locale.pick("App settings", "客户端设置").to_owned()
+                empty_effort_label
+                    .unwrap_or_else(|| locale.pick("App settings", "客户端设置"))
+                    .to_owned()
             } else {
                 g.efforts.join("/")
             };
@@ -905,11 +908,22 @@ pub fn build_model_panel_in(
         pool_color(quota, pool)
     };
 
+    let is_desktop = matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. });
+    let is_persistent_acp_orchestrator = if is_desktop {
+        false
+    } else {
+        let eng = effective_engine_for_route(target, ov);
+        let tr = eng.adapter().configured_transport(&target.spec.runtime);
+        let cur_cli = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
+        eng == ActiveEngine::Agy
+            && tr == crate::daemon_config::TransportMode::Persistent
+            && crate::neon::is_agy_orchestrator(cur_cli)
+    };
     let mut desc_parts = Vec::new();
     if let Some(n) = notice.filter(|s| !s.trim().is_empty()) {
         desc_parts.push(n.to_owned());
     }
-    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+    if is_desktop {
         desc_parts.push(
             locale
                 .pick(
@@ -934,10 +948,23 @@ pub fn build_model_panel_in(
             );
         }
     } else {
+        if is_persistent_acp_orchestrator {
+            desc_parts.push(
+                locale
+                    .pick(
+                        "ℹ️ Persistent AGY ACP orchestrators use the default High planner (Antigravity ACP does not expose thinking-level selection for Orchestrator). Select a direct model below (e.g. Gemini Neon / Carbon / Claude Opus 5.5) to pick Low/Medium/High/XHigh.",
+                        "ℹ️ 持久 AGY ACP 编排器固定使用默认 High 档位（Antigravity ACP 协议未对 Orchestrator 开放思考强度切换）；在下方切换到直连单模型（如 Gemini Neon / Carbon / Claude Opus 5.5）即可直接点选 Low / Medium / High / XHigh。",
+                    )
+                    .to_owned(),
+            );
+        }
         if let Some(sess_line) = saved_sessions_summary(target, ov) {
             desc_parts.push(sess_line);
         }
-        if in_flight {
+        let notice_has_inflight_hint = notice.is_some_and(|n| {
+            n.contains("正在执行中") || n.contains("currently running") || n.contains("/stop")
+        });
+        if in_flight && !notice_has_inflight_hint {
             desc_parts.push(
                 locale
                     .pick(
@@ -980,7 +1007,7 @@ pub fn build_model_panel_in(
                 g
             })
             .collect();
-        let options = build_catalog_select_options(&desktop_groups, cur_base, quota, locale);
+        let options = build_catalog_select_options(&desktop_groups, cur_base, quota, locale, None);
         let mut rows = vec![json!({
             "type": 1,
             "components": [{
@@ -1029,7 +1056,6 @@ pub fn build_model_panel_in(
     let caps = active_engine.capabilities(transport);
     let row1 = build_engine_row_in(target, active_engine, override_active, locale);
     let placeholder = adapter.model_placeholder(locale);
-    let mut single_effort_buf: Vec<String> = Vec::new();
     let (cur_eff, options, catalog_supported_efforts, fast_state) = match active_engine {
         ActiveEngine::Agy => {
             let cur_cli = ov.and_then(|o| o.model.as_deref()).unwrap_or(MODEL);
@@ -1045,21 +1071,32 @@ pub fn build_model_panel_in(
                 let (b, e) = super::model_catalog::split_model_effort_suffix(cur_cli);
                 (b, e.unwrap_or("high"))
             };
-            let options = build_catalog_select_options(&catalog.groups, cur_base, quota, locale);
-            let supported = if transport == crate::daemon_config::TransportMode::Persistent
-                && crate::neon::is_agy_orchestrator(cur_base)
-            {
-                let def_eff = default_planner_for_agy_model(cur_base)
-                    .and_then(|p| super::model_catalog::split_model_effort_suffix(p).1)
-                    .unwrap_or("high");
-                single_effort_buf.push(def_eff.to_owned());
-                single_effort_buf.as_slice()
+            let options = if transport == crate::daemon_config::TransportMode::Persistent {
+                let acp_groups: Vec<ModelGroup> = catalog
+                    .groups
+                    .iter()
+                    .cloned()
+                    .map(|mut g| {
+                        if g.is_orchestrator {
+                            g.efforts.clear();
+                        }
+                        g
+                    })
+                    .collect();
+                build_catalog_select_options(
+                    &acp_groups,
+                    cur_base,
+                    quota,
+                    locale,
+                    Some(locale.pick("Default High (ACP)", "默认 High（ACP 限制）")),
+                )
             } else {
-                catalog
-                    .find_group(cur_base)
-                    .map(|g| g.efforts.as_slice())
-                    .unwrap_or(&[])
+                build_catalog_select_options(&catalog.groups, cur_base, quota, locale, None)
             };
+            let supported = catalog
+                .find_group(cur_base)
+                .map(|g| g.efforts.as_slice())
+                .unwrap_or(&[]);
             (cur_eff.to_owned(), options, supported, None)
         }
         ActiveEngine::Codex => {
@@ -1075,7 +1112,7 @@ pub fn build_model_panel_in(
             let restricted = is_restricted_shared_domain(&target.spec.trust_domain)
                 || matches!(target.spec.surface, RouteSurfaceSpec::SharedLocked { .. });
             let codex_models = model_catalog.cached_codex();
-            let options = build_catalog_select_options(&codex_models, cur_m, quota, locale);
+            let options = build_catalog_select_options(&codex_models, cur_m, quota, locale, None);
             (
                 cur_e.to_owned(),
                 options,
@@ -1091,30 +1128,32 @@ pub fn build_model_panel_in(
                 .and_then(|o| o.effort.as_deref())
                 .unwrap_or(adapter.default_effort());
             let grok_models = model_catalog.cached_grok();
-            let options = build_catalog_select_options(&grok_models, cur_m, quota, locale);
+            let options = build_catalog_select_options(&grok_models, cur_m, quota, locale, None);
             (cur_e.to_owned(), options, &[][..], None)
         }
     };
     let mut eff_btns = Vec::new();
-    for &eff in caps.effort_levels {
-        if !catalog_supported_efforts.is_empty()
-            && !catalog_supported_efforts.iter().any(|e| e == eff)
-        {
-            continue;
+    if !is_persistent_acp_orchestrator {
+        for &eff in caps.effort_levels {
+            if !catalog_supported_efforts.is_empty()
+                && !catalog_supported_efforts.iter().any(|e| e == eff)
+            {
+                continue;
+            }
+            let label = match eff {
+                "low" => "Low",
+                "medium" => "Medium",
+                "high" => "High",
+                "xhigh" => "XHigh",
+                other => other,
+            };
+            eff_btns.push(json!({
+                "type": 2,
+                "style": if cur_eff == eff { 1 } else { 2 },
+                "label": label,
+                "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
+            }));
         }
-        let label = match eff {
-            "low" => "Low",
-            "medium" => "Medium",
-            "high" => "High",
-            "xhigh" => "XHigh",
-            other => other,
-        };
-        eff_btns.push(json!({
-            "type": 2,
-            "style": if cur_eff == eff { 1 } else { 2 },
-            "label": label,
-            "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
-        }));
     }
     if caps.supports_fast()
         && let Some((cur_f, restricted)) = fast_state
@@ -1136,8 +1175,11 @@ pub fn build_model_panel_in(
             "options": options
         }]
     });
-    let row3 = json!({"type": 1, "components": eff_btns});
-    (embed, json!([row1, row2, row3]))
+    let mut rows = vec![row1, row2];
+    if !eff_btns.is_empty() {
+        rows.push(json!({"type": 1, "components": eff_btns}));
+    }
+    (embed, Value::Array(rows))
 }
 
 pub fn apply_engine_switch(
@@ -2261,6 +2303,154 @@ mod tests {
                 "missing effort button {eff} in {direct_s}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_acp_orchestrator_panel_hides_single_effort_explains_limit_and_dedupes_inflight_notice()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-acp-orch-panel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::daemon_config::DaemonConfig::from_json_bytes(
+            &serde_json::to_vec(&json!({
+                "version": 1,
+                "guild": 3,
+                "owner": 1,
+                "state_dir": dir.join("state"),
+                "bots": [{"actor_key": "bot-a", "bot": 10, "keychain_service": "s", "keychain_account": "a"}],
+                "routes": [{
+                    "lane_key": "acp-solo",
+                    "channel": 101,
+                    "bot_actor": "bot-a",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "agy",
+                        "cwd": dir,
+                        "executable": crate::platform::paths::test_dummy_executable(),
+                        "conversation": "11111111-2222-3333-4444-555555555555",
+                        "profile": 7,
+                        "worker": 6,
+                        "models": ["gemini-pro-orchestrator-neon", "gemini-4-neon-high"],
+                        "transport": "persistent"
+                    }
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let daemon = ValidatedDaemon::compile(cfg).unwrap();
+        let route = find_route_by_lane_key(&daemon, "acp-solo").unwrap();
+        let store = ModelCatalogStore::new(Duration::from_secs(1200), None);
+
+        // 1. Default Orchestrator (Neon) in ZhCn and En: 2 rows only, ACP limit note, accurate dropdown label.
+        for (locale, expected_note, expected_orch_desc) in [
+            (Locale::ZhCn, "ACP", "默认 High（ACP 限制）"),
+            (Locale::En, "ACP", "Default High (ACP)"),
+        ] {
+            let (embed, comps) = build_model_panel_in(
+                route,
+                None,
+                &store,
+                None,
+                false,
+                None,
+                now_epoch_secs(),
+                locale,
+            );
+            let desc = embed["description"].as_str().unwrap_or_default();
+            assert!(
+                desc.contains(expected_note) && desc.contains("Gemini Neon"),
+                "missing ACP note for {locale:?}: {desc}"
+            );
+            let rows = comps.as_array().unwrap();
+            assert_eq!(rows.len(), 2, "expected 2 rows for {locale:?}: {comps}");
+            assert!(!comps.to_string().contains("bb:model_eff:"));
+            let opts = rows[1]["components"][0]["options"].as_array().unwrap();
+            let orch_desc = opts
+                .iter()
+                .find(|o| o["value"].as_str() == Some("gemini-pro-orchestrator-neon"))
+                .and_then(|o| o["description"].as_str())
+                .unwrap_or_default();
+            assert!(
+                orch_desc.contains(expected_orch_desc)
+                    && !orch_desc.contains("low/medium/high/xhigh"),
+                "unexpected orchestrator desc for {locale:?}: {orch_desc}"
+            );
+            let neon_desc = opts
+                .iter()
+                .find(|o| o["value"].as_str() == Some("gemini-4-neon"))
+                .and_then(|o| o["description"].as_str())
+                .unwrap_or_default();
+            assert!(
+                neon_desc.contains("low/medium/high/xhigh"),
+                "direct model should keep efforts for {locale:?}: {neon_desc}"
+            );
+        }
+
+        // 2. Direct model on persistent ACP exposes all 4 effort buttons without the ACP note.
+        let direct_ov = LaneRuntimeOverride {
+            model: Some("gemini-4-neon-high".to_owned()),
+            ..Default::default()
+        };
+        let (direct_embed, direct_comps) = build_model_panel_in(
+            route,
+            Some(&direct_ov),
+            &store,
+            None,
+            false,
+            None,
+            now_epoch_secs(),
+            Locale::ZhCn,
+        );
+        let direct_desc = direct_embed["description"].as_str().unwrap_or_default();
+        assert!(!direct_desc.contains("ACP 协议未对"), "{direct_desc}");
+        assert_eq!(direct_comps.as_array().unwrap().len(), 3);
+        let direct_s = direct_comps.to_string();
+        for eff in ["low", "medium", "high", "xhigh"] {
+            assert!(
+                direct_s.contains(&format!("bb:model_eff:acp-solo:{eff}")),
+                "missing {eff} in {direct_s}"
+            );
+        }
+
+        // 3. In-flight notice deduplication.
+        let (dedup_embed, _) = build_model_panel_in(
+            route,
+            None,
+            &store,
+            None,
+            true,
+            Some("✅ 已切换\n- ⏳ 当前车道正在执行中，如需立即生效可先敲 `/stop` 中断当前回合。"),
+            now_epoch_secs(),
+            Locale::ZhCn,
+        );
+        let dedup_desc = dedup_embed["description"].as_str().unwrap_or_default();
+        assert_eq!(dedup_desc.matches('⏳').count(), 1, "{dedup_desc}");
+
+        let (plain_busy_embed, _) = build_model_panel_in(
+            route,
+            None,
+            &store,
+            None,
+            true,
+            None,
+            now_epoch_secs(),
+            Locale::ZhCn,
+        );
+        let plain_busy_desc = plain_busy_embed["description"].as_str().unwrap_or_default();
+        assert_eq!(
+            plain_busy_desc.matches('⏳').count(),
+            1,
+            "{plain_busy_desc}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

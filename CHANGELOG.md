@@ -2,6 +2,14 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.20.6`
+
+- **Persistent AGY ACP Orchestrator `/model` panel UX (`src/daemon/slash_model.rs`)**:
+  - Hide the single non-switchable `[High]` effort button row when a persistent AGY ACP route or clone uses an Orchestrator model, and display an explicit notice explaining that Antigravity ACP does not expose thinking-level selection for Orchestrator (direct models such as `Gemini Neon` / `Carbon` / `Claude Opus 5.5` continue to expose `Low / Medium / High / XHigh`).
+  - Label Orchestrator dropdown items as `Default High (ACP)` (localized in `zh-CN`) on persistent AGY ACP routes instead of listing unavailable `low/medium/high/xhigh` efforts (`one-shot` routes keep full effort lists and desktop routes keep `App settings`).
+  - Deduplicate the `⏳` in-flight warning when a `/model` action `notice` already includes an in-flight / `/stop` hint.
+- Add unit tests covering persistent AGY ACP Orchestrator panel rendering (`ZhCn` & `En`), direct-model effort buttons, dropdown labels, and in-flight notice deduplication.
+
 ## `v0.20.5`
 
 - **Hermetic `sidecar install` manifest pinning (`src/daemon/sidecar.rs`)**:

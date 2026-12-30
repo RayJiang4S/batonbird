@@ -301,6 +301,7 @@ fn start() -> Result<()> {
                     timeout_secs: opts.timeout_secs,
                     wait_idle_secs: opts.wait_idle_secs,
                     cancel: opts.cancel,
+                    headless_only: opts.headless_only,
                 },
                 ipc_timeout,
             )?;

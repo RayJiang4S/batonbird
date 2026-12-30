@@ -377,6 +377,9 @@ pub struct ObservedTranscriptEvent {
     pub generic_background_running: bool,
     pub generic_background_explicit: bool,
     pub generic_background_label: Option<String>,
+    pub generic_step_completed: bool,
+    pub generic_step_failed: bool,
+    pub explicit_silent_finish: bool,
     pub scheduled_timer_secs: Option<u64>,
     pub peer_sends: Vec<(String, String, bool)>,
 }
@@ -548,10 +551,20 @@ impl TranscriptParser for AgyTranscriptParser {
             Some("GENERIC") => {
                 let rec = parse_transcript_record(trimmed);
                 let (running, explicit) = classify_generic_background_task(&val);
+                let status = val["status"].as_str();
+                let generic_step_completed = !running && status != Some("RUNNING");
+                let generic_step_failed = generic_step_completed
+                    && (matches!(status, Some("ERROR" | "CANCELED" | "CANCELLED"))
+                        || val["content"].as_str().is_some_and(|c| {
+                            c.contains("Command exited with code ")
+                                && !c.contains("Command exited with code 0")
+                        }));
                 ObservedTranscriptEvent {
                     generic_background_running: running,
                     generic_background_explicit: explicit,
                     generic_background_label: rec.generic_background_label,
+                    generic_step_completed,
+                    generic_step_failed,
                     ..ObservedTranscriptEvent::default()
                 }
             }
@@ -573,6 +586,10 @@ impl TranscriptParser for AgyTranscriptParser {
                 let has_plan_meta = rec.focus.is_some() || rec.steps.is_some();
                 let turn_finished = (raw_count == 0 && !has_plan_meta)
                     || (has_self_call && rec.tool_calls.is_empty() && !has_plan_meta);
+                let explicit_silent_finish = turn_finished
+                    && val["content"]
+                        .as_str()
+                        .is_some_and(super::desktop_mirror::is_explicit_silent_directive);
                 ObservedTranscriptEvent {
                     origin_change: None,
                     trigger_kind: None,
@@ -591,6 +608,9 @@ impl TranscriptParser for AgyTranscriptParser {
                     generic_background_running: false,
                     generic_background_explicit: false,
                     generic_background_label: None,
+                    generic_step_completed: false,
+                    generic_step_failed: false,
+                    explicit_silent_finish,
                     scheduled_timer_secs: rec.scheduled_timer_secs,
                     peer_sends: rec.peer_sends,
                     structured_header: None,
@@ -697,12 +717,25 @@ enum ObserverTaskState {
 pub(crate) fn format_waiting_label(
     locale: crate::i18n::Locale,
     pending_subagents: &[Option<String>],
+    pending_background_task: bool,
     pending_background_label: Option<&str>,
 ) -> String {
-    if pending_subagents.len() > 1 {
+    let named: Vec<&str> = pending_subagents
+        .iter()
+        .filter_map(|s| s.as_deref().map(str::trim).filter(|v| !v.is_empty()))
+        .collect();
+    if named.len() > 1 {
+        crate::i18n::waiting_subagent_multi(locale, named.len())
+    } else if let Some(first) = named.first() {
+        crate::i18n::waiting_subagent_single(locale, Some(*first))
+    } else if pending_background_task
+        && pending_background_label.is_some_and(|s| !s.trim().is_empty())
+    {
+        crate::i18n::waiting_background_task_detail(locale, pending_background_label)
+    } else if pending_subagents.len() > 1 {
         crate::i18n::waiting_subagent_multi(locale, pending_subagents.len())
-    } else if let Some(first) = pending_subagents.first() {
-        crate::i18n::waiting_subagent_single(locale, first.as_deref())
+    } else if !pending_subagents.is_empty() {
+        crate::i18n::waiting_subagent_single(locale, None)
     } else {
         crate::i18n::waiting_background_task_detail(locale, pending_background_label)
     }
@@ -1090,6 +1123,14 @@ impl PassiveObserverState {
             .collect();
         if !named.is_empty() {
             return Some(named.join(", "));
+        }
+        if self.pending_background_task
+            && self
+                .pending_background_label
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return self.pending_background_label.clone();
         }
         if self.pending_subagents.len() > 1 {
             return Some(format!("{} subagents", self.pending_subagents.len()));
@@ -1487,6 +1528,19 @@ impl PassiveObserverState {
                 }
                 continue;
             }
+            if ev.generic_step_completed {
+                if let Some(ref mut trace) = self.trace {
+                    trace.apply(
+                        LiveEvent::StepDone {
+                            step_index: None,
+                            ok: !ev.generic_step_failed,
+                        },
+                        now,
+                    );
+                }
+                self.last_activity_at = now;
+                continue;
+            }
             let saw_planner_progress = ev.recovered;
             let saw_tools = !ev.tool_calls.is_empty();
             apply_silent_outcome_from_record(
@@ -1557,10 +1611,27 @@ impl PassiveObserverState {
                 }
             }
             if ev.turn_finished {
-                if !self.pending_subagents.is_empty() || self.pending_background_task {
+                if ev.explicit_silent_finish {
+                    if self.active_card.is_some() {
+                        if self.suppress_new_cards_this_turn {
+                            self.delete_active(api, registry, now);
+                            super::cockpit::clear_stale_failure_for_channel(self.channel.get());
+                        } else {
+                            merge_outcomes(&mut self.silent_outcome, &mut peer_outcomes_consumed);
+                            self.finish_silent_active(api, registry, now);
+                        }
+                    } else {
+                        self.trace = None;
+                        self.first_meaningful_at = None;
+                        self.silent_outcome = SilentFinishOutcome::HandledSilently;
+                        self.reset_wait_state();
+                        super::cockpit::clear_stale_failure_for_channel(self.channel.get());
+                    }
+                } else if !self.pending_subagents.is_empty() || self.pending_background_task {
                     let wait_label = format_waiting_label(
                         crate::i18n::process_locale(),
                         &self.pending_subagents,
+                        self.pending_background_task,
                         self.pending_background_label.as_deref(),
                     );
                     let trace = self.ensure_trace(now);
@@ -5214,6 +5285,114 @@ mod tests {
         .unwrap();
         obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(30));
         assert_eq!(patch_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_silent_finish_wait_target_priority_and_generic_step_done() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-obs-v0203-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+        let mut obs = PassiveObserverState::new(
+            "lead".to_owned(),
+            Id::new(200).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_card_delay(Duration::ZERO);
+
+        // 1. Background task + anonymous send_message (`None`) -> background task label wins.
+        append_line(&tp, r#"{"type":"SYSTEM_MESSAGE","content":"peer"}"#);
+        append_line(
+            &tp,
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"./weekly.sh\"","toolSummary":"\"Run weekly-governance early\""}},{"name":"send_message","args":{"Recipient":"\"1af51022-24ec-4f4a\"","Message":"\"msg\""}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: f/task-1"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":3,"type":"GENERIC","status":"DONE","content":"Message sent"}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(1));
+        assert_eq!(
+            obs.current_wait_target().as_deref(),
+            Some("Run weekly-governance early")
+        );
+        let wlbl = format_waiting_label(
+            crate::i18n::Locale::ZhCn,
+            &[None],
+            true,
+            Some("Run weekly-governance early"),
+        );
+        assert!(wlbl.contains("Run weekly-governance early"), "got: {wlbl}");
+        assert!(!wlbl.contains("subagent"), "got: {wlbl}");
+
+        // 2. Sync GENERIC exit=0 completes step (renders `✓` instead of `▸`),
+        //    and explicit `[NO_MIRROR]` finish settles card immediately.
+        append_line(
+            &tp,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls\"","toolSummary":"\"Check stats tooling\""}}]}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":5,"type":"GENERIC","status":"DONE","content":"Command exited with code 0"}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(2));
+        let last_step_ok = obs
+            .trace
+            .as_ref()
+            .and_then(|t| {
+                t.render_stale_v2_card_with_mode(
+                    t0 + Duration::from_secs(3),
+                    true,
+                    Some("Run weekly-governance early"),
+                )[0]["components"]
+                    .as_array()
+                    .cloned()
+            })
+            .map(|cs| serde_json::to_string(&cs).unwrap())
+            .unwrap_or_default();
+        assert!(
+            last_step_ok.contains("✓"),
+            "expected checkmark in {last_step_ok}"
+        );
+
+        append_line(
+            &tp,
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[],"content":"[NO_MIRROR] Acked silently."}"#,
+        );
+        obs.tick(&api, &reg, false, 0, t0 + Duration::from_secs(4));
+        assert!(
+            obs.active_card.is_none(),
+            "explicit [NO_MIRROR] must settle passive card immediately"
+        );
+        assert_eq!(obs.task_state, ObserverTaskState::Idle);
+        let _ = calls;
+
+        // 3. Non-zero exit marks step failed (`✕`).
+        let ev_fail = AgyTranscriptParser.parse_line(
+            r#"{"step_index":7,"type":"GENERIC","status":"DONE","content":"Command exited with code 2"}"#,
+        );
+        assert!(ev_fail.generic_step_completed);
+        assert!(ev_fail.generic_step_failed);
         let _ = fs::remove_dir_all(&dir);
     }
 }

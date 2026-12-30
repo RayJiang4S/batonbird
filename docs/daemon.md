@@ -735,6 +735,26 @@ annotation inside `[User Attachments]`).
   `[heavy_image]` (`>= 3` images in one turn, `> 2000px`, `> 1 MiB`, or
   `.heic`/`.heif`) while preserving original local image paths.
 
+## Trace Card Fixes, Link Rendering & Headless-Only Drain (`v0.20.3`)
+
+- **Passive progress-card lifecycle**: `[NO_MIRROR]` / `[SILENT]`
+  `PLANNER_RESPONSE` completions settle passive trace cards immediately;
+  concrete running background tasks take precedence over anonymous
+  `send_message` markers in waiting/stale labels; completed synchronous
+  `GENERIC` records emit `LiveEvent::StepDone` (`✓` / `✕`) instead of staying
+  at `▸`.
+- **Auto-reply link rendering & URL bounds**: `format_file_link` handles
+  `file://~/`, `file:///~/`, and `file://./` alongside `file:///`,
+  `conversation://` / `sidecar://` links downgrade cleanly to their label or
+  short ID, `scan_url_end` stops at unmatched `)` and CJK/full-width
+  punctuation while preserving balanced URL parentheses, and
+  `strip_accidental_silent_directives` also strips bold-wrapped accidental tags
+  without disturbing bulleted or inline-code mentions.
+- **Headless-only drain**: `batonbird drain --wait-idle <secs> --headless-only`
+  drains queued and daemon-hosted headless lanes/clones without blocking on
+  external Antigravity desktop turns (which survive daemon restarts), while
+  still reporting `desktop_in_flight` in JSON output.
+
 ## Descendant-Tree Liveness & Failure Diagnostics (`v0.20.2`)
 
 - **Cross-platform child-tree liveness**: `sample_process_tree` tracks full

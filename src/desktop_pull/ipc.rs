@@ -261,6 +261,8 @@ pub enum DesktopIpcRequest {
         wait_idle_secs: Option<u64>,
         #[serde(default)]
         cancel: bool,
+        #[serde(default)]
+        headless_only: bool,
     },
     Reload,
     DeliverySet {

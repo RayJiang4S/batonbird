@@ -15,6 +15,7 @@ pub(crate) struct DrainCliArgs {
     pub(crate) timeout_secs: Option<u64>,
     pub(crate) wait_idle_secs: Option<u64>,
     pub(crate) cancel: bool,
+    pub(crate) headless_only: bool,
     pub(crate) as_json: bool,
 }
 
@@ -23,6 +24,7 @@ pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<DrainCliArgs> {
     let mut timeout_secs = None;
     let mut wait_idle_secs = None;
     let mut cancel = false;
+    let mut headless_only = false;
     let mut as_json = false;
     let mut i = 1usize;
     while i < args.len() {
@@ -52,6 +54,7 @@ pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<DrainCliArgs> {
                 wait_idle_secs = Some(v);
             }
             "--cancel" => cancel = true,
+            "--headless-only" => headless_only = true,
             "--json" => as_json = true,
             "--socket" => {
                 i += 1;
@@ -61,7 +64,7 @@ pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<DrainCliArgs> {
         }
         i += 1;
     }
-    if cancel && wait_idle_secs.is_some() {
+    if cancel && (wait_idle_secs.is_some() || headless_only) {
         return Err("bad_arg");
     }
     Ok(DrainCliArgs {
@@ -69,6 +72,7 @@ pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<DrainCliArgs> {
         timeout_secs,
         wait_idle_secs,
         cancel,
+        headless_only,
         as_json,
     })
 }
@@ -3444,6 +3448,7 @@ mod tests {
             "120",
             "--wait-idle",
             "900",
+            "--headless-only",
             "--json",
             "--socket",
             "/tmp/d.sock",
@@ -3453,12 +3458,17 @@ mod tests {
         assert_eq!(parsed.timeout_secs, Some(120));
         assert_eq!(parsed.wait_idle_secs, Some(900));
         assert!(!parsed.cancel);
+        assert!(parsed.headless_only);
         assert!(parsed.as_json);
 
         let cancel2 = parse_cli_drain_args(&args(&["drain", "--cancel"])).unwrap();
         assert!(cancel2.cancel);
         assert_eq!(
             parse_cli_drain_args(&args(&["drain", "--cancel", "--wait-idle", "60"])).unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_drain_args(&args(&["drain", "--cancel", "--headless-only"])).unwrap_err(),
             "bad_arg"
         );
         assert_eq!(

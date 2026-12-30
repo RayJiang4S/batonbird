@@ -306,6 +306,12 @@ fn resolve_desktop_model_selection(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_lowercase);
     let resolved = if crate::neon::is_agy_orchestrator(aliased) {
+        if eff_norm.is_some() {
+            return Err(
+                "桌面端 Orchestrator 暂不支持按消息切换思考强度（`agentapi` 仅支持单个 `--model` ID，需在 Antigravity 客户端 Settings → Models → Orchestrator Settings 调整）；切到直连单模型（如 `Gemini Neon` / `Claude Opus 5.5`）后可直接在面板切换 Low/Medium/High/XHigh。"
+                    .to_owned(),
+            );
+        }
         aliased.to_owned()
     } else if let Some(ref eff) = eff_norm {
         let (base, _) = super::model_catalog::split_model_effort_suffix(aliased);
@@ -751,20 +757,32 @@ fn build_catalog_select_options(
     models: &[ModelGroup],
     cur_id: &str,
     quota: Option<&QuotaSnapshot>,
+    locale: Locale,
 ) -> Vec<Value> {
     let mut opts: Vec<Value> = models
         .iter()
         .take(25)
         .map(|g| {
+            let effort_text = if g.efforts.is_empty() {
+                locale.pick("App settings", "客户端设置").to_owned()
+            } else {
+                g.efforts.join("/")
+            };
             let desc = quota
                 .and_then(|q| {
                     let b = format_pool_badge(q, g.pool)?;
-                    Some(truncate_choice_name(&format!(
-                        "{b} · {}",
-                        g.efforts.join("/")
-                    )))
+                    Some(truncate_choice_name(&format!("{b} · {effort_text}")))
                 })
-                .unwrap_or_else(|| truncate_choice_name(&format!("档位：{}", g.efforts.join("/"))));
+                .unwrap_or_else(|| {
+                    if g.efforts.is_empty() {
+                        truncate_choice_name(&effort_text)
+                    } else {
+                        truncate_choice_name(&format!(
+                            "{}{effort_text}",
+                            locale.pick("Efforts: ", "档位：")
+                        ))
+                    }
+                });
             json!({
                 "label": truncate_choice_name(&g.display_name),
                 "value": g.base_id,
@@ -792,7 +810,8 @@ fn build_catalog_select_options(
 /// Row 1: Engine buttons (`💎 AGY` / `⚡ Codex` / `🚀 Grok` + `恢复默认`).
 /// Row 2: `StringSelect` (active engine's dynamic model catalog + pool badge).
 /// Row 3: Effort buttons (plus `⚡ Fast` on Codex).
-/// DesktopPull lanes return zero controls (read-only).
+/// DesktopPull lanes expose the model select plus direct-model effort buttons
+/// (Orchestrator effort follows Antigravity App settings).
 #[allow(clippy::too_many_arguments)]
 pub fn build_model_panel(
     target: &CompiledRoute,
@@ -899,6 +918,21 @@ pub fn build_model_panel_in(
                 )
                 .to_owned(),
         );
+        let cur_target = desktop_lww
+            .as_ref()
+            .and_then(|(m, _, _)| m.as_deref())
+            .unwrap_or(MODEL);
+        let (cur_base, _) = super::model_catalog::split_model_effort_suffix(cur_target);
+        if crate::neon::is_agy_orchestrator(cur_base) {
+            desc_parts.push(
+                locale
+                    .pick(
+                        "ℹ️ Orchestrator effort follows Antigravity App → Settings → Models → Orchestrator Settings (`agentapi` has no per-message orchestrator effort flag). Select any direct model below (e.g. Gemini Neon / Claude Opus 5.5) to switch Low/Medium/High/XHigh here.",
+                        "ℹ️ Orchestrator 思考强度由 Antigravity 客户端「Settings → Models → Orchestrator Settings」控制（`agentapi` 未开放编排思考强度参数）；在下方切换到直连单模型（如 Gemini Neon / Carbon / Claude Opus 5.5）即可直接点选 Low / Medium / High / XHigh。",
+                    )
+                    .to_owned(),
+            );
+        }
     } else {
         if let Some(sess_line) = saved_sessions_summary(target, ov) {
             desc_parts.push(sess_line);
@@ -941,8 +975,12 @@ pub fn build_model_panel_in(
             .iter()
             .filter(|g| desktop_group_has_valid_model(g))
             .cloned()
+            .map(|mut g| {
+                g.efforts = desktop_group_valid_efforts(&g);
+                g
+            })
             .collect();
-        let options = build_catalog_select_options(&desktop_groups, cur_base, quota);
+        let options = build_catalog_select_options(&desktop_groups, cur_base, quota, locale);
         let mut rows = vec![json!({
             "type": 1,
             "components": [{
@@ -1007,7 +1045,7 @@ pub fn build_model_panel_in(
                 let (b, e) = super::model_catalog::split_model_effort_suffix(cur_cli);
                 (b, e.unwrap_or("high"))
             };
-            let options = build_catalog_select_options(&catalog.groups, cur_base, quota);
+            let options = build_catalog_select_options(&catalog.groups, cur_base, quota, locale);
             let supported = if transport == crate::daemon_config::TransportMode::Persistent
                 && crate::neon::is_agy_orchestrator(cur_base)
             {
@@ -1037,7 +1075,7 @@ pub fn build_model_panel_in(
             let restricted = is_restricted_shared_domain(&target.spec.trust_domain)
                 || matches!(target.spec.surface, RouteSurfaceSpec::SharedLocked { .. });
             let codex_models = model_catalog.cached_codex();
-            let options = build_catalog_select_options(&codex_models, cur_m, quota);
+            let options = build_catalog_select_options(&codex_models, cur_m, quota, locale);
             (
                 cur_e.to_owned(),
                 options,
@@ -1053,7 +1091,7 @@ pub fn build_model_panel_in(
                 .and_then(|o| o.effort.as_deref())
                 .unwrap_or(adapter.default_effort());
             let grok_models = model_catalog.cached_grok();
-            let options = build_catalog_select_options(&grok_models, cur_m, quota);
+            let options = build_catalog_select_options(&grok_models, cur_m, quota, locale);
             (cur_e.to_owned(), options, &[][..], None)
         }
     };
@@ -2128,7 +2166,7 @@ mod tests {
             effective_lane_model_and_pool(route, None, &catalog, Locale::ZhCn);
         assert_eq!(obs_orch_label, "Orchestrator (Neon) · high");
 
-        let (_, comps) = build_model_panel_in(
+        let (orch_embed, comps) = build_model_panel_in(
             route,
             None,
             &store,
@@ -2138,12 +2176,47 @@ mod tests {
             now_epoch_secs(),
             Locale::En,
         );
-        let arr = comps.as_array().unwrap();
         assert!(
-            !arr.is_empty(),
-            "desktop model panel should render Select row"
+            orch_embed["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Orchestrator Settings"),
+            "expected Orchestrator Settings hint in {orch_embed}"
+        );
+        let arr = comps.as_array().unwrap();
+        assert_eq!(
+            arr.len(),
+            1,
+            "desktop orchestrator panel should render select row only"
         );
         assert!(comps.to_string().contains("bb:model_sel:lead-main-solo"));
+        let orch_opt_desc = arr[0]["components"][0]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["value"].as_str() == Some("gemini-pro-orchestrator-neon"))
+            .and_then(|o| o["description"].as_str())
+            .unwrap_or_default();
+        assert!(
+            orch_opt_desc.contains("App settings")
+                && !orch_opt_desc.contains("low/medium/high/xhigh"),
+            "unexpected desktop orchestrator description: {orch_opt_desc}"
+        );
+        let ov_store = RuntimeOverridesStore::open(&daemon.config.state_dir);
+        let rej = apply_model_command(
+            &daemon,
+            route,
+            &ov_store,
+            &catalog,
+            false,
+            Some("neon"),
+            Some("xhigh"),
+            None,
+        );
+        assert!(
+            rej.contains("Orchestrator") && rej.contains("Orchestrator Settings"),
+            "expected explicit rejection for desktop orchestrator effort: {rej}"
+        );
 
         // When a newer USER_INPUT in the desktop transcript supersedes an older
         // /model override, the panel must show the observed model cleanly with
@@ -2164,7 +2237,7 @@ mod tests {
             effective_lane_model_and_pool(route, Some(&older_ov), &catalog, Locale::ZhCn);
         assert!(lww_label.contains("Gemini Neon"), "got {lww_label}");
         assert!(!lww_label.contains("下次生效"), "got {lww_label}");
-        let (lww_embed, _) = build_model_panel_in(
+        let (lww_embed, direct_comps) = build_model_panel_in(
             route,
             Some(&older_ov),
             &store,
@@ -2175,6 +2248,19 @@ mod tests {
             Locale::ZhCn,
         );
         assert!(!lww_embed.to_string().contains("已切换"), "got {lww_embed}");
+        let direct_arr = direct_comps.as_array().unwrap();
+        assert_eq!(
+            direct_arr.len(),
+            2,
+            "direct desktop model should render select + effort row: {direct_comps}"
+        );
+        let direct_s = direct_comps.to_string();
+        for eff in ["low", "medium", "high", "xhigh"] {
+            assert!(
+                direct_s.contains(&format!("bb:model_eff:lead-main-solo:{eff}")),
+                "missing effort button {eff} in {direct_s}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

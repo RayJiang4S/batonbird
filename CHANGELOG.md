@@ -2,6 +2,23 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.20.3`
+
+- **Passive progress-card lifecycle & wait-target accuracy (`src/daemon/trace_observer.rs`, `src/daemon/desktop_mirror.rs`)**:
+  - Reuse `is_explicit_silent_directive` on `PLANNER_RESPONSE` completions so `[NO_MIRROR]` / `[SILENT]` internal coordination turns settle passive progress cards immediately instead of lingering in `Waiting` until the 10-minute stale collapse.
+  - Prioritize concrete running background-task labels ahead of anonymous `send_message` (`None`) subagent markers in `format_waiting_label` and `current_wait_target` so stale collapse cards identify the actual background command rather than `"subagent"`.
+  - Detect completed synchronous `GENERIC` tool records (`status != "RUNNING"`) and emit `LiveEvent::StepDone` (marking non-zero exits failed) so collapsed diagnostics display `✓` / `✕` instead of leaving finished steps stuck at `▸`.
+- **Auto-reply Markdown/link rendering & directive hardening (`src/presentation.rs`, `src/daemon/desktop_mirror.rs`)**:
+  - Extend `format_file_link` to rewrite `file://~/`, `file:///~/`, and `file://./` paths produced by `redact_mirror_text` alongside `file:///`, eliminating leaked `[name](file://~/...)` brackets in Discord auto-replies.
+  - Add `format_agy_internal_link` to downgrade `conversation://` and `sidecar://` links cleanly to their display label (or short 8-char ID when unlabeled) instead of exposing raw brackets and UUIDs.
+  - Replace the delimiter lookup in `extract_links_inline` with parenthesis-aware `scan_url_end` stopping at unmatched `)`, control/bracket characters, and CJK/full-width punctuation so embedded reference links never swallow trailing prose while preserving balanced URL parentheses.
+  - Harden `strip_accidental_silent_directives` against bold-wrapped `**[SILENT]**` / `**[NO_MIRROR]**` directives (preserving inline-code mentions, bulleted explanations, and grammatical prose) and apply it defensively inside `send_l1_auto_reply`.
+- **Headless-only daemon draining (`src/desktop_pull/ipc.rs`, `src/daemon/cli.rs`, `src/daemon/mod.rs`, `src/daemon/desktop_ipc.rs`)**:
+  - Add `batonbird drain --headless-only` (and `DesktopIpcRequest::Drain.headless_only`, defaulting to `false`) so Phase A `--wait-idle` and Phase B drain loops wait only for queued/headless lanes and clones while still reporting external `desktop_in_flight` actors, eliminating self-deadlocks when desktop coordinators upgrade the daemon.
+- **Desktop `/model` Orchestrator UX polish (`src/daemon/slash_model.rs`)**:
+  - Show an inline bilingual note when a `DesktopPull` lane is on `Orchestrator` explaining that Orchestrator effort is managed inside Antigravity App settings while direct models expose `Low` / `Medium` / `High` / `XHigh` buttons right in Discord; label Orchestrator dropdown descriptions accurately as `App settings` / localized equivalent instead of advertising unsupported effort suffixes; and return an explicit error instead of silently succeeding when `/model effort:...` is passed for a Desktop Orchestrator.
+- Add unit tests covering `[NO_MIRROR]` instant settle, background-task wait-target priority, `GENERIC` `StepDone` checkmarks/failures, `file://~/` / `file://./` / `conversation://` rewrites, parenthesis-aware CJK URL boundary extraction, bold directive stripping and end-to-end redact-to-render delivery, `drain --headless-only` CLI/IPC behavior, and Desktop `/model` Orchestrator hints/effort rejection vs. direct-model effort buttons.
+
 ## `v0.20.2`
 
 - **Descendant-tree & Job Object liveness sampling (`src/liveness.rs`, `src/platform/{liveness,process}.rs`, `src/platform/process_watch/windows.rs`, `src/process_watch.rs`, `src/daemon/{persistent_watchdog,agy_acp,codex_app_server}.rs`)**:

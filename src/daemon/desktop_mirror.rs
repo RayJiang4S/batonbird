@@ -495,7 +495,7 @@ fn record_desktop_auto_reply_cockpit(
     );
 }
 
-fn is_explicit_silent_directive(raw: &str) -> bool {
+pub(crate) fn is_explicit_silent_directive(raw: &str) -> bool {
     let mut non_empty = raw.lines().map(str::trim).filter(|l| !l.is_empty());
     let Some(first) = non_empty.next() else {
         return true;
@@ -515,7 +515,7 @@ fn strip_leading_silent_tag(mut s: &str) -> &str {
         let trimmed = s.trim_start();
         let low = trimmed.to_ascii_lowercase();
         let mut stripped = None;
-        for tag in ["[silent]", "[no_mirror]"] {
+        for tag in ["**[silent]**", "**[no_mirror]**", "[silent]", "[no_mirror]"] {
             if let Some(after) = low.strip_prefix(tag) {
                 let consumed = trimmed.len() - after.len();
                 let tail = &trimmed[consumed..];
@@ -554,7 +554,7 @@ fn strip_trailing_silent_tag(mut s: &str) -> &str {
         let trimmed = s.trim_end();
         let low = trimmed.to_ascii_lowercase();
         let mut stripped = None;
-        for tag in ["[silent]", "[no_mirror]"] {
+        for tag in ["**[silent]**", "**[no_mirror]**", "[silent]", "[no_mirror]"] {
             if let Some(before) = low.strip_suffix(tag) {
                 let head = &trimmed[..before.len()];
                 if head.is_empty() || head.ends_with(is_silent_directive_delim) {
@@ -1081,7 +1081,8 @@ fn send_l1_auto_reply(
     max_inline_chars: usize,
     render_diagrams: bool,
 ) -> Option<Vec<Id>> {
-    let cleaned = redact_mirror_text(raw.trim(), workspace_root, home_dir);
+    let sanitized = strip_accidental_silent_directives(raw);
+    let cleaned = redact_mirror_text(sanitized.trim(), workspace_root, home_dir);
     let plan = render_for_discord_delivery_with_options(
         &cleaned,
         &RenderContext {
@@ -5247,6 +5248,43 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         assert_eq!(
             strip_accidental_silent_directives("Explained the [SILENT] flag behavior."),
             "Explained the [SILENT] flag behavior."
+        );
+        assert_eq!(
+            strip_accidental_silent_directives("**[NO_MIRROR]** Completed."),
+            "Completed."
+        );
+        assert_eq!(
+            strip_accidental_silent_directives("Done.\n**[SILENT]**"),
+            "Done."
+        );
+        assert_eq!(
+            strip_accidental_silent_directives("• [NO_MIRROR] 内部协同回合未及时收口进度卡"),
+            "• [NO_MIRROR] 内部协同回合未及时收口进度卡"
+        );
+        assert_eq!(
+            strip_accidental_silent_directives("`[NO_MIRROR]` keeps desktop history."),
+            "`[NO_MIRROR]` keeps desktop history."
+        );
+        // End-to-end redact -> Discord render preserves file://~/ and conversation:// cleanly.
+        let red = redact_mirror_text(
+            "See [trace_observer.rs](file:///Users/alice/work/src/trace_observer.rs#L10-L20) and [Team Ops](conversation://1af51022-24ec-4f4a-9c0a-a7563edd6edf)",
+            None,
+            Some(Path::new("/Users/alice")),
+        );
+        let plan = render_for_discord_delivery_with_options(
+            &red,
+            &RenderContext {
+                engine: RenderEngine::Agy,
+                workspace_root: None,
+                home_dir: Some(Path::new("/Users/alice")),
+            },
+            Locale::ZhCn,
+            crate::presentation::OVERFLOW_TOTAL_CHARS,
+            false,
+        );
+        assert_eq!(
+            plan.inline.text,
+            "See `~/work/src/trace_observer.rs:10-20` and Team Ops"
         );
         // SystemWakeup explicit silent detection stays intact.
         assert!(is_explicit_silent_directive("[SILENT] Deferral memo"));

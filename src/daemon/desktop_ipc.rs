@@ -156,7 +156,8 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             timeout_secs,
             wait_idle_secs,
             cancel,
-        } => handle_drain(ctx, timeout_secs, wait_idle_secs, cancel),
+            headless_only,
+        } => handle_drain(ctx, timeout_secs, wait_idle_secs, cancel, headless_only),
         DesktopIpcRequest::Reload => handle_reload(ctx),
         DesktopIpcRequest::DeliverySet { target, delivery } => {
             handle_delivery_set(ctx, &target, &delivery)
@@ -2293,6 +2294,7 @@ fn handle_drain(
     timeout_secs: Option<u64>,
     wait_idle_secs: Option<u64>,
     cancel: bool,
+    headless_only: bool,
 ) -> Value {
     if cancel {
         ctx.telemetry.set_draining(false);
@@ -2325,7 +2327,7 @@ fn handle_drain(
                 if queued == 0
                     && lanes.is_empty()
                     && clones_busy.is_empty()
-                    && desktop_busy.is_empty()
+                    && (headless_only || desktop_busy.is_empty())
                 {
                     ctx.telemetry.set_draining(true);
                     if let Some(hub) = ctx.hub.as_ref() {
@@ -2349,6 +2351,7 @@ fn handle_drain(
                 let _ = super::emit(json!({
                     "drained": false,
                     "reason": "wait_idle_timeout",
+                    "headless_only": headless_only,
                     "in_flight_lanes": lanes,
                     "in_flight_clones": clones_busy,
                     "desktop_in_flight": desktop_busy,
@@ -2357,6 +2360,7 @@ fn handle_drain(
                     "ok": false,
                     "drained": false,
                     "draining": ctx.telemetry.is_draining(),
+                    "headless_only": headless_only,
                     "error": "drain_wait_idle_timeout",
                     "waited_ms": waited_ms,
                     "queued": queued,
@@ -2371,19 +2375,28 @@ fn handle_drain(
         let (queued, lanes, clones_busy, desktop_busy) =
             ctx.telemetry
                 .active_work_summary(&ctx.daemon, &ctx.clones, ctx.hub.as_deref());
-        if queued == 0 && lanes.is_empty() && clones_busy.is_empty() && desktop_busy.is_empty() {
+        if queued == 0
+            && lanes.is_empty()
+            && clones_busy.is_empty()
+            && (headless_only || desktop_busy.is_empty())
+        {
             let waited_ms = start.elapsed().as_millis() as u64;
-            let _ =
-                super::emit(json!({"drained": true, "waited_ms": waited_ms, "wait_idle": true}));
+            let _ = super::emit(json!({
+                "drained": true,
+                "waited_ms": waited_ms,
+                "wait_idle": true,
+                "headless_only": headless_only,
+            }));
             return json!({
                 "ok": true,
                 "drained": true,
                 "draining": true,
+                "headless_only": headless_only,
                 "waited_ms": waited_ms,
                 "queued": 0,
                 "in_flight_lanes": [],
                 "in_flight_clones": [],
-                "desktop_in_flight": [],
+                "desktop_in_flight": desktop_busy,
                 "in_flight_details": [],
             });
         }
@@ -2393,25 +2406,38 @@ fn handle_drain(
     if let Some(hub) = ctx.hub.as_ref() {
         hub.set_draining(true);
     }
-    let _ = super::emit(json!({"draining": true, "timeout_secs": limit.as_secs()}));
+    let _ = super::emit(json!({
+        "draining": true,
+        "timeout_secs": limit.as_secs(),
+        "headless_only": headless_only,
+    }));
     let phase_b_start = std::time::Instant::now();
     loop {
         let idle_gen = super::telemetry::work_idle_gen();
         let (queued, lanes, clones_busy, desktop_busy) =
             ctx.telemetry
                 .active_work_summary(&ctx.daemon, &ctx.clones, ctx.hub.as_deref());
-        if queued == 0 && lanes.is_empty() && clones_busy.is_empty() && desktop_busy.is_empty() {
+        if queued == 0
+            && lanes.is_empty()
+            && clones_busy.is_empty()
+            && (headless_only || desktop_busy.is_empty())
+        {
             let waited_ms = start.elapsed().as_millis() as u64;
-            let _ = super::emit(json!({"drained": true, "waited_ms": waited_ms}));
+            let _ = super::emit(json!({
+                "drained": true,
+                "waited_ms": waited_ms,
+                "headless_only": headless_only,
+            }));
             return json!({
                 "ok": true,
                 "drained": true,
                 "draining": true,
+                "headless_only": headless_only,
                 "waited_ms": waited_ms,
                 "queued": 0,
                 "in_flight_lanes": [],
                 "in_flight_clones": [],
-                "desktop_in_flight": [],
+                "desktop_in_flight": desktop_busy,
                 "in_flight_details": [],
             });
         }
@@ -2431,6 +2457,7 @@ fn handle_drain(
             let _ = super::emit(json!({
                 "drained": false,
                 "reason": "timeout",
+                "headless_only": headless_only,
                 "in_flight_lanes": lanes,
                 "in_flight_clones": clones_busy,
                 "desktop_in_flight": desktop_busy,
@@ -2439,6 +2466,7 @@ fn handle_drain(
                 "ok": false,
                 "drained": false,
                 "draining": ctx.telemetry.is_draining(),
+                "headless_only": headless_only,
                 "error": "drain_timeout",
                 "waited_ms": waited_ms,
                 "queued": queued,
@@ -4108,6 +4136,7 @@ mod tests {
                 timeout_secs: Some(5),
                 wait_idle_secs: None,
                 cancel: false,
+                headless_only: false,
             },
         );
         assert_eq!(r_idle["ok"], true);
@@ -4121,6 +4150,7 @@ mod tests {
                 timeout_secs: None,
                 wait_idle_secs: None,
                 cancel: true,
+                headless_only: false,
             },
         );
         assert_eq!(r_cancel["ok"], true);
@@ -4144,6 +4174,7 @@ mod tests {
                 timeout_secs: Some(5),
                 wait_idle_secs: None,
                 cancel: false,
+                headless_only: false,
             },
         );
         release.join().unwrap();
@@ -4156,6 +4187,7 @@ mod tests {
                 timeout_secs: None,
                 wait_idle_secs: None,
                 cancel: true,
+                headless_only: false,
             },
         );
 
@@ -4172,6 +4204,7 @@ mod tests {
                 timeout_secs: Some(1),
                 wait_idle_secs: None,
                 cancel: false,
+                headless_only: false,
             },
         );
         assert_eq!(r_to["ok"], false);
@@ -5691,6 +5724,7 @@ mod tests {
                 timeout_secs: Some(5),
                 wait_idle_secs: Some(1),
                 cancel: false,
+                headless_only: false,
             },
         );
         assert_eq!(wi_to["ok"], false);
@@ -5715,6 +5749,7 @@ mod tests {
                 timeout_secs: Some(5),
                 wait_idle_secs: Some(5),
                 cancel: false,
+                headless_only: false,
             },
         );
         releaser.join().unwrap();
@@ -5722,6 +5757,90 @@ mod tests {
         assert_eq!(wi_ok["drained"], true);
         assert_eq!(wi_ok["draining"], true);
         assert!(ctx.telemetry.is_draining());
+        let _ = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: None,
+                wait_idle_secs: None,
+                cancel: true,
+                headless_only: false,
+            },
+        );
+
+        // 4b. When only an external desktop push actor has an in-flight turn,
+        //     default drain times out while `--headless-only` latches
+        //     immediately and still reports `desktop_in_flight`.
+        let desktop_item = DesktopQueueItem {
+            seq: 2,
+            bot: "bot-d".to_owned(),
+            lane_key: "bot-d-solo".to_owned(),
+            guild: 3,
+            channel: 200,
+            channel_alias: Some("solo".to_owned()),
+            msg_id: 889,
+            reference_id: None,
+            sender_id: 1,
+            sender_is_bot: false,
+            sender_actor: None,
+            sender_label: "Owner".to_owned(),
+            content: "hi".to_owned(),
+            prompt: "hi".to_owned(),
+            is_collab: false,
+            deliver_to_home: false,
+            chain_root: 889,
+            hop: 0,
+            effective_max_hops: 10,
+            one_way_wakeup: false,
+            received_epoch: crate::live_trace::now_epoch_secs(),
+            trace_channel: 200,
+            trace_card_id: None,
+            offline_notified: false,
+        };
+        let _ = hub.enqueue_local_notify(desktop_item).unwrap();
+        let watch = collect_sidecar_watch_targets(&ctx);
+        let _ = hub.sidecar_poll(
+            &watch,
+            crate::i18n::Locale::En,
+            Duration::from_millis(50),
+            Some("0.20.3"),
+            &stop_claim,
+        );
+        assert_eq!(hub.in_flight("bot-d").map(|i| i.msg_id), Some(889));
+        let d_block = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: Some(5),
+                wait_idle_secs: Some(1),
+                cancel: false,
+                headless_only: false,
+            },
+        );
+        assert_eq!(d_block["ok"], false);
+        assert_eq!(d_block["error"], "drain_wait_idle_timeout");
+        assert_eq!(d_block["desktop_in_flight"], json!(["bot-d"]));
+        let d_hl = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: Some(5),
+                wait_idle_secs: Some(5),
+                cancel: false,
+                headless_only: true,
+            },
+        );
+        assert_eq!(d_hl["ok"], true);
+        assert_eq!(d_hl["drained"], true);
+        assert_eq!(d_hl["headless_only"], true);
+        assert_eq!(d_hl["desktop_in_flight"], json!(["bot-d"]));
+        let _ = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Drain {
+                timeout_secs: None,
+                wait_idle_secs: None,
+                cancel: true,
+                headless_only: false,
+            },
+        );
+        hub.complete_turn_ex("bot-d", Some(889), true, true);
 
         // 5. CockpitSeen resolves actor key, numeric channel ID, --all, and rejects unknown targets.
         let solo_ch = ctx.daemon.actor_solo_channel("bot-d").unwrap().get();

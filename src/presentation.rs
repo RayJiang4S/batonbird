@@ -465,6 +465,59 @@ fn extract_domain(url: &str) -> Option<String> {
     Some(clean.to_owned())
 }
 
+fn scan_url_end(after: &str) -> usize {
+    let mut paren_depth = 0usize;
+    for (idx, ch) in after.char_indices() {
+        if ch.is_whitespace()
+            || ch.is_control()
+            || matches!(
+                ch,
+                '<' | '>'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '|'
+                    | '，'
+                    | '。'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '《'
+                    | '》'
+                    | '「'
+                    | '」'
+                    | '『'
+                    | '』'
+                    | '、'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+            )
+        {
+            return idx;
+        }
+        if ch == '(' {
+            paren_depth += 1;
+        } else if ch == ')' {
+            if paren_depth == 0 {
+                return idx;
+            }
+            paren_depth -= 1;
+        }
+    }
+    after.len()
+}
+
 fn extract_links_inline(
     line: &str,
     out: &mut Vec<(String, String)>,
@@ -500,9 +553,7 @@ fn extract_links_inline(
             });
             if prev_ok {
                 let after = &rest[slen..];
-                let end_rel = after
-                    .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\''))
-                    .unwrap_or(after.len());
+                let end_rel = scan_url_end(after);
                 let raw_url = trim_url_trailing(&rest[..slen + end_rel]);
                 if let Some(domain) = extract_domain(raw_url)
                     && seen.insert(raw_url.to_owned())
@@ -922,13 +973,7 @@ fn format_file_link(
     workspace_root: Option<&Path>,
     home_dir: Option<&Path>,
 ) -> Option<String> {
-    let after_scheme = url.strip_prefix("file:///")?;
-    let (raw_path, anchor) = match after_scheme.split_once('#') {
-        Some((p, a)) => (p, Some(a)),
-        None => (after_scheme, None),
-    };
-    let decoded_path = format!("/{}", percent_decode(raw_path));
-    let strip_base = |base: &Path| -> Option<String> {
+    let strip_base = |decoded_path: &str, base: &Path| -> Option<String> {
         let base_norm = base.to_str()?.trim_end_matches('/');
         if base_norm.is_empty() {
             return None;
@@ -939,12 +984,60 @@ fn format_file_link(
             .filter(|rel| !rel.is_empty())
             .map(str::to_owned)
     };
-    let display_path = if let Some(rel) = workspace_root.and_then(strip_base) {
-        rel
-    } else if let Some(rel) = home_dir.and_then(strip_base) {
-        format!("~/{rel}")
+    let (decoded_path, display_path, anchor) = if let Some(after) = url.strip_prefix("file://./") {
+        let (raw_path, anchor) = match after.split_once('#') {
+            Some((p, a)) => (p, Some(a)),
+            None => (after, None),
+        };
+        let rel = percent_decode(raw_path);
+        if rel.is_empty() {
+            return None;
+        }
+        (rel.clone(), rel, anchor)
+    } else if let Some(after) = url
+        .strip_prefix("file://~/")
+        .or_else(|| url.strip_prefix("file:///~/"))
+    {
+        let (raw_path, anchor) = match after.split_once('#') {
+            Some((p, a)) => (p, Some(a)),
+            None => (after, None),
+        };
+        let rel = percent_decode(raw_path);
+        if rel.is_empty() {
+            return None;
+        }
+        let home_display = format!("~/{rel}");
+        let display_path = if let (Some(ws), Some(home)) = (workspace_root, home_dir)
+            && let (Some(ws_s), Some(home_s)) = (ws.to_str(), home.to_str())
+            && let Some(ws_rel) = ws_s
+                .trim_end_matches('/')
+                .strip_prefix(home_s.trim_end_matches('/'))
+                .and_then(|s| s.strip_prefix('/'))
+                .filter(|s| !s.is_empty())
+            && let Some(inner) = rel.strip_prefix(ws_rel).and_then(|s| s.strip_prefix('/'))
+            && !inner.is_empty()
+        {
+            inner.to_owned()
+        } else {
+            home_display.clone()
+        };
+        (home_display, display_path, anchor)
     } else {
-        decoded_path.clone()
+        let after_scheme = url.strip_prefix("file:///")?;
+        let (raw_path, anchor) = match after_scheme.split_once('#') {
+            Some((p, a)) => (p, Some(a)),
+            None => (after_scheme, None),
+        };
+        let decoded_path = format!("/{}", percent_decode(raw_path));
+        let display_path =
+            if let Some(rel) = workspace_root.and_then(|b| strip_base(&decoded_path, b)) {
+                rel
+            } else if let Some(rel) = home_dir.and_then(|b| strip_base(&decoded_path, b)) {
+                format!("~/{rel}")
+            } else {
+                decoded_path.clone()
+            };
+        (decoded_path, display_path, anchor)
     };
     let suffix = anchor.map(format_line_anchor).unwrap_or_default();
     let full = format!("{display_path}{suffix}");
@@ -960,6 +1053,30 @@ fn format_file_link(
         Some(format!("`{full}`"))
     } else {
         Some(format!("{label_trimmed}（`{full}`）"))
+    }
+}
+
+fn format_agy_internal_link(
+    label: &str,
+    url: &str,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> Option<String> {
+    if let Some(rewritten) = format_file_link(label, url, workspace_root, home_dir) {
+        return Some(rewritten);
+    }
+    let target = url
+        .strip_prefix("conversation://")
+        .or_else(|| url.strip_prefix("sidecar://"))?;
+    if target.is_empty() || target.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let label_trimmed = label.trim();
+    if !label_trimmed.is_empty() {
+        Some(label_trimmed.to_owned())
+    } else {
+        let short: String = target.chars().take(8).collect();
+        Some(format!("`{short}`"))
     }
 }
 
@@ -1000,7 +1117,8 @@ fn rewrite_agy_inline(
                 if let Some(url_end_rel) = find_balanced_paren_end(&line[url_start..]) {
                     let url_end = url_start + url_end_rel;
                     let url = &line[url_start..url_end];
-                    if let Some(rewritten) = format_file_link(label, url, workspace_root, home_dir)
+                    if let Some(rewritten) =
+                        format_agy_internal_link(label, url, workspace_root, home_dir)
                     {
                         out.push_str(&rewritten);
                         i = url_end + 1;
@@ -2233,6 +2351,48 @@ flowchart LR
         assert_eq!(
             plan.inline.attachments[1].content_type,
             "text/plain; charset=utf-8"
+        );
+    }
+
+    #[test]
+    fn rewrites_redacted_file_links_conversation_links_and_cjk_url_bounds() {
+        let ctx = RenderContext {
+            engine: RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        };
+        let input = concat!(
+            "Check [trace_observer.rs](file://~/Repositories/batonbird/src/daemon/trace_observer.rs#L10-L20), ",
+            "[foo.rs](file://./src/foo.rs#L5), ",
+            "[Team Ops](conversation://1af51022-24ec-4f4a-9c0a-a7563edd6edf), ",
+            "and [](conversation://1af51022-24ec-4f4a-9c0a-a7563edd6edf)."
+        );
+        let plan = render_for_discord_delivery_with_options(
+            input,
+            &ctx,
+            crate::i18n::Locale::ZhCn,
+            OVERFLOW_TOTAL_CHARS,
+            false,
+        );
+        assert_eq!(
+            plan.inline.text,
+            "Check `~/Repositories/batonbird/src/daemon/trace_observer.rs:10-20`, `src/foo.rs:5`, Team Ops, and `1af51022`."
+        );
+
+        let links_text = concat!(
+            "Ref [Doc](https://example.com/pages/abc123)），但当前**没有阅读权限**（打开跳申请页）\n",
+            "Wiki [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))，推荐\n",
+            "Home https://docs.rs/serde/latest/serde/。"
+        );
+        let extracted = extract_unique_web_links_outside_code(links_text);
+        let urls: Vec<&str> = extracted.iter().map(|(_, u)| u.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/pages/abc123",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+                "https://docs.rs/serde/latest/serde/",
+            ]
         );
     }
 }

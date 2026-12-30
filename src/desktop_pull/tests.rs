@@ -758,7 +758,8 @@ fn ipc_server_reserves_control_slots_when_wait_quota_is_full() {
             &DesktopIpcRequest::Drain {
                 timeout_secs: Some(5),
                 wait_idle_secs: None,
-                cancel: false
+                cancel: false,
+                headless_only: false,
             }
         )
         .unwrap()["ok"],
@@ -777,6 +778,7 @@ fn ipc_server_reserves_control_slots_when_wait_quota_is_full() {
                 timeout_secs: Some(5),
                 wait_idle_secs: None,
                 cancel: false,
+                headless_only: false,
             },
         )
         .unwrap()

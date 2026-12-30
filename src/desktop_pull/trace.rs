@@ -479,6 +479,7 @@ impl DesktopTraceSession {
                                             crate::daemon::trace_observer::format_waiting_label(
                                                 loc,
                                                 pending_subagents,
+                                                *pending_background_task,
                                                 pending_background_label.as_deref(),
                                             );
                                         trace.apply(

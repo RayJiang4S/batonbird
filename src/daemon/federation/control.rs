@@ -425,8 +425,13 @@ pub(crate) fn collect_local_topology_snapshot(
                 .find(|l| l["lane_key"].as_str() == Some(&r.spec.lane_key))
         });
         let ov = ctx.overrides.get(&r.spec.lane_key);
-        let (_, model_label, _, _, _) =
-            effective_lane_model_and_pool(r, ov.as_ref(), &catalog, ctx.daemon.default_locale);
+        let hot_route = slash::refresh_hot_desktop_route(&ctx.daemon, r);
+        let (_, model_label, _, _, _) = effective_lane_model_and_pool(
+            &hot_route,
+            ov.as_ref(),
+            &catalog,
+            ctx.daemon.default_locale,
+        );
         routes.push(RemoteRouteSummary {
             lane_key: r.spec.lane_key.clone(),
             bot_actor: r.bot.actor_key.clone(),
@@ -719,6 +724,42 @@ fn handle_remote_stop(
     )
 }
 
+fn quota_for_control_rpc(
+    fed: &FederationManager,
+    cold_wait: Option<Duration>,
+) -> Option<QuotaSnapshot> {
+    let store = fed.quota_store()?;
+    if let Some((snap, fresh)) = store.cached_latest() {
+        if !fresh {
+            let store_bg = Arc::clone(&store);
+            let _ = thread::Builder::new()
+                .name("fed-quota-swr".to_owned())
+                .spawn(move || {
+                    let _ = store_bg.get_or_refresh();
+                });
+        }
+        return Some(snap);
+    }
+    let store_bg = Arc::clone(&store);
+    if let Some(wait) = cold_wait {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = thread::Builder::new()
+            .name("fed-quota-cold".to_owned())
+            .spawn(move || {
+                let snap = store_bg.get_or_refresh();
+                let _ = tx.send(snap);
+            });
+        rx.recv_timeout(wait).ok()
+    } else {
+        let _ = thread::Builder::new()
+            .name("fed-quota-cold".to_owned())
+            .spawn(move || {
+                let _ = store_bg.get_or_refresh();
+            });
+        None
+    }
+}
+
 /// Spoke-side handler for all `/v1/federation/control/*` RPCs.
 pub(crate) fn handle_control_rpc(
     ctx: &Arc<DesktopIpcContext>,
@@ -795,9 +836,7 @@ pub(crate) fn handle_control_rpc(
         }
         PATH_CONTROL_QUOTA => {
             let now_epoch = now_epoch_secs();
-            let snap = fed
-                .quota_store()
-                .and_then(|s| s.cached_latest().map(|(q, _)| q));
+            let snap = quota_for_control_rpc(fed, Some(Duration::from_millis(2000)));
             match snap {
                 Some(q) => (
                     200,
@@ -849,9 +888,7 @@ pub(crate) fn handle_control_rpc(
                         .filter(|r| r.spec.mode.is_live())
                         .cloned()
                         .collect();
-                    let quota = fed
-                        .quota_store()
-                        .and_then(|s| s.cached_latest().map(|(q, _)| q));
+                    let quota = quota_for_control_rpc(fed, None);
                     let catalog = ctx.model_catalog.cached_agy();
                     slash::find_target_route_or_clone(
                         &ctx.daemon,
@@ -923,9 +960,7 @@ pub(crate) fn handle_control_rpc(
                     } else {
                         json!([])
                     };
-                    let quota = fed
-                        .quota_store()
-                        .and_then(|s| s.cached_latest().map(|(q, _)| q));
+                    let quota = quota_for_control_rpc(fed, Some(Duration::from_millis(2500)));
                     let v2 = slash::build_status_v2_panel_in(
                         &ctx.daemon,
                         &live_routes,
@@ -981,10 +1016,12 @@ pub(crate) fn handle_control_rpc(
                         );
                         msg
                     });
-                    let quota = fed
-                        .quota_store()
-                        .and_then(|s| s.cached_latest().map(|(q, _)| q));
-                    let updated_ov = ctx.overrides.get(&target.spec.lane_key);
+                    let quota = quota_for_control_rpc(fed, Some(Duration::from_millis(2500)));
+                    let updated_ov = crate::daemon::overrides::effective_override_for_target(
+                        &ctx.overrides,
+                        Some(&ctx.clones),
+                        &target.spec.lane_key,
+                    );
                     let v2 = slash_model::build_model_v2_panel_in(
                         &target,
                         updated_ov.as_ref(),
@@ -1221,7 +1258,11 @@ pub(crate) fn handle_control_rpc(
                             else {
                                 return (400, json!({"ok": false, "error": "unsupported_engine"}));
                             };
-                            let cur_ov = ctx.overrides.get(&target.spec.lane_key);
+                            let cur_ov = crate::daemon::overrides::effective_override_for_target(
+                                &ctx.overrides,
+                                Some(&ctx.clones),
+                                &target.spec.lane_key,
+                            );
                             let cur_eng = crate::daemon::overrides::effective_engine_for_route(
                                 &target,
                                 cur_ov.as_ref(),
@@ -1229,9 +1270,8 @@ pub(crate) fn handle_control_rpc(
                             if !matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
                                 && eng != cur_eng
                             {
-                                let quota = fed
-                                    .quota_store()
-                                    .and_then(|s| s.cached_latest().map(|(q, _)| q));
+                                let quota =
+                                    quota_for_control_rpc(fed, Some(Duration::from_millis(2500)));
                                 let confirm_v2 = slash_model::build_engine_switch_confirm_v2_in(
                                     &target,
                                     cur_ov.as_ref(),
@@ -1334,10 +1374,12 @@ pub(crate) fn handle_control_rpc(
                             &target.spec.lane_key,
                         );
                     }
-                    let quota = fed
-                        .quota_store()
-                        .and_then(|s| s.cached_latest().map(|(q, _)| q));
-                    let updated_ov = ctx.overrides.get(&target.spec.lane_key);
+                    let quota = quota_for_control_rpc(fed, Some(Duration::from_millis(2500)));
+                    let updated_ov = crate::daemon::overrides::effective_override_for_target(
+                        &ctx.overrides,
+                        Some(&ctx.clones),
+                        &target.spec.lane_key,
+                    );
                     let v2 = slash_model::build_model_v2_panel_in(
                         &target,
                         updated_ov.as_ref(),

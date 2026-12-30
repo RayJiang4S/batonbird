@@ -946,17 +946,19 @@ fn build_catalog_select_options(
             })
         })
         .collect();
-    if opts.is_empty() {
-        opts.push(json!({
-            "label": truncate_choice_name(cur_id),
-            "value": cur_id,
-            "description": "当前模型",
-            "default": true
-        }));
-    } else if !opts.iter().any(|o| o["default"] == true)
-        && let Some(first) = opts.first_mut()
-    {
-        first["default"] = json!(true);
+    if !opts.iter().any(|o| o["default"] == true) && !cur_id.trim().is_empty() {
+        if opts.len() >= 25 {
+            opts.truncate(24);
+        }
+        opts.insert(
+            0,
+            json!({
+                "label": truncate_choice_name(cur_id),
+                "value": cur_id,
+                "description": locale.pick("Current model", "当前模型"),
+                "default": true
+            }),
+        );
     }
     opts
 }
@@ -1728,6 +1730,7 @@ fn spawn_model_panel_refresh(
     let api = Arc::clone(ctx.api);
     let quota_store = Arc::clone(ctx.quota_store);
     let overrides = Arc::clone(ctx.overrides);
+    let clones = ctx.clones.cloned();
     let catalog = Arc::clone(ctx.model_catalog);
     let target_owned = target.clone();
     let notice_owned = notice.map(str::to_owned);
@@ -1737,7 +1740,11 @@ fn spawn_model_panel_refresh(
         .name(thread_name.to_owned())
         .spawn(move || {
             let fresh = quota_store.get_or_refresh();
-            let latest_ov = overrides.get(&target_owned.spec.lane_key);
+            let latest_ov = super::overrides::effective_override_for_target(
+                &overrides,
+                clones.as_ref(),
+                &target_owned.spec.lane_key,
+            );
             let fresh_v2 = build_model_v2_panel_in(
                 &target_owned,
                 latest_ov.as_ref(),
@@ -1765,7 +1772,11 @@ pub(crate) fn respond_model_panel_with_swr_in(
     locale: Locale,
 ) {
     let cached = ctx.quota_store.cached_latest();
-    let updated_ov = ctx.overrides.get(&target.spec.lane_key);
+    let updated_ov = super::overrides::effective_override_for_target(
+        ctx.overrides,
+        ctx.clones,
+        &target.spec.lane_key,
+    );
     match cached {
         Some((snap, true)) => {
             let v2 = build_model_v2_panel_in(
@@ -2661,5 +2672,180 @@ mod tests {
         assert!(!saved_s.contains("⏳"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_select_preserves_missing_current_model_and_caps_at_25() {
+        let models: Vec<ModelGroup> = (0..25)
+            .map(|i| ModelGroup {
+                base_id: format!("model-{i}"),
+                display_name: format!("Model {i}"),
+                efforts: vec!["high".to_owned()],
+                default_effort: "high".to_owned(),
+                is_orchestrator: false,
+                planner_base: None,
+                pool: QuotaPool::Gemini,
+            })
+            .collect();
+        let en = build_catalog_select_options(&models, "custom-missing", None, Locale::En, None);
+        assert_eq!(en.len(), 25);
+        assert_eq!(en[0]["value"], "custom-missing");
+        assert_eq!(en[0]["default"], true);
+        assert_eq!(en[0]["description"], "Current model");
+        assert_eq!(en[1]["default"], false);
+
+        let zh = build_catalog_select_options(&models, "custom-missing", None, Locale::ZhCn, None);
+        assert_eq!(zh[0]["value"], "custom-missing");
+        assert_eq!(zh[0]["default"], true);
+        assert_eq!(zh[0]["description"], "当前模型");
+        assert_eq!(zh[1]["default"], false);
+    }
+
+    #[test]
+    fn has_active_override_and_clone_record_fallback_match_baselines() {
+        let dir = std::env::temp_dir().join(format!(
+            "bb-ov-baseline-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let daemon = sample_daemon(&dir);
+        let agy_route = find_route_by_lane_key(&daemon, "batonbird-solo").unwrap();
+        let codex_route = find_route_by_lane_key(&daemon, "family-codex").unwrap();
+
+        let agy_baseline = LaneRuntimeOverride {
+            engine: Some(ActiveEngine::Agy),
+            model: Some(MODEL.to_owned()),
+            planner: default_planner_for_agy_model(MODEL).map(str::to_owned),
+            ..LaneRuntimeOverride::default()
+        };
+        assert!(!has_active_override(agy_route, Some(&agy_baseline)));
+        let agy_switched = LaneRuntimeOverride {
+            engine: Some(ActiveEngine::Agy),
+            model: Some("gemini-4-neon-high".to_owned()),
+            ..LaneRuntimeOverride::default()
+        };
+        assert!(has_active_override(agy_route, Some(&agy_switched)));
+
+        if let DaemonRuntimeSpec::Codex {
+            model,
+            effort,
+            fast,
+            ..
+        } = &codex_route.spec.runtime
+        {
+            let codex_baseline = LaneRuntimeOverride {
+                engine: Some(ActiveEngine::Codex),
+                model: Some(model.clone()),
+                effort: Some(effort.clone()),
+                fast: Some(*fast),
+                ..LaneRuntimeOverride::default()
+            };
+            assert!(!has_active_override(codex_route, Some(&codex_baseline)));
+            let codex_switched = LaneRuntimeOverride {
+                engine: Some(ActiveEngine::Codex),
+                model: Some("other-codex".to_owned()),
+                ..LaneRuntimeOverride::default()
+            };
+            assert!(has_active_override(codex_route, Some(&codex_switched)));
+        } else {
+            panic!("expected codex route");
+        }
+
+        // `effective_override_for_target` reads persisted headless `CloneRecord` when overrides is empty.
+        let clones =
+            Arc::new(crate::daemon::clone::CloneRegistry::open(&dir.join("state")).unwrap());
+        let overrides = RuntimeOverridesStore::open(&dir.join("state"));
+        clones
+            .insert(crate::daemon::clone::CloneRecord {
+                clone_id: "clone-baseline-1".to_owned(),
+                owner_bot: "batonbird".to_owned(),
+                parent_channel: 100,
+                thread_id: 9001,
+                name: "Baseline Clone".to_owned(),
+                engine: ActiveEngine::Agy,
+                model: Some(MODEL.to_owned()),
+                planner: default_planner_for_agy_model(MODEL).map(str::to_owned),
+                effort: None,
+                fast: None,
+                trust_domain: "personal".to_owned(),
+                status: crate::daemon::clone::CloneStatus::Active,
+                engine_sessions: std::collections::BTreeMap::new(),
+                last_active_engine: None,
+                cwd: dir.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: std::collections::BTreeSet::new(),
+                linked_roots: std::collections::BTreeSet::new(),
+                created_epoch: 100,
+                archived_epoch: None,
+                watermark: 9001,
+                desktop_actor: None,
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                transport: Some(crate::daemon_config::TransportMode::Persistent),
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::default(),
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: None,
+            })
+            .unwrap();
+        assert!(overrides.get("clone-baseline-1").is_none());
+        let eff = super::super::overrides::effective_override_for_target(
+            &overrides,
+            Some(&clones),
+            "clone-baseline-1",
+        )
+        .expect("should read CloneRecord");
+        assert_eq!(eff.model.as_deref(), Some(MODEL));
+        assert!(!has_active_override(agy_route, Some(&eff)));
+
+        // Resetting a Codex clone back to AGY clears `rec.engine` even when `engine_sessions` are preserved.
+        clones
+            .sync_override_from_slash(
+                "clone-baseline-1",
+                Some(LaneRuntimeOverride {
+                    engine: Some(ActiveEngine::Codex),
+                    model: Some("gpt-5".to_owned()),
+                    ..LaneRuntimeOverride::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            clones.get("clone-baseline-1").unwrap().engine,
+            ActiveEngine::Codex
+        );
+        clones
+            .sync_override_from_slash(
+                "clone-baseline-1",
+                Some(LaneRuntimeOverride {
+                    engine_sessions: std::iter::once(("codex".to_owned(), "sid-1".to_owned()))
+                        .collect(),
+                    ..LaneRuntimeOverride::default()
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            clones.get("clone-baseline-1").unwrap().engine,
+            ActiveEngine::Agy
+        );
+
+        // Synthesized headless clone route places `rec.model` at index 0.
+        let rec = clones.get("clone-baseline-1").unwrap();
+        let synth = crate::daemon::clone::synthesize_compiled_route(&daemon, &rec).unwrap();
+        if let DaemonRuntimeSpec::Agy { models, .. } = synth.spec.runtime {
+            assert_eq!(models.first().map(String::as_str), Some(MODEL));
+        } else {
+            panic!("expected agy synthesized route");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -456,7 +456,14 @@ impl CloneRegistry {
             return Ok(());
         };
         if let Some(o) = ov {
-            if let Some(e) = o.engine {
+            let all_active_none = o.engine.is_none()
+                && o.model.is_none()
+                && o.planner.is_none()
+                && o.effort.is_none()
+                && o.fast.is_none();
+            if all_active_none {
+                rec.engine = ActiveEngine::Agy;
+            } else if let Some(e) = o.engine {
                 rec.engine = e;
             }
             rec.model = o.model;
@@ -1370,7 +1377,16 @@ pub fn synthesize_compiled_route(
                 }),
         }
     } else {
-        let (profile, worker, models) = fallback_agy_ids(daemon, bot.bot);
+        let (profile, worker, mut models) = fallback_agy_ids(daemon, bot.bot);
+        if let Some(m) = rec
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            && !models.iter().any(|existing| existing == m)
+        {
+            models.insert(0, m.to_owned());
+        }
         let agy_exe = fallback_agy_executable(daemon);
         let conv = rec
             .engine_sessions
@@ -3249,21 +3265,27 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
             initial_brief,
         };
         ctx.clones.insert(rec.clone())?;
-        let _ = ctx.overrides.set_for_lanes(
-            std::slice::from_ref(&clone_id),
-            LaneRuntimeOverride {
-                engine: Some(engine),
-                model,
-                planner,
-                effort,
-                fast: None,
-                engine_sessions: BTreeMap::new(),
-                fresh_engines: std::collections::BTreeSet::new(),
-                last_active_engine: None,
-                updated_epoch: now_epoch_secs(),
-                ..LaneRuntimeOverride::default()
-            },
-        );
+        let differs_from_agy_baseline = engine != ActiveEngine::Agy
+            || model.as_deref() != Some(MODEL)
+            || planner.as_deref() != default_planner_for_agy_model(MODEL)
+            || effort.is_some();
+        if differs_from_agy_baseline {
+            let _ = ctx.overrides.set_for_lanes(
+                std::slice::from_ref(&clone_id),
+                LaneRuntimeOverride {
+                    engine: Some(engine),
+                    model,
+                    planner,
+                    effort,
+                    fast: None,
+                    engine_sessions: BTreeMap::new(),
+                    fresh_engines: std::collections::BTreeSet::new(),
+                    last_active_engine: None,
+                    updated_epoch: now_epoch_secs(),
+                    ..LaneRuntimeOverride::default()
+                },
+            );
+        }
 
         let owner_label = ctx.daemon.actor_display_name(owner);
         let intro = match ctx.daemon.default_locale {

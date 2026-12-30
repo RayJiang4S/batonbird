@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) const OVERRIDES_FILE: &str = "runtime-overrides.json";
@@ -275,11 +275,70 @@ pub fn has_active_override(route: &CompiledRoute, ov: Option<&LaneRuntimeOverrid
         return false;
     };
     let default_eng = default_engine_for_route(route);
-    o.engine.is_some_and(|e| e != default_eng)
-        || o.model.is_some()
-        || o.planner.is_some()
-        || o.effort.is_some()
-        || o.fast.is_some()
+    if o.engine.is_some_and(|e| e != default_eng) {
+        return true;
+    }
+    match &route.spec.runtime {
+        DaemonRuntimeSpec::Agy { .. } => {
+            o.model.as_deref().is_some_and(|m| m != crate::neon::MODEL)
+                || o.planner.as_deref().is_some_and(|p| {
+                    Some(p) != crate::neon::default_planner_for_agy_model(crate::neon::MODEL)
+                })
+                || o.effort.is_some()
+                || o.fast.is_some()
+        }
+        DaemonRuntimeSpec::Codex {
+            model,
+            effort,
+            fast,
+            ..
+        } => {
+            o.model.as_deref().is_some_and(|m| m != model.as_str())
+                || o.effort.as_deref().is_some_and(|e| e != effort.as_str())
+                || o.fast.is_some_and(|f| f != *fast)
+                || o.planner.is_some()
+        }
+        DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => {
+            o.model
+                .as_deref()
+                .is_some_and(|m| desktop_model.as_deref() != Some(m))
+                || o.planner.is_some()
+                || o.effort.is_some()
+                || o.fast.is_some()
+        }
+    }
+}
+
+/// Resolve the effective override for a route or headless clone target, falling
+/// back to persisted `CloneRecord` metadata when no explicit override entry exists.
+pub(crate) fn effective_override_for_target(
+    overrides: &RuntimeOverridesStore,
+    clones: Option<&Arc<super::clone::CloneRegistry>>,
+    lane_key: &str,
+) -> Option<LaneRuntimeOverride> {
+    if let Some(ov) = overrides.get(lane_key) {
+        return Some(ov);
+    }
+    let rec = clones.and_then(|reg| reg.get(lane_key))?;
+    if rec.desktop_actor.is_some() {
+        return None;
+    }
+    let has_data = rec.engine != ActiveEngine::Agy
+        || rec.model.is_some()
+        || rec.planner.is_some()
+        || rec.effort.is_some()
+        || rec.fast.is_some()
+        || !rec.engine_sessions.is_empty();
+    has_data.then_some(LaneRuntimeOverride {
+        engine: Some(rec.engine),
+        model: rec.model,
+        planner: rec.planner,
+        effort: rec.effort,
+        fast: rec.fast,
+        engine_sessions: rec.engine_sessions,
+        last_active_engine: rec.last_active_engine,
+        ..LaneRuntimeOverride::default()
+    })
 }
 
 pub fn effective_route_desktop_conversation(

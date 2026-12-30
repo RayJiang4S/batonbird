@@ -2,6 +2,22 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.21.1`
+
+- **P0 Hub-to-Spoke slash routing fix (`src/daemon/slash.rs`)**:
+  - Remove the unrelated local-route fallback arms from `find_target_route` so local matching checks only exact `channel_id` bindings.
+  - Unblock `resolve_channel_route_owner` for remote same-owner routes and clones across `/model` (and autocomplete), `/status current`, `/stop`, `/compact`, and `/cmd` (and autocomplete), and enforce fail-closed unbound-channel handling without touching unrelated local assistants.
+- **Clone baseline override parity (`src/daemon/overrides.rs`, `src/daemon/clone.rs`, `src/daemon/slash_model.rs`, `src/daemon/slash.rs`)**:
+  - Compare `has_active_override` against each route's real baseline (`MODEL` + default planner for AGY, configured baseline for Codex, `desktop_model` for `DesktopPull`) instead of reporting any stored default field as overridden.
+  - Skip writing redundant `runtime-overrides.json` entries on default AGY `clone spawn`, reset `CloneRecord.engine` back to AGY after post-reset `sync_override_from_slash` when all active fields are cleared, and prepend `rec.model` in synthesized headless clone `models`.
+  - Introduce `effective_override_for_target` so `/status`, `/model`, SWR quota refreshes, and engine confirmation panels read persisted headless `CloneRecord` metadata when no explicit override exists.
+- **Preserve current model in `/model` dropdown (`src/daemon/slash_model.rs`)**:
+  - Never mark an unrelated `opts[0]` as `"default": true` when `cur_id` is absent from the catalog; instead insert `cur_id` at index `0` (truncating to `24` items before insert to honor Discord's 25-option cap) with localized `Current model` description.
+- **Spoke hot desktop route & cold/stale quota refresh (`src/daemon/federation/control.rs`)**:
+  - Apply `refresh_hot_desktop_route` during `collect_local_topology_snapshot` so hot-reloaded `desktop_model` values propagate accurately to the Hub.
+  - Add bounded `quota_for_control_rpc` SWR/cold-warm helpers for remote `/quota`, `/model` autocomplete, `/status`, `/model`, and model component callbacks, and read `effective_override_for_target` on Spoke model panels and engine switches.
+- Add end-to-end Hub+Spoke slash routing tests (desktop route, persistent AGY clone, all 5 commands, autocomplete, unbound fail-closed, hot `desktop_model` topology sync, cold `QuotaStore` warming), dropdown-miss tests, and clone baseline override parity tests.
+
 ## `v0.21.0`
 
 - **Scoped read-only channel member lookup (`batonbird members`, `src/preview/http.rs`, `src/desktop_pull/ipc.rs`, `src/daemon/cli.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/mod.rs`)**:

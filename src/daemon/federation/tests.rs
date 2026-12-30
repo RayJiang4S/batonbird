@@ -1911,3 +1911,669 @@ fn global_quota_and_jobs_panels_render_remote_degraded_without_blocking_local() 
     assert!(st_str.contains("partner-mac"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hub_to_spoke_slash_routing_all_commands_unbound_fail_closed_hot_model_and_cold_quota() {
+    use crate::daemon::{
+        clone::{CloneRecord, CloneStatus},
+        engines::ActiveEngine,
+        overrides::LaneRuntimeOverride,
+        quota::QuotaStore,
+        slash::{
+            ParsedSlashInteraction, RouteOwner, SlashContext, SlashInteractionKind,
+            handle_slash_interaction, resolve_channel_route_owner,
+        },
+    };
+    use crate::daemon_config::{DesktopDeliveryMode, DesktopReplyMode, MirrorScope, TransportMode};
+    use crate::neon::{MODEL, PLANNER};
+    use crate::preview::{DiscordPreview, PreviewHttp};
+    use std::io::Read;
+
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+
+    // Build Hub with local AGY route `hub-lead-solo` (channel 100) overridden to `gemini-4-neon-high`.
+    let hub_dir = temp_dir("hub-slash-e2e");
+    let hub_state = hub_dir.join("state");
+    fs::create_dir_all(&hub_state).unwrap();
+    let hub_cfg = json!({
+        "version": 1,
+        "locale": "en",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": hub_state,
+        "bots": [{
+            "actor_key": "hub-lead",
+            "bot": 10,
+            "display_name": "Hub Lead",
+            "keychain_service": "s",
+            "keychain_account": "a"
+        }],
+        "routes": [{
+            "lane_key": "hub-lead-solo",
+            "channel": 100,
+            "bot_actor": "hub-lead",
+            "trust_domain": "personal",
+            "surface": {"kind": "private_solo"},
+            "runtime": {
+                "kind": "agy",
+                "cwd": hub_dir,
+                "executable": crate::platform::paths::test_dummy_executable(),
+                "conversation": "11111111-1111-4111-8111-111111111111",
+                "profile": 7,
+                "worker": 6,
+                "models": [MODEL]
+            }
+        }]
+    });
+    let hub_daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&hub_cfg).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let hub_peer_cfg = FederationNodeConfig {
+        node_id: "spoke-work".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["work".to_owned()],
+        secret_env: Some("BB_TEST_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let hub_fed = Arc::new(
+        FederationManager::open_with_config(
+            FederationConfig {
+                enabled: true,
+                node_id: "hub-main".to_owned(),
+                listen_addr: "127.0.0.1:0".to_owned(),
+                keychain_service: None,
+                default_reply_ttl_secs: 1800,
+                max_clock_skew_secs: 60,
+                max_body_bytes: 131_072,
+                nodes: vec![hub_peer_cfg],
+            },
+            &hub_state,
+            BTreeMap::from([("spoke-work".to_owned(), secret.clone())]),
+        )
+        .unwrap(),
+    );
+    let hub_overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+        &hub_state,
+    ));
+    hub_overrides
+        .set_for_lanes(
+            &["hub-lead-solo".to_owned()],
+            LaneRuntimeOverride {
+                engine: Some(ActiveEngine::Agy),
+                model: Some("gemini-4-neon-high".to_owned()),
+                ..LaneRuntimeOverride::default()
+            },
+        )
+        .unwrap();
+    let hub_clones = Arc::new(super::super::clone::CloneRegistry::open(&hub_state).unwrap());
+    let hub_model_catalog = Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+        Duration::from_secs(1200),
+        None,
+    ));
+    let hub_telemetry = Arc::new(DaemonTelemetry::new(&hub_daemon));
+    let hub_ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&hub_daemon),
+        hub: None,
+        telemetry: Arc::clone(&hub_telemetry),
+        socket_path: hub_dir.join("hub.sock"),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::clone(&hub_clones),
+        conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+        overrides: Arc::clone(&hub_overrides),
+        model_catalog: Arc::clone(&hub_model_catalog),
+        explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(super::super::ask::AskStore::new()),
+        session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+        federation: Some(Arc::clone(&hub_fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+    let hub_srv = spawn_federation_server(Arc::clone(&hub_ctx), Arc::clone(&hub_ctx.stopping))
+        .unwrap()
+        .unwrap();
+    let hub_addr = hub_srv.local_addr.unwrap();
+
+    // Build outbound-only Spoke with `spoke-work-solo` (DesktopPull ch 200) and persistent AGY clone (thread 201).
+    let spoke_dir = temp_dir("spoke-slash-e2e");
+    let spoke_state = spoke_dir.join("state");
+    let spoke_queue = spoke_dir.join("q-work");
+    fs::create_dir_all(&spoke_state).unwrap();
+    fs::create_dir_all(&spoke_queue).unwrap();
+    let spoke_cfg = json!({
+        "version": 1,
+        "locale": "en",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": spoke_state,
+        "bots": [{
+            "actor_key": "spoke-work",
+            "bot": 20,
+            "display_name": "Spoke Work",
+            "keychain_service": "s",
+            "keychain_account": "b"
+        }],
+        "routes": [{
+            "lane_key": "spoke-work-solo",
+            "channel": 200,
+            "bot_actor": "spoke-work",
+            "trust_domain": "work",
+            "surface": {"kind": "private_solo"},
+            "runtime": {
+                "kind": "desktop_pull",
+                "queue_dir": spoke_queue,
+                "conversation": "22222222-2222-4222-8222-222222222222",
+                "desktop_model": MODEL
+            }
+        }]
+    });
+    let spoke_daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&spoke_cfg).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let spoke_peer_cfg = FederationNodeConfig {
+        node_id: "hub-main".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["work".to_owned()],
+        tunnel_url: Some(format!("ws://{hub_addr}{PATH_TUNNEL}")),
+        secret_env: Some("BB_TEST_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let spoke_fed = Arc::new(
+        FederationManager::open_with_config(
+            FederationConfig {
+                enabled: true,
+                node_id: "spoke-work".to_owned(),
+                listen_addr: String::new(),
+                keychain_service: None,
+                default_reply_ttl_secs: 1800,
+                max_clock_skew_secs: 60,
+                max_body_bytes: 131_072,
+                nodes: vec![spoke_peer_cfg.clone()],
+            },
+            &spoke_state,
+            BTreeMap::from([("hub-main".to_owned(), secret)]),
+        )
+        .unwrap(),
+    );
+    // Cold QuotaStore with no executables and missing cache files so refresh completes immediately.
+    let spoke_quota = Arc::new(QuotaStore::new(
+        Duration::from_secs(60),
+        None,
+        spoke_dir.join("missing-grok.json"),
+        spoke_dir.join("missing-codex.json"),
+    ));
+    spoke_fed.set_quota_store(Arc::clone(&spoke_quota));
+    let spoke_clones = Arc::new(super::super::clone::CloneRegistry::open(&spoke_state).unwrap());
+    spoke_clones
+        .insert(CloneRecord {
+            clone_id: "clone-spoke-work-1".to_owned(),
+            owner_bot: "spoke-work".to_owned(),
+            parent_channel: 200,
+            thread_id: 201,
+            name: "Work Clone".to_owned(),
+            engine: ActiveEngine::Agy,
+            model: Some(MODEL.to_owned()),
+            planner: Some(PLANNER.to_owned()),
+            effort: None,
+            fast: None,
+            trust_domain: "work".to_owned(),
+            status: CloneStatus::Active,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            cwd: spoke_dir.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            linked_clones: std::collections::BTreeSet::new(),
+            linked_roots: std::collections::BTreeSet::new(),
+            created_epoch: 100,
+            archived_epoch: None,
+            watermark: 201,
+            desktop_actor: None,
+            desktop_conversation: None,
+            desktop_transcript_path: None,
+            pending_fork: false,
+            transport: Some(TransportMode::Persistent),
+            mirror_desktop_turns: false,
+            mirror_scope: MirrorScope::default(),
+            desktop_delivery: DesktopDeliveryMode::Pull,
+            desktop_reply_mode: DesktopReplyMode::Manual,
+            initial_brief: None,
+        })
+        .unwrap();
+    let spoke_hub = Arc::new(DesktopHub::new(BTreeMap::from([(
+        "spoke-work".to_owned(),
+        DesktopQueue::open(&spoke_queue).unwrap(),
+    )])));
+    let spoke_ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&spoke_daemon),
+        hub: Some(spoke_hub),
+        telemetry: Arc::new(DaemonTelemetry::new(&spoke_daemon)),
+        socket_path: spoke_dir.join("spoke.sock"),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::clone(&spoke_clones),
+        conv_locks: Arc::new(super::super::turn::ConversationLocks::default()),
+        overrides: Arc::new(super::super::overrides::RuntimeOverridesStore::open(
+            &spoke_state,
+        )),
+        model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(1200),
+            None,
+        )),
+        explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(super::super::ask::AskStore::new()),
+        session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+        federation: Some(Arc::clone(&spoke_fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+    let spoke_srv =
+        spawn_federation_server(Arc::clone(&spoke_ctx), Arc::clone(&spoke_ctx.stopping))
+            .unwrap()
+            .unwrap();
+
+    // Wait for Reverse-WSS tunnel + initial TopologySync covering both route 200 and clone 201.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && (hub_fed.topology.resolve_channel_owner(200).is_none()
+            || hub_fed.topology.resolve_channel_owner(201).is_none())
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(hub_fed.tunnels.has_session("spoke-work"));
+
+    // Capturing Discord API fixture for Hub slash interactions.
+    let callbacks: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let patches: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    struct SlashCapMw {
+        callbacks: Arc<Mutex<Vec<(String, Value)>>>,
+        patches: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+    impl ureq::middleware::Middleware for SlashCapMw {
+        fn handle(
+            &self,
+            req: ureq::http::Request<ureq::SendBody>,
+            _: ureq::middleware::MiddlewareNext,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let path = req.uri().path().to_owned();
+            let method = req.method().as_str().to_owned();
+            let mut buf = Vec::new();
+            let _ = req.into_body().into_reader().read_to_end(&mut buf);
+            let val: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+            if path.ends_with("/callback") {
+                self.callbacks.lock().unwrap().push((path, val));
+            } else if method == "PATCH" && path.contains("/messages/@original") {
+                self.patches.lock().unwrap().push((path, val));
+            }
+            let body = json!({"id":"10","bot":true}).to_string();
+            Ok(ureq::http::Response::builder()
+                .status(200)
+                .body(ureq::Body::builder().data(body.into_bytes()))?)
+        }
+    }
+    let hub_api = Arc::new(
+        DiscordPreview::connect(
+            PreviewHttp::fixture(SlashCapMw {
+                callbacks: Arc::clone(&callbacks),
+                patches: Arc::clone(&patches),
+            }),
+            std::num::NonZeroU64::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let hub_quota = Arc::new(QuotaStore::new(
+        Duration::from_secs(60),
+        None,
+        hub_dir.join("missing-grok.json"),
+        hub_dir.join("missing-codex.json"),
+    ));
+    hub_quota.seed_cache_for_test(crate::daemon::quota::QuotaSnapshot {
+        fetched_epoch: now_epoch_secs(),
+        ..Default::default()
+    });
+    let cancellers = BTreeMap::new();
+    let pagination = Arc::new(super::super::pagination::PaginationStore::new());
+    let echo_store = Arc::new(super::super::media::TranscriptEchoStore::new());
+    let slash_ctx = SlashContext {
+        daemon: &hub_daemon,
+        api: &hub_api,
+        live_routes: &hub_daemon.routes,
+        cancellers: &cancellers,
+        collab_ledger: None,
+        desktop_hub: None,
+        telemetry: &hub_telemetry,
+        overrides: &hub_overrides,
+        quota_store: &hub_quota,
+        model_catalog: &hub_model_catalog,
+        pagination: &pagination,
+        echo_store: &echo_store,
+        clones: Some(&hub_clones),
+        ipc_ctx: Some(&hub_ctx),
+        socket_path: &hub_ctx.socket_path,
+        readonly_slash_viewers: &[],
+    };
+
+    // 1. Exact channel owner resolution (zero fallback hijack to local `hub-lead-solo`).
+    assert_eq!(
+        resolve_channel_route_owner(&slash_ctx, 100),
+        Some(RouteOwner::Local)
+    );
+    assert_eq!(
+        resolve_channel_route_owner(&slash_ctx, 200),
+        Some(RouteOwner::RemoteNode {
+            node_id: "spoke-work".to_owned(),
+            lane_key: "spoke-work-solo".to_owned(),
+            online: true,
+        })
+    );
+    assert_eq!(
+        resolve_channel_route_owner(&slash_ctx, 201),
+        Some(RouteOwner::RemoteNode {
+            node_id: "spoke-work".to_owned(),
+            lane_key: "clone-spoke-work-1".to_owned(),
+            online: true,
+        })
+    );
+    assert_eq!(resolve_channel_route_owner(&slash_ctx, 999_999), None);
+
+    let wait_patch = |patches: &Arc<Mutex<Vec<(String, Value)>>>, expect_len: usize| -> Value {
+        let dl = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl {
+            let g = patches.lock().unwrap();
+            if g.len() >= expect_len {
+                return g[expect_len - 1].1.clone();
+            }
+            drop(g);
+            thread::sleep(Duration::from_millis(15));
+        }
+        panic!("timed out waiting for patch #{expect_len}");
+    };
+    let make_slash = |id: &str,
+                      ch: u64,
+                      kind: SlashInteractionKind,
+                      cmd: &str,
+                      opts: BTreeMap<String, String>| {
+        ParsedSlashInteraction {
+            kind,
+            interaction_id: id.to_owned(),
+            application_id: "10".to_owned(),
+            token: format!("tok-{id}"),
+            channel_id: ch,
+            user_id: Some(1),
+            is_owner: true,
+            locale: Some("en-US".to_owned()),
+            guild_locale: None,
+            command_name: cmd.to_owned(),
+            string_options: opts,
+            bool_options: BTreeMap::new(),
+            focused_value: String::new(),
+        }
+    };
+
+    // 2. `/model` on Spoke desktop (200) & persistent AGY clone (201) + cold QuotaStore warmed.
+    assert!(spoke_quota.cached_latest().is_none());
+    handle_slash_interaction(
+        &slash_ctx,
+        make_slash(
+            "1001",
+            200,
+            SlashInteractionKind::Command,
+            "model",
+            BTreeMap::new(),
+        ),
+    );
+    let p_m200_val = wait_patch(&patches, 1);
+    let p_m200 = p_m200_val.to_string();
+    assert!(
+        p_m200.contains("`Orchestrator (Neon) · high` · default"),
+        "got {p_m200}"
+    );
+    assert!(p_m200.contains("spoke-work"), "got {p_m200}");
+    assert!(
+        p_m200.contains("bb:model_sel:spoke-work-solo"),
+        "got {p_m200}"
+    );
+    assert!(!p_m200.contains("hub-lead-solo"), "got {p_m200}");
+    assert!(!p_m200.contains("Hub Lead"), "got {p_m200}");
+    assert!(
+        p_m200.contains("\"default\":true,\"description\":\"App settings\",\"label\":\"Orchestrator (Neon)\",\"value\":\"gemini-pro-orchestrator-neon\""),
+        "default dropdown option wrong: {p_m200}"
+    );
+
+    handle_slash_interaction(
+        &slash_ctx,
+        make_slash(
+            "1002",
+            201,
+            SlashInteractionKind::Command,
+            "model",
+            BTreeMap::new(),
+        ),
+    );
+    let p_m201 = wait_patch(&patches, 2).to_string();
+    assert!(p_m201.contains("Orchestrator (Neon)"), "got {p_m201}");
+    assert!(
+        p_m201.contains("default"),
+        "clone baseline should show default, got {p_m201}"
+    );
+    assert!(!p_m201.contains("overridden"), "got {p_m201}");
+    assert!(
+        p_m201.contains("bb:model_sel:clone-spoke-work-1"),
+        "got {p_m201}"
+    );
+    assert!(!p_m201.contains("hub-lead-solo"), "got {p_m201}");
+
+    // 3. `/status current`, `/stop`, `/compact`, `/cmd` proxy to Spoke (never Hub).
+    let mut expected_patches = 2usize;
+    for (id, ch, cmd, opts) in [
+        (
+            "1003",
+            200,
+            "status",
+            BTreeMap::from([("scope".to_owned(), "current".to_owned())]),
+        ),
+        ("1004", 200, "stop", BTreeMap::new()),
+        ("1005", 201, "compact", BTreeMap::new()),
+        (
+            "1006",
+            201,
+            "cmd",
+            BTreeMap::from([("command".to_owned(), "goal".to_owned())]),
+        ),
+    ] {
+        expected_patches += 1;
+        handle_slash_interaction(
+            &slash_ctx,
+            make_slash(id, ch, SlashInteractionKind::Command, cmd, opts),
+        );
+        let body = wait_patch(&patches, expected_patches).to_string();
+        assert!(
+            body.contains("spoke-work"),
+            "{cmd} missing spoke-work: {body}"
+        );
+        assert!(
+            !body.contains("hub-lead-solo"),
+            "{cmd} leaked hub-lead-solo: {body}"
+        );
+    }
+
+    // 4. `/model` autocomplete on 200 & 201 returns Spoke choices; unbound 999999 returns [].
+    callbacks.lock().unwrap().clear();
+    handle_slash_interaction(
+        &slash_ctx,
+        make_slash(
+            "1007",
+            200,
+            SlashInteractionKind::Autocomplete,
+            "model",
+            BTreeMap::new(),
+        ),
+    );
+    handle_slash_interaction(
+        &slash_ctx,
+        make_slash(
+            "1008",
+            201,
+            SlashInteractionKind::Autocomplete,
+            "model",
+            BTreeMap::new(),
+        ),
+    );
+    handle_slash_interaction(
+        &slash_ctx,
+        make_slash(
+            "1009",
+            999_999,
+            SlashInteractionKind::Autocomplete,
+            "model",
+            BTreeMap::new(),
+        ),
+    );
+    {
+        let cbs = callbacks.lock().unwrap();
+        assert_eq!(cbs.len(), 3);
+        assert!(!cbs[0].1["data"]["choices"].as_array().unwrap().is_empty());
+        assert!(!cbs[1].1["data"]["choices"].as_array().unwrap().is_empty());
+        assert_eq!(cbs[2].1["data"]["choices"], json!([]));
+    }
+
+    // 5. Unbound channel 999999 fails closed locally on `/model`, `/status current`, `/stop` without mutating Hub.
+    callbacks.lock().unwrap().clear();
+    handle_slash_interaction(
+        &slash_ctx,
+        make_slash(
+            "1010",
+            999_999,
+            SlashInteractionKind::Command,
+            "model",
+            BTreeMap::new(),
+        ),
+    );
+    handle_slash_interaction(
+        &slash_ctx,
+        make_slash(
+            "1011",
+            999_999,
+            SlashInteractionKind::Command,
+            "status",
+            BTreeMap::from([("scope".to_owned(), "current".to_owned())]),
+        ),
+    );
+    handle_slash_interaction(
+        &slash_ctx,
+        make_slash(
+            "1012",
+            999_999,
+            SlashInteractionKind::Command,
+            "stop",
+            BTreeMap::new(),
+        ),
+    );
+    {
+        let cbs = callbacks.lock().unwrap();
+        assert_eq!(cbs.len(), 3);
+        assert!(
+            cbs[0]
+                .1
+                .to_string()
+                .contains("No active assistant is bound")
+        );
+        assert!(cbs[1].1.to_string().contains("No Assistant Bound"));
+        assert!(
+            cbs[2]
+                .1
+                .to_string()
+                .contains("No active assistant is bound")
+        );
+    }
+    assert_eq!(
+        hub_overrides.get("hub-lead-solo").and_then(|o| o.model),
+        Some("gemini-4-neon-high".to_owned())
+    );
+
+    // 6. Hot-reloaded `desktop_model` propagates in `collect_local_topology_snapshot`.
+    spoke_ctx
+        .daemon
+        .hot
+        .write()
+        .unwrap()
+        .route_desktop_models
+        .insert(
+            "spoke-work-solo".to_owned(),
+            Some("gemini-4-neon-high".to_owned()),
+        );
+    let topo =
+        super::control::collect_local_topology_snapshot(&spoke_ctx, &spoke_fed, &spoke_peer_cfg);
+    assert!(
+        topo.routes
+            .iter()
+            .any(|r| r.lane_key == "spoke-work-solo" && r.model_label.contains("Neon")),
+        "hot desktop_model not reflected in topology: {:?}",
+        topo.routes
+    );
+
+    // 7. Cold `QuotaStore` warms through `PATH_CONTROL_QUOTA` (`fetched_epoch > 0`).
+    let fresh_cold_quota = Arc::new(QuotaStore::new(
+        Duration::from_secs(60),
+        None,
+        spoke_dir.join("missing-grok-2.json"),
+        spoke_dir.join("missing-codex-2.json"),
+    ));
+    let cold_fed = Arc::new(
+        FederationManager::open_with_config(
+            FederationConfig {
+                enabled: true,
+                node_id: "spoke-work-cold".to_owned(),
+                listen_addr: String::new(),
+                keychain_service: None,
+                default_reply_ttl_secs: 1800,
+                max_clock_skew_secs: 60,
+                max_body_bytes: 131_072,
+                nodes: vec![spoke_peer_cfg],
+            },
+            &spoke_dir.join("state-cold"),
+            BTreeMap::from([(
+                "hub-main".to_owned(),
+                b"0123456789abcdef0123456789abcdef".to_vec(),
+            )]),
+        )
+        .unwrap(),
+    );
+    cold_fed.set_quota_store(Arc::clone(&fresh_cold_quota));
+    assert!(fresh_cold_quota.cached_latest().is_none());
+    let (q_st, q_body) = super::control::handle_control_rpc(
+        &spoke_ctx,
+        &cold_fed,
+        "hub-main",
+        PATH_CONTROL_QUOTA,
+        &json!({"locale": "en"}),
+    );
+    assert_eq!(q_st, 200);
+    assert!(
+        q_body["fetched_epoch"].as_i64().unwrap_or(0) > 0,
+        "got {q_body}"
+    );
+
+    spoke_ctx.stopping.store(true, Ordering::Release);
+    spoke_srv.wake_and_join();
+    hub_ctx.stopping.store(true, Ordering::Release);
+    hub_srv.wake_and_join();
+    let _ = fs::remove_dir_all(&spoke_dir);
+    let _ = fs::remove_dir_all(&hub_dir);
+}

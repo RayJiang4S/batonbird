@@ -589,12 +589,14 @@ pub(crate) fn is_component_interaction_authorized_for_daemon(
     false
 }
 
-/// Full-guild single-entry route lookup:
+/// Exact local route lookup for slash commands and panels:
 /// 1. Exact `channel_id` in caller bot's `live_routes`;
 /// 2. Exact `channel_id` in any live route across `daemon.routes` (allows single-entry
-///    `lead-main` to operate every sibling bot's channel);
-/// 3. Exact `channel_id` in any route across `daemon.routes`;
-/// 4. Fallback to caller's `PrivateSolo` or first route.
+///    coordinator bots to operate sibling local channels);
+/// 3. Exact `channel_id` in any route across `daemon.routes`.
+///
+/// Never falls back to an unrelated local route so federation routing and unbound
+/// channels fail closed.
 fn find_target_route<'a>(
     daemon: &'a ValidatedDaemon,
     live_routes: &'a [CompiledRoute],
@@ -615,13 +617,6 @@ fn find_target_route<'a>(
                 .iter()
                 .find(|r| r.spec.channel.get() == channel_id)
         })
-        .or_else(|| {
-            live_routes
-                .iter()
-                .find(|r| matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo))
-        })
-        .or_else(|| live_routes.first())
-        .or_else(|| daemon.routes.first())
 }
 
 const JOBS_DISPATCH_COOLDOWN: Duration = Duration::from_secs(30);
@@ -1188,7 +1183,8 @@ pub(crate) fn build_status_embed_with_quota_in(
         });
     };
     let target = &refresh_hot_desktop_route(daemon, &target_owned);
-    let ov = overrides.get(&target.spec.lane_key);
+    let ov =
+        super::overrides::effective_override_for_target(overrides, clones, &target.spec.lane_key);
     let lane_tel = snap["lanes"]
         .as_array()
         .and_then(|arr| {
@@ -2862,7 +2858,11 @@ pub(crate) fn handle_component_interaction(
                 return;
             };
             let in_flight = lane_in_flight(ctx.telemetry, ctx.clones, &target.spec.lane_key);
-            let cur_ov = ctx.overrides.get(&target.spec.lane_key);
+            let cur_ov = super::overrides::effective_override_for_target(
+                ctx.overrides,
+                ctx.clones,
+                &target.spec.lane_key,
+            );
             let cur_eng = super::overrides::effective_engine_for_route(&target, cur_ov.as_ref());
             if !matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
                 && new_eng != cur_eng

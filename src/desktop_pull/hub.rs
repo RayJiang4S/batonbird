@@ -2173,6 +2173,13 @@ impl DesktopHub {
                     .map(|(st, _)| st);
                 let run_state = fresh_state.map(|s| s.run_state.as_str());
                 let conv_reachable = fresh_state.map(|s| s.reachable);
+                let sidecar_running = fresh_state.is_some_and(|s| {
+                    s.reachable
+                        && matches!(
+                            s.run_state.as_str(),
+                            "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+                        )
+                });
                 let waiter_online = if is_push {
                     sidecar_healthy && conv_reachable.unwrap_or(true)
                 } else {
@@ -2183,6 +2190,7 @@ impl DesktopHub {
                     "desktop_delivery": if is_push { "push" } else { "pull" },
                     "waiter_online": waiter_online,
                     "run_state": run_state,
+                    "sidecar_running": sidecar_running,
                     "conv_reachable": conv_reachable,
                     "pending": queue.pending_count(bot),
                     "in_flight": queue.in_flight(bot).map(|i| i.msg_id),

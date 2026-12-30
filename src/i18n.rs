@@ -219,6 +219,28 @@ pub fn restart_orphan_notice(locale: Locale) -> &'static str {
     )
 }
 
+pub fn restart_auto_resuming_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "-# 🔄 Service restarting — will auto-resume once ready…",
+        "-# 🔄 后台服务重启中，服务就绪后将自动续跑…",
+    )
+}
+
+pub fn restart_paused_duplicate_guard_notice(locale: Locale) -> &'static str {
+    locale.pick(
+        "-# 🔄 Service restarted again; paused to prevent duplicate actions.",
+        "-# 🔄 后台服务再次重启，本轮已暂停以防重复执行",
+    )
+}
+
+pub fn resume_interrupted_button_label(locale: Locale) -> &'static str {
+    locale.pick("▶️ Resume", "▶️ 继续执行")
+}
+
+pub fn resumed_interrupted_notice(locale: Locale) -> &'static str {
+    locale.pick("-# ▶️ Re-queued to resume", "-# ▶️ 已重新入队继续执行")
+}
+
 pub fn stop_button_label(locale: Locale) -> &'static str {
     locale.pick("⏹ Stop", "⏹ 停止")
 }

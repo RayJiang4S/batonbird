@@ -873,8 +873,9 @@ fn default_openai_base_url() -> String {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EchoTranscriptMode {
-    #[default]
     Trace,
+    #[default]
+    #[serde(alias = "reply", alias = "smart")]
     ReplySubtext,
     Off,
 }
@@ -985,7 +986,7 @@ impl Default for MediaAudioConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            echo_transcript: EchoTranscriptMode::Trace,
+            echo_transcript: EchoTranscriptMode::ReplySubtext,
             max_bytes: DEFAULT_MEDIA_AUDIO_MAX_BYTES,
             max_duration_secs: DEFAULT_MEDIA_AUDIO_MAX_DURATION_SECS,
             timeout_secs: DEFAULT_MEDIA_AUDIO_TIMEOUT_SECS,
@@ -5010,7 +5011,7 @@ mod tests {
         assert_eq!(default_compiled.hot_media().concurrency, 2);
         assert_eq!(
             default_compiled.hot_media().audio.echo_transcript,
-            EchoTranscriptMode::Trace
+            EchoTranscriptMode::ReplySubtext
         );
 
         // Plaintext `api_key` rejected by deny_unknown_fields.

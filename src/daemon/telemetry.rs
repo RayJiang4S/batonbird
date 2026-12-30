@@ -768,7 +768,7 @@ mod tests {
         assert_eq!(s0["trusted_delegate_count"], 0);
         assert_eq!(s0["trusted_delegates"], json!([]));
         assert_eq!(s0["media"]["audio"]["enabled"], false);
-        assert_eq!(s0["media"]["audio"]["echo_transcript"], "trace");
+        assert_eq!(s0["media"]["audio"]["echo_transcript"], "reply_subtext");
 
         // Only clone in flight -> idle=false, any_in_flight=true.
         let clones = vec!["clone-1".to_owned()];

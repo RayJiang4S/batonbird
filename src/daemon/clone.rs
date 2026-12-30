@@ -1601,6 +1601,7 @@ fn select_clone_thread_inbound_inner(
         reference_id,
         attachments,
         origin,
+        recovery_replay_attempt: 0,
     };
     Some((rec, msg))
 }
@@ -1747,6 +1748,12 @@ pub(crate) fn execute_clone_turn(
     )
 }
 
+pub(crate) struct CloneRestartContext {
+    pub(crate) msg: InboundMessage,
+    pub(crate) sender_id: Id,
+    pub(crate) is_delegate: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_clone_turn_with_trace_status(
     daemon: &Arc<ValidatedDaemon>,
@@ -1763,6 +1770,43 @@ pub(crate) fn execute_clone_turn_with_trace_status(
     header_note: Option<String>,
     initial_trace_status: Option<String>,
     notify_mode: CloneTurnNotifyMode,
+) -> Result<(String, Option<Id>)> {
+    execute_clone_turn_inner(
+        daemon,
+        clones,
+        api,
+        conv_locks,
+        overrides,
+        model_catalog,
+        session_pool,
+        live,
+        clone_id,
+        msg_id,
+        prompt,
+        header_note,
+        initial_trace_status,
+        notify_mode,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_clone_turn_inner(
+    daemon: &Arc<ValidatedDaemon>,
+    clones: &Arc<CloneRegistry>,
+    api: &Arc<DiscordPreview>,
+    conv_locks: &Arc<ConversationLocks>,
+    overrides: &Arc<RuntimeOverridesStore>,
+    model_catalog: &Arc<super::model_catalog::ModelCatalogStore>,
+    session_pool: &Arc<super::session_pool::EngineSessionPool>,
+    live: &Arc<AtomicBool>,
+    clone_id: &str,
+    msg_id: u64,
+    prompt: &str,
+    header_note: Option<String>,
+    initial_trace_status: Option<String>,
+    notify_mode: CloneTurnNotifyMode,
+    restart_ctx: Option<CloneRestartContext>,
 ) -> Result<(String, Option<Id>)> {
     let rec = clones.get(clone_id).ok_or("clone_not_found")?;
     if rec.status != CloneStatus::Active {
@@ -2127,6 +2171,29 @@ pub(crate) fn execute_clone_turn_with_trace_status(
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !cancel_flag.load(Ordering::Acquire);
+    let saved_restart_attempt = if interrupted_by_restart && let Some(ref rctx) = restart_ctx {
+        let pending = super::restart_recovery::PendingRestartRecovery {
+            version: super::restart_recovery::RESTART_RECOVERY_VERSION,
+            msg_id: rctx.msg.id.get(),
+            channel_id: rctx.msg.channel.get(),
+            sender_id: rctx.sender_id.get(),
+            msg_type: rctx.msg.msg_type,
+            is_delegate: rctx.is_delegate,
+            is_clone: true,
+            lane_or_clone_key: clone_id.to_owned(),
+            bot_actor: rec.owner_bot.clone(),
+            interrupted_epoch: crate::live_trace::now_epoch_secs(),
+            replay_count: rctx.msg.recovery_replay_attempt,
+            content: rctx.msg.content.clone(),
+            reference_id: rctx.msg.reference_id.map(Id::get),
+            attachments: rctx.msg.attachments.clone(),
+            trace_card_id: progress_card.as_ref().map(|(c, _, _, _)| c.get()),
+        };
+        let _ = super::restart_recovery::save_pending_restart(&state_dir, &pending);
+        Some(rctx.msg.recovery_replay_attempt)
+    } else {
+        None
+    };
     if let Some((card, ref summary, ref silent_receipt, ref failure_v2)) = progress_card {
         if run_result.is_ok() {
             if is_silent_no_reply && let Some(receipt) = silent_receipt.as_deref() {
@@ -2136,6 +2203,28 @@ pub(crate) fn execute_clone_turn_with_trace_status(
             }
         } else if !interrupted_by_restart && let Some(v2) = failure_v2 {
             let _ = api.trace_finalize_v2(thread_ch, synth_id, card, v2);
+        } else if let Some(attempt) = saved_restart_attempt {
+            if attempt < super::restart_recovery::RESTART_RECOVERY_MAX_AUTO_REPLAYS {
+                let _ = api.trace_collapse_v2(
+                    thread_ch,
+                    synth_id,
+                    card,
+                    crate::i18n::restart_auto_resuming_notice(daemon.default_locale),
+                );
+            } else {
+                let rows = super::restart_recovery::build_manual_resume_row(
+                    clone_id,
+                    msg_id,
+                    daemon.default_locale,
+                );
+                let _ = api.trace_collapse_v2_with_components(
+                    thread_ch,
+                    synth_id,
+                    card,
+                    crate::i18n::restart_paused_duplicate_guard_notice(daemon.default_locale),
+                    &rows,
+                );
+            }
         } else {
             let collapse_summary = super::turn::select_collapse_summary_with_context(
                 summary,
@@ -2148,6 +2237,11 @@ pub(crate) fn execute_clone_turn_with_trace_status(
     }
     let out = match run_result {
         Ok(o) => {
+            if let Some(pending) = super::restart_recovery::load_pending_restart(&state_dir)
+                && pending.msg_id <= msg_id
+            {
+                super::restart_recovery::clear_pending_restart(&state_dir);
+            }
             if let Some(ref vm) = o.observed_model {
                 super::telemetry::record_global_clone_verified_model(clone_id, vm);
             }
@@ -2156,6 +2250,11 @@ pub(crate) fn execute_clone_turn_with_trace_status(
         Err(reason) => {
             if interrupted_by_restart {
                 return Err("restarting");
+            }
+            if let Some(pending) = super::restart_recovery::load_pending_restart(&state_dir)
+                && pending.msg_id <= msg_id
+            {
+                super::restart_recovery::clear_pending_restart(&state_dir);
             }
             let _ = super::emit(json!({
                 "clone_turn_failed": clone_id,
@@ -2298,6 +2397,7 @@ pub(crate) fn spawn_owner_clone_turn(
     conv_locks: Arc<ConversationLocks>,
     overrides: Arc<RuntimeOverridesStore>,
     model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
+    echo_store: Arc<super::media::TranscriptEchoStore>,
     session_pool: Arc<super::session_pool::EngineSessionPool>,
     ask_store: Arc<super::ask::AskStore>,
     live: Arc<AtomicBool>,
@@ -2345,6 +2445,22 @@ pub(crate) fn spawn_owner_clone_turn(
                 let _ = super::emit(evt);
             }
             let state_dir = clone_state_dir(&daemon, &cid);
+            let entered_phase = if msg.recovery_replay_attempt == 0 {
+                "entered".to_owned()
+            } else {
+                format!("entered-r{}", msg.recovery_replay_attempt)
+            };
+            if !matches!(
+                crate::lane_runtime::reserve_turn_phase(&state_dir, msg.id, &entered_phase),
+                Ok(true)
+            ) {
+                return;
+            }
+            if let Some(pending) = super::restart_recovery::load_pending_restart(&state_dir)
+                && msg.id.get() > pending.msg_id
+            {
+                super::restart_recovery::clear_pending_restart(&state_dir);
+            }
             let saved = if msg.attachments.is_empty() {
                 Vec::new()
             } else {
@@ -2388,16 +2504,6 @@ pub(crate) fn spawn_owner_clone_turn(
                     }
                 },
             );
-            if media_batch.any_audio_attempted {
-                super::media::emit_reply_subtext_echo_if_needed(
-                    &api,
-                    msg.channel,
-                    msg.id,
-                    media_cfg.audio.echo_transcript,
-                    media_batch.primary_transcript.as_deref(),
-                    daemon.default_locale,
-                );
-            }
             let stt_trace_preview = if media_cfg.audio.echo_transcript
                 == crate::daemon_config::EchoTranscriptMode::Trace
             {
@@ -2407,12 +2513,22 @@ pub(crate) fn spawn_owner_clone_turn(
             } else {
                 None
             };
-            let raw_prompt = build_prompt_with_media_in(
+            let raw_prompt_inner = build_prompt_with_media_in(
                 &msg.content,
                 quote.as_deref(),
                 &media_batch.items,
                 daemon.default_locale,
             );
+            let raw_prompt = if msg.recovery_replay_attempt > 0 {
+                format!(
+                    "{}\n\n{raw_prompt_inner}",
+                    super::restart_recovery::format_recovery_guardrail_prefix(
+                        daemon.default_locale
+                    )
+                )
+            } else {
+                raw_prompt_inner
+            };
             let prompt = if is_delegate {
                 let speaker = resolve_delegate_display_label(
                     daemon.delegate_label(sender_id.get()),
@@ -2429,7 +2545,8 @@ pub(crate) fn spawn_owner_clone_turn(
             } else {
                 raw_prompt
             };
-            if !is_delegate
+            if msg.recovery_replay_attempt == 0
+                && !is_delegate
                 && session_pool.has_active_turn(&cid)
                 && super::codex_app_server::can_attempt_owner_steer(
                     true,
@@ -2442,6 +2559,18 @@ pub(crate) fn spawn_owner_clone_turn(
                 && session_pool.try_steer(&cid, &prompt, daemon.default_locale)
                     == super::persistent_watchdog::SteerOutcome::Steered
             {
+                if media_batch.any_audio_attempted {
+                    super::media::emit_transcript_echo_if_needed(
+                        &api,
+                        &echo_store,
+                        msg.channel,
+                        msg.id,
+                        media_cfg.audio.echo_transcript,
+                        media_batch.primary_audio.as_ref(),
+                        true,
+                        daemon.default_locale,
+                    );
+                }
                 clones.update_watermark(&cid, msg.id.get());
                 if let Some(tid) = Id::new(rec.thread_id) {
                     let _ =
@@ -2449,6 +2578,18 @@ pub(crate) fn spawn_owner_clone_turn(
                 }
                 let _ = super::emit(json!({"clone_steered": cid, "msg_id": msg.id}));
                 return;
+            }
+            if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
+                super::media::emit_transcript_echo_if_needed(
+                    &api,
+                    &echo_store,
+                    msg.channel,
+                    msg.id,
+                    media_cfg.audio.echo_transcript,
+                    media_batch.primary_audio.as_ref(),
+                    false,
+                    daemon.default_locale,
+                );
             }
             clones.update_watermark(&cid, msg.id.get());
             let notify_mode = if is_delegate {
@@ -2459,7 +2600,7 @@ pub(crate) fn spawn_owner_clone_turn(
             } else {
                 CloneTurnNotifyMode::OwnerDirect { reply_to: msg.id }
             };
-            let _ = execute_clone_turn_with_trace_status(
+            let _ = execute_clone_turn_inner(
                 &daemon,
                 &clones,
                 &api,
@@ -2474,6 +2615,11 @@ pub(crate) fn spawn_owner_clone_turn(
                 None,
                 stt_trace_preview,
                 notify_mode,
+                Some(CloneRestartContext {
+                    msg,
+                    sender_id,
+                    is_delegate,
+                }),
             );
         });
 }
@@ -2484,6 +2630,7 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
     clones: Arc<CloneRegistry>,
     api: Arc<DiscordPreview>,
     desktop_hub: Arc<crate::desktop_pull::DesktopHub>,
+    echo_store: Arc<super::media::TranscriptEchoStore>,
     rec: CloneRecord,
     msg: InboundMessage,
 ) {
@@ -2575,13 +2722,15 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                     }
                 },
             );
-            if media_batch.any_audio_attempted {
-                super::media::emit_reply_subtext_echo_if_needed(
+            if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
+                super::media::emit_transcript_echo_if_needed(
                     &api,
+                    &echo_store,
                     msg.channel,
                     msg.id,
                     media_cfg.audio.echo_transcript,
-                    media_batch.primary_transcript.as_deref(),
+                    media_batch.primary_audio.as_ref(),
+                    false,
                     daemon.default_locale,
                 );
             }
@@ -3507,6 +3656,10 @@ pub(crate) fn handle_clone_archive_core(
             cleanup_archived_clone_desktop_queue(ctx, actor);
         }
         let _ = super::cockpit::mark_channel_seen(rec.thread_id);
+        super::restart_recovery::clear_pending_restart(&clone_state_dir(
+            &ctx.daemon,
+            &rec.clone_id,
+        ));
         let mut thread_archived = false;
         let mut thread_locked = false;
         if let Some(api) = ctx.clients.get(&rec.owner_bot)

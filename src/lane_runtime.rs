@@ -252,7 +252,7 @@ pub fn build_collab_routes_for_bot(
     Ok(routes)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentMeta {
     pub id: Id,
     pub filename: String,
@@ -335,6 +335,7 @@ pub struct InboundMessage {
     pub reference_id: Option<Id>,
     pub attachments: Vec<AttachmentMeta>,
     pub origin: InboundOrigin,
+    pub recovery_replay_attempt: u8,
 }
 
 pub fn check_private_file(path: &Path) -> Result<()> {
@@ -807,6 +808,7 @@ pub fn select_solo_or_delegate_inbound(
         reference_id,
         attachments,
         origin,
+        recovery_replay_attempt: 0,
     })
 }
 
@@ -924,6 +926,7 @@ pub fn select_solo_inbound(
         reference_id,
         attachments,
         origin: InboundOrigin::SoloOwner,
+        recovery_replay_attempt: 0,
     })
 }
 
@@ -1039,6 +1042,7 @@ pub fn select_shared_inbound(
             sender_id,
             require_mention,
         },
+        recovery_replay_attempt: 0,
     })
 }
 
@@ -1120,6 +1124,7 @@ pub fn select_collab_inbound(
         reference_id,
         attachments,
         origin,
+        recovery_replay_attempt: 0,
     })
 }
 

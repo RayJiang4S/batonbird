@@ -725,6 +725,44 @@ impl DiscordPreview {
             .filter(|id| *id > channel)
     }
 
+    /// Send a reply message referencing `reply_to` with optional interactive
+    /// components (e.g. voice transcript expand button). Never retries POSTs.
+    pub fn send_reply_with_components(
+        &self,
+        channel: NonZeroU64,
+        reply_to: NonZeroU64,
+        text: &str,
+        flags: u64,
+        notify_replied_user: bool,
+        components: &[Value],
+    ) -> Option<NonZeroU64> {
+        if text.trim().is_empty()
+            || text.encode_utf16().count() > 2000
+            || text.contains('\0')
+            || text.trim() == "NO_REPLY"
+        {
+            return None;
+        }
+        let mut req = crate::discord_projection::post_with_options(
+            channel.get(),
+            reply_to.get(),
+            text,
+            flags,
+            notify_replied_user,
+        );
+        req["body"]["message_reference"]["fail_if_not_exists"] = json!(false);
+        if !components.is_empty() {
+            req["body"]["components"] = Value::Array(components.to_vec());
+        }
+        let raw = self.send_json_or_multipart(&req, &[])?;
+        let ack = crate::turn_stream::decode_json(&raw).ok()?;
+        ack["id"]
+            .as_str()?
+            .parse::<NonZeroU64>()
+            .ok()
+            .filter(|id| *id > channel)
+    }
+
     /// Send a standalone message with interactive components (e.g. local peer-bus
     /// escalation card with `继续 +10轮` / `结案` buttons). Never retries POSTs.
     pub fn send_standalone_interactive(
@@ -1466,6 +1504,37 @@ impl DiscordPreview {
             card,
             &crate::components_v2::collapsed_subtext(summary),
         );
+        if ok {
+            crate::daemon::trace_observer::unregister_global_trace(card.get());
+        }
+        ok
+    }
+
+    /// Collapse an existing Components V2 trace card to a single-line Text Display
+    /// followed by interactive component rows (e.g. manual Resume button after a
+    /// second restart interruption).
+    pub fn trace_collapse_v2_with_components(
+        &self,
+        channel: NonZeroU64,
+        original: NonZeroU64,
+        card: NonZeroU64,
+        summary: &str,
+        rows: &Value,
+    ) -> bool {
+        if summary.trim().is_empty()
+            || summary.contains('\0')
+            || summary.encode_utf16().count() > 1950
+        {
+            return false;
+        }
+        let mut items = match crate::components_v2::collapsed_subtext(summary) {
+            Value::Array(arr) => arr,
+            other => vec![other],
+        };
+        if let Some(row_arr) = rows.as_array() {
+            items.extend(row_arr.iter().cloned());
+        }
+        let ok = self.trace_patch_v2(channel, original, card, &Value::Array(items));
         if ok {
             crate::daemon::trace_observer::unregister_global_trace(card.get());
         }

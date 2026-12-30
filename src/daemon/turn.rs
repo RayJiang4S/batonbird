@@ -139,6 +139,7 @@ pub(crate) struct LaneContext {
     pub(crate) conv_locks: Arc<ConversationLocks>,
     pub(crate) overrides: Arc<RuntimeOverridesStore>,
     pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
+    pub(crate) echo_store: Arc<super::media::TranscriptEchoStore>,
     pub(crate) session_pool: Arc<super::session_pool::EngineSessionPool>,
     pub(crate) active_cancelled: Arc<AtomicBool>,
     pub(crate) live: Arc<AtomicBool>,
@@ -1278,10 +1279,20 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         return Ok(());
     }
 
+    let entered_phase = if msg.recovery_replay_attempt == 0 {
+        "entered".to_owned()
+    } else {
+        format!("entered-r{}", msg.recovery_replay_attempt)
+    };
     let mark =
         |phase: &str| reserve_turn_phase(&ctx.state_dir, msg.id, phase).map_err(|_| "record");
-    if !mark("entered")? {
+    if !mark(&entered_phase)? {
         return Ok(());
+    }
+    if let Some(pending) = super::restart_recovery::load_pending_restart(&ctx.state_dir)
+        && msg.id.get() > pending.msg_id
+    {
+        super::restart_recovery::clear_pending_restart(&ctx.state_dir);
     }
     bump_watermark(&ctx.watermark, &ctx.state_dir, msg.id);
 
@@ -1465,21 +1476,33 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
             let _ =
                 tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus { text: status_text });
         }
-        super::media::emit_reply_subtext_echo_if_needed(
-            &ctx.api,
-            msg.channel,
-            msg.id,
-            media_cfg.audio.echo_transcript,
-            media_batch.primary_transcript.as_deref(),
-            ctx.daemon.default_locale,
-        );
+        if msg.recovery_replay_attempt == 0 {
+            super::media::emit_transcript_echo_if_needed(
+                &ctx.api,
+                &ctx.echo_store,
+                msg.channel,
+                msg.id,
+                media_cfg.audio.echo_transcript,
+                media_batch.primary_audio.as_ref(),
+                false,
+                ctx.daemon.default_locale,
+            );
+        }
     }
-    let raw_base_prompt = build_prompt_with_media_in(
+    let raw_base_prompt_inner = build_prompt_with_media_in(
         &msg.content,
         quote_block.as_deref(),
         &media_batch.items,
         ctx.daemon.default_locale,
     );
+    let raw_base_prompt = if msg.recovery_replay_attempt > 0 {
+        format!(
+            "{}\n\n{raw_base_prompt_inner}",
+            super::restart_recovery::format_recovery_guardrail_prefix(ctx.daemon.default_locale)
+        )
+    } else {
+        raw_base_prompt_inner
+    };
     let base_prompt = if is_solo_delegate {
         let speaker = resolve_delegate_display_label(
             ctx.daemon.delegate_label(sender_id.get()),
@@ -1562,6 +1585,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
 
     if ctx.active_cancelled.load(Ordering::Acquire) {
         let _ = mark("braked");
+        super::restart_recovery::clear_pending_restart(&ctx.state_dir);
         if let Some((card, ref summary)) = progress_card {
             let _ = ctx
                 .api
@@ -1635,13 +1659,66 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     if (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire)) && run_result.is_err()
     {
         let _ = mark("restarting");
-        if let Some((card, _)) = progress_card {
-            let _ = ctx.api.trace_collapse_v2(
-                trace_channel,
-                msg.id,
-                card,
-                crate::i18n::restart_orphan_notice(ctx.daemon.default_locale),
+        let recoverable = matches!(ctx.route.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            && matches!(
+                msg.origin,
+                InboundOrigin::SoloOwner | InboundOrigin::SoloDelegate { .. }
             );
+        if recoverable {
+            let rec = super::restart_recovery::PendingRestartRecovery {
+                version: super::restart_recovery::RESTART_RECOVERY_VERSION,
+                msg_id: msg.id.get(),
+                channel_id: msg.channel.get(),
+                sender_id: sender_id.get(),
+                msg_type: msg.msg_type,
+                is_delegate: is_solo_delegate,
+                is_clone: false,
+                lane_or_clone_key: ctx.route.spec.lane_key.clone(),
+                bot_actor: ctx.route.bot.actor_key.clone(),
+                interrupted_epoch: crate::live_trace::now_epoch_secs(),
+                replay_count: msg.recovery_replay_attempt,
+                content: msg.content.clone(),
+                reference_id: msg.reference_id.map(Id::get),
+                attachments: msg.attachments.clone(),
+                trace_card_id: progress_card.as_ref().map(|(c, _)| c.get()),
+            };
+            let _ = super::restart_recovery::save_pending_restart(&ctx.state_dir, &rec);
+        }
+        if let Some((card, _)) = progress_card {
+            if recoverable {
+                if msg.recovery_replay_attempt
+                    < super::restart_recovery::RESTART_RECOVERY_MAX_AUTO_REPLAYS
+                {
+                    let _ = ctx.api.trace_collapse_v2(
+                        trace_channel,
+                        msg.id,
+                        card,
+                        crate::i18n::restart_auto_resuming_notice(ctx.daemon.default_locale),
+                    );
+                } else {
+                    let rows = super::restart_recovery::build_manual_resume_row(
+                        &ctx.route.spec.lane_key,
+                        msg.id.get(),
+                        ctx.daemon.default_locale,
+                    );
+                    let _ = ctx.api.trace_collapse_v2_with_components(
+                        trace_channel,
+                        msg.id,
+                        card,
+                        crate::i18n::restart_paused_duplicate_guard_notice(
+                            ctx.daemon.default_locale,
+                        ),
+                        &rows,
+                    );
+                }
+            } else {
+                let _ = ctx.api.trace_collapse_v2(
+                    trace_channel,
+                    msg.id,
+                    card,
+                    crate::i18n::restart_orphan_notice(ctx.daemon.default_locale),
+                );
+            }
         }
         return Err("restarting");
     }
@@ -1982,13 +2059,15 @@ fn enqueue_desktop_pull_turn(
                 let _ = ctx.api.trigger_typing(msg.channel);
             },
         );
-        if media_batch.any_audio_attempted {
-            super::media::emit_reply_subtext_echo_if_needed(
+        if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
+            super::media::emit_transcript_echo_if_needed(
                 &ctx.api,
+                &ctx.echo_store,
                 msg.channel,
                 msg.id,
                 media_cfg.audio.echo_transcript,
-                media_batch.primary_transcript.as_deref(),
+                media_batch.primary_audio.as_ref(),
+                false,
                 ctx.daemon.default_locale,
             );
         }
@@ -3162,6 +3241,11 @@ fn deliver_inline_turn(
         }
     }
     if let Some(reason) = failure {
+        if let Some(pending) = super::restart_recovery::load_pending_restart(&ctx.state_dir)
+            && pending.msg_id <= msg.id.get()
+        {
+            super::restart_recovery::clear_pending_restart(&ctx.state_dir);
+        }
         if matches!(ctx.route.spec.surface, RouteSurfaceSpec::PrivateSolo) {
             super::cockpit::record_recent_completion(
                 &ctx.route.bot.actor_key,
@@ -3179,6 +3263,11 @@ fn deliver_inline_turn(
             "reply": first_reply_id,
             "stage": reason,
         }));
+    }
+    if let Some(pending) = super::restart_recovery::load_pending_restart(&ctx.state_dir)
+        && pending.msg_id <= msg.id.get()
+    {
+        super::restart_recovery::clear_pending_restart(&ctx.state_dir);
     }
     if matches!(ctx.route.spec.surface, RouteSurfaceSpec::PrivateSolo) {
         if matches!(msg.origin, InboundOrigin::SoloDelegate { .. }) {
@@ -3431,6 +3520,7 @@ mod tests {
                 Duration::from_secs(1200),
                 None,
             )),
+            echo_store: Arc::new(super::super::media::TranscriptEchoStore::new()),
             session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
             active_cancelled: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(true)),
@@ -3447,6 +3537,7 @@ mod tests {
                 bot_id: Id::new(40).unwrap(),
                 is_notify: false,
             },
+            recovery_replay_attempt: 0,
         };
         assert!(notify_collab_held_failure(
             &ctx,
@@ -3488,6 +3579,7 @@ mod tests {
             reference_id: None,
             attachments: Vec::new(),
             origin: InboundOrigin::SoloOwner,
+            recovery_replay_attempt: 0,
         };
         assert!(notify_collab_held_failure(
             &ctx,
@@ -4008,6 +4100,7 @@ for raw in sys.stdin:
                 Duration::from_secs(60),
                 None,
             )),
+            echo_store: Arc::new(super::super::media::TranscriptEchoStore::new()),
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             active_cancelled: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(true)),
@@ -4229,6 +4322,7 @@ for raw in sys.stdin:
                 Duration::from_secs(60),
                 None,
             )),
+            echo_store: Arc::new(super::super::media::TranscriptEchoStore::new()),
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             active_cancelled: Arc::clone(&active_cancelled),
             live: Arc::clone(&live),

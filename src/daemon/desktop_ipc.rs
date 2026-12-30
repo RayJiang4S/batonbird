@@ -1455,11 +1455,20 @@ pub(crate) fn handle_desktop_send_ex(
 }
 
 fn resolve_desktop_as_user_model(
-    explicit: Option<String>,
+    override_model: Option<String>,
+    config_model: Option<String>,
     transcript_path: Option<&std::path::Path>,
     conversation_id: &str,
 ) -> (Option<String>, String) {
-    if let Some(m) = explicit
+    if let Some(m) = override_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| crate::neon::is_valid_desktop_model(m))
+        .map(str::to_owned)
+    {
+        return (Some(m), "override".to_owned());
+    }
+    if let Some(m) = config_model
         .as_deref()
         .map(str::trim)
         .filter(|m| crate::neon::is_valid_desktop_model(m))
@@ -1488,37 +1497,55 @@ fn collect_sidecar_watch_targets(
     ctx: &DesktopIpcContext,
 ) -> Vec<crate::desktop_pull::SidecarWatchTarget> {
     use crate::daemon_config::DesktopDeliveryMode;
-    type WatchMergeEntry = (DesktopDeliveryMode, bool, Option<String>, Option<PathBuf>);
+    type WatchMergeEntry = (
+        DesktopDeliveryMode,
+        bool,
+        Option<String>, // override_model
+        Option<String>, // config_model
+        Option<PathBuf>,
+    );
     let mut merged: BTreeMap<(String, String), WatchMergeEntry> = BTreeMap::new();
     let mut record = |actor: String,
                       conv: String,
                       delivery: DesktopDeliveryMode,
                       as_user: bool,
-                      explicit_model: Option<String>,
+                      override_model: Option<String>,
+                      config_model: Option<String>,
                       transcript_path: Option<PathBuf>| {
         if conv.trim().is_empty() {
             return;
         }
-        let clean_model = explicit_model
+        let clean_ov = override_model
             .as_deref()
             .map(str::trim)
             .filter(|m| crate::neon::is_valid_desktop_model(m))
             .map(str::to_owned);
-        let entry =
-            merged
-                .entry((actor, conv))
-                .or_insert((DesktopDeliveryMode::Pull, false, None, None));
+        let clean_cfg = config_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| crate::neon::is_valid_desktop_model(m))
+            .map(str::to_owned);
+        let entry = merged.entry((actor, conv)).or_insert((
+            DesktopDeliveryMode::Pull,
+            false,
+            None,
+            None,
+            None,
+        ));
         if delivery == DesktopDeliveryMode::Push {
             entry.0 = DesktopDeliveryMode::Push;
         }
         if as_user {
             entry.1 = true;
         }
-        if entry.2.is_none() && clean_model.is_some() {
-            entry.2 = clean_model;
+        if entry.2.is_none() && clean_ov.is_some() {
+            entry.2 = clean_ov;
         }
-        if entry.3.is_none() && transcript_path.is_some() {
-            entry.3 = transcript_path;
+        if entry.3.is_none() && clean_cfg.is_some() {
+            entry.3 = clean_cfg;
+        }
+        if entry.4.is_none() && transcript_path.is_some() {
+            entry.4 = transcript_path;
         }
     };
     for route in &ctx.daemon.routes {
@@ -1544,7 +1571,12 @@ fn collect_sidecar_watch_targets(
                 let eff_reply = ctx
                     .daemon
                     .effective_route_reply_mode(&route.spec.lane_key, *desktop_reply_mode);
-                let eff_model = ctx
+                let ov_model = ov
+                    .as_ref()
+                    .and_then(|o| o.model.as_deref())
+                    .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    .map(str::to_owned);
+                let cfg_model = ctx
                     .daemon
                     .effective_route_desktop_model(&route.spec.lane_key, desktop_model.as_deref());
                 let eff_tp =
@@ -1558,7 +1590,8 @@ fn collect_sidecar_watch_targets(
                     conv,
                     eff,
                     as_user,
-                    eff_model,
+                    ov_model,
+                    cfg_model,
                     eff_tp,
                 );
             }
@@ -1577,7 +1610,12 @@ fn collect_sidecar_watch_targets(
             let eff_reply = ctx
                 .daemon
                 .effective_local_peer_reply_mode(&lp.actor_key, lp.desktop_reply_mode);
-            let eff_model = ctx
+            let ov_model = ov
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .map(str::to_owned);
+            let cfg_model = ctx
                 .daemon
                 .effective_local_peer_desktop_model(&lp.actor_key, lp.desktop_model.as_deref());
             let eff_tp =
@@ -1585,7 +1623,15 @@ fn collect_sidecar_watch_targets(
             let as_user = eff == DesktopDeliveryMode::Push
                 && eff_reply == crate::daemon_config::DesktopReplyMode::Auto
                 && !crate::collab::is_restricted_shared_domain(&lp.trust_domain);
-            record(lp.actor_key, conv, eff, as_user, eff_model, eff_tp);
+            record(
+                lp.actor_key,
+                conv,
+                eff,
+                as_user,
+                ov_model,
+                cfg_model,
+                eff_tp,
+            );
         }
     }
     for rec in ctx.clones.list(None, false) {
@@ -1605,17 +1651,22 @@ fn collect_sidecar_watch_targets(
             let as_user = eff == DesktopDeliveryMode::Push
                 && eff_reply == crate::daemon_config::DesktopReplyMode::Auto
                 && !crate::collab::is_restricted_shared_domain(&rec.trust_domain);
-            let explicit_model = ctx
+            let ov_model = ctx
                 .overrides
                 .get(&rec.clone_id)
                 .and_then(|o| o.model)
                 .filter(|m| crate::neon::is_valid_desktop_model(m))
                 .or_else(|| {
-                    rec.model
-                        .as_deref()
+                    ctx.overrides
+                        .get(&super::overrides::local_peer_override_key(actor))
+                        .and_then(|o| o.model)
                         .filter(|m| crate::neon::is_valid_desktop_model(m))
-                        .map(str::to_owned)
-                })
+                });
+            let cfg_model = rec
+                .model
+                .as_deref()
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .map(str::to_owned)
                 .or_else(|| {
                     ctx.daemon
                         .hot_local_peer(actor)
@@ -1629,7 +1680,15 @@ fn collect_sidecar_watch_targets(
             )
             .and_then(|(_, tp, _)| tp)
             .or_else(|| rec.desktop_transcript_path.clone());
-            record(actor.to_owned(), conv, eff, as_user, explicit_model, eff_tp);
+            record(
+                actor.to_owned(),
+                conv,
+                eff,
+                as_user,
+                ov_model,
+                cfg_model,
+                eff_tp,
+            );
         }
     }
     merged
@@ -1637,14 +1696,15 @@ fn collect_sidecar_watch_targets(
         .map(
             |(
                 (actor, conversation_id),
-                (delivery, as_user_human, explicit_model, transcript_path),
+                (delivery, as_user_human, override_model, config_model, transcript_path),
             )| {
                 let final_delivery = ctx.daemon.ephemeral_delivery(&actor).unwrap_or(delivery);
                 let effective_as_user =
                     final_delivery == DesktopDeliveryMode::Push && as_user_human;
                 let (as_user_model, as_user_model_source) = if effective_as_user {
                     let (m, src) = resolve_desktop_as_user_model(
-                        explicit_model,
+                        override_model,
+                        config_model,
                         transcript_path.as_deref(),
                         &conversation_id,
                     );
@@ -6630,6 +6690,54 @@ mod tests {
             sidecar_sim.join().unwrap().as_deref(),
             Some("gemini-4-neon-high")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_desktop_as_user_model_prioritizes_override_over_config_and_transcript() {
+        let dir = std::env::temp_dir().join(format!("bb-as-user-ov-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        let tr = dir
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr,
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-xhigh\"}\n",
+        )
+        .unwrap();
+
+        let (m1, s1) = resolve_desktop_as_user_model(
+            Some("gemini-pro-orchestrator-neon".to_owned()),
+            Some("gemini-4-carbon-high".to_owned()),
+            Some(&tr),
+            cid,
+        );
+        assert_eq!(m1.as_deref(), Some("gemini-pro-orchestrator-neon"));
+        assert_eq!(s1, "override");
+
+        let (m2, s2) = resolve_desktop_as_user_model(
+            Some("gemini-4-hydrogen-tiered-xhigh".to_owned()),
+            Some("gemini-4-carbon-high".to_owned()),
+            Some(&tr),
+            cid,
+        );
+        assert_eq!(m2.as_deref(), Some("gemini-4-carbon-high"));
+        assert_eq!(s2, "config");
+
+        let (m3, s3) = resolve_desktop_as_user_model(None, None, Some(&tr), cid);
+        assert_eq!(m3.as_deref(), Some("gemini-4-hydrogen-xhigh"));
+        assert_eq!(s3, "transcript");
+
+        let (m4, s4) =
+            resolve_desktop_as_user_model(None, None, Some(&dir.join("missing.jsonl")), cid);
+        assert!(m4.is_none());
+        assert_eq!(s4, "unresolved");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

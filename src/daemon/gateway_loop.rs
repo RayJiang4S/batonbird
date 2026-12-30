@@ -55,6 +55,7 @@ struct BotGatewaySpec {
     quota_store: Arc<QuotaStore>,
     model_catalog: Arc<ModelCatalogStore>,
     pagination: Arc<super::pagination::PaginationStore>,
+    echo_store: Arc<super::media::TranscriptEchoStore>,
     clones: Arc<super::clone::CloneRegistry>,
     conv_locks: Arc<super::turn::ConversationLocks>,
     ipc_ctx: Arc<super::desktop_ipc::DesktopIpcContext>,
@@ -361,6 +362,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     let quota_store = Arc::new(QuotaStore::from_daemon(&daemon));
     let model_catalog = Arc::new(ModelCatalogStore::from_daemon(&daemon));
     let pagination = Arc::new(super::pagination::PaginationStore::new());
+    let echo_store = Arc::new(super::media::TranscriptEchoStore::new());
     let warmup_catalog = Arc::clone(&model_catalog);
     let warmup_quota = Arc::clone(&quota_store);
     let _ = thread::Builder::new()
@@ -398,6 +400,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             conv_locks: Arc::clone(&conv_locks),
             overrides: Arc::clone(&overrides),
             model_catalog: Arc::clone(&model_catalog),
+            echo_store: Arc::clone(&echo_store),
             session_pool: Arc::clone(&session_pool),
             active_cancelled: Arc::clone(&lane_cancels[&route.spec.lane_key]),
             live: Arc::clone(&live),
@@ -579,6 +582,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             quota_store: Arc::clone(&quota_store),
             model_catalog: Arc::clone(&model_catalog),
             pagination: Arc::clone(&pagination),
+            echo_store: Arc::clone(&echo_store),
             clones: Arc::clone(&clones),
             conv_locks: Arc::clone(&conv_locks),
             ipc_ctx: Arc::clone(&ipc_ctx),
@@ -839,6 +843,7 @@ fn dispatch_inbound_message(
                     let api_bg = Arc::clone(&spec.api);
                     let pool_bg = Arc::clone(pool);
                     let sp_bg = Arc::clone(&spec.ipc_ctx.session_pool);
+                    let echo_bg = Arc::clone(&spec.echo_store);
                     let wm_bg = Arc::clone(&spec.watermarks[&r.spec.lane_key]);
                     let tel_bg = Arc::clone(telemetry);
                     let actor_bg = spec.bot.actor_key.clone();
@@ -934,6 +939,18 @@ fn dispatch_inbound_message(
                                 && sp_bg.try_steer(&actor_bg, text, d_bg.default_locale)
                                     == super::persistent_watchdog::SteerOutcome::Steered
                             {
+                                if media_batch.any_audio_attempted {
+                                    super::media::emit_transcript_echo_if_needed(
+                                        &api_bg,
+                                        &echo_bg,
+                                        event.channel,
+                                        event.id,
+                                        media_cfg.audio.echo_transcript,
+                                        media_batch.primary_audio.as_ref(),
+                                        true,
+                                        d_bg.default_locale,
+                                    );
+                                }
                                 if let Some(dir) = lane_dir_bg {
                                     super::turn::bump_watermark(&wm_bg, &dir, event.id);
                                 }
@@ -997,6 +1014,7 @@ fn dispatch_inbound_message(
                 Arc::clone(&spec.clones),
                 Arc::clone(&spec.api),
                 Arc::clone(hub),
+                Arc::clone(&spec.echo_store),
                 rec,
                 event,
             );
@@ -1008,6 +1026,7 @@ fn dispatch_inbound_message(
                 Arc::clone(&spec.conv_locks),
                 Arc::clone(&spec.overrides),
                 Arc::clone(&spec.model_catalog),
+                Arc::clone(&spec.echo_store),
                 Arc::clone(&spec.ipc_ctx.session_pool),
                 Arc::clone(&spec.ipc_ctx.ask_store),
                 Arc::clone(&spec.live),
@@ -1082,6 +1101,154 @@ fn spawn_gateway_catchup(
                     "channels": ch_count,
                     "recovered": recovered,
                 }));
+            }
+            let now_ep = crate::live_trace::now_epoch_secs();
+            for r in &spec_cu.live_routes {
+                if super::STOPPING.load(Ordering::Acquire) || tel_cu.is_draining() {
+                    break;
+                }
+                if r.spec.mode != LaneMode::Active
+                    || !matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                    || matches!(r.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
+                {
+                    continue;
+                }
+                let Some(lctx) = spec_cu.ipc_ctx.lane_contexts.get(&r.spec.lane_key) else {
+                    continue;
+                };
+                let Some(mut rec) = super::restart_recovery::load_pending_restart(&lctx.state_dir)
+                else {
+                    continue;
+                };
+                match super::restart_recovery::classify_recovery(&rec, now_ep) {
+                    super::restart_recovery::RecoveryDecision::Expired => {
+                        super::restart_recovery::clear_pending_restart(&lctx.state_dir);
+                        let _ = super::emit(json!({
+                            "restart_recovery_expired": rec.msg_id,
+                            "lane": r.spec.lane_key,
+                        }));
+                    }
+                    super::restart_recovery::RecoveryDecision::NeedsManualButton => {}
+                    super::restart_recovery::RecoveryDecision::AutoReplay => {
+                        let cur_wm = spec_cu.watermarks[&r.spec.lane_key].load(Ordering::Acquire);
+                        if cur_wm > rec.msg_id {
+                            super::restart_recovery::clear_pending_restart(&lctx.state_dir);
+                            continue;
+                        }
+                        let (Some(ch), Some(mid), Some(sid)) = (
+                            Id::new(rec.channel_id),
+                            Id::new(rec.msg_id),
+                            Id::new(rec.sender_id),
+                        ) else {
+                            super::restart_recovery::clear_pending_restart(&lctx.state_dir);
+                            continue;
+                        };
+                        rec.replay_count = rec.replay_count.saturating_add(1);
+                        let _ =
+                            super::restart_recovery::save_pending_restart(&lctx.state_dir, &rec);
+                        let origin = if rec.is_delegate {
+                            crate::lane_runtime::InboundOrigin::SoloDelegate { sender_id: sid }
+                        } else {
+                            crate::lane_runtime::InboundOrigin::SoloOwner
+                        };
+                        let replay_msg = InboundMessage {
+                            channel: ch,
+                            id: mid,
+                            content: rec.content.clone(),
+                            msg_type: rec.msg_type,
+                            reference_id: rec.reference_id.and_then(Id::new),
+                            attachments: rec.attachments.clone(),
+                            origin,
+                            recovery_replay_attempt: rec.replay_count,
+                        };
+                        tel_cu.inc_lane_queued(&r.spec.lane_key);
+                        if pool_cu.dispatch(&r.spec.lane_key, replay_msg).is_ok() {
+                            let _ = super::emit(json!({
+                                "restart_recovery_dispatched": rec.msg_id,
+                                "lane": r.spec.lane_key,
+                                "attempt": rec.replay_count,
+                            }));
+                        } else {
+                            tel_cu.dec_lane_queued(&r.spec.lane_key);
+                        }
+                    }
+                }
+            }
+            for crec in spec_cu.clones.list(Some(&spec_cu.bot.actor_key), false) {
+                if super::STOPPING.load(Ordering::Acquire) || tel_cu.is_draining() {
+                    break;
+                }
+                if crec.status != super::clone::CloneStatus::Active
+                    || crec.owner_bot != spec_cu.bot.actor_key
+                    || crec.desktop_actor.is_some()
+                {
+                    continue;
+                }
+                let state_dir = super::clone::clone_state_dir(&d_cu, &crec.clone_id);
+                let Some(mut rec) = super::restart_recovery::load_pending_restart(&state_dir)
+                else {
+                    continue;
+                };
+                match super::restart_recovery::classify_recovery(&rec, now_ep) {
+                    super::restart_recovery::RecoveryDecision::Expired => {
+                        super::restart_recovery::clear_pending_restart(&state_dir);
+                        let _ = super::emit(json!({
+                            "restart_recovery_expired": rec.msg_id,
+                            "clone_id": crec.clone_id,
+                        }));
+                    }
+                    super::restart_recovery::RecoveryDecision::NeedsManualButton => {}
+                    super::restart_recovery::RecoveryDecision::AutoReplay => {
+                        if crec.watermark > rec.msg_id {
+                            super::restart_recovery::clear_pending_restart(&state_dir);
+                            continue;
+                        }
+                        let (Some(ch), Some(mid), Some(sid)) = (
+                            Id::new(rec.channel_id),
+                            Id::new(rec.msg_id),
+                            Id::new(rec.sender_id),
+                        ) else {
+                            super::restart_recovery::clear_pending_restart(&state_dir);
+                            continue;
+                        };
+                        rec.replay_count = rec.replay_count.saturating_add(1);
+                        let _ = super::restart_recovery::save_pending_restart(&state_dir, &rec);
+                        let origin = if rec.is_delegate {
+                            crate::lane_runtime::InboundOrigin::SoloDelegate { sender_id: sid }
+                        } else {
+                            crate::lane_runtime::InboundOrigin::SoloOwner
+                        };
+                        let replay_msg = InboundMessage {
+                            channel: ch,
+                            id: mid,
+                            content: rec.content.clone(),
+                            msg_type: rec.msg_type,
+                            reference_id: rec.reference_id.and_then(Id::new),
+                            attachments: rec.attachments.clone(),
+                            origin,
+                            recovery_replay_attempt: rec.replay_count,
+                        };
+                        super::clone::spawn_owner_clone_turn(
+                            Arc::clone(&d_cu),
+                            Arc::clone(&spec_cu.clones),
+                            Arc::clone(&spec_cu.api),
+                            Arc::clone(&spec_cu.conv_locks),
+                            Arc::clone(&spec_cu.overrides),
+                            Arc::clone(&spec_cu.model_catalog),
+                            Arc::clone(&spec_cu.echo_store),
+                            Arc::clone(&spec_cu.ipc_ctx.session_pool),
+                            Arc::clone(&spec_cu.ipc_ctx.ask_store),
+                            Arc::clone(&spec_cu.live),
+                            crec.clone(),
+                            replay_msg,
+                        );
+                        let _ = super::emit(json!({
+                            "restart_recovery_dispatched": rec.msg_id,
+                            "clone_id": crec.clone_id,
+                            "attempt": rec.replay_count,
+                        }));
+                    }
+                }
             }
         });
 }
@@ -1289,6 +1456,7 @@ fn run_bot_gateway(
                     quota_store: &spec.quota_store,
                     model_catalog: &spec.model_catalog,
                     pagination: &spec.pagination,
+                    echo_store: &spec.echo_store,
                     clones: Some(&spec.clones),
                     ipc_ctx: Some(&spec.ipc_ctx),
                     socket_path: &spec.socket_path,
@@ -1577,6 +1745,146 @@ fn run_bot_gateway(
                             &content,
                         );
                     }
+                    ButtonAction::ResumeInterrupted { lane_key, msg_id } => {
+                        if !parsed.is_owner {
+                            let _ = spec.api.respond_interaction_ephemeral(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                locale.pick("Owner only.", "仅主人可执行此操作。"),
+                            );
+                            return;
+                        }
+                        if let Some(lctx) = spec.ipc_ctx.lane_contexts.get(&lane_key) {
+                            let Some(mut rec) =
+                                super::restart_recovery::load_pending_restart(&lctx.state_dir)
+                                    .filter(|r| r.msg_id == msg_id)
+                            else {
+                                let _ = spec.api.respond_interaction_ephemeral(
+                                    &parsed.interaction_id,
+                                    &parsed.token,
+                                    locale.pick(
+                                        "This interrupted turn is no longer pending.",
+                                        "该中断回合已不存在或已继续处理。",
+                                    ),
+                                );
+                                return;
+                            };
+                            let (Some(ch), Some(mid), Some(sid)) = (
+                                Id::new(rec.channel_id),
+                                Id::new(rec.msg_id),
+                                Id::new(rec.sender_id),
+                            ) else {
+                                return;
+                            };
+                            rec.replay_count = rec.replay_count.saturating_add(1);
+                            let _ = super::restart_recovery::save_pending_restart(
+                                &lctx.state_dir,
+                                &rec,
+                            );
+                            let origin = if rec.is_delegate {
+                                crate::lane_runtime::InboundOrigin::SoloDelegate { sender_id: sid }
+                            } else {
+                                crate::lane_runtime::InboundOrigin::SoloOwner
+                            };
+                            let replay_msg = InboundMessage {
+                                channel: ch,
+                                id: mid,
+                                content: rec.content.clone(),
+                                msg_type: rec.msg_type,
+                                reference_id: rec.reference_id.and_then(Id::new),
+                                attachments: rec.attachments.clone(),
+                                origin,
+                                recovery_replay_attempt: rec.replay_count,
+                            };
+                            telemetry.inc_lane_queued(&lane_key);
+                            if pool.dispatch(&lane_key, replay_msg).is_err() {
+                                telemetry.dec_lane_queued(&lane_key);
+                            }
+                            let _ = spec.api.respond_interaction_update_v2(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                                &crate::components_v2::collapsed_subtext(
+                                    crate::i18n::resumed_interrupted_notice(locale),
+                                ),
+                            );
+                            return;
+                        }
+                        if let Some(crec) = spec
+                            .clones
+                            .get(&lane_key)
+                            .filter(|r| r.status == super::clone::CloneStatus::Active)
+                        {
+                            let state_dir = super::clone::clone_state_dir(&daemon, &crec.clone_id);
+                            let Some(mut rec) =
+                                super::restart_recovery::load_pending_restart(&state_dir)
+                                    .filter(|r| r.msg_id == msg_id)
+                            else {
+                                let _ = spec.api.respond_interaction_ephemeral(
+                                    &parsed.interaction_id,
+                                    &parsed.token,
+                                    locale.pick(
+                                        "This interrupted turn is no longer pending.",
+                                        "该中断回合已不存在或已继续处理。",
+                                    ),
+                                );
+                                return;
+                            };
+                            let (Some(ch), Some(mid), Some(sid)) = (
+                                Id::new(rec.channel_id),
+                                Id::new(rec.msg_id),
+                                Id::new(rec.sender_id),
+                            ) else {
+                                return;
+                            };
+                            rec.replay_count = rec.replay_count.saturating_add(1);
+                            let _ = super::restart_recovery::save_pending_restart(&state_dir, &rec);
+                            let origin = if rec.is_delegate {
+                                crate::lane_runtime::InboundOrigin::SoloDelegate { sender_id: sid }
+                            } else {
+                                crate::lane_runtime::InboundOrigin::SoloOwner
+                            };
+                            let replay_msg = InboundMessage {
+                                channel: ch,
+                                id: mid,
+                                content: rec.content.clone(),
+                                msg_type: rec.msg_type,
+                                reference_id: rec.reference_id.and_then(Id::new),
+                                attachments: rec.attachments.clone(),
+                                origin,
+                                recovery_replay_attempt: rec.replay_count,
+                            };
+                            super::clone::spawn_owner_clone_turn(
+                                Arc::clone(&daemon),
+                                Arc::clone(&spec.clones),
+                                Arc::clone(&spec.api),
+                                Arc::clone(&spec.conv_locks),
+                                Arc::clone(&spec.overrides),
+                                Arc::clone(&spec.model_catalog),
+                                Arc::clone(&spec.echo_store),
+                                Arc::clone(&spec.ipc_ctx.session_pool),
+                                Arc::clone(&spec.ipc_ctx.ask_store),
+                                Arc::clone(&spec.live),
+                                crec,
+                                replay_msg,
+                            );
+                            let _ = spec.api.respond_interaction_update_v2(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                                &crate::components_v2::collapsed_subtext(
+                                    crate::i18n::resumed_interrupted_notice(locale),
+                                ),
+                            );
+                            return;
+                        }
+                        let _ = spec.api.respond_interaction_ephemeral(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                            locale
+                                .pick("Target lane or clone not found.", "未找到目标车道或分身。"),
+                        );
+                    }
                     ButtonAction::QuotaView { .. }
                     | ButtonAction::QuotaRefresh { .. }
                     | ButtonAction::ModelSelect { .. }
@@ -1590,7 +1898,8 @@ fn run_bot_gateway(
                     | ButtonAction::JobsView { .. }
                     | ButtonAction::JobsRefresh { .. }
                     | ButtonAction::JobsDispatch { .. }
-                    | ButtonAction::PageTurn { .. } => {
+                    | ButtonAction::PageTurn { .. }
+                    | ButtonAction::SttToggle { .. } => {
                         let slash_ctx = SlashContext {
                             daemon: &daemon,
                             api: &spec.api,
@@ -1603,6 +1912,7 @@ fn run_bot_gateway(
                             quota_store: &spec.quota_store,
                             model_catalog: &spec.model_catalog,
                             pagination: &spec.pagination,
+                            echo_store: &spec.echo_store,
                             clones: Some(&spec.clones),
                             ipc_ctx: Some(&spec.ipc_ctx),
                             socket_path: &spec.socket_path,
@@ -2028,6 +2338,7 @@ mod tests {
             reference_id: None,
             attachments: vec![att_meta.clone()],
             origin: crate::lane_runtime::InboundOrigin::SoloOwner,
+            recovery_replay_attempt: 0,
         };
         let prompt_att = compose_solo_steer_prompt(
             &att_event,
@@ -2053,6 +2364,7 @@ mod tests {
             reference_id: Some(ref_id),
             attachments: Vec::new(),
             origin: crate::lane_runtime::InboundOrigin::SoloOwner,
+            recovery_replay_attempt: 0,
         };
         let auth_inline = json!({
             "referenced_message": {
@@ -2106,6 +2418,7 @@ mod tests {
             reference_id: None,
             attachments: Vec::new(),
             origin: crate::lane_runtime::InboundOrigin::SoloOwner,
+            recovery_replay_attempt: 0,
         };
         let prompt_empty = compose_solo_steer_prompt(
             &empty_event,

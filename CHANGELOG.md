@@ -2,6 +2,22 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.20.1`
+
+- **Desktop `/model` switching & honest `/status` dual-model/busy reporting (`src/daemon/{desktop_ipc,slash_model,slash,engine_capabilities}.rs`, `src/desktop_pull/hub.rs`)**:
+  - Raise `resolve_desktop_as_user_model` precedence to `override > config > transcript > unresolved` (tracked separately across `DesktopPull` routes, `local_peers`, and desktop proxy clones so runtime overrides always beat static `daemon.json` defaults).
+  - Open `/model` on `DesktopPull` lanes for validated Antigravity desktop models (`is_valid_desktop_model`), persisting selections in `runtime-overrides.json` and mirroring desktop-proxy clone changes to `local_peer:<actor>` while keeping cross-engine switching strictly fail-closed (`apply_engine_switch`) and rejecting tiered/non-desktop IDs. Update `AgyDesktop` capability metadata to `model_switch: compensated` (`EFFORTS_FOUR`) and hot-refresh `routes.desktop_model` inside `/status` and `/model` lookups.
+  - Display honest dual-model status when the configured/overridden target model differs from the latest `transcript.jsonl` run (normalizing `-tiered-` variants via `desktop_models_match`).
+  - Expose `sidecar_running` in `DesktopHub::bot_statuses()` and incorporate Sidecar's authoritative `RUN_STATE_RUNNING` / `RUN_STATE_CANCELLING` state (plus `active_trace` on desktop proxy clones) into `/status` busy reporting so `peer_bus` / `one_way_wakeup` turns are never mislabeled Idle.
+- **Headless restart auto-recovery (`src/daemon/restart_recovery.rs`, `src/lane_runtime.rs`, `src/i18n.rs`, `src/daemon/{mod,turn,clone,gateway_loop}.rs`, `src/discord_interactions.rs`, `src/preview/http.rs`)**:
+  - Persist compact `0600` `restart-pending.json` metadata (including exact `msg_type`) whenever a headless `PrivateSolo` owner/delegate turn or headless clone turn is interrupted by daemon shutdown/restart; clear it on completion, non-restart failure, `/stop` brake, clone archive, or newer inbound messages.
+  - On startup catchup, automatically replay interrupted turns within `10` minutes at most once (`replay_count < 1`) with an explicit anti-duplicate `[SYSTEM_RECOVERY]` guardrail prefix and attempt-scoped `entered-rN` phase markers without re-posting voice transcript echoes.
+  - On a second restart interruption, collapse the trace card with an owner-only `▶️ Resume` button (`bb:resume:<lane_or_clone_key>:<msg_id>`) using `trace_collapse_v2_with_components` instead of looping indefinitely.
+- **Voice transcript echo Option C & full `Steer` coverage (`src/daemon_config.rs`, `src/daemon/media/mod.rs`, `src/preview/http.rs`, `src/discord_interactions.rs`, `src/daemon/{slash,turn,clone,gateway_loop}.rs`)**:
+  - Default `media.audio.echo_transcript` to `"reply_subtext"` (accepting `"reply"` / `"smart"` serde aliases alongside `"trace"` and `"off"`).
+  - Under `"reply_subtext"`, post an L3 silent reply (`flags: 4096`) anchored under the voice message across all ingress paths including mid-turn `Steer` (emitted strictly inside `SteerOutcome::Steered` to avoid double echoes on queue fallback): `<= 500` chars render 100% inline with zero buttons (falling back if extreme newlines exceed Discord's UTF-16 budget); `> 500` chars render a `400`-char preview with an in-place `Show full transcript` / `Collapse` button (`bb:stt_toggle:<token>:<expand|collapse>`) backed by a bounded channel-isolated 24h `TranscriptEchoStore`; expansions exceeding `1750` chars or `1950` UTF-16 units open an ephemeral paginated `stt` card.
+- Add unit tests covering `resolve_desktop_as_user_model` precedence, `desktop_models_match` and interactive desktop `/model` panel rendering, desktop proxy `sidecar_running` busy reporting, `restart_recovery` persistence/classification/guardrails, `bb:resume:` and `bb:stt_toggle:` parsing, Option C echo thresholds/UTF-16 fallback/chunking, and `SttToggle` expand/collapse/pagination/channel isolation.
+
 ## `v0.20.0`
 
 - Add pluggable inbound media preprocessing pipeline (`src/daemon/media/{mod,gemini,openai_compat,cli_hook,image_meta}.rs`, `src/daemon_config.rs`, `src/lane_runtime.rs`, `src/daemon/{turn,clone,gateway_loop,check,telemetry}.rs`) with zero new Rust crates and zero non-PAL OS `#[cfg]`:

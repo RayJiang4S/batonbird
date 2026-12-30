@@ -131,7 +131,6 @@ pub const CODEX_CMDS: &[EngineCmdSpec] = &[
 
 const EFFORTS_FOUR: &[&str] = &["low", "medium", "high", "xhigh"];
 const EFFORTS_THREE: &[&str] = &["low", "medium", "high"];
-const EFFORTS_NONE: &[&str] = &[];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EngineCapabilities {
@@ -244,8 +243,8 @@ pub const fn capabilities_for(
             mid_turn_steer: CapabilitySupport::Native,
             live_trace: CapabilitySupport::Native,
             narration_filter: CapabilitySupport::Native,
-            model_switch: CapabilitySupport::Unsupported,
-            effort_levels: EFFORTS_NONE,
+            model_switch: CapabilitySupport::Compensated,
+            effort_levels: EFFORTS_FOUR,
             fast_mode: CapabilitySupport::Unsupported,
             compact: CompactCapability::Unsupported,
             native_commands: &[],
@@ -328,7 +327,8 @@ mod tests {
         assert_eq!(agy_o.narration_filter, CapabilitySupport::Native);
 
         let desktop = capabilities_for(EngineRuntimeKind::AgyDesktop, TransportMode::OneShot);
-        assert!(!desktop.supports_model_switch());
+        assert!(desktop.supports_model_switch());
+        assert_eq!(desktop.model_switch, CapabilitySupport::Compensated);
         assert!(!desktop.supports_compact());
         assert!(!desktop.supports_cmd());
         assert!(!desktop.supports_fork());

@@ -720,12 +720,35 @@ annotation inside `[User Attachments]`).
 - **UX, fail-open & multi-node compatibility**: Downloads and STT execute only
   after Owner/Delegate authorization and authoritative REST readback, locally on
   the owning Home Node (never proxied over Reverse-WSS). `echo_transcript`
-  supports `"trace"` (default Live Trace preview, zero channel clutter),
-  `"reply_subtext"` (L3 silent `flags: 4096` subtext echo), or `"off"`.
-  Delegate speaker headers always stay above `[VOICE_TRANSCRIPT]`. Provider
-  timeouts/failures emit sanitized `media_preprocess_failed` events and fall
-  back cleanly to the raw `.ogg` path so messages are never dropped.
+  defaults to `"reply_subtext"` (aliases `"reply"`, `"smart"`), posting an L3
+  silent `flags: 4096` reply anchored under the voice message across new turns,
+  queued turns, clones, and mid-turn `Steer` (`<= 500` chars 100% inline with
+  zero buttons; `> 500` chars collapsed to `400` chars with an interactive
+  Expand/Collapse button backed by a channel-isolated 24h `TranscriptEchoStore`,
+  opening ephemeral `stt` pagination above `1750` chars / `1950` UTF-16 units).
+  `"trace"` (Live Trace preview) and `"off"` remain supported. Delegate speaker
+  headers always stay above `[VOICE_TRANSCRIPT]`. Provider timeouts/failures
+  emit sanitized `media_preprocess_failed` events and fall back cleanly to the
+  raw `.ogg` path so messages are never dropped.
 - **Zero-token image metadata**: Pure-Rust header parsing reads at most `64 KiB`
   from PNG, JPEG, WebP, and GIF attachments to report pixel dimensions and flag
   `[heavy_image]` (`>= 3` images in one turn, `> 2000px`, `> 1 MiB`, or
   `.heic`/`.heif`) while preserving original local image paths.
+
+## Desktop `/model` & Headless Restart Recovery (`v0.20.1`)
+
+- **Desktop target model switching**: `/model` supports validated Antigravity
+  desktop model selection (`is_valid_desktop_model`) on `desktop_pull` lanes and
+  desktop-proxy clones, persisting overrides in `runtime-overrides.json` with
+  Sidecar precedence `override > config > transcript > unresolved` (applied on
+  the next Discord push without modifying the client UI dropdown). Cross-engine
+  switching remains disabled for desktop lanes. `/status` displays dual target
+  vs last-run transcript labels when they diverge and incorporates Sidecar's
+  authoritative `RUN_STATE_RUNNING` / `RUN_STATE_CANCELLING` state.
+- **Headless restart auto-recovery**: Interrupted headless `PrivateSolo`
+  owner/delegate turns and headless clone turns persist a `0600`
+  `restart-pending.json` record (with exact `msg_type`). On startup catchup,
+  turns interrupted within 10 minutes are automatically replayed at most once
+  with an anti-duplicate `[SYSTEM_RECOVERY]` guardrail prefix (without re-posting
+  voice transcript echoes). A second interruption pauses with an owner-only
+  `▶️ Resume` button (`bb:resume:<lane_or_clone_key>:<msg_id>`).

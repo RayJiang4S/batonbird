@@ -146,10 +146,10 @@ pub fn build_guild_command_defs_with_prefix(
             SlashCommandKind::Model => json!({
                 "name": "model",
                 "type": 1,
-                "description": "Open model, effort, and engine selector (live for headless, read-only for desktop)",
+                "description": "Open model, effort, and engine selector (live for headless and desktop AGY models)",
                 "description_localizations": {
-                    "zh-CN": "打开当前频道模型与思考强度选型卡（无头热切，桌面只读）",
-                    "zh-TW": "開啟目前頻道模型與思考強度選型卡（無頭熱切，桌面唯讀）"
+                    "zh-CN": "打开当前频道模型与思考强度选型卡（无头热切，桌面可切目标模型）",
+                    "zh-TW": "開啟目前頻道模型與思考強度選型卡（無頭熱切，桌面可切目標模型）"
                 }
             }),
             SlashCommandKind::Quota => json!({
@@ -356,6 +356,7 @@ pub(crate) struct SlashContext<'a> {
     pub(crate) quota_store: &'a Arc<QuotaStore>,
     pub(crate) model_catalog: &'a Arc<ModelCatalogStore>,
     pub(crate) pagination: &'a Arc<super::pagination::PaginationStore>,
+    pub(crate) echo_store: &'a Arc<super::media::TranscriptEchoStore>,
     pub(crate) clones: Option<&'a Arc<super::clone::CloneRegistry>>,
     pub(crate) ipc_ctx: Option<&'a Arc<super::desktop_ipc::DesktopIpcContext>>,
     pub(crate) socket_path: &'a Path,
@@ -464,7 +465,9 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
         | ButtonAction::JobsOwner { .. }
         | ButtonAction::JobsView { .. }
         | ButtonAction::JobsRefresh { .. } => true,
-        ButtonAction::PageTurn { namespace, .. } => namespace == "jobs",
+        ButtonAction::PageTurn { namespace, .. } => namespace == "jobs" || namespace == "stt",
+        ButtonAction::SttToggle { .. } => true,
+        ButtonAction::ResumeInterrupted { .. } => false,
         ButtonAction::StopTurn { .. }
         | ButtonAction::CollabResume { .. }
         | ButtonAction::CollabClose { .. }
@@ -523,6 +526,8 @@ fn button_action_audit_tag(action: &ButtonAction) -> &'static str {
         ButtonAction::CloneArchive { .. } => "clone_archive",
         ButtonAction::OpenCloneModal { .. } => "open_clone_modal",
         ButtonAction::AskAnswer { .. } => "ask_answer",
+        ButtonAction::ResumeInterrupted { .. } => "resume_interrupted",
+        ButtonAction::SttToggle { .. } => "stt_toggle",
     }
 }
 
@@ -665,7 +670,7 @@ pub(crate) fn find_target_route_or_clone(
     {
         return Some(synth);
     }
-    find_target_route(daemon, live_routes, channel_id).cloned()
+    find_target_route(daemon, live_routes, channel_id).map(|r| refresh_hot_desktop_route(daemon, r))
 }
 
 pub(crate) fn find_route_or_clone_by_lane_key(
@@ -674,7 +679,7 @@ pub(crate) fn find_route_or_clone_by_lane_key(
     lane_key: &str,
 ) -> Option<CompiledRoute> {
     if let Some(r) = find_route_by_lane_key(daemon, lane_key) {
-        return Some(r.clone());
+        return Some(refresh_hot_desktop_route(daemon, r));
     }
     let reg = clones?;
     let rec = reg.get(lane_key)?;
@@ -906,10 +911,38 @@ pub(crate) fn sync_clone_override(
     lane_key: &str,
 ) {
     if let Some(reg) = clones
-        && reg.get(lane_key).is_some()
+        && let Some(rec) = reg.get(lane_key)
     {
-        let _ = reg.sync_override_from_slash(lane_key, overrides.get(lane_key));
+        let ov = overrides.get(lane_key);
+        let _ = reg.sync_override_from_slash(lane_key, ov.clone());
+        if let Some(ref actor) = rec.desktop_actor {
+            let lp_key = super::overrides::local_peer_override_key(actor);
+            if let Some(o) = ov.filter(|x| x.model.is_some()) {
+                let mut lp_ov = overrides.get(&lp_key).unwrap_or_default();
+                lp_ov.model = o.model;
+                lp_ov.updated_epoch = now_epoch_secs();
+                let _ = overrides.set_for_lanes(&[lp_key], lp_ov);
+            } else {
+                let _ = overrides.reset_for_lanes(&[lp_key]);
+            }
+        }
     }
+}
+
+pub(crate) fn refresh_hot_desktop_route(
+    daemon: &ValidatedDaemon,
+    route: &CompiledRoute,
+) -> CompiledRoute {
+    let mut cloned = route.clone();
+    if let DaemonRuntimeSpec::DesktopPull {
+        ref mut desktop_model,
+        ..
+    } = cloned.spec.runtime
+    {
+        *desktop_model =
+            daemon.effective_route_desktop_model(&cloned.spec.lane_key, desktop_model.as_deref());
+    }
+    cloned
 }
 
 pub(crate) fn find_route_by_lane_key<'a>(
@@ -1069,8 +1102,9 @@ pub(crate) fn build_status_embed_with_quota_in(
                 locale.pick("Idle", "空闲")
             };
             let ov = overrides.get(&route.spec.lane_key);
+            let hot_route = refresh_hot_desktop_route(daemon, route);
             let (_, model_label, _, _, _) =
-                effective_lane_model_and_pool(route, ov.as_ref(), &catalog, locale);
+                effective_lane_model_and_pool(&hot_route, ov.as_ref(), &catalog, locale);
             bot_lines.push(format!(
                 "{dot} **{}** · {state_text} · `{model_label}`",
                 human_bot_title(&route.bot)
@@ -1146,7 +1180,7 @@ pub(crate) fn build_status_embed_with_quota_in(
             "footer": {"text": locale.pick("0-Token · Only visible to you", "0-Token · 仅自己可见")}
         });
     };
-    let target = &target_owned;
+    let target = &refresh_hot_desktop_route(daemon, &target_owned);
     let ov = overrides.get(&target.spec.lane_key);
     let lane_tel = snap["lanes"]
         .as_array()
@@ -1164,8 +1198,16 @@ pub(crate) fn build_status_embed_with_quota_in(
         })
         .is_some_and(|b| b["online"] == true);
     let queued = lane_tel["queued"].as_u64().unwrap_or(0);
-    let in_flight =
-        lane_tel["in_flight"] == true || lane_in_flight(telemetry, clones, &target.spec.lane_key);
+    let desktop_main_running = matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
+        && desktop_hub.is_some_and(|h| {
+            h.bot_statuses().into_iter().any(|s| {
+                s["bot"].as_str() == Some(target.bot.actor_key.as_str())
+                    && s["sidecar_running"] == true
+            })
+        });
+    let in_flight = lane_tel["in_flight"] == true
+        || lane_in_flight(telemetry, clones, &target.spec.lane_key)
+        || desktop_main_running;
     let (rt_desc, model_label, conv_short, pool, fast_opt) =
         effective_lane_model_and_pool(target, ov.as_ref(), &catalog, locale);
 
@@ -1181,7 +1223,9 @@ pub(crate) fn build_status_embed_with_quota_in(
         let consumer_online = st
             .as_ref()
             .is_some_and(|s| s["waiter_online"].as_bool() == Some(true));
-        let busy = st.as_ref().is_some_and(|s| !s["in_flight"].is_null());
+        let busy = st.as_ref().is_some_and(|s| {
+            !s["in_flight"].is_null() || s["sidecar_running"] == true || s["active_trace"] == true
+        });
         if !consumer_online {
             match locale {
                 Locale::En => format!("🔴 Desktop proxy offline (`batonbird wait {actor}`)"),
@@ -1466,8 +1510,9 @@ pub(crate) fn build_status_v2_panel_with_remote_in(
                 locale.pick("Idle", "空闲")
             };
             let ov = overrides.get(&route.spec.lane_key);
+            let hot_route = refresh_hot_desktop_route(daemon, route);
             let (_, model_label, _, _, _) =
-                effective_lane_model_and_pool(route, ov.as_ref(), &catalog, locale);
+                effective_lane_model_and_pool(&hot_route, ov.as_ref(), &catalog, locale);
             bot_lines.push(format!(
                 "{dot} **{}** · {state_text} · `{model_label}`",
                 human_bot_title(&route.bot)
@@ -3317,6 +3362,75 @@ pub(crate) fn handle_component_interaction(
                 }
             }
         }
+        ButtonAction::SttToggle { token, expand } => {
+            let Some(entry) = ctx.echo_store.get_for_channel(&token, parsed.channel_id) else {
+                let _ = ctx.api.respond_interaction_ephemeral(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    locale.pick(
+                        "⏳ This transcript cache has expired; check the original voice message or history.",
+                        "⏳ 该转写缓存已过期，请查看原语音或历史记录。",
+                    ),
+                );
+                return;
+            };
+            if !expand {
+                let (content, comps) = super::media::format_echo_collapsed_message(&entry, &token);
+                let _ = ctx.api.respond_interaction_update(
+                    &parsed.interaction_id,
+                    &parsed.token,
+                    Some(&content),
+                    &Value::Array(comps),
+                );
+            } else {
+                let (expanded_content, expanded_comps) =
+                    super::media::format_echo_expanded_message(&entry, &token);
+                if entry.full_text.chars().count()
+                    <= super::media::TRANSCRIPT_EXPAND_INLINE_MAX_CHARS
+                    && expanded_content.encode_utf16().count() <= 1950
+                {
+                    let _ = ctx.api.respond_interaction_update(
+                        &parsed.interaction_id,
+                        &parsed.token,
+                        Some(&expanded_content),
+                        &Value::Array(expanded_comps),
+                    );
+                } else {
+                    let chunks = super::media::split_transcript_chunks(
+                        &entry.full_text,
+                        super::media::TRANSCRIPT_PAGE_CHUNK_CHARS,
+                    );
+                    let total_chars = entry.full_text.chars().count();
+                    let title = match entry.locale {
+                        Locale::En => format!("🎙️ Full Voice Transcript ({total_chars} chars)"),
+                        Locale::ZhCn => format!("🎙️ 完整语音转写（共 {total_chars} 字）"),
+                    };
+                    let footer = entry
+                        .locale
+                        .pick("0-Token · Only visible to you", "0-Token · 仅自己可见")
+                        .to_owned();
+                    let session = super::pagination::PagedCardSession::new(
+                        "stt",
+                        title,
+                        0x3498DB,
+                        None,
+                        chunks,
+                        1,
+                        Some(footer),
+                        Vec::new(),
+                        entry.locale,
+                    );
+                    let tok = ctx.pagination.register(session);
+                    if let Some(v2) = ctx.pagination.render_page("stt", &tok, 1) {
+                        let _ = ctx.api.respond_interaction_ephemeral_v2(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                            &v2,
+                        );
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -3556,6 +3670,7 @@ pub(crate) mod tests {
         );
         let cancellers = BTreeMap::new();
         let pagination = Arc::new(super::super::pagination::PaginationStore::new());
+        let echo_store = Arc::new(super::super::media::TranscriptEchoStore::new());
         let sock = dir.join("d.sock");
         let ctx = SlashContext {
             daemon: &daemon,
@@ -3569,6 +3684,7 @@ pub(crate) mod tests {
             quota_store: &quota_store,
             model_catalog: &model_catalog,
             pagination: &pagination,
+            echo_store: &echo_store,
             clones: None,
             ipc_ctx: None,
             socket_path: &sock,
@@ -3686,7 +3802,10 @@ pub(crate) mod tests {
             None,
             now_epoch_secs(),
         );
-        assert_eq!(d_comps, json!([]));
+        assert!(
+            d_comps.to_string().contains("bb:model_sel:lead-main-solo"),
+            "desktop model panel should expose Select row, got {d_comps}"
+        );
 
         let codex_route = find_route_by_lane_key(&daemon, "family-codex").unwrap();
         let (_, c_comps) = build_model_panel(
@@ -3831,6 +3950,7 @@ pub(crate) mod tests {
 
         let cancellers = BTreeMap::new();
         let pagination = Arc::new(super::super::pagination::PaginationStore::new());
+        let echo_store = Arc::new(super::super::media::TranscriptEchoStore::new());
         let ctx = SlashContext {
             daemon: &daemon,
             api: &api,
@@ -3843,6 +3963,7 @@ pub(crate) mod tests {
             quota_store: &quota_store,
             model_catalog: &model_catalog,
             pagination: &pagination,
+            echo_store: &echo_store,
             clones: None,
             ipc_ctx: None,
             socket_path: &sock,
@@ -4359,6 +4480,7 @@ pub(crate) mod tests {
         );
         let cancellers = BTreeMap::new();
         let pagination = Arc::new(super::super::pagination::PaginationStore::new());
+        let echo_store = Arc::new(super::super::media::TranscriptEchoStore::new());
         let sock = dir.join("d.sock");
         let ctx = SlashContext {
             daemon: &daemon,
@@ -4372,6 +4494,7 @@ pub(crate) mod tests {
             quota_store: &quota_store,
             model_catalog: &model_catalog,
             pagination: &pagination,
+            echo_store: &echo_store,
             clones: None,
             ipc_ctx: None,
             socket_path: &sock,
@@ -4794,6 +4917,211 @@ pub(crate) mod tests {
         assert_eq!(comp_evt["channel"], 100);
         assert!(comp_evt.get("delegate_label").is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stt_toggle_expands_collapses_paginates_and_enforces_channel_isolation() {
+        let dir = std::env::temp_dir().join(format!("bb-stt-toggle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let daemon = Arc::new(sample_daemon(&dir));
+        let live_routes = daemon.routes.clone();
+        let store = Arc::new(RuntimeOverridesStore::open(&dir));
+        let quota_store = Arc::new(QuotaStore::new(
+            Duration::from_secs(60),
+            None,
+            dir.join("missing-grok.json"),
+            dir.join("missing-codex.json"),
+        ));
+        let model_catalog = Arc::new(ModelCatalogStore::new(Duration::from_secs(60), None));
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        let pagination = Arc::new(super::super::pagination::PaginationStore::new());
+        let echo_store = Arc::new(super::super::media::TranscriptEchoStore::new());
+        let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        struct CapCbMw(Arc<Mutex<Vec<(String, String)>>>);
+        impl ureq::middleware::Middleware for CapCbMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                if path.ends_with("/callback") {
+                    let mut buf = Vec::new();
+                    let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                    self.0.lock().unwrap().push((
+                        format!("{method} {path}"),
+                        String::from_utf8_lossy(&buf).into_owned(),
+                    ));
+                }
+                let body = json!({"id":"40","bot":true}).to_string();
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(body.into_bytes()))?)
+            }
+        }
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(CapCbMw(Arc::clone(&calls))),
+                Id::new(40).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let cancellers = BTreeMap::new();
+        let sock = dir.join("d.sock");
+        let ctx = SlashContext {
+            daemon: &daemon,
+            api: &api,
+            live_routes: &live_routes,
+            cancellers: &cancellers,
+            collab_ledger: None,
+            desktop_hub: None,
+            telemetry: &telemetry,
+            overrides: &store,
+            quota_store: &quota_store,
+            model_catalog: &model_catalog,
+            pagination: &pagination,
+            echo_store: &echo_store,
+            clones: None,
+            ipc_ctx: None,
+            socket_path: &sock,
+            readonly_slash_viewers: &[],
+        };
+
+        let med_text = "甲".repeat(600);
+        let med_tok = echo_store.insert(200, med_text.clone(), Some(35), false, Locale::ZhCn);
+        let mk_btn = |ch: u64, tok: &str, expand: bool| ParsedButtonInteraction {
+            interaction_id: "555".to_owned(),
+            application_id: "40".to_owned(),
+            token: "itok".to_owned(),
+            guild_id: 3,
+            channel_id: ch,
+            message_id: 999,
+            message_flags: 0,
+            original_content: String::new(),
+            user_id: 1,
+            is_owner: true,
+            locale: None,
+            guild_locale: None,
+            action: ButtonAction::SttToggle {
+                token: tok.to_owned(),
+                expand,
+            },
+        };
+
+        // Cross-channel click is rejected with expired notice.
+        handle_component_interaction(&ctx, mk_btn(999, &med_tok, true));
+        let rej_body = calls.lock().unwrap().last().unwrap().1.clone();
+        assert!(
+            rej_body.contains("expired") || rej_body.contains("过期"),
+            "got {rej_body}"
+        );
+
+        // Same-channel expand updates in-place with full text + collapse button.
+        handle_component_interaction(&ctx, mk_btn(200, &med_tok, true));
+        let exp_body = calls.lock().unwrap().last().unwrap().1.clone();
+        assert!(exp_body.contains("\"type\":7"));
+        assert!(exp_body.contains(&format!("bb:stt_toggle:{med_tok}:collapse")));
+        assert!(exp_body.contains(&med_text));
+
+        // Collapse restores preview + expand button.
+        handle_component_interaction(&ctx, mk_btn(200, &med_tok, false));
+        let col_body = calls.lock().unwrap().last().unwrap().1.clone();
+        assert!(col_body.contains(&format!("bb:stt_toggle:{med_tok}:expand")));
+
+        // Oversized (> 1750 chars) opens ephemeral paginated V2 card (`stt` namespace).
+        let big_text = "乙".repeat(2200);
+        let big_tok = echo_store.insert(200, big_text, Some(180), true, Locale::En);
+        handle_component_interaction(&ctx, mk_btn(200, &big_tok, true));
+        let big_body = calls.lock().unwrap().last().unwrap().1.clone();
+        assert!(big_body.contains("bb:page:stt:"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_desktop_proxy_reports_running_when_sidecar_run_state_active() {
+        let dir =
+            std::env::temp_dir().join(format!("bb-status-sidecar-busy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let daemon = Arc::new(sample_daemon(&dir));
+        let clones = Arc::new(CloneRegistry::open(&dir).unwrap());
+        let now_ep = now_epoch_secs();
+        let rec = super::super::clone::CloneRecord {
+            clone_id: "clone-lead-1".to_owned(),
+            owner_bot: "lead-main".to_owned(),
+            parent_channel: 200,
+            thread_id: 201,
+            name: "Desktop Proxy Task".to_owned(),
+            engine: ActiveEngine::Agy,
+            model: None,
+            planner: None,
+            effort: None,
+            fast: None,
+            trust_domain: "personal".to_owned(),
+            status: super::super::clone::CloneStatus::Active,
+            engine_sessions: BTreeMap::new(),
+            last_active_engine: None,
+            cwd: dir.clone(),
+            add_dirs: Vec::new(),
+            system_prompt_file: None,
+            sandbox: false,
+            linked_clones: std::collections::BTreeSet::new(),
+            linked_roots: std::collections::BTreeSet::new(),
+            created_epoch: now_ep,
+            archived_epoch: None,
+            watermark: 0,
+            desktop_actor: Some("proxy-a".to_owned()),
+            desktop_conversation: Some("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee".to_owned()),
+            desktop_transcript_path: None,
+            pending_fork: false,
+            transport: None,
+            mirror_desktop_turns: true,
+            mirror_scope: crate::daemon_config::MirrorScope::All,
+            desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Push,
+            desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Auto,
+            initial_brief: None,
+        };
+        clones.insert(rec).unwrap();
+
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "proxy-a".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = Arc::new(DesktopHub::new(queues));
+        hub.set_push_actor("proxy-a", true);
+        let stop = AtomicBool::new(false);
+        let _ = hub.sidecar_poll(&[], Locale::ZhCn, Duration::ZERO, Some("0.20.1"), &stop);
+        let _ = hub.sidecar_report_states(vec![crate::desktop_pull::SidecarConvState {
+            actor: "proxy-a".to_owned(),
+            conversation_id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee".to_owned(),
+            run_state: "RUN_STATE_RUNNING".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        let store = Arc::new(RuntimeOverridesStore::open(&dir));
+        let model_catalog = Arc::new(ModelCatalogStore::new(Duration::from_secs(60), None));
+        let telemetry = Arc::new(DaemonTelemetry::new(&daemon));
+        let sock = dir.join("d.sock");
+        let embed = build_status_embed_with_quota_in(
+            &daemon,
+            &daemon.routes,
+            Some(&clones),
+            &telemetry,
+            Some(&hub),
+            &store,
+            &model_catalog,
+            &sock,
+            201,
+            "current",
+            None,
+            now_ep,
+            Locale::ZhCn,
+        );
+        assert!(embed.to_string().contains("执行中"), "got {embed}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -134,6 +134,14 @@ pub enum ButtonAction {
         token: String,
         value: String,
     },
+    ResumeInterrupted {
+        lane_key: String,
+        msg_id: u64,
+    },
+    SttToggle {
+        token: String,
+        expand: bool,
+    },
 }
 
 fn valid_page_token(s: &str) -> bool {
@@ -415,6 +423,33 @@ pub fn parse_button_interaction(
         }
         ButtonAction::ModelFastToggle {
             lane_key: lane.to_owned(),
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:resume:") {
+        let (lane, msg_str) = rest.rsplit_once(':')?;
+        if !valid_lane_key(lane) {
+            return None;
+        }
+        let msg_id = msg_str.parse::<u64>().ok()?;
+        if msg_id == 0 {
+            return None;
+        }
+        ButtonAction::ResumeInterrupted {
+            lane_key: lane.to_owned(),
+            msg_id,
+        }
+    } else if let Some(rest) = custom_id.strip_prefix("bb:stt_toggle:") {
+        let (tok, mode) = rest.split_once(':')?;
+        if !valid_page_token(tok) {
+            return None;
+        }
+        let expand = match mode {
+            "expand" => true,
+            "collapse" => false,
+            _ => return None,
+        };
+        ButtonAction::SttToggle {
+            token: tok.to_owned(),
+            expand,
         }
     } else if let Some(rest) = custom_id.strip_prefix("bb:stop:") {
         let (lane, msg_str) = rest.rsplit_once(':')?;
@@ -854,6 +889,95 @@ mod tests {
         assert!(
             parse_button_interaction(
                 &btn_frame(2, "bb:cockpit_browse_clones", json!(["ops"]), "1"),
+                guild,
+                owner,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn parses_resume_interrupted_and_stt_toggle_buttons_strictly() {
+        let guild = Id::new(3).unwrap();
+        let owner = Id::new(1).unwrap();
+        let btn_frame = |comp_type: u64, custom_id: &str, values: Value, uid: &str| {
+            json!({
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "9001",
+                    "application_id": "40",
+                    "token": "tok",
+                    "type": 3,
+                    "guild_id": "3",
+                    "channel_id": "200",
+                    "message": {"id": "555", "flags": 32768, "content": ""},
+                    "member": {"user": {"id": uid, "bot": false}},
+                    "data": {"component_type": comp_type, "custom_id": custom_id, "values": values}
+                }
+            })
+        };
+
+        let res_ok = parse_button_interaction(
+            &btn_frame(2, "bb:resume:batonbird-solo:9001", json!([]), "1"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            res_ok.action,
+            ButtonAction::ResumeInterrupted {
+                lane_key: "batonbird-solo".to_owned(),
+                msg_id: 9001,
+            }
+        );
+        assert!(
+            parse_button_interaction(
+                &btn_frame(2, "bb:resume:batonbird-solo:0", json!([]), "1"),
+                guild,
+                owner,
+            )
+            .is_none()
+        );
+        assert!(
+            parse_button_interaction(
+                &btn_frame(2, "bb:resume:batonbird-solo:notanid", json!([]), "1"),
+                guild,
+                owner,
+            )
+            .is_none()
+        );
+
+        let stt_exp = parse_button_interaction(
+            &btn_frame(2, "bb:stt_toggle:t1a:expand", json!([]), "2"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            stt_exp.action,
+            ButtonAction::SttToggle {
+                token: "t1a".to_owned(),
+                expand: true,
+            }
+        );
+        assert!(!stt_exp.is_owner);
+
+        let stt_col = parse_button_interaction(
+            &btn_frame(2, "bb:stt_toggle:t1a:collapse", json!([]), "1"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            stt_col.action,
+            ButtonAction::SttToggle {
+                token: "t1a".to_owned(),
+                expand: false,
+            }
+        );
+        assert!(
+            parse_button_interaction(
+                &btn_frame(2, "bb:stt_toggle:t1a:other", json!([]), "1"),
                 guild,
                 owner,
             )

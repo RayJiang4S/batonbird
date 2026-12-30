@@ -31,6 +31,7 @@ pub mod permissions;
 pub mod persistent_watchdog;
 pub mod quota;
 pub mod reaction_hooks;
+pub mod restart_recovery;
 pub mod session_pool;
 pub mod sidecar;
 pub mod slash;

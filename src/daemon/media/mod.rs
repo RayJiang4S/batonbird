@@ -27,8 +27,14 @@ use ureq::Agent;
 pub use image_meta::{ImageAttachmentInfo, ImageDimensions};
 
 const DEFAULT_SEMAPHORE_WAIT: Duration = Duration::from_secs(15);
-const TRACE_PREVIEW_MAX_CHARS: usize = 200;
+const TRACE_PREVIEW_MAX_CHARS: usize = 400;
 const REPLY_SUBTEXT_MAX_CHARS: usize = 1_500;
+pub const TRANSCRIPT_INLINE_FULL_MAX_CHARS: usize = 500;
+pub const TRANSCRIPT_COLLAPSED_PREVIEW_CHARS: usize = 400;
+pub const TRANSCRIPT_EXPAND_INLINE_MAX_CHARS: usize = 1_750;
+pub const TRANSCRIPT_PAGE_CHUNK_CHARS: usize = 1_400;
+const TRANSCRIPT_ECHO_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_TRANSCRIPT_ECHO_ENTRIES: usize = 256;
 const SIDE_CACHE_SUFFIX: &str = ".transcript.json";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,7 +67,91 @@ pub struct PreprocessedAttachment {
 pub struct MediaPreprocessBatch {
     pub items: Vec<PreprocessedAttachment>,
     pub primary_transcript: Option<String>,
+    pub primary_audio: Option<AudioTranscriptResult>,
     pub any_audio_attempted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct TranscriptEchoEntry {
+    pub channel_id: u64,
+    pub full_text: String,
+    pub duration_secs: Option<u32>,
+    pub is_steer: bool,
+    pub locale: Locale,
+    created_at: Instant,
+}
+
+/// Bounded in-memory store backing interactive voice transcript expand/collapse
+/// buttons (`bb:stt_toggle:<token>:<expand|collapse>`).
+pub struct TranscriptEchoStore {
+    entries: Mutex<std::collections::BTreeMap<String, TranscriptEchoEntry>>,
+    next_id: std::sync::atomic::AtomicU64,
+    ttl: Duration,
+}
+
+impl Default for TranscriptEchoStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TranscriptEchoStore {
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(std::collections::BTreeMap::new()),
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            ttl: TRANSCRIPT_ECHO_TTL,
+        }
+    }
+
+    pub fn insert(
+        &self,
+        channel_id: u64,
+        full_text: String,
+        duration_secs: Option<u32>,
+        is_steer: bool,
+        locale: Locale,
+    ) -> String {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let token = format!("t{id:x}");
+        let now = Instant::now();
+        if let Ok(mut map) = self.entries.lock() {
+            map.retain(|_, v| now.duration_since(v.created_at) <= self.ttl);
+            while map.len() >= MAX_TRANSCRIPT_ECHO_ENTRIES {
+                let oldest = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    map.remove(&k);
+                } else {
+                    break;
+                }
+            }
+            map.insert(
+                token.clone(),
+                TranscriptEchoEntry {
+                    channel_id,
+                    full_text,
+                    duration_secs,
+                    is_steer,
+                    locale,
+                    created_at: now,
+                },
+            );
+        }
+        token
+    }
+
+    pub fn get_for_channel(&self, token: &str, channel_id: u64) -> Option<TranscriptEchoEntry> {
+        let now = Instant::now();
+        let mut map = self.entries.lock().ok()?;
+        map.retain(|_, v| now.duration_since(v.created_at) <= self.ttl);
+        let entry = map.get(token)?;
+        (entry.channel_id == channel_id).then(|| entry.clone())
+    }
 }
 
 struct MediaSemaphoreState {
@@ -487,6 +577,7 @@ pub fn preprocess_downloaded_attachments(
     let default_timeout = Duration::from_secs(cfg.audio.timeout_secs);
     let mut items = Vec::with_capacity(downloaded.len());
     let mut primary_transcript: Option<String> = None;
+    let mut primary_audio: Option<AudioTranscriptResult> = None;
 
     for (meta, res) in downloaded {
         let image = match res {
@@ -522,6 +613,7 @@ pub fn preprocess_downloaded_attachments(
                     AudioPreprocessOutcome::Transcribed(t) => {
                         if primary_transcript.is_none() {
                             primary_transcript = Some(t.text.clone());
+                            primary_audio = Some(t.clone());
                         }
                         let _ = super::emit(json!({
                             "media_audio_transcribed": true,
@@ -558,6 +650,7 @@ pub fn preprocess_downloaded_attachments(
     MediaPreprocessBatch {
         items,
         primary_transcript,
+        primary_audio,
         any_audio_attempted: has_audio_to_transcribe,
     }
 }
@@ -603,7 +696,250 @@ pub fn format_reply_subtext_echo(text: &str, locale: Locale) -> String {
     }
 }
 
+fn clip_chars_with_ellipsis(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+fn format_blockquote(text: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|ln| format!("> {ln}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn format_duration_short(secs: u32) -> String {
+    if secs >= 60 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+fn format_echo_header(
+    duration_secs: Option<u32>,
+    is_steer: bool,
+    total_chars: usize,
+    show_total: bool,
+    locale: Locale,
+) -> String {
+    let mut parts = vec![locale.pick("🎙️ Transcript", "🎙️ 语音转写").to_owned()];
+    if let Some(d) = duration_secs.filter(|s| *s > 0) {
+        parts.push(format_duration_short(d));
+    }
+    if is_steer {
+        parts.push(locale.pick("Follow-up", "追加指令").to_owned());
+    }
+    if show_total {
+        parts.push(match locale {
+            Locale::En => format!("{total_chars} chars"),
+            Locale::ZhCn => format!("共 {total_chars} 字"),
+        });
+    }
+    format!("-# {}", parts.join(" · "))
+}
+
+pub fn format_echo_collapsed_message(
+    entry: &TranscriptEchoEntry,
+    token: &str,
+) -> (String, Vec<serde_json::Value>) {
+    let total_chars = entry.full_text.chars().count();
+    let header = format_echo_header(
+        entry.duration_secs,
+        entry.is_steer,
+        total_chars,
+        true,
+        entry.locale,
+    );
+    let preview = clip_chars_with_ellipsis(&entry.full_text, TRANSCRIPT_COLLAPSED_PREVIEW_CHARS);
+    let mut content = format!("{header}\n{}", format_blockquote(&preview));
+    if content.encode_utf16().count() > 1950 {
+        let flat = collapse_and_clip(&entry.full_text, TRANSCRIPT_COLLAPSED_PREVIEW_CHARS);
+        content = format!("{header}\n> {flat}");
+        if content.encode_utf16().count() > 1950 {
+            let tighter = collapse_and_clip(&entry.full_text, 200);
+            content = format!("{header}\n> {tighter}");
+        }
+    }
+    let label = match entry.locale {
+        Locale::En => format!("📜 Show full transcript ({total_chars} chars)"),
+        Locale::ZhCn => format!("📜 展开完整转写（共 {total_chars} 字）"),
+    };
+    let components = vec![json!({
+        "type": 1,
+        "components": [{
+            "type": 2,
+            "style": 2,
+            "label": label,
+            "custom_id": format!("bb:stt_toggle:{token}:expand")
+        }]
+    })];
+    (content, components)
+}
+
+pub fn format_echo_expanded_message(
+    entry: &TranscriptEchoEntry,
+    token: &str,
+) -> (String, Vec<serde_json::Value>) {
+    let total_chars = entry.full_text.chars().count();
+    let header = format_echo_header(
+        entry.duration_secs,
+        entry.is_steer,
+        total_chars,
+        true,
+        entry.locale,
+    );
+    let content = format!("{header}\n{}", format_blockquote(&entry.full_text));
+    let label = entry
+        .locale
+        .pick("📂 Collapse transcript", "📂 收起转写")
+        .to_owned();
+    let components = vec![json!({
+        "type": 1,
+        "components": [{
+            "type": 2,
+            "style": 2,
+            "label": label,
+            "custom_id": format!("bb:stt_toggle:{token}:collapse")
+        }]
+    })];
+    (content, components)
+}
+
+pub fn split_transcript_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let limit = max_chars.max(1);
+    let mut remaining = text.trim();
+    if remaining.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    while !remaining.is_empty() {
+        if remaining.chars().count() <= limit {
+            chunks.push(remaining.to_owned());
+            break;
+        }
+        let hard_byte = remaining
+            .char_indices()
+            .nth(limit)
+            .map_or(remaining.len(), |(idx, _)| idx);
+        let window = &remaining[..hard_byte];
+        let min_break = hard_byte / 2;
+        let split_at = window
+            .rfind('\n')
+            .filter(|i| *i >= min_break)
+            .map(|i| i + 1)
+            .or_else(|| {
+                window
+                    .rfind(['。', '！', '？', '；', '.', '!', '?', ';'])
+                    .filter(|i| *i >= min_break)
+                    .map(|i| {
+                        let ch_len = window[i..].chars().next().map_or(1, char::len_utf8);
+                        i + ch_len
+                    })
+            })
+            .or_else(|| {
+                window
+                    .rfind(char::is_whitespace)
+                    .filter(|i| *i >= min_break)
+                    .map(|i| i + 1)
+            })
+            .unwrap_or(hard_byte);
+        let piece = remaining[..split_at].trim();
+        if !piece.is_empty() {
+            chunks.push(piece.to_owned());
+        }
+        remaining = remaining[split_at..].trim_start();
+    }
+    chunks
+}
+
+/// Emit an L3 silent voice transcript echo (`flags: 4096`) under the golden
+/// threshold rule (Option C):
+/// - `<= 500` chars: 100% full text inline with zero buttons;
+/// - `> 500` chars: 400-char preview + in-place Expand/Collapse button backed by
+///   `TranscriptEchoStore` (overflowing `> 1750` chars into ephemeral `stt` pages).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_transcript_echo_if_needed(
+    api: &DiscordPreview,
+    echo_store: &TranscriptEchoStore,
+    channel: Id,
+    reply_to: Id,
+    mode: EchoTranscriptMode,
+    audio: Option<&AudioTranscriptResult>,
+    is_steer: bool,
+    locale: Locale,
+) {
+    if mode != EchoTranscriptMode::ReplySubtext {
+        return;
+    }
+    let Some(res) = audio else {
+        return;
+    };
+    let text = res.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let total_chars = text.chars().count();
+    let (content, components) = if total_chars <= TRANSCRIPT_INLINE_FULL_MAX_CHARS {
+        let header = format_echo_header(res.duration_secs, is_steer, total_chars, false, locale);
+        let inline_candidate = format!("{header}\n{}", format_blockquote(text));
+        if inline_candidate.encode_utf16().count() <= 1950 {
+            (inline_candidate, Vec::new())
+        } else {
+            let token = echo_store.insert(
+                channel.get(),
+                text.to_owned(),
+                res.duration_secs,
+                is_steer,
+                locale,
+            );
+            let entry = TranscriptEchoEntry {
+                channel_id: channel.get(),
+                full_text: text.to_owned(),
+                duration_secs: res.duration_secs,
+                is_steer,
+                locale,
+                created_at: Instant::now(),
+            };
+            format_echo_collapsed_message(&entry, &token)
+        }
+    } else {
+        let token = echo_store.insert(
+            channel.get(),
+            text.to_owned(),
+            res.duration_secs,
+            is_steer,
+            locale,
+        );
+        let entry = TranscriptEchoEntry {
+            channel_id: channel.get(),
+            full_text: text.to_owned(),
+            duration_secs: res.duration_secs,
+            is_steer,
+            locale,
+            created_at: Instant::now(),
+        };
+        format_echo_collapsed_message(&entry, &token)
+    };
+    let _ = api.send_reply_with_components(
+        channel,
+        reply_to,
+        &content,
+        crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+        false,
+        &components,
+    );
+}
+
 /// Emit an L3 silent subtext echo (`flags: 4096`) when `echo_transcript == ReplySubtext`.
+#[allow(dead_code)]
 pub fn emit_reply_subtext_echo_if_needed(
     api: &DiscordPreview,
     channel: Id,
@@ -841,5 +1177,129 @@ mod tests {
         assert!(is_loopback_http_url("http://localhost:11434/v1"));
         assert!(is_loopback_http_url("http://[::1]:9000/v1"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn option_c_transcript_echo_inline_toggle_chunks_and_store_isolation() {
+        use std::io::Read;
+        let store = TranscriptEchoStore::new();
+        let posts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        struct PostCapMw(Arc<Mutex<Vec<String>>>);
+        impl ureq::middleware::Middleware for PostCapMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody>,
+                _: ureq::middleware::MiddlewareNext,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_owned();
+                if method == "POST" {
+                    let mut buf = Vec::new();
+                    let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(format!("{method} {path} {}", String::from_utf8_lossy(&buf)));
+                }
+                let body = if method == "GET" {
+                    json!({"id":"40","bot":true}).to_string()
+                } else {
+                    json!({"id":"900001","bot":true}).to_string()
+                };
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(body.into_bytes()))?)
+            }
+        }
+        let api = DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(PostCapMw(Arc::clone(&posts))),
+            Id::new(40).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let ch = Id::new(100).unwrap();
+        let msg = Id::new(200).unwrap();
+
+        // <= 500 chars: full inline silent reply, zero components.
+        let short_res = AudioTranscriptResult {
+            text: "短".repeat(500),
+            provider_kind: "gemini_interactions".to_owned(),
+            model: "gemini-3.5-transcribe".to_owned(),
+            duration_secs: Some(25),
+            elapsed_ms: 100,
+            cached: false,
+            truncated: false,
+        };
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            ch,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&short_res),
+            false,
+            Locale::ZhCn,
+        );
+        let p0 = posts.lock().unwrap()[0].clone();
+        assert!(p0.contains(&short_res.text));
+        assert!(p0.contains("\"flags\":4096"));
+        assert!(!p0.contains("bb:stt_toggle:"));
+
+        // > 500 chars: collapsed preview + expand button + Steer label.
+        let long_res = AudioTranscriptResult {
+            text: "长".repeat(620),
+            provider_kind: "gemini_interactions".to_owned(),
+            model: "gemini-3.5-transcribe".to_owned(),
+            duration_secs: Some(75),
+            elapsed_ms: 200,
+            cached: false,
+            truncated: false,
+        };
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            ch,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&long_res),
+            true,
+            Locale::ZhCn,
+        );
+        let p1 = posts.lock().unwrap()[1].clone();
+        assert!(p1.contains("追加指令"));
+        assert!(p1.contains("1m15s"));
+        assert!(p1.contains("共 620 字"));
+        assert!(p1.contains("bb:stt_toggle:t1:expand"));
+        assert!(store.get_for_channel("t1", 100).is_some());
+        assert!(store.get_for_channel("t1", 999).is_none());
+
+        // Pathological many-newline <= 500 chars still respects UTF-16 budget safely.
+        let nl_res = AudioTranscriptResult {
+            text: "a\n".repeat(490),
+            provider_kind: "gemini_interactions".to_owned(),
+            model: "gemini-3.5-transcribe".to_owned(),
+            duration_secs: Some(10),
+            elapsed_ms: 50,
+            cached: false,
+            truncated: false,
+        };
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            ch,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&nl_res),
+            false,
+            Locale::En,
+        );
+        assert_eq!(posts.lock().unwrap().len(), 3);
+
+        let chunks = split_transcript_chunks(
+            &format!("{}\n\n{}", "甲".repeat(800), "乙".repeat(800)),
+            1400,
+        );
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 1400));
     }
 }

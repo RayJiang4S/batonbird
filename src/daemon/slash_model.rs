@@ -1,7 +1,6 @@
 //! `/model` panel rendering, autocomplete choices, cross-engine switch and
 //! model/effort/fast mutation helpers with SWR quota refresh.
 use super::{
-    engine_capabilities::{EngineRuntimeKind, capabilities_for},
     engines::ActiveEngine,
     model_catalog::{AgyModelCatalog, ModelCatalogStore, ModelGroup},
     overrides::{
@@ -164,14 +163,49 @@ pub fn build_model_autocomplete_choices_in(
                 }));
             }
         }
-        DaemonRuntimeSpec::DesktopPull { .. } => {
-            choices.push(json!({
-                "name": locale.pick(
-                    "Desktop session is read-only (switch in Antigravity client)",
-                    "桌面会话只读（请在 Antigravity 客户端切换）"
-                ),
-                "value": "readonly"
-            }));
+        DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => {
+            for group in &catalog.groups {
+                if !desktop_group_has_valid_model(group) {
+                    continue;
+                }
+                if !q.is_empty()
+                    && !group.base_id.to_ascii_lowercase().contains(&q)
+                    && !group.display_name.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                let badge = cached_quota
+                    .and_then(|s| {
+                        let b = format_pool_badge(s, group.pool)?;
+                        let warn = if is_pool_low(s, group.pool) {
+                            " ⚠️"
+                        } else {
+                            ""
+                        };
+                        Some(format!(" {b}{warn}"))
+                    })
+                    .unwrap_or_default();
+                let name = truncate_choice_name(&format!("{}{badge}", group.display_name));
+                choices.push(json!({"name": name, "value": group.base_id}));
+            }
+            if let Some(m) = desktop_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                && !choices.iter().any(|c| c["value"].as_str() == Some(m))
+                && (q.is_empty() || m.to_ascii_lowercase().contains(&q))
+            {
+                choices.push(json!({
+                    "name": truncate_choice_name(&catalog.format_effective_label(m, None, None)),
+                    "value": m,
+                }));
+            }
+            if q.is_empty() || "reset".contains(&q) || "恢复".contains(&q) {
+                choices.push(json!({
+                    "name": locale.pick("reset (restore baseline)", "reset（恢复默认基线）"),
+                    "value": "reset"
+                }));
+            }
         }
     }
     choices.truncate(25);
@@ -203,6 +237,103 @@ pub(crate) fn short_id(id: &str) -> &str {
     }
 }
 
+pub(crate) fn desktop_models_match(configured: &str, observed: &str) -> bool {
+    let cfg = configured.trim().to_ascii_lowercase();
+    let obs = observed
+        .trim()
+        .to_ascii_lowercase()
+        .replace("-tiered-", "-");
+    if cfg == obs {
+        return true;
+    }
+    if crate::neon::is_agy_orchestrator(&cfg) {
+        return crate::neon::is_agy_orchestrator(&obs)
+            && ((cfg.contains("neon") && obs.contains("neon"))
+                || (cfg.contains("carbon") && obs.contains("carbon")));
+    }
+    false
+}
+
+fn desktop_group_valid_efforts(group: &ModelGroup) -> Vec<String> {
+    if crate::neon::is_agy_orchestrator(&group.base_id) {
+        return Vec::new();
+    }
+    group
+        .efforts
+        .iter()
+        .filter(|eff| {
+            let candidate = format!("{}-{eff}", group.base_id);
+            crate::neon::is_valid_desktop_model(&candidate)
+        })
+        .cloned()
+        .collect()
+}
+
+fn desktop_group_has_valid_model(group: &ModelGroup) -> bool {
+    if crate::neon::is_valid_desktop_model(&group.base_id) {
+        return true;
+    }
+    !desktop_group_valid_efforts(group).is_empty()
+}
+
+fn resolve_desktop_model_selection(
+    catalog: &AgyModelCatalog,
+    model_arg: Option<&str>,
+    effort_arg: Option<&str>,
+    current_target: Option<&str>,
+) -> std::result::Result<(String, String), String> {
+    let raw_m = model_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| current_target.map(str::trim).filter(|s| !s.is_empty()))
+        .ok_or_else(|| "请指定要切换的桌面模型。".to_owned())?;
+    let aliased = crate::neon::resolve_agy_model_alias(raw_m).unwrap_or(raw_m);
+    let eff_norm = effort_arg
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let resolved = if crate::neon::is_agy_orchestrator(aliased) {
+        aliased.to_owned()
+    } else if let Some(ref eff) = eff_norm {
+        let (base, _) = super::model_catalog::split_model_effort_suffix(aliased);
+        let cand = format!("{base}-{eff}");
+        if crate::neon::is_valid_desktop_model(&cand) {
+            cand
+        } else {
+            return Err(format!("桌面端不支持该模型档位：`{cand}`。"));
+        }
+    } else if crate::neon::is_valid_desktop_model(aliased) {
+        aliased.to_owned()
+    } else {
+        // Bare model base ID (e.g. from Select dropdown `gemini-4-neon`): pick current matching effort, else `high`, else first valid.
+        let (cur_base, cur_eff) = current_target
+            .map(super::model_catalog::split_model_effort_suffix)
+            .unwrap_or(("", None));
+        let preferred = if cur_base == aliased && cur_eff.is_some() {
+            cur_eff
+        } else {
+            Some("high")
+        };
+        let pick = preferred
+            .map(|e| format!("{aliased}-{e}"))
+            .filter(|c| crate::neon::is_valid_desktop_model(c))
+            .or_else(|| {
+                ["medium", "xhigh", "low"]
+                    .into_iter()
+                    .map(|e| format!("{aliased}-{e}"))
+                    .find(|c| crate::neon::is_valid_desktop_model(c))
+            });
+        pick.ok_or_else(|| format!("桌面端不支持模型：`{raw_m}`（已拒绝非白名单/tiered ID）。"))?
+    };
+    if !crate::neon::is_valid_desktop_model(&resolved) {
+        return Err(format!(
+            "桌面端不支持模型：`{resolved}`（已拒绝非白名单/tiered ID）。"
+        ));
+    }
+    let label = catalog.format_effective_label(&resolved, None, None);
+    Ok((resolved, label))
+}
+
 pub(crate) fn effective_lane_model_and_pool(
     route: &CompiledRoute,
     ov: Option<&LaneRuntimeOverride>,
@@ -214,32 +345,54 @@ pub(crate) fn effective_lane_model_and_pool(
             let eff_tp = super::overrides::effective_route_desktop_transcript_path(route, ov);
             let eff_conv = super::overrides::effective_route_desktop_conversation(route, ov)
                 .unwrap_or_default();
-            let raw_model = eff_tp
-                .as_deref()
-                .and_then(read_latest_transcript_model_info);
-            let (label, pool) = match raw_model {
-                Some(info) => {
-                    let pool = pool_for_model(&info.model, "desktop_pull");
-                    (
-                        catalog.format_effective_label(&info.model, None, info.effort.as_deref()),
-                        pool,
-                    )
-                }
-                None => {
-                    if let Some(m) = desktop_model
+            let configured_target = ov
+                .and_then(|o| o.model.as_deref())
+                .map(str::trim)
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .or_else(|| {
+                    desktop_model
                         .as_deref()
                         .map(str::trim)
                         .filter(|m| crate::neon::is_valid_desktop_model(m))
-                    {
-                        let pool = pool_for_model(m, "desktop_pull");
-                        (catalog.format_effective_label(m, None, None), pool)
+                });
+            let observed = eff_tp
+                .as_deref()
+                .and_then(read_latest_transcript_model_info);
+            let (label, pool) = match (configured_target, observed) {
+                (Some(target_m), Some(obs)) => {
+                    let pool = pool_for_model(target_m, "desktop_pull");
+                    let target_label = catalog.format_effective_label(target_m, None, None);
+                    if desktop_models_match(target_m, &obs.model) {
+                        (target_label, pool)
                     } else {
-                        (
-                            locale.pick("Syncing session…", "等待会话同步").to_owned(),
-                            QuotaPool::Gemini,
-                        )
+                        let obs_label =
+                            catalog.format_effective_label(&obs.model, None, obs.effort.as_deref());
+                        let dual = match locale {
+                            Locale::En => {
+                                format!("{target_label} (next push; last run: {obs_label})")
+                            }
+                            Locale::ZhCn => {
+                                format!("{target_label}（下次生效；上轮实跑：{obs_label}）")
+                            }
+                        };
+                        (dual, pool)
                     }
                 }
+                (Some(target_m), None) => {
+                    let pool = pool_for_model(target_m, "desktop_pull");
+                    (catalog.format_effective_label(target_m, None, None), pool)
+                }
+                (None, Some(obs)) => {
+                    let pool = pool_for_model(&obs.model, "desktop_pull");
+                    (
+                        catalog.format_effective_label(&obs.model, None, obs.effort.as_deref()),
+                        pool,
+                    )
+                }
+                (None, None) => (
+                    locale.pick("Syncing session…", "等待会话同步").to_owned(),
+                    QuotaPool::Gemini,
+                ),
             };
             (
                 locale.pick("Desktop sync", "桌面协同").to_owned(),
@@ -496,10 +649,6 @@ pub fn build_model_v2_panel_in(
         now_epoch,
         locale,
     );
-    let is_desktop = matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. });
-    if is_desktop {
-        return crate::components_v2::embed_to_v2_components(&embed, &comps);
-    }
     let override_active = has_active_override(target, ov);
     let menu = crate::components_v2::overflow_menu(vec![crate::components_v2::MenuActionGroup {
         label: Some(locale.pick("Model Actions", "模型维护").to_owned()),
@@ -688,8 +837,8 @@ pub fn build_model_panel_in(
         desc_parts.push(
             locale
                 .pick(
-                    "Desktop sessions are managed directly in the Antigravity client; switch models in the desktop UI.",
-                    "桌面协同会话由 Antigravity 客户端直接管理，请在桌面端切换模型。",
+                    "Sidecar applies your selection on the next Discord push without changing the Antigravity client's global UI dropdown.",
+                    "切换后将由 Sidecar 在下一次 Discord 推送时服务端生效（不改动 Antigravity 客户端底部全局下拉框显示）。",
                 )
                 .to_owned(),
         );
@@ -724,12 +873,64 @@ pub fn build_model_panel_in(
         embed["description"] = json!(desc_parts.join("\n"));
     }
 
-    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
-        let _ = capabilities_for(
-            EngineRuntimeKind::AgyDesktop,
-            crate::daemon_config::TransportMode::OneShot,
-        );
-        return (embed, json!([]));
+    if let DaemonRuntimeSpec::DesktopPull { desktop_model, .. } = &target.spec.runtime {
+        let cur_target = ov
+            .and_then(|o| o.model.as_deref())
+            .filter(|m| crate::neon::is_valid_desktop_model(m))
+            .or_else(|| {
+                desktop_model
+                    .as_deref()
+                    .filter(|m| crate::neon::is_valid_desktop_model(m))
+            })
+            .unwrap_or(MODEL);
+        let (cur_base, cur_eff_opt) = super::model_catalog::split_model_effort_suffix(cur_target);
+        let desktop_groups: Vec<ModelGroup> = catalog
+            .groups
+            .iter()
+            .filter(|g| desktop_group_has_valid_model(g))
+            .cloned()
+            .collect();
+        let options = build_catalog_select_options(&desktop_groups, cur_base, quota);
+        let mut rows = vec![json!({
+            "type": 1,
+            "components": [{
+                "type": 3,
+                "custom_id": format!("bb:model_sel:{}", target.spec.lane_key),
+                "placeholder": locale.pick("Select desktop model…", "选择桌面会话模型…"),
+                "options": options
+            }]
+        })];
+        let valid_efforts = if crate::neon::is_agy_orchestrator(cur_base) {
+            Vec::new()
+        } else {
+            catalog
+                .find_group(cur_base)
+                .map(desktop_group_valid_efforts)
+                .unwrap_or_default()
+        };
+        if valid_efforts.len() > 1 {
+            let cur_eff = cur_eff_opt.unwrap_or("high");
+            let eff_btns: Vec<Value> = valid_efforts
+                .iter()
+                .map(|eff| {
+                    let label = match eff.as_str() {
+                        "low" => "Low",
+                        "medium" => "Medium",
+                        "high" => "High",
+                        "xhigh" => "XHigh",
+                        other => other,
+                    };
+                    json!({
+                        "type": 2,
+                        "style": if cur_eff == eff { 1 } else { 2 },
+                        "label": label,
+                        "custom_id": format!("bb:model_eff:{}:{eff}", target.spec.lane_key)
+                    })
+                })
+                .collect();
+            rows.push(json!({"type": 1, "components": eff_btns}));
+        }
+        return (embed, Value::Array(rows));
     }
 
     let active_engine = effective_engine_for_route(target, ov);
@@ -856,13 +1057,7 @@ pub fn apply_engine_switch(
     in_flight: bool,
     new_engine: ActiveEngine,
 ) -> String {
-    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. })
-        && !capabilities_for(
-            EngineRuntimeKind::AgyDesktop,
-            crate::daemon_config::TransportMode::OneShot,
-        )
-        .supports_model_switch()
-    {
+    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
         return format!(
             "桌面车道 `{}` 不支持跨引擎热切，请在 Antigravity 客户端 UI 操作。",
             target.spec.lane_key
@@ -993,8 +1188,22 @@ pub fn apply_model_command(
                 )
             }
             DaemonRuntimeSpec::DesktopPull {
-                transcript_path, ..
+                transcript_path,
+                desktop_model,
+                ..
             } => {
+                let target_m = current
+                    .as_ref()
+                    .and_then(|o| o.model.as_deref())
+                    .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    .or_else(|| {
+                        desktop_model
+                            .as_deref()
+                            .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    });
+                let target_label = target_m
+                    .map(|m| catalog.format_effective_label(m, None, None))
+                    .unwrap_or_else(|| "未配置".to_owned());
                 let latest = transcript_path
                     .as_deref()
                     .and_then(read_latest_transcript_model_info)
@@ -1003,17 +1212,62 @@ pub fn apply_model_command(
                     })
                     .unwrap_or_else(|| "未知".to_owned());
                 format!(
-                    "**当前桌面车道为只读** (`{}`)\n- 最新 transcript 模型：`{latest}`\n- 如需切换模型，请直接在 Antigravity 客户端 UI 操作。",
+                    "**当前桌面车道模型配置** (`{}`)\n- 目标模型：`{target_label}`（下次推送生效）\n- 上轮 transcript 实跑：`{latest}`\n-# 恢复默认敲 `/model reset`",
                     target.spec.lane_key
                 )
             }
         };
     }
 
-    if matches!(target.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }) {
+    if let DaemonRuntimeSpec::DesktopPull { desktop_model, .. } = &target.spec.runtime {
+        if model_arg.is_some_and(|m| m.trim().eq_ignore_ascii_case("reset")) {
+            let (_, before_label, _, _, _) = effective_lane_model_and_pool(
+                target,
+                current.as_ref(),
+                catalog,
+                daemon.default_locale,
+            );
+            let (_, baseline_label, _, _, _) =
+                effective_lane_model_and_pool(target, None, catalog, daemon.default_locale);
+            return match overrides.reset_for_lanes(&siblings) {
+                Ok(true) => format!(
+                    "✅ 已恢复桌面目标模型：{before_label} → {baseline_label}（下次推送生效）{busy_note}"
+                ),
+                Ok(false) => format!(
+                    "当前桌面车道 `{}` 已处于默认基线 `{baseline_label}`。",
+                    target.spec.lane_key
+                ),
+                Err(_) => "写入覆盖状态失败，请检查 state_dir 权限。".to_owned(),
+            };
+        }
+        let cur_target = current
+            .as_ref()
+            .and_then(|o| o.model.as_deref())
+            .filter(|m| crate::neon::is_valid_desktop_model(m))
+            .or_else(|| {
+                desktop_model
+                    .as_deref()
+                    .filter(|m| crate::neon::is_valid_desktop_model(m))
+            });
+        let (resolved_id, display_label) =
+            match resolve_desktop_model_selection(catalog, model_arg, effort_arg, cur_target) {
+                Ok(v) => v,
+                Err(msg) => return msg,
+            };
+        let before_label = cur_target
+            .map(|m| catalog.format_effective_label(m, None, None))
+            .unwrap_or_else(|| "未配置".to_owned());
+        let mut next = current.unwrap_or_default();
+        next.model = Some(resolved_id);
+        next.planner = None;
+        next.effort = None;
+        next.fast = None;
+        next.updated_epoch = now_epoch_secs();
+        if overrides.set_for_lanes(&siblings, next).is_err() {
+            return "写入 `runtime-overrides.json` 失败。".to_owned();
+        }
         return format!(
-            "桌面车道 `{}` 不支持远程热切模型，请在 Antigravity 客户端 UI 中切换。",
-            target.spec.lane_key
+            "✅ 已切换桌面目标模型：{before_label} → {display_label}（下次 Discord 推送生效；恢复默认敲 /model reset）{busy_note}"
         );
     }
 
@@ -1447,7 +1701,7 @@ mod tests {
         assert!(reloaded.get("batonbird-solo").is_none());
         assert!(reloaded.get("batonbird-collab").is_none());
 
-        // DesktopPull is strictly read-only.
+        // DesktopPull allows valid desktop AGY models (persisted to overrides) and rejects non-desktop/cross-engine.
         let desktop = daemon
             .routes
             .iter()
@@ -1463,7 +1717,38 @@ mod tests {
             None,
             None,
         );
-        assert!(desk_msg.contains("不支持远程热切"));
+        assert!(desk_msg.contains("已切换桌面目标模型"));
+        assert_eq!(
+            reloaded
+                .get("lead-main-solo")
+                .and_then(|o| o.model)
+                .as_deref(),
+            Some("gemini-pro-orchestrator-neon")
+        );
+        let desk_bad = apply_model_command(
+            &daemon,
+            desktop,
+            &reloaded,
+            &catalog,
+            false,
+            Some("gemini-4-hydrogen-tiered-xhigh"),
+            None,
+            None,
+        );
+        assert!(desk_bad.contains("不支持"));
+        let desk_eng = apply_engine_switch(&daemon, desktop, &reloaded, false, ActiveEngine::Codex);
+        assert!(desk_eng.contains("不支持跨引擎热切"));
+        let desk_reset = apply_model_command(
+            &daemon,
+            desktop,
+            &reloaded,
+            &catalog,
+            false,
+            Some("reset"),
+            None,
+            None,
+        );
+        assert!(desk_reset.contains("已恢复桌面目标模型"));
 
         // SharedLocked Codex rejects fast=true.
         let codex = daemon
@@ -1695,5 +1980,100 @@ mod tests {
         assert_eq!(short_id("组织权限视图"), "组织权限视图");
         let long_cjk = "一二三四五六七八九十一二三四五六七八九十甲乙";
         assert_eq!(short_id(long_cjk), "一二三四五六七八");
+    }
+
+    #[test]
+    fn desktop_models_match_normalizes_tiered_and_detects_real_drift() {
+        assert!(desktop_models_match(
+            "gemini-4-hydrogen-xhigh",
+            "gemini-4-hydrogen-tiered-xhigh"
+        ));
+        assert!(desktop_models_match(
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator-neon"
+        ));
+        assert!(!desktop_models_match(
+            "gemini-pro-orchestrator-neon",
+            "gemini-4-hydrogen-tiered-xhigh"
+        ));
+        assert!(!desktop_models_match(
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-orchestrator-carbon"
+        ));
+    }
+
+    #[test]
+    fn desktop_pull_dual_model_display_and_interactive_panel() {
+        let dir = std::env::temp_dir().join(format!("bb-desk-panel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let tr = dir
+            .join("brain")
+            .join(cid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        std::fs::write(
+            &tr,
+            "{\"type\":\"PLANNER_RESPONSE\",\"model\":\"gemini-4-hydrogen-tiered-xhigh\"}\n",
+        )
+        .unwrap();
+
+        let doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key":"lead-main","display_name":"Lead","bot":2,"keychain_service":"s","keychain_account":"b"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "lead-main-solo",
+                    "channel": 200,
+                    "bot_actor": "lead-main",
+                    "trust_domain": "personal",
+                    "mode": "active",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q"),
+                        "conversation": cid,
+                        "transcript_path": tr,
+                        "desktop_model": "gemini-pro-orchestrator-neon"
+                    }
+                }
+            ]
+        });
+        let cfg: crate::daemon_config::DaemonConfig = serde_json::from_value(doc).unwrap();
+        let daemon = ValidatedDaemon::compile(cfg).unwrap();
+        let route = &daemon.routes[0];
+        let store = ModelCatalogStore::new(std::time::Duration::from_secs(60), None);
+        let catalog = store.cached_agy();
+        let (_, zh_label, _, _, _) =
+            effective_lane_model_and_pool(route, None, &catalog, Locale::ZhCn);
+        assert!(zh_label.contains("Orchestrator (Neon)"), "got {zh_label}");
+        assert!(zh_label.contains("下次生效"), "got {zh_label}");
+        assert!(zh_label.contains("Gemini Hydrogen"), "got {zh_label}");
+
+        let (_, comps) = build_model_panel_in(
+            route,
+            None,
+            &store,
+            None,
+            false,
+            None,
+            now_epoch_secs(),
+            Locale::En,
+        );
+        let arr = comps.as_array().unwrap();
+        assert!(
+            !arr.is_empty(),
+            "desktop model panel should render Select row"
+        );
+        assert!(comps.to_string().contains("bb:model_sel:lead-main-solo"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

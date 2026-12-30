@@ -87,6 +87,7 @@ pub struct DesktopTraceSession {
     finished: Arc<AtomicBool>,
     abandoned: Arc<AtomicBool>,
     suppress_http_on_exit: Arc<AtomicBool>,
+    sidecar_running: Arc<AtomicBool>,
     card_id_shared: Arc<AtomicU64>,
     tx: mpsc::SyncSender<LiveEvent>,
     thread: Option<thread::JoinHandle<Option<TraceFinishV2Outcome>>>,
@@ -300,6 +301,8 @@ impl DesktopTraceSession {
         let abandoned_bg = Arc::clone(&abandoned);
         let suppress_http_on_exit = Arc::new(AtomicBool::new(false));
         let suppress_http_bg = Arc::clone(&suppress_http_on_exit);
+        let sidecar_running = Arc::new(AtomicBool::new(false));
+        let sidecar_running_bg = Arc::clone(&sidecar_running);
         let card_id_shared = Arc::new(AtomicU64::new(existing_card.map_or(0, Id::get)));
         let card_id_bg = Arc::clone(&card_id_shared);
         let (tx, rx) = mpsc::sync_channel::<LiveEvent>(32);
@@ -706,13 +709,19 @@ impl DesktopTraceSession {
             let now = Instant::now();
             if let Some(is_waiting) = stale_mode {
                 if let Some(card_id) = card {
-                    let wait_target = {
+                    let mut wait_target = {
                         let named: Vec<&str> = pending_subagents
                             .iter()
                             .filter_map(|s| s.as_deref().map(str::trim).filter(|v| !v.is_empty()))
                             .collect();
                         if !named.is_empty() {
                             Some(named.join(", "))
+                        } else if pending_background_task
+                            && pending_background_label
+                                .as_deref()
+                                .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            pending_background_label.clone()
                         } else if pending_subagents.len() > 1 {
                             Some(format!("{} subagents", pending_subagents.len()))
                         } else if !pending_subagents.is_empty() {
@@ -721,6 +730,18 @@ impl DesktopTraceSession {
                             pending_background_label.clone()
                         }
                     };
+                    if !is_waiting
+                        && wait_target.is_none()
+                        && !trace.has_steps()
+                        && sidecar_running_bg.load(Ordering::Acquire)
+                    {
+                        wait_target = Some(
+                            crate::i18n::stale_desktop_model_running_hint(
+                                crate::i18n::process_locale(),
+                            )
+                            .to_owned(),
+                        );
+                    }
                     let card_v2 = trace.render_stale_v2_card_with_mode(
                         now,
                         is_waiting,
@@ -797,6 +818,7 @@ impl DesktopTraceSession {
             finished,
             abandoned,
             suppress_http_on_exit,
+            sidecar_running,
             card_id_shared,
             tx,
             thread: Some(thread),
@@ -805,6 +827,10 @@ impl DesktopTraceSession {
 
     pub fn is_active(&self) -> bool {
         !self.finished.load(Ordering::Acquire)
+    }
+
+    pub fn set_sidecar_running(&self, running: bool) {
+        self.sidecar_running.store(running, Ordering::Release);
     }
 
     /// Stop this trace session immediately for thread archive without issuing any

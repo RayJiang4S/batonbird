@@ -857,6 +857,13 @@ pub fn stale_active_stalled_notice(locale: Locale) -> &'static str {
     )
 }
 
+pub fn stale_desktop_model_running_hint(locale: Locale) -> &'static str {
+    locale.pick(
+        "Desktop model still generating (RUN_STATE_RUNNING)",
+        "桌面模型仍在生成（RUN_STATE_RUNNING），暂无新步骤",
+    )
+}
+
 pub fn stale_timeout_collapsed_notice(locale: Locale) -> &'static str {
     stale_wait_quiet_notice(locale)
 }

@@ -2412,7 +2412,30 @@ pub(crate) fn spawn_owner_clone_turn(
     let _ = thread::Builder::new()
         .name(format!("clone-msg-{cid}"))
         .spawn(move || {
-            let Some(authoritative) = api.fetch_message_optional(msg.channel, msg.id) else {
+            let Some(authoritative) = (match api.fetch_message_resilient(msg.channel, msg.id) {
+                Ok(val) => Some(val),
+                Err(err) => {
+                    let reason = crate::preview::ScopeCheckFailure::Fetch(err).to_diagnostic_json();
+                    let _ = super::emit(json!({
+                        "authoritative_readback_failed": msg.id,
+                        "channel": msg.channel,
+                        "clone_id": cid,
+                        "reason": reason["reason"],
+                    }));
+                    if !is_delegate
+                        && matches!(
+                            err,
+                            crate::preview::ScopeFetchError::Transient
+                                | crate::preview::ScopeFetchError::RateLimited
+                        )
+                    {
+                        let notice =
+                            crate::i18n::transient_scope_error_notice(daemon.default_locale);
+                        let _ = api.send_standalone_segment(msg.channel, notice, 0, None, &[]);
+                    }
+                    None
+                }
+            }) else {
                 return;
             };
             if !verify_authoritative_matches(&authoritative, &msg) {
@@ -2645,7 +2668,30 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
     let _ = thread::Builder::new()
         .name(format!("clone-dpx-{cid}"))
         .spawn(move || {
-            let Some(authoritative) = api.fetch_message_optional(msg.channel, msg.id) else {
+            let Some(authoritative) = (match api.fetch_message_resilient(msg.channel, msg.id) {
+                Ok(val) => Some(val),
+                Err(err) => {
+                    let reason = crate::preview::ScopeCheckFailure::Fetch(err).to_diagnostic_json();
+                    let _ = super::emit(json!({
+                        "authoritative_readback_failed": msg.id,
+                        "channel": msg.channel,
+                        "clone_id": cid,
+                        "reason": reason["reason"],
+                    }));
+                    if !is_delegate
+                        && matches!(
+                            err,
+                            crate::preview::ScopeFetchError::Transient
+                                | crate::preview::ScopeFetchError::RateLimited
+                        )
+                    {
+                        let notice =
+                            crate::i18n::transient_scope_error_notice(daemon.default_locale);
+                        let _ = api.send_standalone_segment(msg.channel, notice, 0, None, &[]);
+                    }
+                    None
+                }
+            }) else {
                 return;
             };
             if !verify_authoritative_matches(&authoritative, &msg) {

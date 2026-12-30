@@ -1465,6 +1465,10 @@ impl LiveTraceCard {
         self.steps.len()
     }
 
+    pub fn has_steps(&self) -> bool {
+        !self.steps.is_empty()
+    }
+
     pub fn apply(&mut self, event: LiveEvent, now: Instant) {
         self.last_event_at = now;
         match event {

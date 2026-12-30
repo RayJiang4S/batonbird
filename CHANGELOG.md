@@ -2,6 +2,18 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.20.4`
+
+- **Resilient authoritative inbound readback & fail-visible notices (`src/preview/http.rs`, `src/daemon/turn.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/clone.rs`)**:
+  - Add `DiscordPreview::fetch_message_resilient` (and `*_diagnosed` wrappers) over `scope_agent` (5s timeout, up to 3 retries on transport/timeout/5xx/malformed-200 plus 1 retry on short 429; never retrying `4xx` denials or writes), keeping optional quote lookups non-blocking via `incoming()`.
+  - Route lane turns, `PrivateSolo` mid-turn `Steer`, and clone / desktop-proxy clone authoritative readbacks through `fetch_message_resilient`; emit structured `authoritative_readback_failed` diagnostics and post the transient Discord hiccup notice to the owner on exhausted `Transient` / `RateLimited` failures instead of dropping messages silently.
+- **Desktop `PLANNER_RESPONSE ERROR` auto-retry preservation (`src/daemon/desktop_mirror.rs`)**:
+  - Keep `CANCELED` / `CANCELLED` settling immediately, while recording `PLANNER_RESPONSE` `ERROR` / `FAILED` messages in `last_turn_error` and restarting the existing 8-second continuous `RUN_STATE_IDLE` backstop so Antigravity auto-retries deliver their subsequent `DONE` response instead of being swallowed (both live and during startup recovery).
+- **15m stale-collapse `RUN_STATE_RUNNING` observability & wait-target parity (`src/i18n.rs`, `src/live_trace.rs`, `src/desktop_pull/trace.rs`, `src/desktop_pull/hub.rs`, `src/daemon/trace_observer.rs`)**:
+  - Propagate authoritative Sidecar `RUN_STATE_RUNNING` / `RUN_STATE_CANCELLING` status into `DesktopTraceSession` and `PassiveObserverState` so 15-minute zero-step active stale collapse cards clarify that the desktop model is still generating rather than appearing silently dead.
+  - Align `desktop_pull/trace.rs` wait-target priority with `trace_observer.rs` so concrete running background-task labels take precedence over anonymous `send_message` markers.
+- Add unit tests covering `fetch_message_resilient` retry/4xx/anchor-mismatch paths, live and startup-recovery `PLANNER_RESPONSE ERROR` auto-retry delivery and idle-backstop error reporting, and `RUN_STATE_RUNNING` stale-collapse card rendering.
+
 ## `v0.20.3`
 
 - **Passive progress-card lifecycle & wait-target accuracy (`src/daemon/trace_observer.rs`, `src/daemon/desktop_mirror.rs`)**:

@@ -798,3 +798,25 @@ annotation inside `[User Attachments]`).
   with an anti-duplicate `[SYSTEM_RECOVERY]` guardrail prefix (without re-posting
   voice transcript echoes). A second interruption pauses with an owner-only
   `▶️ Resume` button (`bb:resume:<lane_or_clone_key>:<msg_id>`).
+
+## Resilient Inbound Readback & Desktop Auto-Retry (`v0.20.4`)
+
+- **Resilient authoritative readback**: Lane turns, `PrivateSolo` mid-turn
+  `Steer`, and clone / desktop-proxy clone verification use
+  `DiscordPreview::fetch_message_resilient` (`scope_agent` 5s timeout, up to 3
+  retries on transport/timeout/5xx/malformed-200 and 1 retry on short 429;
+  never retrying `4xx` denials or writes). Exhausted `Transient` /
+  `RateLimited` failures emit `authoritative_readback_failed` and post a
+  visible transient-hiccup notice to the owner instead of dropping messages
+  silently. Optional quote lookups stay non-blocking via `incoming()`.
+- **Desktop `PLANNER_RESPONSE ERROR` auto-retry preservation**: Only
+  `CANCELED` / `CANCELLED` settles immediately; `ERROR` / `FAILED` records
+  `last_turn_error` and restarts the 8s continuous `RUN_STATE_IDLE` backstop so
+  Antigravity auto-retries deliver their subsequent `DONE` response both live
+  and during startup recovery.
+- **15m stale-collapse `RUN_STATE_RUNNING` observability**: Both
+  `DesktopTraceSession` and `PassiveObserverState` propagate Sidecar
+  `RUN_STATE_RUNNING` / `RUN_STATE_CANCELLING` so zero-step active 15m stale
+  cards explain that the desktop model is still generating. `desktop_pull/trace.rs`
+  also matches `trace_observer.rs` wait-target priority (concrete running
+  background task labels ahead of anonymous `send_message` markers).

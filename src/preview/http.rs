@@ -2208,25 +2208,69 @@ impl DiscordPreview {
         self.guarded(|| self.http.send_with_post_agent("PATCH", &path, bytes))["status"] == 200
     }
 
-    /// Fetch an owner message authoritatively (plain or reply, with optional attachments).
-    pub fn fetch_verified_message(
+    /// Fetch a message authoritatively over `scope_agent` (5s timeout, up to 3
+    /// retries on transport/timeout/5xx/malformed-200, 1 retry on short 429).
+    /// Never retries `4xx` denials or writes.
+    pub(crate) fn fetch_message_resilient(
+        &self,
+        channel: NonZeroU64,
+        id: NonZeroU64,
+    ) -> std::result::Result<Value, ScopeFetchError> {
+        if id.get() <= channel.get() {
+            return Err(ScopeFetchError::InvalidInput);
+        }
+        let ch_str = channel.to_string();
+        let id_str = id.to_string();
+        let path = format!("/channels/{ch_str}/messages/{id_str}");
+        for attempt in 0..=1 {
+            if let Some(until) = self.blocked_until() {
+                let delay = until.saturating_duration_since(Instant::now());
+                if delay > Duration::from_secs(5) {
+                    return Err(ScopeFetchError::RateLimited);
+                }
+                std::thread::sleep(delay);
+            }
+            match self.http.send_scope_get(&path, self.scope_retry_backoff) {
+                ScopeGetOutcome::Ok(message) => {
+                    return if message["channel_id"].as_str() == Some(ch_str.as_str())
+                        && message["id"].as_str() == Some(id_str.as_str())
+                    {
+                        Ok(message)
+                    } else {
+                        Err(ScopeFetchError::Denied)
+                    };
+                }
+                ScopeGetOutcome::RateLimited(resp) => {
+                    if let Some(ms) = crate::discord_projection::retry_ms_from_response(&resp) {
+                        self.hold_until(Instant::now() + Duration::from_millis(ms));
+                        if attempt == 0 && (1..=5000).contains(&ms) {
+                            continue;
+                        }
+                    }
+                    return Err(ScopeFetchError::RateLimited);
+                }
+                ScopeGetOutcome::Denied => return Err(ScopeFetchError::Denied),
+                ScopeGetOutcome::Transient => return Err(ScopeFetchError::Transient),
+            }
+        }
+        Err(ScopeFetchError::RateLimited)
+    }
+
+    /// Fetch an owner message authoritatively with structured error reporting
+    /// (plain or reply, with optional attachments).
+    pub(crate) fn fetch_verified_message_diagnosed(
         &self,
         guild: NonZeroU64,
         channel: NonZeroU64,
         owner: NonZeroU64,
         original: NonZeroU64,
-    ) -> Option<Value> {
+    ) -> std::result::Result<Value, ScopeFetchError> {
         let ids = [guild, channel, owner, original, self.bot];
         if ids.iter().enumerate().any(|(i, n)| ids[..i].contains(n)) {
-            return None;
+            return Err(ScopeFetchError::InvalidInput);
         }
-        let raw = self.incoming(
-            channel.get(),
-            original.get(),
-            Instant::now() + Duration::from_secs(6),
-            false,
-        )?;
-        let expected_content = raw["content"].as_str()?;
+        let raw = self.fetch_message_resilient(channel, original)?;
+        let expected_content = raw["content"].as_str().ok_or(ScopeFetchError::Denied)?;
         crate::private_root::shadow::owner_rich_matches(
             &raw,
             &guild.to_string(),
@@ -2236,6 +2280,19 @@ impl DiscordPreview {
             expected_content,
         )
         .then_some(raw)
+        .ok_or(ScopeFetchError::Denied)
+    }
+
+    /// Fetch an owner message authoritatively (plain or reply, with optional attachments).
+    pub fn fetch_verified_message(
+        &self,
+        guild: NonZeroU64,
+        channel: NonZeroU64,
+        owner: NonZeroU64,
+        original: NonZeroU64,
+    ) -> Option<Value> {
+        self.fetch_verified_message_diagnosed(guild, channel, owner, original)
+            .ok()
     }
 
     /// Best-effort single message fetch for resolving a quote reference.
@@ -2270,26 +2327,21 @@ impl DiscordPreview {
         )
     }
 
-    /// Fetch an authorized peer-bot message authoritatively (plain or reply,
-    /// with optional attachments) requiring `author.bot == true`.
-    pub fn fetch_verified_peer_message(
+    /// Fetch an authorized peer-bot message authoritatively with structured
+    /// error reporting (plain or reply, with optional attachments).
+    pub(crate) fn fetch_verified_peer_message_diagnosed(
         &self,
         guild: NonZeroU64,
         channel: NonZeroU64,
         peer_bot: NonZeroU64,
         original: NonZeroU64,
-    ) -> Option<Value> {
+    ) -> std::result::Result<Value, ScopeFetchError> {
         let ids = [guild, channel, peer_bot, original, self.bot];
         if ids.iter().enumerate().any(|(i, n)| ids[..i].contains(n)) {
-            return None;
+            return Err(ScopeFetchError::InvalidInput);
         }
-        let raw = self.incoming(
-            channel.get(),
-            original.get(),
-            Instant::now() + Duration::from_secs(6),
-            false,
-        )?;
-        let expected_content = raw["content"].as_str()?;
+        let raw = self.fetch_message_resilient(channel, original)?;
+        let expected_content = raw["content"].as_str().ok_or(ScopeFetchError::Denied)?;
         crate::private_root::shadow::peer_bot_rich_matches(
             &raw,
             &guild.to_string(),
@@ -2299,6 +2351,20 @@ impl DiscordPreview {
             expected_content,
         )
         .then_some(raw)
+        .ok_or(ScopeFetchError::Denied)
+    }
+
+    /// Fetch an authorized peer-bot message authoritatively (plain or reply,
+    /// with optional attachments) requiring `author.bot == true`.
+    pub fn fetch_verified_peer_message(
+        &self,
+        guild: NonZeroU64,
+        channel: NonZeroU64,
+        peer_bot: NonZeroU64,
+        original: NonZeroU64,
+    ) -> Option<Value> {
+        self.fetch_verified_peer_message_diagnosed(guild, channel, peer_bot, original)
+            .ok()
     }
 
     /// Verify a peer-bot message matches expected content authoritatively.
@@ -3807,6 +3873,99 @@ mod scope_tests {
         // Sustained 503 exhausts all 4 attempts (initial + 3 retries).
         assert!(!api2.check_gateway_scope(3, 50, 1, 2));
         assert_eq!(hits2.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn fetch_message_resilient_retries_transient_5xx_and_fails_fast_on_4xx_and_anchor_mismatch() {
+        struct MsgFixture {
+            responses: Mutex<std::collections::VecDeque<(u16, String)>>,
+            hits: Arc<AtomicUsize>,
+        }
+        impl Middleware for MsgFixture {
+            fn handle(
+                &self,
+                _: Request<SendBody>,
+                _: MiddlewareNext,
+            ) -> Result<Response<Body>, ureq::Error> {
+                self.hits.fetch_add(1, Ordering::AcqRel);
+                let (status, body) = self
+                    .responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or((503, "{}".to_owned()));
+                Ok(Response::builder()
+                    .status(status)
+                    .body(Body::builder().data(body.into_bytes()))?)
+            }
+        }
+        let make_api = |items: Vec<(u16, String)>, hits: Arc<AtomicUsize>| DiscordPreview {
+            http: PreviewHttp::fixture(MsgFixture {
+                responses: Mutex::new(items.into()),
+                hits,
+            }),
+            bot: NonZeroU64::new(11).unwrap(),
+            cooldown: Mutex::new(None),
+            thread_patch_cooldowns: Mutex::new(BTreeMap::new()),
+            scope_cache: Mutex::new(BTreeMap::new()),
+            last_post_errors: Mutex::new(BTreeMap::new()),
+            scope_cache_ttl: DEFAULT_SCOPE_CACHE_TTL,
+            scope_retry_backoff: Duration::from_millis(1),
+            review: |_| false,
+        };
+        let ch = NonZeroU64::new(22).unwrap();
+        let id = NonZeroU64::new(42).unwrap();
+
+        // 503 -> 502 -> 200 recovers on 3rd attempt.
+        let hits1 = Arc::new(AtomicUsize::new(0));
+        let api1 = make_api(
+            vec![
+                (503, "{}".to_owned()),
+                (502, "{}".to_owned()),
+                (200, json!({"id": "42", "channel_id": "22"}).to_string()),
+            ],
+            Arc::clone(&hits1),
+        );
+        assert!(api1.fetch_message_resilient(ch, id).is_ok());
+        assert_eq!(hits1.load(Ordering::Acquire), 3);
+
+        // 404 fails fast on attempt 1 with no retry.
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let api2 = make_api(vec![(404, "{}".to_owned())], Arc::clone(&hits2));
+        assert_eq!(
+            api2.fetch_message_resilient(ch, id),
+            Err(ScopeFetchError::Denied)
+        );
+        assert_eq!(hits2.load(Ordering::Acquire), 1);
+
+        // Anchor mismatch returns Denied without retry.
+        let hits3 = Arc::new(AtomicUsize::new(0));
+        let api3 = make_api(
+            vec![(200, json!({"id": "99", "channel_id": "22"}).to_string())],
+            Arc::clone(&hits3),
+        );
+        assert_eq!(
+            api3.fetch_message_resilient(ch, id),
+            Err(ScopeFetchError::Denied)
+        );
+        assert_eq!(hits3.load(Ordering::Acquire), 1);
+
+        // Exhausted 503 returns Transient after 4 attempts.
+        let hits4 = Arc::new(AtomicUsize::new(0));
+        let api4 = make_api(
+            vec![
+                (503, "{}".to_owned()),
+                (503, "{}".to_owned()),
+                (503, "{}".to_owned()),
+                (503, "{}".to_owned()),
+            ],
+            Arc::clone(&hits4),
+        );
+        assert_eq!(
+            api4.fetch_message_resilient(ch, id),
+            Err(ScopeFetchError::Transient)
+        );
+        assert_eq!(hits4.load(Ordering::Acquire), 4);
     }
 
     #[test]

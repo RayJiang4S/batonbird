@@ -1250,15 +1250,46 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         InboundOrigin::SoloDelegate { sender_id } => (*sender_id, false, false),
         InboundOrigin::SoloOwner | InboundOrigin::CollabOwner => (owner, false, false),
     };
-    let authoritative = if sender_is_bot {
+    let authoritative = match if sender_is_bot {
         ctx.api
-            .fetch_verified_peer_message(guild, msg.channel, sender_id, msg.id)
+            .fetch_verified_peer_message_diagnosed(guild, msg.channel, sender_id, msg.id)
     } else {
         ctx.api
-            .fetch_verified_message(guild, msg.channel, sender_id, msg.id)
+            .fetch_verified_message_diagnosed(guild, msg.channel, sender_id, msg.id)
+    } {
+        Ok(val) => val,
+        Err(err) => {
+            let reason = ScopeCheckFailure::Fetch(err).to_diagnostic_json();
+            let _ = super::emit(json!({
+                "authoritative_readback_failed": msg.id,
+                "channel": msg.channel,
+                "lane": ctx.route.spec.lane_key,
+                "reason": reason["reason"],
+            }));
+            if matches!(&msg.origin, InboundOrigin::SoloOwner)
+                && matches!(
+                    err,
+                    ScopeFetchError::Transient | ScopeFetchError::RateLimited
+                )
+            {
+                let notice = crate::i18n::transient_scope_error_notice(ctx.daemon.default_locale);
+                let _ = ctx
+                    .api
+                    .send_standalone_segment(msg.channel, notice, 0, None, &[]);
+            }
+            return Err("validation");
+        }
+    };
+    if !verify_authoritative_matches(&authoritative, &msg) {
+        let _ = super::emit(json!({
+            "authoritative_readback_failed": msg.id,
+            "channel": msg.channel,
+            "lane": ctx.route.spec.lane_key,
+            "reason": "content_mismatch",
+        }));
+        return Err("validation");
     }
-    .ok_or("validation")?;
-    if !verify_authoritative_matches(&authoritative, &msg) || !active() {
+    if !active() {
         return Err("validation");
     }
     if is_solo_delegate && !verify_explicit_bot_mention(&authoritative, bot_id) {

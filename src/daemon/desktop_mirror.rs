@@ -1270,6 +1270,14 @@ pub struct DesktopMirrorState {
     auto_reply_idle_since: Option<Instant>,
 }
 
+fn extract_planner_error_summary(val: &Value, workspace_root: Option<&Path>) -> Option<String> {
+    val["error"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| crate::live_trace::redact_and_clip(s, workspace_root, 120))
+}
+
 impl DesktopMirrorState {
     pub fn new(
         target_key: String,
@@ -1806,8 +1814,15 @@ impl DesktopMirrorState {
                             continue;
                         }
                         let status = val["status"].as_str();
-                        if matches!(status, Some("CANCELED" | "CANCELLED" | "ERROR" | "FAILED")) {
+                        if matches!(status, Some("CANCELED" | "CANCELLED")) {
                             saw_hard_cancel = true;
+                            continue;
+                        }
+                        if matches!(status, Some("ERROR" | "FAILED")) {
+                            last_turn_error =
+                                extract_planner_error_summary(&val, self.workspace_root.as_deref())
+                                    .or(last_turn_error)
+                                    .or_else(|| Some("desktop error".to_owned()));
                             continue;
                         }
                         if status == Some("DONE")
@@ -1897,6 +1912,7 @@ impl DesktopMirrorState {
                 self.async_auto_reply_anchor =
                     Some((item.msg_id, item.channel, item_reply_user_id));
                 self.async_anchor_at = Some(now);
+                self.last_turn_error = last_turn_error;
                 return StartupAutoReplyRecovery::ResumedActive {
                     item: Box::new(item),
                     seed,
@@ -2671,7 +2687,7 @@ impl DesktopMirrorState {
                         continue;
                     }
                     let status = val["status"].as_str();
-                    if matches!(status, Some("CANCELED" | "CANCELLED" | "ERROR" | "FAILED")) {
+                    if matches!(status, Some("CANCELED" | "CANCELLED")) {
                         if let Some(MirrorTurnKind::DiscordAutoReply {
                             msg_id,
                             channel,
@@ -2692,18 +2708,10 @@ impl DesktopMirrorState {
                                     let target_ch = Id::new(channel).unwrap_or(self.channel);
                                     if let Some(reply_to) = Id::new(msg_id) {
                                         let notice =
-                                            if matches!(status, Some("CANCELED" | "CANCELLED")) {
-                                                crate::i18n::desktop_auto_reply_cancelled_notice(
-                                                    locale,
-                                                )
-                                                .to_owned()
-                                            } else {
-                                                let reason =
-                                                    self.last_turn_error.as_deref().unwrap_or("");
-                                                crate::i18n::desktop_auto_reply_error_notice(
-                                                    locale, reason,
-                                                )
-                                            };
+                                            crate::i18n::desktop_auto_reply_cancelled_notice(
+                                                locale,
+                                            )
+                                            .to_owned();
                                         if send_l1_auto_reply(
                                             api,
                                             target_ch,
@@ -2727,6 +2735,18 @@ impl DesktopMirrorState {
                             self.reset_active_turn();
                             self.clear_async_anchor();
                         }
+                        continue;
+                    }
+                    if matches!(status, Some("ERROR" | "FAILED")) {
+                        // Antigravity may auto-retry after a transient `PLANNER_RESPONSE`
+                        // ERROR (e.g. output token limit). Record the error and restart the
+                        // idle backstop so a retried `DONE` delivers normally, while a real
+                        // terminal error still reports after 8s continuous `RUN_STATE_IDLE`.
+                        self.last_turn_error =
+                            extract_planner_error_summary(&val, self.workspace_root.as_deref())
+                                .or_else(|| self.last_turn_error.clone())
+                                .or_else(|| Some("desktop error".to_owned()));
+                        self.auto_reply_idle_since = None;
                         continue;
                     }
                     if status != Some("DONE") {
@@ -4032,7 +4052,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
 
     #[test]
     fn single_write_auto_reply_anti_echo_orchestrator_async_and_no_double_send() {
-        use crate::desktop_pull::{DesktopHub, DesktopQueue, DesktopQueueItem, SidecarWatchTarget};
+        use crate::desktop_pull::{DesktopQueue, DesktopQueueItem, SidecarWatchTarget};
         use std::sync::atomic::AtomicBool;
         let dir = temp_dir("mirror-auto-reply");
         let tp = dir.join("transcript.jsonl");
@@ -4044,7 +4064,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             "perf".to_owned(),
             DesktopQueue::open(&dir.join("q")).unwrap(),
         );
-        let hub = DesktopHub::new(queues);
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
         hub.set_push_actor("perf", true);
 
         let human = DesktopQueueItem {
@@ -5122,7 +5142,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
 
     #[test]
     fn auto_reply_ignores_tool_summary_and_non_head_grep_mentions() {
-        use crate::desktop_pull::{DesktopHub, DesktopQueue, DesktopQueueItem, SidecarWatchTarget};
+        use crate::desktop_pull::{DesktopQueue, DesktopQueueItem, SidecarWatchTarget};
         use std::sync::atomic::AtomicBool;
         let dir = temp_dir("mirror-auto-reply-summary");
         let tp = dir.join("transcript.jsonl");
@@ -5134,7 +5154,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             "worker".to_owned(),
             DesktopQueue::open(&dir.join("q")).unwrap(),
         );
-        let hub = DesktopHub::new(queues);
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
         hub.set_push_actor("worker", true);
 
         let human = DesktopQueueItem {
@@ -5312,7 +5332,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         Arc<Mutex<Vec<(String, String, serde_json::Value)>>>,
         Arc<DiscordPreview>,
     ) {
-        use crate::desktop_pull::{DesktopHub, DesktopQueue, DesktopQueueItem};
+        use crate::desktop_pull::{DesktopQueue, DesktopQueueItem};
         let dir = temp_dir(tag);
         let q_dir = dir.join("q");
         let tp = dir.join("transcript.jsonl");
@@ -5320,7 +5340,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         let cursors = MirrorCursorStore::open(&dir).unwrap();
         let mut queues = BTreeMap::new();
         queues.insert("worker".to_owned(), DesktopQueue::open(&q_dir).unwrap());
-        let hub = DesktopHub::new(queues);
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
         hub.set_push_actor("worker", true);
 
         let human = DesktopQueueItem {
@@ -5642,5 +5662,247 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             "delegate reply must not populate Owner unread inbox"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn planner_error_waits_for_auto_retry_and_idle_backstop_and_recovers_after_restart() {
+        let dir = temp_dir("planner-error-retry");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        hub.set_push_actor("perf", true);
+        let target = [SidecarWatchTarget {
+            actor: "perf".to_owned(),
+            conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+            as_user_model: Some("gemini-pro-orchestrator-neon".to_owned()),
+            as_user_model_source: Some("config".to_owned()),
+        }];
+        let mut mirror = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_mirror_enabled(false)
+        .with_auto_reply_enabled(true);
+
+        // 1. Live PLANNER_RESPONSE ERROR -> ERROR_MESSAGE -> retried DONE delivers answer cleanly.
+        let mut h1 = human_clone_for_test();
+        h1.msg_id = 7001;
+        h1.chain_root = 7001;
+        h1.content = "Skip item 7".to_owned();
+        h1.prompt = "Skip item 7".to_owned();
+        hub.enqueue_local_notify(h1).unwrap();
+        let _ = hub.sidecar_poll(
+            &target,
+            Locale::En,
+            Duration::ZERO,
+            Some("0.20.4"),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hub.sidecar_ack("perf", 7001, true, None)["ok"], true);
+        let t0 = Instant::now();
+        append_line(
+            &tp,
+            r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nSkip item 7\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"ERROR","error":"response exceeded the output token limit","content":"partial"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":3,"type":"ERROR_MESSAGE","error":"Retries remaining: 3"}"#,
+        );
+        mirror.tick_at_with_context(&api, &cursors, 0, Locale::En, t0, Some(&hub), None);
+        assert_eq!(
+            hub.in_flight("perf").map(|i| i.msg_id),
+            Some(7001),
+            "PLANNER_RESPONSE ERROR must wait for potential auto-retry"
+        );
+        assert!(calls.lock().unwrap().is_empty());
+
+        append_line(
+            &tp,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Item 8 final answer"}"#,
+        );
+        mirror.tick_at_with_context(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t0 + Duration::from_secs(1),
+            Some(&hub),
+            None,
+        );
+        assert!(hub.in_flight("perf").is_none());
+        let delivered = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.ends_with("/messages"))
+            .map(|(_, _, b)| b["content"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(delivered.len(), 1);
+        assert!(
+            delivered[0].contains("Item 8 final answer"),
+            "{delivered:?}"
+        );
+        assert!(
+            !delivered[0].contains("exceeded the output token limit"),
+            "{delivered:?}"
+        );
+
+        // 2. Live PLANNER_RESPONSE ERROR with NO retry + continuous 8s IDLE reports redacted error.
+        calls.lock().unwrap().clear();
+        let mut h2 = human_clone_for_test();
+        h2.msg_id = 7002;
+        h2.chain_root = 7002;
+        h2.content = "Fail permanently".to_owned();
+        h2.prompt = "Fail permanently".to_owned();
+        hub.enqueue_local_notify(h2).unwrap();
+        let _ = hub.sidecar_poll(
+            &target,
+            Locale::En,
+            Duration::ZERO,
+            Some("0.20.4"),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hub.sidecar_ack("perf", 7002, true, None)["ok"], true);
+        hub.sidecar_report_states(vec![SidecarConvState {
+            actor: "perf".to_owned(),
+            conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            run_state: "RUN_STATE_IDLE".to_owned(),
+            reachable: true,
+            update_time: None,
+        }]);
+        let t1 = t0 + Duration::from_secs(10);
+        append_line(
+            &tp,
+            r#"{"step_index":5,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nFail permanently\n</USER_REQUEST>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"ERROR","error":"upstream quota exhausted"}"#,
+        );
+        mirror.tick_at_with_context(&api, &cursors, 0, Locale::En, t1, Some(&hub), None);
+        assert!(hub.in_flight("perf").is_some());
+        mirror.tick_at_with_context(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t1 + Duration::from_secs(9),
+            Some(&hub),
+            None,
+        );
+        mirror.tick_at_with_context(
+            &api,
+            &cursors,
+            0,
+            Locale::En,
+            t1 + Duration::from_secs(18),
+            Some(&hub),
+            None,
+        );
+        assert!(hub.in_flight("perf").is_none());
+        let err_msg = calls.lock().unwrap().last().unwrap().2["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(
+            err_msg.contains("upstream quota exhausted"),
+            "expected planner error summary in {err_msg}"
+        );
+
+        // 3. Startup recovery with PLANNER_RESPONSE ERROR followed by retried DONE delivers answer.
+        let dir_rec = temp_dir("planner-error-recover");
+        let tp_rec = dir_rec.join("transcript.jsonl");
+        fs::write(
+            &tp_rec,
+            concat!(
+                "{\"step_index\":1,\"type\":\"USER_INPUT\",\"source\":\"USER_EXPLICIT\",\"status\":\"DONE\",\"content\":\"<USER_REQUEST>\\n📱 Discord\\nRetry after restart\\n</USER_REQUEST>\"}\n",
+                "{\"step_index\":2,\"type\":\"PLANNER_RESPONSE\",\"status\":\"ERROR\",\"error\":\"response exceeded the output token limit\"}\n",
+                "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"content\":\"Recovered answer\"}\n"
+            ),
+        )
+        .unwrap();
+        let cursors_rec = MirrorCursorStore::open(&dir_rec).unwrap();
+        let calls_rec = Arc::new(Mutex::new(Vec::new()));
+        let api_rec = mock_api(Arc::clone(&calls_rec));
+        let mut q_rec = BTreeMap::new();
+        q_rec.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir_rec.join("q")).unwrap(),
+        );
+        let hub_rec = crate::desktop_pull::DesktopHub::new(q_rec);
+        hub_rec.set_push_actor("perf", true);
+        let mut h3 = human_clone_for_test();
+        h3.msg_id = 7003;
+        h3.chain_root = 7003;
+        h3.received_epoch = crate::live_trace::now_epoch_secs();
+        h3.content = "Retry after restart".to_owned();
+        h3.prompt = "Retry after restart".to_owned();
+        hub_rec.enqueue_local_notify(h3).unwrap();
+        let _ = hub_rec.sidecar_poll(
+            &target,
+            Locale::En,
+            Duration::ZERO,
+            Some("0.20.4"),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(hub_rec.sidecar_ack("perf", 7003, true, None)["ok"], true);
+        let fp_rec = crate::desktop_pull::normalize_inbound_fingerprint("Retry after restart");
+        hub_rec.mark_in_flight_matched_user_step("perf", 7003, 222, fp_rec, None, 1);
+        let mut mirror_rec = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp_rec.clone(),
+            None,
+            &cursors_rec,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_mirror_enabled(false)
+        .with_auto_reply_enabled(true);
+        // Reset last_mirrored_step to 0 so step 3 is treated as undelivered.
+        mirror_rec.last_mirrored_step = 0;
+        let outcome = mirror_rec.recover_in_flight_auto_reply_on_startup(
+            &api_rec,
+            &cursors_rec,
+            0,
+            Locale::En,
+            Instant::now(),
+            &hub_rec,
+            None,
+        );
+        assert!(
+            matches!(
+                outcome,
+                StartupAutoReplyRecovery::DeliveredMissed { step: 3, .. }
+            ),
+            "expected DeliveredMissed(step: 3)"
+        );
+        assert!(calls_rec.lock().unwrap().iter().any(|(_, _, b)| {
+            b["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("Recovered answer"))
+        }));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_rec);
     }
 }

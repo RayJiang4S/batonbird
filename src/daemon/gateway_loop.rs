@@ -867,13 +867,41 @@ fn dispatch_inbound_message(
                     let _ = thread::Builder::new()
                         .name(format!("steer-solo-{actor_bg}"))
                         .spawn(move || {
-                            let Some(authoritative) = api_bg.fetch_verified_message(
+                            let authoritative = match api_bg.fetch_verified_message_diagnosed(
                                 guild_bg,
                                 event.channel,
                                 owner_bg,
                                 event.id,
-                            ) else {
-                                return;
+                            ) {
+                                Ok(val) => val,
+                                Err(err) => {
+                                    let reason = crate::preview::ScopeCheckFailure::Fetch(err)
+                                        .to_diagnostic_json();
+                                    let _ = super::emit(json!({
+                                        "authoritative_readback_failed": event.id,
+                                        "channel": event.channel,
+                                        "lane": lane_key_bg,
+                                        "steer": true,
+                                        "reason": reason["reason"],
+                                    }));
+                                    if matches!(
+                                        err,
+                                        crate::preview::ScopeFetchError::Transient
+                                            | crate::preview::ScopeFetchError::RateLimited
+                                    ) {
+                                        let notice = crate::i18n::transient_scope_error_notice(
+                                            d_bg.default_locale,
+                                        );
+                                        let _ = api_bg.send_standalone_segment(
+                                            event.channel,
+                                            notice,
+                                            0,
+                                            None,
+                                            &[],
+                                        );
+                                    }
+                                    return;
+                                }
                             };
                             if !crate::lane_runtime::verify_authoritative_matches(
                                 &authoritative,

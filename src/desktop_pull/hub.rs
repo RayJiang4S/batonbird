@@ -1115,7 +1115,15 @@ impl DesktopHub {
                 {
                     should_wake_sidecar = true;
                 }
+                let is_running_now = st.reachable
+                    && matches!(
+                        st.run_state.as_str(),
+                        "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+                    );
                 inner.sidecar_conv_states.insert(actor.clone(), (st, now));
+                if let Some(sess) = inner.traces.get(&actor) {
+                    sess.set_sidecar_running(is_running_now);
+                }
                 let should_settle_trace = is_idle_reachable
                     && inner.trace_meta.get(&actor).is_some_and(|m| {
                         m.one_way_wakeup
@@ -1834,6 +1842,18 @@ impl DesktopHub {
             item.bot.clone(),
             self.actor_resolver.clone(),
         );
+        let init_running = inner
+            .sidecar_conv_states
+            .get(&item.bot)
+            .filter(|(_, ts)| ts.elapsed() <= SIDECAR_CONV_STATE_TTL)
+            .is_some_and(|(st, _)| {
+                st.reachable
+                    && matches!(
+                        st.run_state.as_str(),
+                        "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+                    )
+            });
+        sess.set_sidecar_running(init_running);
         inner.traces.insert(item.bot.clone(), sess);
         inner.trace_meta.insert(
             item.bot.clone(),
@@ -2111,6 +2131,18 @@ impl DesktopHub {
                 Some(seed),
                 initial_tail_offset,
             );
+            let init_running = inner
+                .sidecar_conv_states
+                .get(&item.bot)
+                .filter(|(_, ts)| ts.elapsed() <= SIDECAR_CONV_STATE_TTL)
+                .is_some_and(|(st, _)| {
+                    st.reachable
+                        && matches!(
+                            st.run_state.as_str(),
+                            "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING"
+                        )
+                });
+            sess.set_sidecar_running(init_running);
             inner.traces.insert(item.bot.clone(), sess);
             inner.trace_meta.insert(
                 item.bot.clone(),

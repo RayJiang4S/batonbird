@@ -778,6 +778,7 @@ pub(crate) struct PassiveObserverState {
     stale_active_timeout: Duration,
     silent_outcome: SilentFinishOutcome,
     actor_resolver: Option<ActorDisplayResolver>,
+    sidecar_running: bool,
 }
 
 impl PassiveObserverState {
@@ -925,7 +926,12 @@ impl PassiveObserverState {
             stale_active_timeout: STALE_ACTIVE_TIMEOUT,
             silent_outcome,
             actor_resolver: None,
+            sidecar_running: false,
         }
+    }
+
+    pub(crate) fn set_sidecar_running(&mut self, running: bool) {
+        self.sidecar_running = running;
     }
 
     pub(crate) fn tail_offset(&self) -> u64 {
@@ -1149,8 +1155,15 @@ impl PassiveObserverState {
         now: Instant,
     ) {
         if let Some(card_id) = self.active_card.take() {
-            let wait_target = self.current_wait_target();
+            let mut wait_target = self.current_wait_target();
             let loc = crate::i18n::process_locale();
+            if !is_waiting
+                && wait_target.is_none()
+                && self.trace.as_ref().is_none_or(|t| !t.has_steps())
+                && self.sidecar_running
+            {
+                wait_target = Some(crate::i18n::stale_desktop_model_running_hint(loc).to_owned());
+            }
             let fallback_notice = if is_waiting {
                 crate::i18n::stale_wait_quiet_notice(loc)
             } else {
@@ -2100,6 +2113,11 @@ pub(crate) fn spawn_passive_observers(
                             .as_deref()
                             .map(|h| h.take_passive_peer_outcomes(&bot_key))
                             .unwrap_or_default();
+                        obs.set_sidecar_running(
+                            hub_bg
+                                .as_deref()
+                                .is_some_and(|h| h.is_actor_running_authoritative(&bot_key)),
+                        );
                         obs.tick_with_pre_read_batch(
                             &api,
                             &reg,
@@ -5393,6 +5411,76 @@ mod tests {
         );
         assert!(ev_fail.generic_step_completed);
         assert!(ev_fail.generic_step_failed);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_active_collapse_reports_sidecar_running_only_when_zero_steps_and_running() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-obs-running-hint-{}-{}",
+            std::process::id(),
+            now_epoch_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let reg = ActiveTraceRegistry::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let t0 = Instant::now();
+        let mut obs = PassiveObserverState::new(
+            "lead".to_owned(),
+            Id::new(201).unwrap(),
+            None,
+            tp.clone(),
+            Arc::new(AgyTranscriptParser),
+            None,
+            &api,
+            &reg,
+            0,
+            t0,
+        )
+        .with_card_delay(Duration::ZERO);
+
+        // With sidecar_running=true and zero steps, 15m active collapse reports RUN_STATE_RUNNING.
+        obs.active_card = Some(Id::new(901).unwrap());
+        obs.active_card_is_v2 = true;
+        obs.trace = Some(LiveTraceCard::with_start(None, now_epoch_secs(), t0));
+        obs.set_sidecar_running(true);
+        obs.collapse_stale(&api, &reg, false, t0 + Duration::from_secs(901));
+        let first_patch = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, p, _)| m == "PATCH" && p.ends_with("/messages/901"))
+            .map(|(_, _, b)| b.to_string())
+            .unwrap_or_default();
+        assert!(
+            first_patch.contains("RUN_STATE_RUNNING"),
+            "expected RUN_STATE_RUNNING hint in {first_patch}"
+        );
+
+        // With sidecar_running=false and zero steps, it must NOT falsely claim RUN_STATE_RUNNING.
+        calls.lock().unwrap().clear();
+        obs.active_card = Some(Id::new(902).unwrap());
+        obs.active_card_is_v2 = true;
+        obs.trace = Some(LiveTraceCard::with_start(None, now_epoch_secs(), t0));
+        obs.set_sidecar_running(false);
+        obs.collapse_stale(&api, &reg, false, t0 + Duration::from_secs(901));
+        let second_patch = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, p, _)| m == "PATCH" && p.ends_with("/messages/902"))
+            .map(|(_, _, b)| b.to_string())
+            .unwrap_or_default();
+        assert!(
+            !second_patch.contains("RUN_STATE_RUNNING"),
+            "unexpected RUN_STATE_RUNNING hint in {second_patch}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

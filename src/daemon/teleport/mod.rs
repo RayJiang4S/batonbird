@@ -5,6 +5,7 @@
 //! streaming, 4-tier zero-write verification gates, and 2PC/Saga + `fencing_epoch`
 //! single-writer cutover with cold-backup soak window and one-click rollback.
 pub mod bundle;
+pub mod compat;
 pub mod manifest;
 pub mod rpc;
 pub mod verify;
@@ -310,6 +311,61 @@ fn probe_source_fidelity(
     FidelityLevel::L3SummaryFallback
 }
 
+fn probe_source_context_tokens(
+    rec: &CloneRecord,
+    eng: ActiveEngine,
+    sid: Option<&str>,
+) -> Option<u64> {
+    let s = sid?;
+    match eng {
+        ActiveEngine::Agy => {
+            let tp = eng
+                .adapter()
+                .resolve_native_transcript_path(s, Some(&rec.cwd), None)?;
+            crate::daemon::context_tokens::read_agy_transcript_tokens(&tp).map(|u| u.used_tokens)
+        }
+        ActiveEngine::Codex => {
+            let home = crate::platform::paths::user_home_dir()?;
+            crate::daemon::context_tokens::read_codex_session_tokens(
+                &home.join(".codex").join("sessions"),
+                s,
+            )
+            .map(|u| u.used_tokens)
+        }
+        ActiveEngine::Grok => None,
+    }
+}
+
+fn estimate_hydration_tokens(
+    ctx: &DesktopIpcContext,
+    rec: &CloneRecord,
+    target_engine: ActiveEngine,
+) -> u64 {
+    if let Some(p) = crate::daemon::ir::build_canonical_ir_hydration_prompt(
+        &ctx.daemon.config.state_dir,
+        &rec.clone_id,
+        target_engine,
+        "[PREFLIGHT_BUDGET_PROBE]",
+        None,
+        false,
+        ctx.daemon.default_locale,
+    ) {
+        return compat::estimate_tokens_from_bytes(p.len() as u64);
+    }
+    let sys_bytes = rec
+        .system_prompt_file
+        .as_deref()
+        .and_then(|p| fs::metadata(p).ok())
+        .map(|m| m.len().min(32 * 1024))
+        .unwrap_or(0);
+    let brief_bytes = rec
+        .initial_brief
+        .as_deref()
+        .map(|s| s.len() as u64)
+        .unwrap_or(0);
+    compat::estimate_tokens_from_bytes(sys_bytes.saturating_add(brief_bytes).saturating_add(2048))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_teleport_plan(
     ctx: &DesktopIpcContext,
@@ -339,6 +395,7 @@ pub(crate) fn handle_teleport_plan(
         let target_owner = target_owner_opt.unwrap_or(&rec.owner_bot);
         let zsm = ZeroSecretManifest::load_from_workspace(&rec.cwd)?;
         let fidelity = probe_source_fidelity(ctx, &rec, src_engine, src_sid.as_deref());
+        let source_os = crate::platform::paths::host_os_name();
         let resp = transport::send_rpc(
             fed,
             peer_cfg,
@@ -346,6 +403,7 @@ pub(crate) fn handle_teleport_plan(
             PATH_CONTROL_TELEPORT_PREFLIGHT,
             &json!({
                 "locale": locale.code(),
+                "source_os": source_os,
                 "target_owner": target_owner,
                 "target_engine": target_engine.as_str(),
                 "target_cwd": target_cwd_opt,
@@ -363,15 +421,45 @@ pub(crate) fn handle_teleport_plan(
                 "status": resp.status,
             }));
         }
+        let target_os = resp.body["target_os"].as_str().unwrap_or(source_os);
+        let target_cwd_str = resp.body["target_cwd"]
+            .as_str()
+            .or(target_cwd_opt)
+            .unwrap_or("");
+        let source_context_tokens =
+            probe_source_context_tokens(&rec, src_engine, src_sid.as_deref());
+        let est_hydration_tokens = estimate_hydration_tokens(ctx, &rec, target_engine);
+        let compat_report = compat::evaluate_cross_os_preflight(&compat::CrossOsPreflightInput {
+            source_os,
+            target_os,
+            source_cwd: &rec.cwd,
+            target_cwd: target_cwd_str,
+            manifest: &zsm,
+            target_engine,
+            target_model: rec.model.as_deref(),
+            source_context_tokens,
+            estimated_hydration_tokens: est_hydration_tokens,
+            system_prompt_file: rec.system_prompt_file.as_deref(),
+            initial_brief: rec.initial_brief.as_deref(),
+        });
+        let mut manual_required: Vec<Value> = resp.body["manual_required"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for blocker in compat_report.blocker_messages() {
+            manual_required.push(json!(blocker));
+        }
+        let warnings = compat_report.warning_messages();
         Ok(json!({
             "ok": true,
             "clone_id": rec.clone_id,
             "source_node": fed.config.node_id,
             "target_node": peer_cfg.node_id,
+            "source_os": source_os,
             "source_engine": src_engine.as_str(),
             "target_engine": target_engine.as_str(),
             "target_owner": target_owner,
-            "target_os": resp.body["target_os"],
+            "target_os": target_os,
             "target_cwd": resp.body["target_cwd"],
             "disk_free_bytes": resp.body["disk_free_bytes"],
             "fidelity": fidelity.as_str(),
@@ -380,7 +468,9 @@ pub(crate) fn handle_teleport_plan(
             "requires_degraded_ack": fidelity.requires_degraded_ack(),
             "satisfied": resp.body["satisfied"],
             "auto_carry": resp.body["auto_carry"],
-            "manual_required": resp.body["manual_required"],
+            "manual_required": manual_required,
+            "warnings": warnings,
+            "cross_os_compat": compat_report,
         }))
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
@@ -1173,6 +1263,7 @@ pub(crate) fn handle_teleport_import(
             &ctx.daemon.config.state_dir,
             &cid,
             target_engine,
+            payload.manifest.clone_meta.model.as_deref(),
             &cwd,
             ctx.daemon.effective_jobs_dir().as_deref(),
             &payload.manifest.zero_secret_manifest,

@@ -33,6 +33,47 @@ impl SecretSlotSpec {
     }
 }
 
+/// Optional script/entrypoint declaration for cross-OS static preflight and Gate 4 smoke probes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TeleportScriptSpec {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dry_run_args: Vec<String>,
+}
+
+pub fn is_safe_script_path(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let stripped = trimmed
+        .strip_prefix("${WORKSPACE_ROOT}/")
+        .or_else(|| trimmed.strip_prefix("${WORKSPACE_ROOT}\\"))
+        .or_else(|| trimmed.strip_prefix("${HOME}/"))
+        .or_else(|| trimmed.strip_prefix("${HOME}\\"))
+        .or_else(|| trimmed.strip_prefix("${BATONBIRD_HOME}/"))
+        .or_else(|| trimmed.strip_prefix("${BATONBIRD_HOME}\\"));
+    if let Some(rest) = stripped {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') || rest.contains(':')
+        {
+            return false;
+        }
+        let norm = rest.replace('\\', "/");
+        return Path::new(&norm)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    }
+    if trimmed.contains("${") {
+        return false;
+    }
+    is_safe_relative_carry_path(trimmed)
+}
+
 /// Optional declarative manifest inside an assistant's workspace (`.batonbird/teleport.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +88,10 @@ pub struct ZeroSecretManifest {
     pub carry_paths: Vec<String>,
     #[serde(default)]
     pub bound_jobs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scripts: Vec<TeleportScriptSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hydration_tokens: Option<u64>,
 }
 
 impl ZeroSecretManifest {
@@ -64,6 +109,34 @@ impl ZeroSecretManifest {
         for cp in &parsed.carry_paths {
             if !is_safe_relative_carry_path(cp) {
                 return Err("teleport_carry_path_forbidden");
+            }
+        }
+        for sp in &parsed.scripts {
+            if !is_safe_script_path(&sp.path) {
+                return Err("teleport_script_path_forbidden");
+            }
+            if let Some(ref k) = sp.kind
+                && !matches!(k.trim(), "python" | "node" | "shell")
+            {
+                return Err("teleport_script_kind_invalid");
+            }
+            if let Some(ref m) = sp.check_mode
+                && !matches!(m.trim(), "syntax_and_import" | "syntax_only" | "dry_run")
+            {
+                return Err("teleport_script_check_mode_invalid");
+            }
+            if sp.dry_run_args.len() > 16
+                || sp
+                    .dry_run_args
+                    .iter()
+                    .any(|a| a.len() > 256 || a.contains('\0') || a.chars().any(char::is_control))
+            {
+                return Err("teleport_script_args_invalid");
+            }
+            if sp.check_mode.as_deref().map(str::trim) == Some("dry_run")
+                && sp.dry_run_args.is_empty()
+            {
+                return Err("teleport_script_dry_run_args_required");
             }
         }
         Ok(parsed)

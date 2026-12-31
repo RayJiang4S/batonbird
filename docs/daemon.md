@@ -891,8 +891,14 @@ annotation inside `[User Attachments]`).
     `PBKDF2-HMAC-SHA256` `600_000` iters offline). Offline passphrases are read
     from env on the CLI side (`BATONBIRD_TELEPORT_PASSPHRASE` or
     `--passphrase-env`) and passed strictly over the local IPC socket.
-  - Enforces `.batonbird/teleport.json` Zero-Secret Manifests, `.teleportignore`,
+  - Enforces `.batonbird/teleport.json` Zero-Secret Manifests (plus optional
+    `scripts[]` and `max_hydration_tokens`), `.teleportignore`,
     symlink-safe Layer-C writes, fail-closed secret scanning, `same_owner` +
-    matching `trust_domain` checks, 4-tier zero-write verification gates, and
-    `fencing_epoch` single-writer `Standby` cutover/soak/rollback.
+    matching `trust_domain` checks, cross-OS Preflight static scanning
+    (`fcntl`/`termios`/`pty`/etc. imports, Windows CP936/GBK UTF-8 advisory,
+    hardcoded paths, engine input-budget checks), 4-tier zero-write verification
+    gates (incl. Gate 4 target-OS Python/Node/shell syntax, `find_spec` import,
+    `PYTHONUTF8=1` UTF-8 output, optional `dry_run`, and hydration budget
+    enforcement), and `fencing_epoch` single-writer `Standby`
+    cutover/soak/rollback.
   - Full guide: [`docs/recipes/teleport-and-ir.md`](recipes/teleport-and-ir.md).

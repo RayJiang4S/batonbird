@@ -35,6 +35,9 @@ pub trait EngineAdapter: Sync {
     fn configured_session_id<'a>(&self, runtime: &'a DaemonRuntimeSpec) -> Option<&'a str>;
     fn configured_transport(&self, runtime: &DaemonRuntimeSpec) -> TransportMode;
     fn quota_pool_for_model(&self, model: &str) -> QuotaPool;
+    fn max_input_tokens(&self, _model: Option<&str>) -> u64 {
+        512_000
+    }
     fn resolve_native_transcript_path(
         &self,
         _session_id: &str,
@@ -132,6 +135,15 @@ impl EngineAdapter for AgyEngineAdapter {
 
     fn quota_pool_for_model(&self, model: &str) -> QuotaPool {
         pool_for_model(model, "agy")
+    }
+
+    fn max_input_tokens(&self, model: Option<&str>) -> u64 {
+        let lower = model.map(str::to_ascii_lowercase).unwrap_or_default();
+        if lower.starts_with("claude") {
+            200_000
+        } else {
+            1_000_000
+        }
     }
 
     fn resolve_native_transcript_path(
@@ -241,6 +253,15 @@ impl EngineAdapter for CodexEngineAdapter {
 
     fn quota_pool_for_model(&self, _model: &str) -> QuotaPool {
         QuotaPool::Codex
+    }
+
+    fn max_input_tokens(&self, model: Option<&str>) -> u64 {
+        let lower = model.map(str::to_ascii_lowercase).unwrap_or_default();
+        if lower.starts_with("gpt-5.4") {
+            1_000_000
+        } else {
+            272_000
+        }
     }
 
     fn resolve_native_transcript_path(
@@ -354,6 +375,10 @@ impl EngineAdapter for GrokEngineAdapter {
         session_id: &str,
     ) -> (Vec<crate::daemon::ir::IrEvent>, usize) {
         crate::daemon::ir::extract_grok_ir_events(path, session_id)
+    }
+
+    fn max_input_tokens(&self, _model: Option<&str>) -> u64 {
+        256_000
     }
 }
 

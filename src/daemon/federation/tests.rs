@@ -3379,3 +3379,292 @@ fn teleport_v0230_end_to_end_plan_chunked_run_verify_rollback_commit_and_securit
     let _ = fs::remove_dir_all(&src_dir);
     let _ = fs::remove_dir_all(&dst_dir);
 }
+
+#[test]
+fn teleport_v0230_gate4_blocks_broken_script_and_engine_overflow_and_unfreezes_source() {
+    use crate::daemon::{
+        clone::{CloneRecord, CloneStatus},
+        engines::ActiveEngine,
+        ir::{
+            CanonicalIrManifest, FidelityLevel, IR_SCHEMA_VERSION, IrEvent, IrEventKind, IrStore,
+        },
+        teleport::handle_teleport_run,
+    };
+
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let (src_dir, src_ctx, src_fed) = build_same_owner_context(
+        "tp-g4-src",
+        "node-a",
+        "127.0.0.1:0",
+        10,
+        200,
+        "work",
+        FederationNodeConfig {
+            node_id: "node-b".to_owned(),
+            base_url: "http://127.0.0.1:9".to_owned(),
+            trust_tier: NodeTrustTier::SameOwner,
+            allowed_trust_domains: vec!["work".to_owned()],
+            secret_env: Some("BB_TP_G4_SECRET".to_owned()),
+            ..Default::default()
+        },
+        &secret,
+    );
+    let src_srv = spawn_federation_server(Arc::clone(&src_ctx), Arc::clone(&src_ctx.stopping))
+        .unwrap()
+        .unwrap();
+    let (dst_dir, dst_ctx, _dst_fed) = build_same_owner_context(
+        "tp-g4-dst",
+        "node-b",
+        "127.0.0.1:0",
+        10,
+        300,
+        "work",
+        FederationNodeConfig {
+            node_id: "node-a".to_owned(),
+            base_url: format!("http://{}", src_srv.local_addr.unwrap()),
+            trust_tier: NodeTrustTier::SameOwner,
+            allowed_trust_domains: vec!["work".to_owned()],
+            secret_env: Some("BB_TP_G4_SECRET".to_owned()),
+            ..Default::default()
+        },
+        &secret,
+    );
+    let dst_srv = spawn_federation_server(Arc::clone(&dst_ctx), Arc::clone(&dst_ctx.stopping))
+        .unwrap()
+        .unwrap();
+    let mut updated_src_cfg = src_fed.config.clone();
+    updated_src_cfg.nodes[0].base_url = format!("http://{}", dst_srv.local_addr.unwrap());
+    let src_fed2 = Arc::new(
+        FederationManager::open_with_config(
+            updated_src_cfg,
+            &src_dir.join("state"),
+            BTreeMap::from([("node-b".to_owned(), secret)]),
+        )
+        .unwrap(),
+    );
+    let src_ctx2 = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&src_ctx.daemon),
+        hub: src_ctx.hub.clone(),
+        telemetry: Arc::clone(&src_ctx.telemetry),
+        socket_path: src_ctx.socket_path.clone(),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::clone(&src_ctx.clones),
+        conv_locks: Arc::clone(&src_ctx.conv_locks),
+        overrides: Arc::clone(&src_ctx.overrides),
+        model_catalog: Arc::clone(&src_ctx.model_catalog),
+        explicit_handbacks: Arc::clone(&src_ctx.explicit_handbacks),
+        ask_store: Arc::clone(&src_ctx.ask_store),
+        session_pool: Arc::clone(&src_ctx.session_pool),
+        lifecycle_runner: Arc::clone(&src_ctx.lifecycle_runner),
+        wakes: Arc::clone(&src_ctx.wakes),
+        federation: Some(Arc::clone(&src_fed2)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::clone(&src_ctx.stopping),
+    });
+
+    let src_cwd = src_dir.join("ws");
+    let dst_cwd = dst_dir.join("ws");
+    fs::create_dir_all(src_cwd.join(".batonbird")).unwrap();
+    fs::create_dir_all(src_cwd.join("scripts")).unwrap();
+    fs::write(
+        src_cwd.join("scripts/broken.py"),
+        "import __bb_missing_gate4_mod__\n",
+    )
+    .unwrap();
+    fs::write(
+        src_cwd.join(".batonbird/teleport.json"),
+        serde_json::to_vec(&json!({
+            "carry_paths": ["scripts/broken.py"],
+            "scripts": [{"path": "scripts/broken.py"}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let src_owner = src_ctx2.daemon.routes[0].bot.actor_key.clone();
+    let dst_owner = dst_ctx.daemon.routes[0].bot.actor_key.clone();
+    let clone_rec = CloneRecord {
+        clone_id: "clone-g4".to_owned(),
+        owner_bot: src_owner.clone(),
+        parent_channel: 200,
+        thread_id: 9501,
+        name: "Gate4 Probe".to_owned(),
+        engine: ActiveEngine::Agy,
+        model: None,
+        planner: None,
+        effort: None,
+        fast: None,
+        trust_domain: "work".to_owned(),
+        status: CloneStatus::Active,
+        engine_sessions: BTreeMap::new(),
+        last_active_engine: Some(ActiveEngine::Agy),
+        cwd: src_cwd.clone(),
+        add_dirs: Vec::new(),
+        system_prompt_file: None,
+        sandbox: false,
+        linked_clones: Default::default(),
+        linked_roots: Default::default(),
+        created_epoch: 100,
+        archived_epoch: None,
+        watermark: 0,
+        desktop_actor: None,
+        desktop_conversation: None,
+        desktop_transcript_path: None,
+        pending_fork: false,
+        transport: Some(crate::daemon_config::TransportMode::Persistent),
+        mirror_desktop_turns: false,
+        mirror_scope: crate::daemon_config::MirrorScope::All,
+        desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+        desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+        initial_brief: Some("Verify Gate 4 blocking".to_owned()),
+        fencing_epoch: 0,
+        teleport_id: None,
+        pending_ir_hydration: false,
+    };
+    src_ctx2.clones.insert_staged_standby(clone_rec).unwrap();
+    src_ctx2.clones.activate_staged("clone-g4", 0).unwrap();
+
+    let ir_man = CanonicalIrManifest {
+        schema_version: IR_SCHEMA_VERSION,
+        actor_id: "clone-g4".to_owned(),
+        display_name: "Gate4 Probe".to_owned(),
+        owner_bot: src_owner,
+        trust_domain: "work".to_owned(),
+        source_node: "node-a".to_owned(),
+        source_engine: "agy".to_owned(),
+        model: None,
+        effort: None,
+        transport: Some("persistent".to_owned()),
+        cwd_logical: "${WORKSPACE_ROOT}".to_owned(),
+        system_prompt_sha256: None,
+        system_prompt_excerpt: Some("Stay strictly zero-write.".to_owned()),
+        initial_brief: Some("Verify Gate 4 blocking".to_owned()),
+        hard_rules: Vec::new(),
+        decisions: Vec::new(),
+        open_tasks: Vec::new(),
+        facts: Vec::new(),
+        workspace_git: None,
+        path_mappings: BTreeMap::new(),
+        fidelity: FidelityLevel::L2SemanticIr,
+        fidelity_notes: Vec::new(),
+        lineage: Vec::new(),
+        total_events: 1,
+        total_turns: 1,
+        tool_calls: 0,
+        merged_from_prior_ir: false,
+        stripped_handoff_envelopes: 0,
+        updated_epoch: 100,
+    };
+    let ir_ev = vec![IrEvent {
+        seq: 1,
+        event_id: "ev-g4-1".to_owned(),
+        epoch: 100,
+        engine: "agy".to_owned(),
+        session_id: Some("s1".to_owned()),
+        kind: IrEventKind::UserMessage,
+        text: "Ensure broken scripts block cutover.".to_owned(),
+        tool_name: None,
+        args_digest: None,
+        target_paths: Vec::new(),
+        exit_ok: None,
+        attachments: Vec::new(),
+    }];
+    IrStore::save(&src_ctx2.daemon.config.state_dir, &ir_man, &ir_ev).unwrap();
+
+    // Case 1: broken Python import triggers Gate 4 failure and unfreezes source back to Active.
+    let fail_script = handle_teleport_run(
+        &src_ctx2,
+        "clone-g4",
+        "node-b",
+        Some(&dst_owner),
+        Some("codex"),
+        Some(dst_cwd.to_str().unwrap()),
+        Some(9501),
+        false,
+        false,
+        24,
+        false,
+    );
+    assert_eq!(fail_script["ok"], false, "{fail_script}");
+    assert_eq!(fail_script["error"], "teleport_verification_failed");
+    assert_eq!(fail_script["source_restored"], true);
+    assert_eq!(
+        src_ctx2.clones.get("clone-g4").unwrap().status,
+        CloneStatus::Active
+    );
+    let checks = fail_script["verify_report"]["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "script_smoke:scripts/broken.py"
+                && c["ok"] == false
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("ModuleNotFoundError"))),
+        "missing script smoke failure: {checks:?}"
+    );
+
+    // Case 2: clean script + max_hydration_tokens overflow blocks in Preflight (and when verified directly in Gate 4).
+    fs::write(src_cwd.join("scripts/broken.py"), "import json, os\n").unwrap();
+    fs::write(
+        src_cwd.join(".batonbird/teleport.json"),
+        serde_json::to_vec(&json!({
+            "carry_paths": ["scripts/broken.py"],
+            "scripts": [{"path": "scripts/broken.py"}],
+            "max_hydration_tokens": 10,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let fail_budget_plan = handle_teleport_run(
+        &src_ctx2,
+        "clone-g4",
+        "node-b",
+        Some(&dst_owner),
+        Some("codex"),
+        Some(dst_cwd.to_str().unwrap()),
+        Some(9501),
+        false,
+        false,
+        24,
+        false,
+    );
+    assert_eq!(fail_budget_plan["ok"], false, "{fail_budget_plan}");
+    assert_eq!(fail_budget_plan["error"], "teleport_preflight_blocked");
+    let gate4_overflow = crate::daemon::teleport::verify::run_zero_write_verification_gate(
+        &src_ctx2.daemon.config.state_dir,
+        "clone-g4",
+        ActiveEngine::Codex,
+        None,
+        &src_cwd,
+        None,
+        &crate::daemon::teleport::manifest::ZeroSecretManifest {
+            max_hydration_tokens: Some(10),
+            ..Default::default()
+        },
+        &[],
+        false,
+        Locale::En,
+    );
+    assert!(!gate4_overflow.passed);
+    assert!(
+        gate4_overflow
+            .checks
+            .iter()
+            .any(|c| c.name == "engine_input_budget" && !c.ok)
+    );
+    assert_eq!(
+        src_ctx2.clones.get("clone-g4").unwrap().status,
+        CloneStatus::Active
+    );
+
+    src_ctx.stopping.store(true, Ordering::Release);
+    dst_ctx.stopping.store(true, Ordering::Release);
+    src_srv.wake_and_join();
+    dst_srv.wake_and_join();
+    let _ = fs::remove_dir_all(&src_dir);
+    let _ = fs::remove_dir_all(&dst_dir);
+}

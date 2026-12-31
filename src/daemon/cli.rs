@@ -2070,18 +2070,93 @@ pub(crate) fn parse_cli_teleport_args(
 }
 
 pub(crate) fn format_teleport_human(resp: &Value) -> String {
+    let append_compat = |lines: &mut Vec<String>, compat: &Value| {
+        if compat["is_cross_os"] == true {
+            lines.push(format!(
+                "  Cross-OS: {} -> {}",
+                compat["source_os"].as_str().unwrap_or("?"),
+                compat["target_os"].as_str().unwrap_or("?")
+            ));
+        }
+        if let Some(budget) = compat.get("engine_input_budget")
+            && let Some(detail) = budget["detail"].as_str()
+        {
+            lines.push(format!(
+                "  Engine Budget [{}]: {detail}",
+                budget["severity"].as_str().unwrap_or("ok")
+            ));
+        }
+        if let Some(adv) = compat["encoding_advisory"].as_str() {
+            lines.push(format!("  Encoding: {adv}"));
+        }
+        if let Some(findings) = compat["findings"].as_array() {
+            for f in findings {
+                let icon = if f["severity"].as_str() == Some("red") {
+                    "🔴"
+                } else {
+                    "🟡"
+                };
+                let loc = match (f["path"].as_str(), f["line"].as_u64()) {
+                    (Some(p), Some(ln)) => format!("{p}:{ln}"),
+                    (Some(p), None) => p.to_owned(),
+                    _ => "-".to_owned(),
+                };
+                let mut line = format!(
+                    "    {icon} [{}] {loc}: {}",
+                    f["code"].as_str().unwrap_or("-"),
+                    f["detail"].as_str().unwrap_or("")
+                );
+                if let Some(hint) = f["hint"].as_str() {
+                    line.push_str(&format!(" (hint: {hint})"));
+                }
+                lines.push(line);
+            }
+        }
+    };
+    let append_verify = |lines: &mut Vec<String>, vr: &Value| {
+        if let Some(checks) = vr["checks"].as_array() {
+            lines.push(format!(
+                "  Verification Gate: {}",
+                if vr["passed"] == true { "PASS" } else { "FAIL" }
+            ));
+            for c in checks {
+                lines.push(format!(
+                    "    T{} {} {} — {}",
+                    c["tier"],
+                    if c["ok"] == true { "✅" } else { "❌" },
+                    c["name"].as_str().unwrap_or("-"),
+                    c["detail"].as_str().unwrap_or("")
+                ));
+            }
+        }
+    };
+
     if resp["ok"] != true {
-        let mut msg = format!(
+        let mut lines = vec![format!(
             "teleport: error ({})",
             resp["error"].as_str().unwrap_or("unknown")
-        );
+        )];
         if let Some(badge) = resp["fidelity_badge"].as_str() {
-            msg.push_str(&format!("\n  Fidelity: {badge}"));
+            lines.push(format!("  Fidelity: {badge}"));
         }
         if let Some(expl) = resp["fidelity_explanation"].as_str() {
-            msg.push_str(&format!("\n  Note: {expl}"));
+            lines.push(format!("  Note: {expl}"));
         }
-        return msg;
+        if let Some(plan) = resp.get("plan") {
+            if let Some(arr) = plan["manual_required"].as_array() {
+                let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                if !items.is_empty() {
+                    lines.push(format!("  ⚠️ Manual required: {}", items.join(", ")));
+                }
+            }
+            if let Some(compat) = plan.get("cross_os_compat") {
+                append_compat(&mut lines, compat);
+            }
+        }
+        if let Some(vr) = resp.get("verify_report") {
+            append_verify(&mut lines, vr);
+        }
+        return lines.join("\n");
     }
     let mut lines = Vec::new();
     if let Some(id) = resp["teleport_id"].as_str() {
@@ -2126,22 +2201,11 @@ pub(crate) fn format_teleport_human(resp: &Value) -> String {
             }
         }
     }
-    if let Some(vr) = resp.get("verify_report")
-        && let Some(checks) = vr["checks"].as_array()
-    {
-        lines.push(format!(
-            "  Verification Gate: {}",
-            if vr["passed"] == true { "PASS" } else { "FAIL" }
-        ));
-        for c in checks {
-            lines.push(format!(
-                "    T{} {} {} — {}",
-                c["tier"],
-                if c["ok"] == true { "✅" } else { "❌" },
-                c["name"].as_str().unwrap_or("-"),
-                c["detail"].as_str().unwrap_or("")
-            ));
-        }
+    if let Some(compat) = resp.get("cross_os_compat") {
+        append_compat(&mut lines, compat);
+    }
+    if let Some(vr) = resp.get("verify_report") {
+        append_verify(&mut lines, vr);
     }
     lines.join("\n")
 }

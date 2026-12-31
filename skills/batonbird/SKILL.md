@@ -75,7 +75,7 @@ When asked to set up or initialize BatonBird:
   - `batonbird handoff export <target> [--engine <agy|codex>] [--search <kw>] [--last <n>] [--json]`
   - **Canonical IR v1 & Teleport (`v0.23.0`, headless clones only)**:
     - `batonbird ir search|show|inspect <target>` (0-token private archive under `<state_dir>/ir/`; never in `cwd`). Cross-engine `clone switch` persists IR and discloses `L1`/`L2`/`L3` fidelity.
-    - `batonbird teleport plan|run|verify|cutover|rollback|commit|status` (`same_owner` only, Zero-Secret `.batonbird/teleport.json`, 4-tier gate, `--allow-degraded` for `L3`, `fencing_epoch` `Standby` rollback) and offline `export|import` (`BATONBIRD_TELEPORT_PASSPHRASE` env, never CLI arg). See `docs/recipes/teleport-and-ir.md`.
+    - `batonbird teleport plan|run|verify|cutover|rollback|commit|status` (`same_owner` only, Zero-Secret `.batonbird/teleport.json` with optional `scripts[]`/`max_hydration_tokens`, cross-OS Preflight static scan + Gate 4 zero-write `PYTHONUTF8=1`/import/budget smoke checks, `--allow-degraded` for `L3`, `fencing_epoch` `Standby` rollback) and offline `export|import` (`BATONBIRD_TELEPORT_PASSPHRASE` env, never CLI arg). See `docs/recipes/teleport-and-ir.md`.
   - Discord Thread sync: `Close Thread` = cold standby `Active`; `Lock Thread` = archive + 0-token L3 receipt; `Unlock` = lossless revive.
 - **Permissions**: `batonbird permissions check|warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`.
 

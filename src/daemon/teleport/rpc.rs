@@ -487,6 +487,7 @@ pub(crate) fn handle_teleport_control_rpc(
                 &ctx.daemon.config.state_dir,
                 cid,
                 rec.engine,
+                rec.model.as_deref(),
                 &rec.cwd,
                 ctx.daemon.effective_jobs_dir().as_deref(),
                 &manifest,

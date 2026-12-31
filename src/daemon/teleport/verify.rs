@@ -174,6 +174,7 @@ pub fn run_zero_write_verification_gate(
     state_dir: &Path,
     target_clone_id: &str,
     target_engine: ActiveEngine,
+    target_model: Option<&str>,
     workspace_root: &Path,
     jobs_dir: Option<&Path>,
     manifest: &ZeroSecretManifest,
@@ -323,6 +324,36 @@ pub fn run_zero_write_verification_gate(
             "Canonical IR hydration failed".to_owned()
         },
     });
+
+    let hydrated_tokens = hydrated
+        .as_deref()
+        .map(|p| super::compat::estimate_tokens_from_bytes(p.len() as u64))
+        .unwrap_or(0);
+    let effective_limit =
+        super::compat::effective_engine_input_limit(target_engine, target_model, manifest);
+    let budget_ok = hydrated_tokens <= effective_limit;
+    checks.push(VerifyCheckItem {
+        tier: 4,
+        name: "engine_input_budget".to_owned(),
+        ok: budget_ok,
+        detail: if budget_ok {
+            format!(
+                "~{hydrated_tokens} / {effective_limit} tokens ({})",
+                target_engine.as_str()
+            )
+        } else {
+            format!(
+                "engine input limit exceeded: ~{hydrated_tokens} > {effective_limit} tokens ({})",
+                target_engine.as_str()
+            )
+        },
+    });
+
+    checks.extend(super::compat::run_script_smoke_checks(
+        workspace_root,
+        manifest,
+        expected_asset_hashes,
+    ));
 
     let passed = checks.iter().all(|c| c.ok);
     VerifyReport {

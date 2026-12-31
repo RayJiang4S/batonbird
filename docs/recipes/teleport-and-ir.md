@@ -40,10 +40,28 @@ Optionally place a manifest inside the assistant's workspace. Secret values are 
     { "kind": "env", "name": "MY_API_KEY" },
     { "kind": "file_exists", "path": "${HOME}/.config/my-tool/config.json" }
   ],
-  "carry_paths": ["notes/sop.md", "templates/"],
-  "bound_jobs": ["daily-summary"]
+  "carry_paths": ["notes/sop.md", "templates/", "scripts/"],
+  "bound_jobs": ["daily-summary"],
+  "scripts": [
+    {
+      "path": "scripts/helper.py",
+      "kind": "python",
+      "check_mode": "syntax_and_import"
+    },
+    {
+      "path": "scripts/report.py",
+      "kind": "python",
+      "check_mode": "dry_run",
+      "dry_run_args": ["--dry-run"]
+    }
+  ],
+  "max_hydration_tokens": 120000
 }
 ```
+
+Optional `scripts[]` and `max_hydration_tokens` fields unlock **cross-OS compatibility preflight** (whenever `source_os != target_os`) and **Gate 4 target-OS smoke checks**:
+- **Preflight (Stage 1)**: prints a path mapping table (`${WORKSPACE_ROOT}`, `${HOME}`, `${BATONBIRD_HOME}`), flags Windows GBK/CP936 encoding requirements (`PYTHONUTF8=1` / `encoding="utf-8"`), checks target engine input window budgets (`AGY`: `1M` / `Claude` `200K`; `Codex`: `1M` on `gpt-5.4*` / `272K` default; `Grok`: `256K`), and statically scans declared scripts & carried text/script files for unconditional OS-only imports (`fcntl`, `termios`, `pty`, `pwd`, `grp`, etc. targeting Windows -> **red blocker**; guarded imports -> yellow warning), missing `encoding="utf-8"` on Python text I/O/subprocess calls, `.sh` scripts on Windows, and hardcoded source-OS paths (`/Users/`, `/Volumes/`, `C:\`, `D:\`).
+- **Gate 4 (Stage 4)**: runs bounded, zero-write target-OS probes on every declared script and carried `.py`/`.js`/`.mjs`/`.sh` asset (Python AST + top-level unconditional `importlib.util.find_spec` with `PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`, `PYTHONDONTWRITEBYTECODE=1`, strict UTF-8 stdout/stderr validation, plus optional `--dry-run` execution when `check_mode: "dry_run"`), and blocks cutover if hydration exceeds the effective engine input budget.
 
 Use an optional `.teleportignore` file to exclude additional paths. Built-in rules always reject `node_modules`, `target`, `.git`, `.env*`, `*.env`, `auth.json`, `*.pem`, `*.key`, symlinks, and high-confidence token patterns (`sk-`, `ghp_`, `xoxb-`, `AIzaSy`, `Bearer `, PEM private keys, Discord bot tokens).
 
@@ -72,7 +90,7 @@ batonbird teleport commit <teleport_id> [--json]
 1. **Tier 1 (Integrity)**: IR files present + Layer-C asset SHA-256 match.
 2. **Tier 2 (Readiness)**: Target engine CLI, `required_tools`, `required_skills`, `required_secrets` slot existence (never reads plaintext), workspace dir, and `>= 100 MiB` free disk space.
 3. **Tier 3 (Jobs Dry-Run)**: Read-only check that declared `bound_jobs` exist on the target (zero execution).
-4. **Tier 4 (Semantic Probe)**: Canonical IR parses cleanly and builds a valid 3-tier hydration prompt (zero LLM call).
+4. **Tier 4 (Semantic Probe, Budget & Script Smoke)**: Canonical IR parses cleanly and builds a valid 3-tier hydration prompt (zero LLM call), estimated hydration stays within the target engine input budget, and declared/carried scripts pass target-OS zero-write syntax/import/UTF-8 (or `dry_run`) smoke checks.
 
 If any pre-cutover stage fails, the source clone automatically unfreezes (`Standby -> Active`). After cutover, `fencing_epoch` increments monotonically; `rollback` deactivates the target **first** before restoring the source to prevent split-brain writes.
 

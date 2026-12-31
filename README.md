@@ -233,6 +233,7 @@ batonbird --version
 batonbird init [--output <path>] [--check-env] [--force] [--json]
 batonbird status [--json] [--stats]
 batonbird drain [--wait-idle <secs>] [--headless-only] [--timeout <secs>] [--cancel] [--json]
+batonbird shutdown [--grace <secs>] [--json]
 batonbird members <actor> [--channel <id|alias>] [--include-bots] [--refresh] [--json]
 batonbird wake add --from <actor> [--to <dst>] (--at <RFC3339> | --in <secs>) [--title "<label>"] (--stdin | --body <text|->)
 batonbird reload [--json]
@@ -281,8 +282,9 @@ batonbird teleport run <clone_id> --to <node_id> [--stage-only] [--allow-degrade
 batonbird teleport verify|rollback|commit <teleport_id> [--json]
 batonbird teleport cutover <teleport_id> [--soak-hours 24] [--json]
 batonbird teleport status [<teleport_id>] [--json]
+batonbird teleport backfill <source_clone_id> --to <node_id> --target-clone <target_clone_id> [--allow-degraded] [--json]
 batonbird teleport export <clone_id> --output <file.bbtp> [--passphrase-env <ENV>] [--allow-degraded] [--json]
-batonbird teleport import --input <file.bbtp> --owner <bot> [--cwd <path>] [--activate] [--json]
+batonbird teleport import --input <file.bbtp> (--owner <bot> [--activate] | --attach <target_clone_id>) [--cwd <path>] [--json]
 ```
 
 </details>

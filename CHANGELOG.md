@@ -2,6 +2,22 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.23.1`
+
+- **Cooperative cross-platform graceful shutdown IPC (`src/daemon/telemetry.rs`, `src/desktop_pull/ipc.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/cli.rs`, `src/daemon/mod.rs`)**:
+  - Add `batonbird shutdown [--grace <secs>] [--json] [--socket <path>]` (`grace` clamped to `0..=60`, default `12s`) triggering `draining=true` and `STOPPING=true` through the authenticated local IPC socket so Windows upgrades drain and persist `restart-pending.json` symmetrically with macOS `SIGTERM` instead of hard-killing via `TerminateProcess`.
+- **Automatic `peer_bus` headless restart recovery (`src/daemon/restart_recovery.rs`, `src/daemon/turn.rs`, `src/daemon/clone.rs`, `src/daemon/peer_bus.rs`, `src/daemon/gateway_loop.rs`)**:
+  - Extend `restart-pending.json` backward-compatibly with optional `peer_bus` metadata so interrupted headless lane and clone `dispatch`/`followup` turns auto-replay at most once within 10 minutes with `[SYSTEM_RECOVERY]` anti-duplicate guardrails (suppressing spurious failure escalations during shutdown and surfacing a manual `bb:resume:` button on a second interruption).
+  - Unify live dispatch and recovery onto shared `spawn_headless_clone_peer_turn` / `spawn_headless_lane_peer_turn` helpers and skip Discord channel-watermark filtering for synthetic epoch-ms peer-bus IDs.
+- **Canonical IR path & Codex extraction fixes (`src/daemon/ir.rs`, `src/daemon/engines/adapter.rs`, `src/daemon/engines/handoff.rs`)**:
+  - Replace whitespace splitting in `extract_paths_from_value` with a shell-aware tokenizer preserving quoted spaces, parentheses, Unicode, `\\\n` continuations, `KEY=/path` values, and Windows drive paths while filtering flags and URLs.
+  - Fix Codex IR blind spots: parse `compacted.replacement_history`, `CommandExecution`, and `FileChange` items; hash tool summaries with `args_digest` and short previews so distinct `exec` calls do not collapse; strip legacy `[RELAY_AUTO_REPLY]:` / `[CLONE_CTX]` / `[INBOUND |` prefixes; check `~/.codex/archived_sessions` as fallback; and upgrade `trim_events` to drop oldest `ToolSummary` entries before conversation turns.
+- **Trust-domain conflict diagnostics (`src/daemon/teleport/rpc.rs`, `src/daemon/teleport/mod.rs`, `src/daemon/cli.rs`)**:
+  - Include non-sensitive `source_trust_domain`, `target_trust_domain`, and `allowed_trust_domains` fields in `403 federation_trust_domain_denied` and offline `teleport_trust_domain_mismatch` responses and render them in human CLI output.
+- **Unidirectional `desktop_proxy` IR extraction & lossless cold-IR backfill (`src/daemon/teleport/{mod,rpc}.rs`, `src/daemon/desktop_ipc.rs`, `src/desktop_pull/ipc.rs`, `src/daemon/cli.rs`)**:
+  - Allow `ir inspect --refresh`, `teleport plan|run|export|backfill` to read `transcript.jsonl` unidirectionally from non-restricted `desktop_proxy` clones (including archived sources) and `local_peers`, keeping bidirectional desktop migration Phase 2 and rejecting `desktop_proxy` or archived clones as backfill targets.
+  - Add online `batonbird teleport backfill <src> --to <node> --target-clone <dst> [--allow-degraded] [--json]` (`POST /v1/federation/control/teleport/backfill`) and offline `batonbird teleport import --input <file.bbtp> --attach <dst> [--json]` to idempotently merge historical Canonical IR events into an existing active headless clone's private cold archive without modifying `clones.json`, live sessions, or workspaces.
+
 ## `v0.23.0`
 
 - **Desktop auto-reply `reply_gen_advanced` race fix (`src/desktop_pull/hub.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/desktop_mirror.rs`)**:

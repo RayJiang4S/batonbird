@@ -1896,9 +1896,55 @@ pub(crate) fn execute_clone_turn(
 }
 
 pub(crate) struct CloneRestartContext {
-    pub(crate) msg: InboundMessage,
-    pub(crate) sender_id: Id,
+    pub(crate) msg: Option<InboundMessage>,
+    pub(crate) sender_id: u64,
     pub(crate) is_delegate: bool,
+    pub(crate) peer_bus: Option<super::restart_recovery::PeerBusRecoveryMeta>,
+    pub(crate) recovery_replay_attempt: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_clone_turn_with_peer_recovery(
+    daemon: &Arc<ValidatedDaemon>,
+    clones: &Arc<CloneRegistry>,
+    api: &Arc<DiscordPreview>,
+    conv_locks: &Arc<ConversationLocks>,
+    overrides: &Arc<RuntimeOverridesStore>,
+    model_catalog: &Arc<super::model_catalog::ModelCatalogStore>,
+    session_pool: &Arc<super::session_pool::EngineSessionPool>,
+    live: &Arc<AtomicBool>,
+    clone_id: &str,
+    msg_id: u64,
+    prompt: &str,
+    header_note: Option<String>,
+    notify_mode: CloneTurnNotifyMode,
+    peer_bus: Option<super::restart_recovery::PeerBusRecoveryMeta>,
+    recovery_replay_attempt: u8,
+) -> Result<(String, Option<Id>)> {
+    let restart_ctx = peer_bus.map(|meta| CloneRestartContext {
+        msg: None,
+        sender_id: 0,
+        is_delegate: false,
+        peer_bus: Some(meta),
+        recovery_replay_attempt,
+    });
+    execute_clone_turn_inner(
+        daemon,
+        clones,
+        api,
+        conv_locks,
+        overrides,
+        model_catalog,
+        session_pool,
+        live,
+        clone_id,
+        msg_id,
+        prompt,
+        header_note,
+        None,
+        notify_mode,
+        restart_ctx,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1986,10 +2032,22 @@ fn execute_clone_turn_inner(
     let is_fresh = existing_sid.is_none();
 
     let owner_label = daemon.actor_display_name(&rec.owner_bot);
+    let peer_recovery_guard = restart_ctx
+        .as_ref()
+        .is_some_and(|r| r.peer_bus.is_some() && r.recovery_replay_attempt > 0)
+        && !prompt.trim_start().starts_with("[SYSTEM_RECOVERY]");
+    let guarded_prompt = if peer_recovery_guard {
+        format!(
+            "{}\n\n{prompt}",
+            super::restart_recovery::format_recovery_guardrail_prefix(daemon.default_locale)
+        )
+    } else {
+        prompt.to_owned()
+    };
     let base_prompt = if is_fresh {
         let pb = daemon.hot_peer_bus();
         format!(
-            "{}\n\n{prompt}",
+            "{}\n\n{guarded_prompt}",
             build_clone_identity_prompt_with_policy(
                 &rec,
                 &owner_label,
@@ -1999,7 +2057,7 @@ fn execute_clone_turn_inner(
             )
         )
     } else {
-        prompt.to_owned()
+        guarded_prompt
     };
     let agy_transport = rec
         .transport
@@ -2320,25 +2378,52 @@ fn execute_clone_turn_inner(
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !cancel_flag.load(Ordering::Acquire);
     let saved_restart_attempt = if interrupted_by_restart && let Some(ref rctx) = restart_ctx {
-        let pending = super::restart_recovery::PendingRestartRecovery {
-            version: super::restart_recovery::RESTART_RECOVERY_VERSION,
-            msg_id: rctx.msg.id.get(),
-            channel_id: rctx.msg.channel.get(),
-            sender_id: rctx.sender_id.get(),
-            msg_type: rctx.msg.msg_type,
-            is_delegate: rctx.is_delegate,
-            is_clone: true,
-            lane_or_clone_key: clone_id.to_owned(),
-            bot_actor: rec.owner_bot.clone(),
-            interrupted_epoch: crate::live_trace::now_epoch_secs(),
-            replay_count: rctx.msg.recovery_replay_attempt,
-            content: rctx.msg.content.clone(),
-            reference_id: rctx.msg.reference_id.map(Id::get),
-            attachments: rctx.msg.attachments.clone(),
-            trace_card_id: progress_card.as_ref().map(|(c, _, _, _)| c.get()),
+        let pending = if let Some(ref m) = rctx.msg {
+            super::restart_recovery::PendingRestartRecovery {
+                version: super::restart_recovery::RESTART_RECOVERY_VERSION,
+                msg_id: m.id.get(),
+                channel_id: m.channel.get(),
+                sender_id: rctx.sender_id,
+                msg_type: m.msg_type,
+                is_delegate: rctx.is_delegate,
+                is_clone: true,
+                lane_or_clone_key: clone_id.to_owned(),
+                bot_actor: rec.owner_bot.clone(),
+                interrupted_epoch: crate::live_trace::now_epoch_secs(),
+                replay_count: m.recovery_replay_attempt,
+                content: m.content.clone(),
+                reference_id: m.reference_id.map(Id::get),
+                attachments: m.attachments.clone(),
+                trace_card_id: progress_card.as_ref().map(|(c, _, _, _)| c.get()),
+                peer_bus: None,
+            }
+        } else if let Some(ref pb_meta) = rctx.peer_bus
+            && matches!(pb_meta.intent.as_str(), "dispatch" | "followup")
+        {
+            super::restart_recovery::PendingRestartRecovery {
+                version: super::restart_recovery::RESTART_RECOVERY_VERSION,
+                msg_id,
+                channel_id: thread_ch.get(),
+                sender_id: 0,
+                msg_type: 0,
+                is_delegate: false,
+                is_clone: true,
+                lane_or_clone_key: clone_id.to_owned(),
+                bot_actor: rec.owner_bot.clone(),
+                interrupted_epoch: crate::live_trace::now_epoch_secs(),
+                replay_count: rctx.recovery_replay_attempt,
+                content: prompt.to_owned(),
+                reference_id: None,
+                attachments: Vec::new(),
+                trace_card_id: progress_card.as_ref().map(|(c, _, _, _)| c.get()),
+                peer_bus: Some(pb_meta.clone()),
+            }
+        } else {
+            return Err("restarting");
         };
+        let attempt = pending.replay_count;
         let _ = super::restart_recovery::save_pending_restart(&state_dir, &pending);
-        Some(rctx.msg.recovery_replay_attempt)
+        Some(attempt)
     } else {
         None
     };
@@ -2794,9 +2879,11 @@ pub(crate) fn spawn_owner_clone_turn(
                 stt_trace_preview,
                 notify_mode,
                 Some(CloneRestartContext {
-                    msg,
-                    sender_id,
+                    recovery_replay_attempt: msg.recovery_replay_attempt,
+                    msg: Some(msg),
+                    sender_id: sender_id.get(),
                     is_delegate,
+                    peer_bus: None,
                 }),
             );
         });

@@ -1116,6 +1116,39 @@ pub(crate) fn execute_peer_bus_headless(
     reply_notify: PeerReplyNotify,
     cockpit_policy: super::cockpit::CockpitCompletionPolicy,
 ) -> Result<(String, Option<Id>)> {
+    execute_peer_bus_headless_with_recovery(
+        ctx,
+        telemetry,
+        queued_guard,
+        msg_id,
+        from_label,
+        intent_label,
+        subject,
+        thread_id,
+        hop,
+        prompt,
+        reply_notify,
+        cockpit_policy,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_peer_bus_headless_with_recovery(
+    ctx: &LaneContext,
+    telemetry: &super::telemetry::DaemonTelemetry,
+    queued_guard: Option<super::telemetry::LaneQueuedGuard>,
+    msg_id: u64,
+    from_label: &str,
+    intent_label: &str,
+    subject: Option<&str>,
+    thread_id: &str,
+    hop: Option<(u32, u32)>,
+    prompt: &str,
+    reply_notify: PeerReplyNotify,
+    cockpit_policy: super::cockpit::CockpitCompletionPolicy,
+    peer_recovery: Option<(&super::restart_recovery::PeerBusRecoveryMeta, u8)>,
+) -> Result<(String, Option<Id>)> {
     let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
     let channel = ctx.route.spec.channel;
     let synth_id = Id::new(msg_id.max(1)).ok_or("peer_bus_msg_id")?;
@@ -1130,6 +1163,16 @@ pub(crate) fn execute_peer_bus_headless(
         crate::i18n::Locale::ZhCn => format!("-# 来自 {from_label} {intent_label}"),
     };
     let trace_header_note = crate::live_trace::compose_header_note(&header_note, subject);
+    let effective_prompt = if peer_recovery.is_some_and(|(_, attempt)| attempt > 0)
+        && !prompt.trim_start().starts_with("[SYSTEM_RECOVERY]")
+    {
+        format!(
+            "{}\n\n{prompt}",
+            super::restart_recovery::format_recovery_guardrail_prefix(ctx.daemon.default_locale)
+        )
+    } else {
+        prompt.to_owned()
+    };
     let progress = ProgressHandle::start_standalone_with_stop(
         Arc::clone(&ctx.api),
         channel,
@@ -1144,7 +1187,7 @@ pub(crate) fn execute_peer_bus_headless(
         &bot_guard,
         synth_id,
         channel,
-        prompt,
+        &effective_prompt,
         progress.sender(),
         &|| {
             ctx.live.load(Ordering::Acquire)
@@ -1163,6 +1206,33 @@ pub(crate) fn execute_peer_bus_headless(
     let interrupted_by_restart = run_result.is_err()
         && (super::is_hard_stopping() || super::STOPPING.load(Ordering::Acquire))
         && !ctx.active_cancelled.load(Ordering::Acquire);
+    let saved_restart_attempt = if interrupted_by_restart
+        && let Some((meta, attempt)) = peer_recovery
+        && matches!(meta.intent.as_str(), "dispatch" | "followup")
+    {
+        let rec = super::restart_recovery::PendingRestartRecovery {
+            version: super::restart_recovery::RESTART_RECOVERY_VERSION,
+            msg_id,
+            channel_id: channel.get(),
+            sender_id: 0,
+            msg_type: 0,
+            is_delegate: false,
+            is_clone: false,
+            lane_or_clone_key: lane_key.clone(),
+            bot_actor: meta.to_actor.clone(),
+            interrupted_epoch: crate::live_trace::now_epoch_secs(),
+            replay_count: attempt,
+            content: prompt.to_owned(),
+            reference_id: None,
+            attachments: Vec::new(),
+            trace_card_id: progress_card.as_ref().map(|(c, _, _, _)| c.get()),
+            peer_bus: Some(meta.clone()),
+        };
+        let _ = super::restart_recovery::save_pending_restart(&ctx.state_dir, &rec);
+        Some(attempt)
+    } else {
+        None
+    };
     if let Some((card, ref summary, ref silent_receipt, ref failure_v2)) = progress_card {
         if run_result.is_ok() {
             if is_silent_no_reply && let Some(receipt) = silent_receipt.as_deref() {
@@ -1174,6 +1244,28 @@ pub(crate) fn execute_peer_bus_headless(
             }
         } else if !interrupted_by_restart && let Some(v2) = failure_v2 {
             let _ = ctx.api.trace_finalize_v2(channel, synth_id, card, v2);
+        } else if let Some(attempt) = saved_restart_attempt {
+            if attempt < super::restart_recovery::RESTART_RECOVERY_MAX_AUTO_REPLAYS {
+                let _ = ctx.api.trace_collapse_v2(
+                    channel,
+                    synth_id,
+                    card,
+                    crate::i18n::restart_auto_resuming_notice(ctx.daemon.default_locale),
+                );
+            } else {
+                let rows = super::restart_recovery::build_manual_resume_row(
+                    &lane_key,
+                    msg_id,
+                    ctx.daemon.default_locale,
+                );
+                let _ = ctx.api.trace_collapse_v2_with_components(
+                    channel,
+                    synth_id,
+                    card,
+                    crate::i18n::restart_paused_duplicate_guard_notice(ctx.daemon.default_locale),
+                    &rows,
+                );
+            }
         } else {
             let collapse_summary = select_collapse_summary_with_context(
                 summary,
@@ -1186,7 +1278,22 @@ pub(crate) fn execute_peer_bus_headless(
                 .trace_collapse_v2(channel, synth_id, card, &collapse_summary);
         }
     }
-    let (out, render_engine) = run_result?;
+    let (out, render_engine) = match run_result {
+        Ok(v) => {
+            if let Some(pending) = super::restart_recovery::load_pending_restart(&ctx.state_dir)
+                && pending.msg_id == msg_id
+            {
+                super::restart_recovery::clear_pending_restart(&ctx.state_dir);
+            }
+            v
+        }
+        Err(reason) => {
+            if interrupted_by_restart {
+                return Err("restarting");
+            }
+            return Err(reason);
+        }
+    };
     let trimmed = out.text.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("NO_REPLY")
@@ -1765,6 +1872,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
                 reference_id: msg.reference_id.map(Id::get),
                 attachments: msg.attachments.clone(),
                 trace_card_id: progress_card.as_ref().map(|(c, _)| c.get()),
+                peer_bus: None,
             };
             let _ = super::restart_recovery::save_pending_restart(&ctx.state_dir, &rec);
         }

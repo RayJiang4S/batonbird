@@ -232,6 +232,8 @@ pub(crate) struct DaemonTelemetry {
     uptime_offset_secs: AtomicU64,
     drain_latch: Mutex<()>,
     draining: AtomicBool,
+    shutdown_requested: AtomicBool,
+    shutdown_grace_secs: AtomicU64,
     resume_catchup_gen: AtomicU64,
     bots: BTreeMap<String, BotTelemetry>,
     pub(crate) lanes: BTreeMap<String, LaneTelemetry>,
@@ -272,6 +274,8 @@ impl DaemonTelemetry {
             uptime_offset_secs: AtomicU64::new(0),
             drain_latch: Mutex::new(()),
             draining: AtomicBool::new(false),
+            shutdown_requested: AtomicBool::new(false),
+            shutdown_grace_secs: AtomicU64::new(12),
             resume_catchup_gen: AtomicU64::new(0),
             bots,
             lanes,
@@ -325,6 +329,21 @@ impl DaemonTelemetry {
 
     pub(crate) fn set_draining(&self, draining: bool) {
         self.draining.store(draining, Ordering::Release);
+    }
+
+    pub(crate) fn request_shutdown(&self, grace_secs: u64) {
+        self.shutdown_grace_secs
+            .store(grace_secs.clamp(0, 60), Ordering::Release);
+        self.draining.store(true, Ordering::Release);
+        self.shutdown_requested.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_shutdown_requested(&self) -> bool {
+        self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn shutdown_grace_secs(&self) -> u64 {
+        self.shutdown_grace_secs.load(Ordering::Acquire)
     }
 
     pub(crate) fn bump_resume_catchup(&self) {

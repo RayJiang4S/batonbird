@@ -11,15 +11,19 @@ pub mod rpc;
 pub mod verify;
 
 use self::{
-    bundle::{BundleCloneMeta, BundleKdfMode, build_payload_from_ir, open_bundle, seal_bundle},
+    bundle::{
+        BundleCloneMeta, BundleKdfMode, TeleportPayload, build_payload_from_ir, open_bundle,
+        seal_bundle,
+    },
     manifest::{
         ZeroSecretManifest, collect_layer_c_assets, load_teleport_ignore, map_path_for_target_os,
         write_carried_asset_safe,
     },
     rpc::{
-        PATH_CONTROL_TELEPORT_CHUNK, PATH_CONTROL_TELEPORT_COMMIT, PATH_CONTROL_TELEPORT_CUTOVER,
-        PATH_CONTROL_TELEPORT_PREFLIGHT, PATH_CONTROL_TELEPORT_ROLLBACK,
-        PATH_CONTROL_TELEPORT_STAGE, PATH_CONTROL_TELEPORT_VERIFY, TELEPORT_RAW_CHUNK_BYTES,
+        PATH_CONTROL_TELEPORT_BACKFILL, PATH_CONTROL_TELEPORT_CHUNK, PATH_CONTROL_TELEPORT_COMMIT,
+        PATH_CONTROL_TELEPORT_CUTOVER, PATH_CONTROL_TELEPORT_PREFLIGHT,
+        PATH_CONTROL_TELEPORT_ROLLBACK, PATH_CONTROL_TELEPORT_STAGE, PATH_CONTROL_TELEPORT_VERIFY,
+        TELEPORT_RAW_CHUNK_BYTES,
     },
     verify::{VerifyReport, build_local_path_vars, run_zero_write_verification_gate},
 };
@@ -31,8 +35,8 @@ use crate::{
         engines::ActiveEngine,
         federation::{auth::sha256_hex, transport},
         ir::{
-            CanonicalIrManifest, FidelityLevel, IrBuildInput, IrStore,
-            build_and_persist_canonical_ir,
+            CanonicalIrManifest, FidelityLevel, IrBuildInput, IrLineageHop, IrStore,
+            build_and_persist_canonical_ir, extract_ledger_from_events, merge_ir_events,
         },
         media::base64_encode,
         wake::WakeRecord,
@@ -263,14 +267,278 @@ fn generate_teleport_id() -> String {
     format!("tp-{}-{hex}", now_epoch_secs())
 }
 
-fn validate_headless_clone_for_teleport(rec: &CloneRecord) -> Result<()> {
-    if rec.desktop_actor.is_some() {
+fn validate_source_clone_for_teleport(rec: &CloneRecord, allow_desktop_proxy: bool) -> Result<()> {
+    if !allow_desktop_proxy && rec.desktop_actor.is_some() {
         return Err("teleport_desktop_phase2_only");
     }
     if rec.sandbox || is_restricted_shared_domain(&rec.trust_domain) {
         return Err("teleport_forbidden_domain_or_sandbox");
     }
     Ok(())
+}
+
+pub(crate) fn resolve_local_peer_transcript(
+    lp: &crate::daemon_config::LocalPeerSpec,
+) -> (Option<String>, Option<PathBuf>) {
+    let conv_id = lp.effective_conversation();
+    let explicit = lp
+        .transcript_path
+        .clone()
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let cid = conv_id.as_deref()?;
+            if let Some(home) = crate::platform::paths::user_home_dir() {
+                let app_tp = home
+                    .join(".gemini")
+                    .join("antigravity")
+                    .join("brain")
+                    .join(cid)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript.jsonl");
+                if app_tp.is_file() {
+                    return Some(app_tp);
+                }
+            }
+            ActiveEngine::Agy.adapter().resolve_native_transcript_path(
+                cid,
+                lp.workspace_root.as_deref(),
+                None,
+            )
+        });
+    (conv_id, explicit)
+}
+
+pub(crate) fn resolve_clone_source_transcript(
+    ctx: &DesktopIpcContext,
+    rec: &CloneRecord,
+) -> (ActiveEngine, Option<String>, Option<PathBuf>) {
+    if let Some(ref actor) = rec.desktop_actor {
+        let lp = ctx.daemon.hot_local_peer(actor);
+        let conv_id = rec
+            .desktop_conversation
+            .clone()
+            .or_else(|| lp.as_ref().and_then(|p| p.effective_conversation()));
+        let explicit = rec
+            .desktop_transcript_path
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                lp.as_ref()
+                    .and_then(|p| p.transcript_path.clone())
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                let cid = conv_id.as_deref()?;
+                if let Some(home) = crate::platform::paths::user_home_dir() {
+                    let app_tp = home
+                        .join(".gemini")
+                        .join("antigravity")
+                        .join("brain")
+                        .join(cid)
+                        .join(".system_generated")
+                        .join("logs")
+                        .join("transcript.jsonl");
+                    if app_tp.is_file() {
+                        return Some(app_tp);
+                    }
+                }
+                ActiveEngine::Agy.adapter().resolve_native_transcript_path(
+                    cid,
+                    Some(&rec.cwd),
+                    None,
+                )
+            });
+        return (ActiveEngine::Agy, conv_id, explicit);
+    }
+    let (eng, sid) = resolve_source_session(ctx, rec);
+    (eng, sid, None)
+}
+
+pub(crate) struct BackfillMergeReport {
+    pub prior_events: usize,
+    pub incoming_events: usize,
+    pub added_events: usize,
+    pub merged_events: usize,
+    pub fidelity: FidelityLevel,
+}
+
+/// Losslessly merge Canonical IR events from a `.bbtp` bundle into an existing active
+/// headless clone without touching `clones.json`, `engine_sessions`, or workspace files.
+pub(crate) fn merge_bundle_ir_into_existing_clone(
+    state_dir: &Path,
+    target_rec: &CloneRecord,
+    payload: &TeleportPayload,
+    target_cwd: &Path,
+    local_node: &str,
+    _locale: crate::i18n::Locale,
+) -> Result<BackfillMergeReport> {
+    if target_rec.desktop_actor.is_some() {
+        return Err("teleport_target_desktop_unsupported");
+    }
+    if target_rec.sandbox || is_restricted_shared_domain(&target_rec.trust_domain) {
+        return Err("teleport_forbidden_domain_or_sandbox");
+    }
+    if target_rec.status == CloneStatus::Archived {
+        return Err("teleport_target_clone_archived");
+    }
+    let prior_manifest = IrStore::load_manifest(state_dir, &target_rec.clone_id);
+    let prior_events = IrStore::load_events(state_dir, &target_rec.clone_id);
+    let prior_ids: std::collections::BTreeSet<String> =
+        prior_events.iter().map(|e| e.event_id.clone()).collect();
+    let incoming_events = IrStore::decode_events_ndjson(&payload.ir_events_ndjson);
+    let prior_count = prior_events.len();
+    let incoming_count = incoming_events.len();
+
+    // Place historical source events before current target events; deduplicate by event_id.
+    let merged = merge_ir_events(incoming_events, prior_events);
+    let added_events = merged
+        .iter()
+        .filter(|e| !prior_ids.contains(&e.event_id))
+        .count();
+    let merged_count = merged.len();
+    let (decisions, open_tasks, facts) = extract_ledger_from_events(&merged);
+
+    let mut hard_rules = prior_manifest
+        .as_ref()
+        .map(|m| m.hard_rules.clone())
+        .unwrap_or_default();
+    for rule in &payload.ir_manifest.hard_rules {
+        if hard_rules.len() >= 16 {
+            break;
+        }
+        if !hard_rules.iter().any(|h| h == rule) {
+            hard_rules.push(rule.clone());
+        }
+    }
+    let mut path_mappings = prior_manifest
+        .as_ref()
+        .map(|m| m.path_mappings.clone())
+        .unwrap_or_default();
+    let vars = build_local_path_vars(target_cwd);
+    path_mappings.insert(
+        "${WORKSPACE_ROOT}".to_owned(),
+        map_path_for_target_os(
+            "${WORKSPACE_ROOT}",
+            &payload.manifest.source_os,
+            crate::platform::paths::host_os_name(),
+            &vars,
+        ),
+    );
+    let mut lineage = prior_manifest
+        .as_ref()
+        .map(|m| m.lineage.clone())
+        .unwrap_or_default();
+    lineage.push(IrLineageHop {
+        epoch: now_epoch_secs(),
+        from_node: payload.manifest.source_node.clone(),
+        to_node: local_node.to_owned(),
+        from_engine: payload.ir_manifest.source_engine.clone(),
+        to_engine: target_rec.engine.as_str().to_owned(),
+        source_session_id: payload
+            .ir_manifest
+            .lineage
+            .last()
+            .and_then(|h| h.source_session_id.clone()),
+        fidelity: payload.ir_manifest.fidelity,
+        fencing_epoch: target_rec.fencing_epoch,
+    });
+    if lineage.len() > 32 {
+        let drop_n = lineage.len() - 32;
+        lineage.drain(..drop_n);
+    }
+    let fidelity = if !merged.is_empty()
+        && (payload.ir_manifest.fidelity == FidelityLevel::L2SemanticIr
+            || prior_manifest
+                .as_ref()
+                .is_some_and(|m| m.fidelity == FidelityLevel::L2SemanticIr))
+    {
+        FidelityLevel::L2SemanticIr
+    } else {
+        payload.ir_manifest.fidelity
+    };
+    let tool_calls = merged
+        .iter()
+        .filter(|e| e.kind == crate::daemon::ir::IrEventKind::ToolSummary)
+        .count();
+    let total_turns = merged
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                crate::daemon::ir::IrEventKind::UserMessage
+                    | crate::daemon::ir::IrEventKind::AssistantMessage
+            )
+        })
+        .count();
+    let manifest = CanonicalIrManifest {
+        schema_version: crate::daemon::ir::IR_SCHEMA_VERSION,
+        actor_id: target_rec.clone_id.clone(),
+        display_name: target_rec.name.clone(),
+        owner_bot: target_rec.owner_bot.clone(),
+        trust_domain: target_rec.trust_domain.clone(),
+        source_node: payload.manifest.source_node.clone(),
+        source_engine: target_rec.engine.as_str().to_owned(),
+        model: target_rec.model.clone(),
+        effort: target_rec.effort.clone(),
+        transport: target_rec.transport.map(|t| t.as_str().to_owned()),
+        cwd_logical: "${WORKSPACE_ROOT}".to_owned(),
+        system_prompt_sha256: prior_manifest
+            .as_ref()
+            .and_then(|m| m.system_prompt_sha256.clone())
+            .or_else(|| payload.ir_manifest.system_prompt_sha256.clone()),
+        system_prompt_excerpt: prior_manifest
+            .as_ref()
+            .and_then(|m| m.system_prompt_excerpt.clone())
+            .or_else(|| payload.ir_manifest.system_prompt_excerpt.clone()),
+        initial_brief: target_rec
+            .initial_brief
+            .clone()
+            .or_else(|| payload.ir_manifest.initial_brief.clone()),
+        hard_rules,
+        decisions,
+        open_tasks,
+        facts,
+        workspace_git: prior_manifest.and_then(|m| m.workspace_git),
+        path_mappings,
+        fidelity,
+        fidelity_notes: payload.ir_manifest.fidelity_notes.clone(),
+        lineage,
+        total_events: merged_count,
+        total_turns,
+        tool_calls,
+        merged_from_prior_ir: prior_count > 0,
+        stripped_handoff_envelopes: payload.ir_manifest.stripped_handoff_envelopes,
+        updated_epoch: now_epoch_secs(),
+    };
+    IrStore::save(state_dir, &manifest, &merged)?;
+    Ok(BackfillMergeReport {
+        prior_events: prior_count,
+        incoming_events: incoming_count,
+        added_events,
+        merged_events: merged_count,
+        fidelity,
+    })
+}
+
+fn forward_rpc_error(fallback_err: &str, status: u16, body: &Value) -> Value {
+    let mut out = json!({
+        "ok": false,
+        "error": body["error"].as_str().unwrap_or(fallback_err),
+        "status": status,
+    });
+    if let Some(map) = out.as_object_mut() {
+        for key in [
+            "source_trust_domain",
+            "target_trust_domain",
+            "allowed_trust_domains",
+        ] {
+            if let Some(val) = body.get(key) {
+                map.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    out
 }
 
 fn resolve_source_session<'a>(
@@ -296,7 +564,11 @@ fn probe_source_fidelity(
     rec: &CloneRecord,
     eng: ActiveEngine,
     sid: Option<&str>,
+    explicit_transcript: Option<&Path>,
 ) -> FidelityLevel {
+    if explicit_transcript.is_some_and(Path::is_file) {
+        return FidelityLevel::L2SemanticIr;
+    }
     if let Some(s) = sid
         && eng
             .adapter()
@@ -326,11 +598,15 @@ fn probe_source_context_tokens(
         }
         ActiveEngine::Codex => {
             let home = crate::platform::paths::user_home_dir()?;
-            crate::daemon::context_tokens::read_codex_session_tokens(
-                &home.join(".codex").join("sessions"),
-                s,
-            )
-            .map(|u| u.used_tokens)
+            let codex_dir = home.join(".codex");
+            crate::daemon::context_tokens::read_codex_session_tokens(&codex_dir.join("sessions"), s)
+                .or_else(|| {
+                    crate::daemon::context_tokens::read_codex_session_tokens(
+                        &codex_dir.join("archived_sessions"),
+                        s,
+                    )
+                })
+                .map(|u| u.used_tokens)
         }
         ActiveEngine::Grok => None,
     }
@@ -379,7 +655,7 @@ pub(crate) fn handle_teleport_plan(
     let res: Result<Value> = (|| {
         let locale = ctx.daemon.default_locale;
         let rec = ctx.clones.get(clone_id.trim()).ok_or("clone_not_found")?;
-        validate_headless_clone_for_teleport(&rec)?;
+        validate_source_clone_for_teleport(&rec, true)?;
         let fed = ctx.federation.as_ref().ok_or("federation_disabled")?;
         let peer_cfg = fed
             .node_config(target_node.trim())
@@ -387,14 +663,25 @@ pub(crate) fn handle_teleport_plan(
         if peer_cfg.trust_tier != NodeTrustTier::SameOwner {
             return Err("federation_trust_tier_denied");
         }
-        let (src_engine, src_sid) = resolve_source_session(ctx, &rec);
+        let (src_engine, src_sid, explicit_tp) = resolve_clone_source_transcript(ctx, &rec);
+        let source_kind = if rec.desktop_actor.is_some() {
+            "desktop_proxy"
+        } else {
+            "headless"
+        };
         let target_engine = match target_engine_opt {
             Some(raw) => ActiveEngine::parse(raw).ok_or("bad_engine")?,
             None => src_engine,
         };
         let target_owner = target_owner_opt.unwrap_or(&rec.owner_bot);
         let zsm = ZeroSecretManifest::load_from_workspace(&rec.cwd)?;
-        let fidelity = probe_source_fidelity(ctx, &rec, src_engine, src_sid.as_deref());
+        let fidelity = probe_source_fidelity(
+            ctx,
+            &rec,
+            src_engine,
+            src_sid.as_deref(),
+            explicit_tp.as_deref(),
+        );
         let source_os = crate::platform::paths::host_os_name();
         let resp = transport::send_rpc(
             fed,
@@ -414,12 +701,11 @@ pub(crate) fn handle_teleport_plan(
             TELEPORT_RPC_TIMEOUT,
         )?;
         if resp.status != 200 || resp.body["ok"] != true {
-            let err = resp.body["error"].as_str().unwrap_or("preflight_failed");
-            return Ok(json!({
-                "ok": false,
-                "error": err,
-                "status": resp.status,
-            }));
+            return Ok(forward_rpc_error(
+                "preflight_failed",
+                resp.status,
+                &resp.body,
+            ));
         }
         let target_os = resp.body["target_os"].as_str().unwrap_or(source_os);
         let target_cwd_str = resp.body["target_cwd"]
@@ -453,6 +739,7 @@ pub(crate) fn handle_teleport_plan(
         Ok(json!({
             "ok": true,
             "clone_id": rec.clone_id,
+            "source_kind": source_kind,
             "source_node": fed.config.node_id,
             "target_node": peer_cfg.node_id,
             "source_os": source_os,
@@ -494,7 +781,7 @@ pub(crate) fn handle_teleport_run(
     let res: Result<Value> = (|| {
         let cid = clone_id.trim();
         let rec = ctx.clones.get(cid).ok_or("clone_not_found")?;
-        validate_headless_clone_for_teleport(&rec)?;
+        validate_source_clone_for_teleport(&rec, true)?;
         if rec.status != CloneStatus::Active {
             return Err("clone_not_active");
         }
@@ -506,7 +793,7 @@ pub(crate) fn handle_teleport_run(
             return Err("federation_trust_tier_denied");
         }
         let secret = fed.load_node_secret(&peer_cfg.node_id)?;
-        let (src_engine, src_sid) = resolve_source_session(ctx, &rec);
+        let (src_engine, src_sid, explicit_tp) = resolve_clone_source_transcript(ctx, &rec);
         let target_engine = match target_engine_opt {
             Some(raw) => ActiveEngine::parse(raw).ok_or("bad_engine")?,
             None => src_engine,
@@ -606,7 +893,7 @@ pub(crate) fn handle_teleport_run(
                     initial_brief: rec.initial_brief.as_deref(),
                     fencing_epoch: next_epoch,
                     restricted_or_sandbox: false,
-                    explicit_transcript: None,
+                    explicit_transcript: explicit_tp.as_deref(),
                 })?;
                 if ir_manifest.fidelity.requires_degraded_ack() && !allow_degraded {
                     return Err("teleport_degraded_ack_required");
@@ -687,7 +974,10 @@ pub(crate) fn handle_teleport_run(
                     TELEPORT_RPC_TIMEOUT,
                 )?;
                 if stage_resp.status != 200 || stage_resp.body["ok"] != true {
-                    return Err("teleport_stage_failed");
+                    return Err(match stage_resp.body["error"].as_str() {
+                        Some("federation_trust_domain_denied") => "federation_trust_domain_denied",
+                        _ => "teleport_stage_failed",
+                    });
                 }
                 let target_cid = stage_resp.body["target_clone_id"]
                     .as_str()
@@ -1016,7 +1306,12 @@ pub(crate) fn handle_teleport_export(
     let res: Result<Value> = (|| {
         let locale = ctx.daemon.default_locale;
         let rec = ctx.clones.get(clone_id.trim()).ok_or("clone_not_found")?;
-        validate_headless_clone_for_teleport(&rec)?;
+        validate_source_clone_for_teleport(&rec, true)?;
+        let source_kind = if rec.desktop_actor.is_some() {
+            "desktop_proxy"
+        } else {
+            "headless"
+        };
         let pass = match passphrase_opt.filter(|s| !s.is_empty()) {
             Some(p) => p.to_owned(),
             None => {
@@ -1030,7 +1325,7 @@ pub(crate) fn handle_teleport_export(
                     .ok_or("teleport_passphrase_env_missing")?
             }
         };
-        let (src_engine, src_sid) = resolve_source_session(ctx, &rec);
+        let (src_engine, src_sid, explicit_tp) = resolve_clone_source_transcript(ctx, &rec);
         let target_engine = match target_engine_opt {
             Some(raw) => ActiveEngine::parse(raw).ok_or("bad_engine")?,
             None => src_engine,
@@ -1060,7 +1355,7 @@ pub(crate) fn handle_teleport_export(
             initial_brief: rec.initial_brief.as_deref(),
             fencing_epoch: rec.fencing_epoch,
             restricted_or_sandbox: false,
-            explicit_transcript: None,
+            explicit_transcript: explicit_tp.as_deref(),
         })?;
         if ir_manifest.fidelity.requires_degraded_ack() && !allow_degraded {
             return Ok(json!({
@@ -1110,6 +1405,7 @@ pub(crate) fn handle_teleport_export(
         Ok(json!({
             "ok": true,
             "bundle_id": bundle_id,
+            "source_kind": source_kind,
             "output_path": output_path,
             "bundle_bytes": bbtp.len(),
             "bundle_sha256": sha,
@@ -1123,11 +1419,166 @@ pub(crate) fn handle_teleport_export(
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
 }
 
+/// Online unidirectional Canonical IR backfill from any non-restricted source clone
+/// (active or archived, headless or `desktop_proxy`) into an existing active headless clone.
+pub(crate) fn handle_teleport_backfill(
+    ctx: &DesktopIpcContext,
+    clone_id: &str,
+    target_node: &str,
+    target_clone_id: &str,
+    allow_degraded: bool,
+) -> Value {
+    let locale = ctx.daemon.default_locale;
+    let res: Result<Value> = (|| {
+        let cid = clone_id.trim();
+        let rec = ctx.clones.get(cid).ok_or("clone_not_found")?;
+        validate_source_clone_for_teleport(&rec, true)?;
+        let source_kind = if rec.desktop_actor.is_some() {
+            "desktop_proxy"
+        } else {
+            "headless"
+        };
+        let fed = ctx.federation.as_ref().ok_or("federation_disabled")?;
+        let peer_cfg = fed
+            .node_config(target_node.trim())
+            .ok_or("federation_node_unknown")?;
+        if peer_cfg.trust_tier != NodeTrustTier::SameOwner {
+            return Err("federation_trust_tier_denied");
+        }
+        let secret = fed.load_node_secret(&peer_cfg.node_id)?;
+        let (src_engine, src_sid, explicit_tp) = resolve_clone_source_transcript(ctx, &rec);
+        let (ir_manifest, ir_events) = build_and_persist_canonical_ir(&IrBuildInput {
+            state_dir: &ctx.daemon.config.state_dir,
+            actor_id: cid,
+            display_name: &rec.name,
+            owner_bot: &rec.owner_bot,
+            trust_domain: &rec.trust_domain,
+            source_node: &fed.config.node_id,
+            source_engine: src_engine,
+            source_session_id: src_sid.as_deref(),
+            target_engine: src_engine,
+            target_node: &peer_cfg.node_id,
+            model: rec.model.as_deref(),
+            effort: rec.effort.as_deref(),
+            transport: rec.transport.map(|t| t.as_str()),
+            cwd: &rec.cwd,
+            codex_home: None,
+            system_prompt_file: rec.system_prompt_file.as_deref(),
+            initial_brief: rec.initial_brief.as_deref(),
+            fencing_epoch: rec.fencing_epoch,
+            restricted_or_sandbox: false,
+            explicit_transcript: explicit_tp.as_deref(),
+        })?;
+        if ir_manifest.fidelity.requires_degraded_ack() && !allow_degraded {
+            return Ok(json!({
+                "ok": false,
+                "error": "teleport_degraded_ack_required",
+                "fidelity": "L3",
+                "fidelity_badge": ir_manifest.fidelity.badge(locale),
+                "fidelity_explanation": ir_manifest.fidelity.explanation(locale),
+            }));
+        }
+        let bundle_id = generate_teleport_id();
+        let mut payload = build_payload_from_ir(
+            bundle_id.clone(),
+            fed.config.node_id.clone(),
+            BundleCloneMeta {
+                clone_id: cid.to_owned(),
+                owner_bot: rec.owner_bot.clone(),
+                name: rec.name.clone(),
+                engine: src_engine.as_str().to_owned(),
+                model: rec.model.clone(),
+                effort: rec.effort.clone(),
+                transport: rec.transport.map(|t| t.as_str().to_owned()),
+                trust_domain: rec.trust_domain.clone(),
+                sandbox: rec.sandbox,
+                fencing_epoch: rec.fencing_epoch,
+                initial_brief: rec.initial_brief.clone(),
+            },
+            ZeroSecretManifest::default(),
+            ir_manifest.clone(),
+            &ir_events,
+            Vec::new(),
+            now_epoch_secs(),
+        )?;
+        let (bbtp, bundle_sha) = seal_bundle(&mut payload, BundleKdfMode::HkdfFederation, &secret)?;
+        let upload_id = format!("bf-{bundle_id}");
+        let chunks: Vec<&[u8]> = if bbtp.is_empty() {
+            vec![&[]]
+        } else {
+            bbtp.chunks(TELEPORT_RAW_CHUNK_BYTES).collect()
+        };
+        let total_chunks = chunks.len() as u64;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let c_resp = transport::send_rpc(
+                fed,
+                peer_cfg,
+                "POST",
+                PATH_CONTROL_TELEPORT_CHUNK,
+                &json!({
+                    "upload_id": upload_id,
+                    "chunk_index": idx as u64,
+                    "total_chunks": total_chunks,
+                    "data_b64": base64_encode(chunk),
+                    "chunk_sha256": sha256_hex(chunk),
+                    "total_sha256": bundle_sha,
+                    "assemble": idx + 1 == chunks.len(),
+                }),
+                TELEPORT_RPC_TIMEOUT,
+            )?;
+            if c_resp.status != 200 || c_resp.body["ok"] != true {
+                return Ok(forward_rpc_error(
+                    "teleport_chunk_upload_failed",
+                    c_resp.status,
+                    &c_resp.body,
+                ));
+            }
+        }
+        let bf_resp = transport::send_rpc(
+            fed,
+            peer_cfg,
+            "POST",
+            PATH_CONTROL_TELEPORT_BACKFILL,
+            &json!({
+                "upload_id": upload_id,
+                "target_clone_id": target_clone_id.trim(),
+                "locale": locale.code(),
+            }),
+            TELEPORT_RPC_TIMEOUT,
+        )?;
+        if bf_resp.status != 200 || bf_resp.body["ok"] != true {
+            return Ok(forward_rpc_error(
+                "teleport_backfill_failed",
+                bf_resp.status,
+                &bf_resp.body,
+            ));
+        }
+        Ok(json!({
+            "ok": true,
+            "mode": "backfill",
+            "source_clone_id": cid,
+            "source_kind": source_kind,
+            "target_node": peer_cfg.node_id,
+            "target_clone_id": bf_resp.body["target_clone_id"],
+            "prior_events": bf_resp.body["prior_events"],
+            "incoming_events": bf_resp.body["incoming_events"],
+            "added_events": bf_resp.body["added_events"],
+            "merged_events": bf_resp.body["merged_events"],
+            "fidelity": bf_resp.body["fidelity"],
+            "fidelity_badge": bf_resp.body["fidelity_badge"],
+            "bundle_bytes": bbtp.len(),
+            "bundle_sha256": bundle_sha,
+        }))
+    })();
+    res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_teleport_import(
     ctx: &DesktopIpcContext,
     input_path: &Path,
-    owner_bot: &str,
+    owner_bot_opt: Option<&str>,
+    attach_clone_id: Option<&str>,
     passphrase_env: Option<&str>,
     passphrase_opt: Option<&str>,
     target_cwd_opt: Option<&Path>,
@@ -1138,16 +1589,6 @@ pub(crate) fn handle_teleport_import(
 ) -> Value {
     let res: Result<Value> = (|| {
         let locale = ctx.daemon.default_locale;
-        let owner_route = ctx
-            .daemon
-            .routes
-            .iter()
-            .find(|r| {
-                r.bot.actor_key == owner_bot
-                    && r.spec.mode.is_live()
-                    && !is_restricted_shared_domain(&r.spec.trust_domain)
-            })
-            .ok_or("target_owner_not_found")?;
         let pass = match passphrase_opt.filter(|s| !s.is_empty()) {
             Some(p) => p.to_owned(),
             None => {
@@ -1168,8 +1609,59 @@ pub(crate) fn handle_teleport_import(
         {
             return Err("teleport_forbidden_domain_or_sandbox");
         }
+        if let Some(target_cid) = attach_clone_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let target_rec = ctx.clones.get(target_cid).ok_or("target_clone_not_found")?;
+            if target_rec.trust_domain != payload.manifest.clone_meta.trust_domain {
+                return Ok(json!({
+                    "ok": false,
+                    "error": "teleport_trust_domain_mismatch",
+                    "source_trust_domain": payload.manifest.clone_meta.trust_domain,
+                    "target_trust_domain": target_rec.trust_domain,
+                }));
+            }
+            let local_node = ctx
+                .federation
+                .as_ref()
+                .map(|f| f.config.node_id.clone())
+                .unwrap_or_else(|| "local".to_owned());
+            let report = merge_bundle_ir_into_existing_clone(
+                &ctx.daemon.config.state_dir,
+                &target_rec,
+                &payload,
+                &target_rec.cwd,
+                &local_node,
+                locale,
+            )?;
+            return Ok(json!({
+                "ok": true,
+                "mode": "backfill",
+                "target_clone_id": target_rec.clone_id,
+                "prior_events": report.prior_events,
+                "incoming_events": report.incoming_events,
+                "added_events": report.added_events,
+                "merged_events": report.merged_events,
+                "fidelity": report.fidelity.as_str(),
+                "fidelity_badge": report.fidelity.badge(locale),
+            }));
+        }
+        let owner_bot = owner_bot_opt.ok_or("missing_owner")?;
+        let owner_route = ctx
+            .daemon
+            .routes
+            .iter()
+            .find(|r| {
+                r.bot.actor_key == owner_bot
+                    && r.spec.mode.is_live()
+                    && !is_restricted_shared_domain(&r.spec.trust_domain)
+            })
+            .ok_or("target_owner_not_found")?;
         if owner_route.spec.trust_domain != payload.manifest.clone_meta.trust_domain {
-            return Err("teleport_trust_domain_mismatch");
+            return Ok(json!({
+                "ok": false,
+                "error": "teleport_trust_domain_mismatch",
+                "source_trust_domain": payload.manifest.clone_meta.trust_domain,
+                "target_trust_domain": owner_route.spec.trust_domain,
+            }));
         }
         let target_engine = match target_engine_opt {
             Some(raw) => ActiveEngine::parse(raw).ok_or("bad_engine")?,

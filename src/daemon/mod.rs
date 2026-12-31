@@ -338,6 +338,23 @@ fn start() -> Result<()> {
                 Err("reload_failed")
             }
         }
+        "shutdown" => {
+            let (socket, grace_secs, as_json) = cli::parse_cli_shutdown_args(&args)?;
+            let resp = ipc_call(&socket, &DesktopIpcRequest::Shutdown { grace_secs })?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_shutdown_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("shutdown_failed")
+            }
+        }
         "delivery" => {
             let (socket, target, delivery, as_json) = cli::parse_cli_delivery_args(&args)?;
             let resp = ipc_call(

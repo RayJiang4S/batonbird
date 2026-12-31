@@ -34,6 +34,7 @@ When asked to set up or initialize BatonBird:
 - **Health, telemetry & zero-interruption upgrades**:
   - `batonbird status [--json] [--stats]` (exposes `disk_free_bytes`, `federation` listener state, 12 `runtime_stats` counters, `last_verified_model`, and `verified_clone_models`).
   - `batonbird drain [--wait-idle <secs>] [--headless-only] [--timeout <secs>] [--cancel] [--json]` (`--headless-only` ignores external Antigravity desktop turns that survive daemon restarts while still reporting `desktop_in_flight`).
+  - `batonbird shutdown [--grace <secs>] [--json] [--socket <path>]` (cooperative IPC stop honoring `0..=60s` grace, default `12s`, and persisting `restart-pending.json` symmetrically with macOS `SIGTERM`).
   - `batonbird reload [--json]` (hot-reloads `routes.delivery`, `routes.desktop_reply_mode`, `routes.desktop_model`, `local_peers`, `lifecycle_hooks`, `reaction_hooks`, `peer_bus`, `quota.jobs_dir`, `quota.disabled_pools`, and `media` without restarting or editing `daemon.json`; lists structural edits in `restart_required`).
   - `batonbird delivery set <actor|all> <pull|push> [--json]` (in-memory emergency override).
   - `batonbird cockpit seen <channel_id|actor_key|clone_id|--all> [--json]` (dismiss Live Cockpit unread completions; owner checkmark reactions `✅`/`☑️`/`✔️` also clear items; never `👍`/`👌`).
@@ -73,9 +74,9 @@ When asked to set up or initialize BatonBird:
   - `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>) [--mirror-desktop]`
   - `batonbird clone delivery <clone_id> <pull|push>` / `mirror <clone_id> <on|off> [--scope <all|user_only>]` / `rename <clone_id> --name "<title>"` / `switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]` / `list [--owner <bot>] [--all]` / `link <a> <b>` / `unlink <a> <b>` / `archive <clone_id> --stdin` / `revive <clone_id>`
   - `batonbird handoff export <target> [--engine <agy|codex>] [--search <kw>] [--last <n>] [--json]`
-  - **Canonical IR v1 & Teleport (`v0.23.0`, headless clones only)**:
-    - `batonbird ir search|show|inspect <target>` (0-token private archive under `<state_dir>/ir/`; never in `cwd`). Cross-engine `clone switch` persists IR and discloses `L1`/`L2`/`L3` fidelity.
-    - `batonbird teleport plan|run|verify|cutover|rollback|commit|status` (`same_owner` only, Zero-Secret `.batonbird/teleport.json` with optional `scripts[]`/`max_hydration_tokens`, cross-OS Preflight static scan + Gate 4 zero-write `PYTHONUTF8=1`/import/budget smoke checks, `--allow-degraded` for `L3`, `fencing_epoch` `Standby` rollback) and offline `export|import` (`BATONBIRD_TELEPORT_PASSPHRASE` env, never CLI arg). See `docs/recipes/teleport-and-ir.md`.
+  - **Canonical IR v1 & Teleport (`v0.23.1`)**:
+    - `batonbird ir search|show|inspect <target> [--refresh]` (0-token private archive under `<state_dir>/ir/`; supports `desktop_proxy` & `local_peers` read-only). `clone switch` persists IR and discloses `L1`/`L2`/`L3` fidelity.
+    - `batonbird teleport plan|run|verify|cutover|rollback|commit|status` (`same_owner` only, Zero-Secret `.batonbird/teleport.json` with optional `scripts[]`/`max_hydration_tokens`, cross-OS Preflight + Gate 4 zero-write `PYTHONUTF8=1`/import/budget smoke checks, `--allow-degraded` for `L3`, `fencing_epoch` `Standby` rollback), `backfill <src> --to <node> --target-clone <dst>` (unidirectional `desktop_proxy` or archived source -> existing active headless clone, idempotent), and offline `export|import [--attach <dst>]` (`BATONBIRD_TELEPORT_PASSPHRASE` env). See `docs/recipes/teleport-and-ir.md`.
   - Discord Thread sync: `Close Thread` = cold standby `Active`; `Lock Thread` = archive + 0-token L3 receipt; `Unlock` = lossless revive.
 - **Permissions**: `batonbird permissions check|warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`.
 

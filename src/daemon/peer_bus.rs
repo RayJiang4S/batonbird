@@ -478,6 +478,428 @@ fn admit_err_to_reason(err: &AdmitError) -> (Option<u64>, Option<EscalationReaso
 }
 
 #[allow(clippy::too_many_arguments)]
+fn spawn_headless_clone_peer_turn(
+    ctx: &Arc<DesktopIpcContext>,
+    api: Arc<crate::preview::DiscordPreview>,
+    to_clone_id: &str,
+    target_tid_u64: u64,
+    meta: super::restart_recovery::PeerBusRecoveryMeta,
+    msg_id: u64,
+    text_owned: String,
+    recovery_replay_attempt: u8,
+) -> crate::lane_runtime::Result<()> {
+    let intent = PeerIntent::parse(&meta.intent).ok_or("bad_intent")?;
+    let target_tid = Id::new(target_tid_u64).ok_or("clone_thread_invalid")?;
+    let ctx_bg = Arc::clone(ctx);
+    let from_owned = meta.from_actor.clone();
+    let to_owned = to_clone_id.to_owned();
+    let thread_bg = meta.thread_id.clone();
+    let chain_root = meta.chain_root;
+    let header_note = meta.header_note.clone().unwrap_or_else(|| {
+        format_foreground_header(
+            &meta.from_label,
+            intent,
+            meta.subject.as_deref(),
+            ctx.daemon.default_locale,
+        )
+    });
+    let peer_recovery =
+        matches!(intent, PeerIntent::Dispatch | PeerIntent::Followup).then_some(meta);
+    let guild = ctx.daemon.config.guild;
+    thread::Builder::new()
+        .name(format!("peer-bus-clone-{to_owned}"))
+        .spawn(move || {
+            let clone_notify = match intent {
+                PeerIntent::Escalate => super::clone::CloneTurnNotifyMode::OwnerInteractive,
+                PeerIntent::Handback => super::clone::CloneTurnNotifyMode::BackgroundHandback,
+                _ => super::clone::CloneTurnNotifyMode::BackgroundSilent {
+                    alert_owner_on_failure: false,
+                },
+            };
+            let res = super::clone::execute_clone_turn_with_peer_recovery(
+                &ctx_bg.daemon,
+                &ctx_bg.clones,
+                &api,
+                &ctx_bg.conv_locks,
+                &ctx_bg.overrides,
+                &ctx_bg.model_catalog,
+                &ctx_bg.session_pool,
+                &ctx_bg.live,
+                &to_owned,
+                msg_id,
+                &text_owned,
+                Some(header_note),
+                clone_notify,
+                peer_recovery,
+                recovery_replay_attempt,
+            );
+            match res {
+                Ok((reply_text, first_sent_id)) => {
+                    let out_hash = normalize_for_loop_detect(&reply_text);
+                    if let Some(ledger_m) = &ctx_bg.collab_ledger
+                        && let Ok(mut ledger) = ledger_m.lock()
+                    {
+                        let _ = ledger.record_outbound_outcome(
+                            LOCAL_BUS_SURFACE_ID,
+                            chain_root,
+                            &to_owned,
+                            (!intent.is_terminal()).then_some(from_owned.as_str()),
+                            (!out_hash.is_empty()).then_some(out_hash.as_str()),
+                            false,
+                            now_epoch_secs(),
+                        );
+                    }
+                    if !intent.is_terminal() {
+                        if ctx_bg
+                            .explicit_handbacks
+                            .sent_since(&to_owned, &from_owned, msg_id)
+                        {
+                            let _ = super::emit(json!({
+                                "peer_bus_auto_handback_skipped": msg_id,
+                                "from": to_owned,
+                                "to": from_owned,
+                                "reason": "explicit_handback_sent",
+                            }));
+                        } else {
+                            let loc = ctx_bg.daemon.default_locale;
+                            let summary = extract_deterministic_summary(&reply_text, 220);
+                            let link = first_sent_id
+                                .map(|id| discord_jump_url(guild, target_tid, id))
+                                .map(|u| match loc {
+                                    crate::i18n::Locale::En => {
+                                        format!(
+                                            "\nDetails: <#{target_tid}> · [Jump to message]({u})"
+                                        )
+                                    }
+                                    crate::i18n::Locale::ZhCn => {
+                                        format!("\n详情：<#{target_tid}>：[直达消息]({u})")
+                                    }
+                                })
+                                .unwrap_or_default();
+                            let body = if summary.is_empty() {
+                                match loc {
+                                    crate::i18n::Locale::En => format!("Done.{link}"),
+                                    crate::i18n::Locale::ZhCn => format!("已完成处理。{link}"),
+                                }
+                            } else {
+                                format!("{summary}{link}")
+                            };
+                            let _ = dispatch_peer_send_inner(
+                                &ctx_bg,
+                                &to_owned,
+                                &from_owned,
+                                "handback",
+                                Some(&thread_bg),
+                                &body,
+                                true,
+                                true,
+                            );
+                        }
+                    }
+                }
+                Err(reason) => {
+                    if reason == "clone_archived" {
+                        let _ = super::emit(json!({
+                            "peer_bus_clone_archived_mid_turn": msg_id,
+                            "from": from_owned,
+                            "to": to_owned,
+                        }));
+                        return;
+                    }
+                    if matches!(intent, PeerIntent::Dispatch | PeerIntent::Followup)
+                        && (reason == "restarting"
+                            || super::STOPPING.load(std::sync::atomic::Ordering::Acquire)
+                            || super::is_hard_stopping())
+                    {
+                        let _ = super::emit(json!({
+                            "peer_bus_interrupted_pending_recovery": msg_id,
+                            "from": from_owned,
+                            "to": to_owned,
+                            "clone_id": to_owned,
+                        }));
+                        return;
+                    }
+                    let _ = super::emit(json!({
+                        "peer_bus_clone_failed": msg_id,
+                        "from": from_owned,
+                        "to": to_owned,
+                        "stage": reason,
+                    }));
+                    if !intent.is_terminal() {
+                        let body = match ctx_bg.daemon.default_locale {
+                            crate::i18n::Locale::En => {
+                                format!("Clone failed ({reason}). Thread: <#{target_tid}>.")
+                            }
+                            crate::i18n::Locale::ZhCn => {
+                                format!("分身执行异常（{reason}），详情线程：<#{target_tid}>。")
+                            }
+                        };
+                        let _ = dispatch_peer_send_inner(
+                            &ctx_bg,
+                            &to_owned,
+                            &from_owned,
+                            "escalate",
+                            Some(&thread_bg),
+                            &body,
+                            false,
+                            true,
+                        );
+                    }
+                }
+            }
+        })
+        .map_err(|_| "peer_bus_spawn_failed")?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_headless_lane_peer_turn(
+    ctx: &Arc<DesktopIpcContext>,
+    lane_ctx: Arc<super::turn::LaneContext>,
+    meta: super::restart_recovery::PeerBusRecoveryMeta,
+    msg_id: u64,
+    text_owned: String,
+    recovery_replay_attempt: u8,
+) -> crate::lane_runtime::Result<()> {
+    let intent = PeerIntent::parse(&meta.intent).ok_or("bad_intent")?;
+    let ctx_bg = Arc::clone(ctx);
+    let from_owned = meta.from_actor.clone();
+    let to_owned = meta.to_actor.clone();
+    let thread_bg = meta.thread_id.clone();
+    let chain_root = meta.chain_root;
+    let hop = meta.hop;
+    let effective_max_hops = meta.effective_max_hops;
+    let guild = ctx.daemon.config.guild;
+    let target_ch = lane_ctx.route.spec.channel;
+    let queued_guard = ctx.telemetry.enter_queued(&lane_ctx.route.spec.lane_key);
+    thread::Builder::new()
+        .name(format!("peer-bus-{to_owned}"))
+        .spawn(move || {
+            let lane_key = lane_ctx.route.spec.lane_key.clone();
+            let loc = ctx_bg.daemon.default_locale;
+            let recovery_ref = matches!(intent, PeerIntent::Dispatch | PeerIntent::Followup)
+                .then_some((&meta, recovery_replay_attempt));
+            let res = super::turn::execute_peer_bus_headless_with_recovery(
+                &lane_ctx,
+                &ctx_bg.telemetry,
+                Some(queued_guard),
+                msg_id,
+                &meta.from_label,
+                intent.label_in(loc),
+                meta.subject.as_deref(),
+                &thread_bg,
+                Some((hop, effective_max_hops)),
+                &text_owned,
+                super::turn::peer_reply_notify_for_intent(intent, false),
+                super::turn::peer_cockpit_policy_for_intent(intent, false),
+                recovery_ref,
+            );
+            ctx_bg.telemetry.record_turn_result(&lane_key, res.is_ok());
+
+            match res {
+                Ok((reply_text, first_sent_id)) => {
+                    let out_hash = normalize_for_loop_detect(&reply_text);
+                    if let Some(ledger_m) = &ctx_bg.collab_ledger
+                        && let Ok(mut ledger) = ledger_m.lock()
+                    {
+                        let _ = ledger.record_outbound_outcome(
+                            LOCAL_BUS_SURFACE_ID,
+                            chain_root,
+                            &to_owned,
+                            (!intent.is_terminal()).then_some(from_owned.as_str()),
+                            (!out_hash.is_empty()).then_some(out_hash.as_str()),
+                            false,
+                            now_epoch_secs(),
+                        );
+                    }
+                    if !intent.is_terminal() {
+                        if ctx_bg
+                            .explicit_handbacks
+                            .sent_since(&to_owned, &from_owned, msg_id)
+                        {
+                            let _ = super::emit(json!({
+                                "peer_bus_auto_handback_skipped": msg_id,
+                                "from": to_owned,
+                                "to": from_owned,
+                                "reason": "explicit_handback_sent",
+                            }));
+                        } else {
+                            let summary = extract_deterministic_summary(&reply_text, 220);
+                            let link = first_sent_id
+                                .map(|id| discord_jump_url(guild, target_ch, id))
+                                .map(|u| match loc {
+                                    crate::i18n::Locale::En => {
+                                        format!(
+                                            "\nDetails: <#{target_ch}> · [Jump to message]({u})"
+                                        )
+                                    }
+                                    crate::i18n::Locale::ZhCn => {
+                                        format!("\n详情：<#{target_ch}>：[直达消息]({u})")
+                                    }
+                                })
+                                .unwrap_or_default();
+                            let body = if summary.is_empty() {
+                                match loc {
+                                    crate::i18n::Locale::En => format!("Done.{link}"),
+                                    crate::i18n::Locale::ZhCn => format!("已完成处理。{link}"),
+                                }
+                            } else {
+                                format!("{summary}{link}")
+                            };
+                            let _ = dispatch_peer_send_inner(
+                                &ctx_bg,
+                                &to_owned,
+                                &from_owned,
+                                "handback",
+                                Some(&thread_bg),
+                                &body,
+                                true,
+                                true,
+                            );
+                        }
+                    }
+                }
+                Err(reason) => {
+                    if matches!(intent, PeerIntent::Dispatch | PeerIntent::Followup)
+                        && (reason == "restarting"
+                            || super::STOPPING.load(std::sync::atomic::Ordering::Acquire)
+                            || super::is_hard_stopping())
+                    {
+                        let _ = super::emit(json!({
+                            "peer_bus_interrupted_pending_recovery": msg_id,
+                            "from": from_owned,
+                            "to": to_owned,
+                            "lane": lane_key,
+                        }));
+                        return;
+                    }
+                    if reason != "restarting"
+                        && intent == PeerIntent::Escalate
+                        && matches!(
+                            lane_ctx.route.spec.surface,
+                            crate::daemon_config::RouteSurfaceSpec::PrivateSolo
+                        )
+                    {
+                        super::cockpit::record_recent_completion(
+                            &lane_ctx.route.bot.actor_key,
+                            target_ch.get(),
+                            None,
+                            false,
+                            false,
+                            Some(reason),
+                        );
+                    }
+                    let _ = super::emit(json!({
+                        "peer_bus_failed": msg_id,
+                        "from": from_owned,
+                        "to": to_owned,
+                        "lane": lane_key,
+                        "stage": reason,
+                    }));
+                    let escalated_reason = ctx_bg
+                        .collab_ledger
+                        .as_ref()
+                        .and_then(|m| m.lock().ok())
+                        .and_then(|mut ledger| {
+                            ledger
+                                .record_outbound_outcome(
+                                    LOCAL_BUS_SURFACE_ID,
+                                    chain_root,
+                                    &to_owned,
+                                    None,
+                                    None,
+                                    true,
+                                    now_epoch_secs(),
+                                )
+                                .ok()
+                                .flatten()
+                        });
+                    if let Some(ref esc_r) = escalated_reason {
+                        let _ = post_foreground_escalation(
+                            &ctx_bg,
+                            &[&to_owned, &from_owned],
+                            chain_root,
+                            esc_r,
+                            reason,
+                        );
+                    }
+                    if !intent.is_terminal() {
+                        let body = match loc {
+                            crate::i18n::Locale::En => {
+                                format!("Execution failed ({reason}). Channel: <#{target_ch}>.")
+                            }
+                            crate::i18n::Locale::ZhCn => {
+                                format!("执行异常（{reason}），详情频道：<#{target_ch}>。")
+                            }
+                        };
+                        let _ = dispatch_peer_send_inner(
+                            &ctx_bg,
+                            &to_owned,
+                            &from_owned,
+                            "escalate",
+                            Some(&thread_bg),
+                            &body,
+                            false,
+                            true,
+                        );
+                    }
+                }
+            }
+        })
+        .map_err(|_| "peer_bus_spawn_failed")?;
+    Ok(())
+}
+
+/// Replay an interrupted `peer_bus` `dispatch`/`followup` headless lane or clone turn.
+pub(crate) fn replay_interrupted_peer_bus_turn(
+    ctx: &Arc<DesktopIpcContext>,
+    rec: &super::restart_recovery::PendingRestartRecovery,
+) -> bool {
+    let Some(meta) = rec.peer_bus.clone() else {
+        return false;
+    };
+    if !matches!(meta.intent.as_str(), "dispatch" | "followup") {
+        return false;
+    }
+    if rec.is_clone {
+        let Some(target_clone) = ctx.clones.get(&rec.lane_or_clone_key) else {
+            return false;
+        };
+        if target_clone.status != super::clone::CloneStatus::Active
+            || target_clone.desktop_actor.is_some()
+        {
+            return false;
+        }
+        let Some(api) = ctx.clients.get(&target_clone.owner_bot).cloned() else {
+            return false;
+        };
+        spawn_headless_clone_peer_turn(
+            ctx,
+            api,
+            &target_clone.clone_id,
+            target_clone.thread_id,
+            meta,
+            rec.msg_id,
+            rec.content.clone(),
+            rec.replay_count,
+        )
+        .is_ok()
+    } else {
+        let Some(lane_ctx) = ctx.lane_contexts.get(&rec.lane_or_clone_key).cloned() else {
+            return false;
+        };
+        spawn_headless_lane_peer_turn(
+            ctx,
+            lane_ctx,
+            meta,
+            rec.msg_id,
+            rec.content.clone(),
+            rec.replay_count,
+        )
+        .is_ok()
+    }
+}
+
 pub(crate) fn handle_peer_send(
     ctx: &Arc<DesktopIpcContext>,
     from: &str,
@@ -898,138 +1320,29 @@ pub(crate) fn dispatch_peer_send_inner(
         if ctx.telemetry.is_draining() {
             return Err("draining");
         }
-        let ctx_bg = Arc::clone(ctx);
-        let from_owned = from.to_owned();
-        let to_owned = to.to_owned();
-        let thread_bg = thread_label.clone();
-        let text_owned = headless_envelope;
-        let guild = ctx.daemon.config.guild;
-        let _ = thread::Builder::new()
-            .name(format!("peer-bus-clone-{to}"))
-            .spawn(move || {
-                let clone_notify = match intent {
-                    PeerIntent::Escalate => super::clone::CloneTurnNotifyMode::OwnerInteractive,
-                    PeerIntent::Handback => super::clone::CloneTurnNotifyMode::BackgroundHandback,
-                    _ => super::clone::CloneTurnNotifyMode::BackgroundSilent {
-                        alert_owner_on_failure: false,
-                    },
-                };
-                let res = super::clone::execute_clone_turn(
-                    &ctx_bg.daemon,
-                    &ctx_bg.clones,
-                    &api,
-                    &ctx_bg.conv_locks,
-                    &ctx_bg.overrides,
-                    &ctx_bg.model_catalog,
-                    &ctx_bg.session_pool,
-                    &ctx_bg.live,
-                    &to_owned,
-                    msg_id,
-                    &text_owned,
-                    Some(header_note),
-                    clone_notify,
-                );
-                match res {
-                    Ok((reply_text, first_sent_id)) => {
-                        let out_hash = normalize_for_loop_detect(&reply_text);
-                        if let Some(ledger_m) = &ctx_bg.collab_ledger
-                            && let Ok(mut ledger) = ledger_m.lock()
-                        {
-                            let _ = ledger.record_outbound_outcome(
-                                LOCAL_BUS_SURFACE_ID,
-                                chain_root,
-                                &to_owned,
-                                (!intent.is_terminal()).then_some(from_owned.as_str()),
-                                (!out_hash.is_empty()).then_some(out_hash.as_str()),
-                                false,
-                                now_epoch_secs(),
-                            );
-                        }
-                        if !intent.is_terminal() {
-                            if ctx_bg
-                                .explicit_handbacks
-                                .sent_since(&to_owned, &from_owned, msg_id)
-                            {
-                                let _ = super::emit(json!({
-                                    "peer_bus_auto_handback_skipped": msg_id,
-                                    "from": to_owned,
-                                    "to": from_owned,
-                                    "reason": "explicit_handback_sent",
-                                }));
-                            } else {
-                                let loc = ctx_bg.daemon.default_locale;
-                                let summary = extract_deterministic_summary(&reply_text, 220);
-                                let link = first_sent_id
-                                    .map(|id| discord_jump_url(guild, target_tid, id))
-                                    .map(|u| match loc {
-                                        crate::i18n::Locale::En => {
-                                            format!("\nDetails: <#{target_tid}> · [Jump to message]({u})")
-                                        }
-                                        crate::i18n::Locale::ZhCn => {
-                                            format!("\n详情：<#{target_tid}>：[直达消息]({u})")
-                                        }
-                                    })
-                                    .unwrap_or_default();
-                                let body = if summary.is_empty() {
-                                    match loc {
-                                        crate::i18n::Locale::En => format!("Done.{link}"),
-                                        crate::i18n::Locale::ZhCn => format!("已完成处理。{link}"),
-                                    }
-                                } else {
-                                    format!("{summary}{link}")
-                                };
-                                let _ = dispatch_peer_send_inner(
-                                    &ctx_bg,
-                                    &to_owned,
-                                    &from_owned,
-                                    "handback",
-                                    Some(&thread_bg),
-                                    &body,
-                                    true,
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                    Err(reason) => {
-                        if reason == "clone_archived" {
-                            let _ = super::emit(json!({
-                                "peer_bus_clone_archived_mid_turn": msg_id,
-                                "from": from_owned,
-                                "to": to_owned,
-                            }));
-                            return;
-                        }
-                        let _ = super::emit(json!({
-                            "peer_bus_clone_failed": msg_id,
-                            "from": from_owned,
-                            "to": to_owned,
-                            "stage": reason,
-                        }));
-                        if !intent.is_terminal() {
-                            let body = match ctx_bg.daemon.default_locale {
-                                crate::i18n::Locale::En => {
-                                    format!("Clone failed ({reason}). Thread: <#{target_tid}>.")
-                                }
-                                crate::i18n::Locale::ZhCn => {
-                                    format!("分身执行异常（{reason}），详情线程：<#{target_tid}>。")
-                                }
-                            };
-                            let _ = dispatch_peer_send_inner(
-                                &ctx_bg,
-                                &to_owned,
-                                &from_owned,
-                                "escalate",
-                                Some(&thread_bg),
-                                &body,
-                                false,
-                                true,
-                            );
-                        }
-                    }
-                }
-            })
-            .map_err(|_| "peer_bus_spawn_failed")?;
+        let target_tid_u64 = target_tid.get();
+        let peer_meta = super::restart_recovery::PeerBusRecoveryMeta {
+            from_actor: from.to_owned(),
+            to_actor: to.to_owned(),
+            from_label: from_label.clone(),
+            intent: intent.as_str().to_owned(),
+            thread_id: thread_label.clone(),
+            chain_root,
+            hop,
+            effective_max_hops,
+            subject: subject.clone(),
+            header_note: Some(header_note.clone()),
+        };
+        spawn_headless_clone_peer_turn(
+            ctx,
+            api,
+            to,
+            target_tid_u64,
+            peer_meta,
+            msg_id,
+            headless_envelope,
+            0,
+        )?;
         if !is_auto_handback {
             record_sender_peer_outcome(ctx, from, to, intent, silent);
         }
@@ -1216,176 +1529,19 @@ pub(crate) fn dispatch_peer_send_inner(
                 .get(&route.spec.lane_key)
                 .cloned()
                 .ok_or("lane_context_missing")?;
-            let ctx_bg = Arc::clone(ctx);
-            let from_owned = from.to_owned();
-            let to_owned = to.to_owned();
-            let from_label_owned = from_label;
-            let subject_owned = subject;
-            let thread_bg = thread_label.clone();
-            let text_owned = headless_envelope;
-            let guild = ctx.daemon.config.guild;
-            let target_ch = route.spec.channel;
-            let queued_guard = ctx.telemetry.enter_queued(&route.spec.lane_key);
-            let _ = thread::Builder::new()
-                .name(format!("peer-bus-{to}"))
-                .spawn(move || {
-                    let lane_key = lane_ctx.route.spec.lane_key.clone();
-                    let loc = ctx_bg.daemon.default_locale;
-                    let res = super::turn::execute_peer_bus_headless(
-                        &lane_ctx,
-                        &ctx_bg.telemetry,
-                        Some(queued_guard),
-                        msg_id,
-                        &from_label_owned,
-                        intent.label_in(loc),
-                        subject_owned.as_deref(),
-                        &thread_bg,
-                        Some((hop, effective_max_hops)),
-                        &text_owned,
-                        super::turn::peer_reply_notify_for_intent(intent, false),
-                        super::turn::peer_cockpit_policy_for_intent(intent, false),
-                    );
-                    ctx_bg.telemetry.record_turn_result(&lane_key, res.is_ok());
-
-                    match res {
-                        Ok((reply_text, first_sent_id)) => {
-                            let out_hash = normalize_for_loop_detect(&reply_text);
-                            if let Some(ledger_m) = &ctx_bg.collab_ledger
-                                && let Ok(mut ledger) = ledger_m.lock()
-                            {
-                                let _ = ledger.record_outbound_outcome(
-                                    LOCAL_BUS_SURFACE_ID,
-                                    chain_root,
-                                    &to_owned,
-                                    (!intent.is_terminal()).then_some(from_owned.as_str()),
-                                    (!out_hash.is_empty()).then_some(out_hash.as_str()),
-                                    false,
-                                    now_epoch_secs(),
-                                );
-                            }
-                            if !intent.is_terminal() {
-                                if ctx_bg.explicit_handbacks.sent_since(
-                                    &to_owned,
-                                    &from_owned,
-                                    msg_id,
-                                ) {
-                                    let _ = super::emit(json!({
-                                        "peer_bus_auto_handback_skipped": msg_id,
-                                        "from": to_owned,
-                                        "to": from_owned,
-                                        "reason": "explicit_handback_sent",
-                                    }));
-                                } else {
-                                    let summary = extract_deterministic_summary(&reply_text, 220);
-                                    let link = first_sent_id
-                                        .map(|id| discord_jump_url(guild, target_ch, id))
-                                        .map(|u| match loc {
-                                            crate::i18n::Locale::En => {
-                                                format!("\nDetails: <#{target_ch}> · [Jump to message]({u})")
-                                            }
-                                            crate::i18n::Locale::ZhCn => {
-                                                format!("\n详情：<#{target_ch}>：[直达消息]({u})")
-                                            }
-                                        })
-                                        .unwrap_or_default();
-                                    let body = if summary.is_empty() {
-                                        match loc {
-                                            crate::i18n::Locale::En => format!("Done.{link}"),
-                                            crate::i18n::Locale::ZhCn => {
-                                                format!("已完成处理。{link}")
-                                            }
-                                        }
-                                    } else {
-                                        format!("{summary}{link}")
-                                    };
-                                    let _ = dispatch_peer_send_inner(
-                                        &ctx_bg,
-                                        &to_owned,
-                                        &from_owned,
-                                        "handback",
-                                        Some(&thread_bg),
-                                        &body,
-                                        true,
-                                        true,
-                                    );
-                                }
-                            }
-                        }
-                        Err(reason) => {
-                            if reason != "restarting"
-                                && intent == PeerIntent::Escalate
-                                && matches!(
-                                    lane_ctx.route.spec.surface,
-                                    crate::daemon_config::RouteSurfaceSpec::PrivateSolo
-                                )
-                            {
-                                super::cockpit::record_recent_completion(
-                                    &lane_ctx.route.bot.actor_key,
-                                    target_ch.get(),
-                                    None,
-                                    false,
-                                    false,
-                                    Some(reason),
-                                );
-                            }
-                            let _ = super::emit(json!({
-                                "peer_bus_failed": msg_id,
-                                "from": from_owned,
-                                "to": to_owned,
-                                "lane": lane_key,
-                                "stage": reason,
-                            }));
-                            let escalated_reason = ctx_bg
-                                .collab_ledger
-                                .as_ref()
-                                .and_then(|m| m.lock().ok())
-                                .and_then(|mut ledger| {
-                                    ledger
-                                        .record_outbound_outcome(
-                                            LOCAL_BUS_SURFACE_ID,
-                                            chain_root,
-                                            &to_owned,
-                                            None,
-                                            None,
-                                            true,
-                                            now_epoch_secs(),
-                                        )
-                                        .ok()
-                                        .flatten()
-                                });
-                            if let Some(ref esc_r) = escalated_reason {
-                                let _ = post_foreground_escalation(
-                                    &ctx_bg,
-                                    &[&to_owned, &from_owned],
-                                    chain_root,
-                                    esc_r,
-                                    reason,
-                                );
-                            }
-                            if !intent.is_terminal() {
-                                let body = match loc {
-                                    crate::i18n::Locale::En => {
-                                        format!("Execution failed ({reason}). Channel: <#{target_ch}>.")
-                                    }
-                                    crate::i18n::Locale::ZhCn => {
-                                        format!("执行异常（{reason}），详情频道：<#{target_ch}>。")
-                                    }
-                                };
-                                let _ = dispatch_peer_send_inner(
-                                    &ctx_bg,
-                                    &to_owned,
-                                    &from_owned,
-                                    "escalate",
-                                    Some(&thread_bg),
-                                    &body,
-                                    false,
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                })
-                .map_err(|_| "peer_bus_spawn_failed")?;
+            let peer_meta = super::restart_recovery::PeerBusRecoveryMeta {
+                from_actor: from.to_owned(),
+                to_actor: to.to_owned(),
+                from_label: from_label.clone(),
+                intent: intent.as_str().to_owned(),
+                thread_id: thread_label.clone(),
+                chain_root,
+                hop,
+                effective_max_hops,
+                subject: subject.clone(),
+                header_note: None,
+            };
+            spawn_headless_lane_peer_turn(ctx, lane_ctx, peer_meta, msg_id, headless_envelope, 0)?;
             if !is_auto_handback {
                 record_sender_peer_outcome(ctx, from, to, intent, silent);
             }

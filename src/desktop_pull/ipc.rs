@@ -317,7 +317,10 @@ pub enum DesktopIpcRequest {
     },
     TeleportImport {
         input: PathBuf,
-        owner: String,
+        #[serde(default)]
+        owner: Option<String>,
+        #[serde(default)]
+        attach_clone_id: Option<String>,
         #[serde(default)]
         passphrase_env: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,6 +335,13 @@ pub enum DesktopIpcRequest {
         activate: bool,
         #[serde(default)]
         skip_engine_check: bool,
+    },
+    TeleportBackfill {
+        clone_id: String,
+        target_node: String,
+        target_clone_id: String,
+        #[serde(default)]
+        allow_degraded: bool,
     },
     TeleportStatus {
         #[serde(default)]
@@ -382,6 +392,10 @@ pub enum DesktopIpcRequest {
         headless_only: bool,
     },
     Reload,
+    Shutdown {
+        #[serde(default)]
+        grace_secs: Option<u64>,
+    },
     DeliverySet {
         target: String,
         delivery: String,

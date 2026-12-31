@@ -19,6 +19,22 @@ pub const RESTART_PENDING_FILE: &str = "restart-pending.json";
 pub const RESTART_RECOVERY_VERSION: u8 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerBusRecoveryMeta {
+    pub from_actor: String,
+    pub to_actor: String,
+    pub from_label: String,
+    pub intent: String,
+    pub thread_id: String,
+    pub chain_root: u64,
+    pub hop: u32,
+    pub effective_max_hops: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header_note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRestartRecovery {
     pub version: u8,
     pub msg_id: u64,
@@ -43,6 +59,8 @@ pub struct PendingRestartRecovery {
     pub attachments: Vec<AttachmentMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_card_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_bus: Option<PeerBusRecoveryMeta>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,7 +162,42 @@ mod tests {
                 is_voice_message: true,
             }],
             trace_card_id: Some(9002),
+            peer_bus: None,
         }
+    }
+
+    #[test]
+    fn round_trips_legacy_and_peer_bus_recovery_records() {
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "msg_id": 9001,
+            "channel_id": 2001,
+            "sender_id": 1001,
+            "lane_or_clone_key": "alpha-solo",
+            "bot_actor": "alpha",
+            "interrupted_epoch": 1700000000,
+            "content": "legacy turn"
+        });
+        let parsed: PendingRestartRecovery = serde_json::from_value(legacy_json).unwrap();
+        assert!(parsed.peer_bus.is_none());
+
+        let mut pb = sample_rec(1_700_000_000, 0);
+        pb.sender_id = 0;
+        pb.peer_bus = Some(PeerBusRecoveryMeta {
+            from_actor: "coord".to_owned(),
+            to_actor: "worker".to_owned(),
+            from_label: "Coord".to_owned(),
+            intent: "dispatch".to_owned(),
+            thread_id: "t-123".to_owned(),
+            chain_root: 123,
+            hop: 1,
+            effective_max_hops: 10,
+            subject: Some("audit".to_owned()),
+            header_note: Some("-# From Coord".to_owned()),
+        });
+        let encoded = serde_json::to_vec(&pb).unwrap();
+        let decoded: PendingRestartRecovery = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, pb);
     }
 
     #[test]

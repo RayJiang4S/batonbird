@@ -179,6 +179,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             headless_only,
         } => handle_drain(ctx, timeout_secs, wait_idle_secs, cancel, headless_only),
         DesktopIpcRequest::Reload => handle_reload(ctx),
+        DesktopIpcRequest::Shutdown { grace_secs } => handle_shutdown(ctx, grace_secs),
         DesktopIpcRequest::DeliverySet { target, delivery } => {
             handle_delivery_set(ctx, &target, &delivery)
         }
@@ -623,6 +624,7 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
         DesktopIpcRequest::TeleportImport {
             input,
             owner,
+            attach_clone_id,
             passphrase_env,
             passphrase,
             target_cwd,
@@ -633,7 +635,8 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
         } => super::teleport::handle_teleport_import(
             ctx,
             &input,
-            &owner,
+            owner.as_deref(),
+            attach_clone_id.as_deref(),
             passphrase_env.as_deref(),
             passphrase.as_deref(),
             target_cwd.as_deref(),
@@ -641,6 +644,18 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             target_thread_id,
             activate,
             !skip_engine_check,
+        ),
+        DesktopIpcRequest::TeleportBackfill {
+            clone_id,
+            target_node,
+            target_clone_id,
+            allow_degraded,
+        } => super::teleport::handle_teleport_backfill(
+            ctx,
+            &clone_id,
+            &target_node,
+            &target_clone_id,
+            allow_degraded,
         ),
         DesktopIpcRequest::TeleportStatus { teleport_id } => {
             super::teleport::handle_teleport_status(ctx, teleport_id.as_deref())
@@ -1137,6 +1152,12 @@ fn ensure_ir_target_allowed(ctx: &DesktopIpcContext, target: &str) -> Result<Str
         }
         return Ok(route.bot.actor_key.clone());
     }
+    if let Some(lp) = ctx.daemon.hot_local_peer(key) {
+        if crate::collab::is_restricted_shared_domain(&lp.trust_domain) {
+            return Err("ir_forbidden");
+        }
+        return Ok(lp.actor_key);
+    }
     if super::ir::IrStore::load_manifest(&ctx.daemon.config.state_dir, key).is_some() {
         return Ok(key.to_owned());
     }
@@ -1210,45 +1231,66 @@ fn handle_ir_inspect(ctx: &DesktopIpcContext, target: &str, refresh: bool) -> Va
         Ok(a) => a,
         Err(e) => return json!({"ok": false, "error": e}),
     };
-    if refresh && let Some(rec) = ctx.clones.get(&actor) {
-        let ov = ctx.overrides.get(&rec.clone_id);
-        let eng = ov
-            .as_ref()
-            .and_then(|o| o.last_active_engine)
-            .or(rec.last_active_engine)
-            .or_else(|| ov.as_ref().and_then(|o| o.engine))
-            .unwrap_or(rec.engine);
-        let sid = ov
-            .as_ref()
-            .and_then(|o| o.engine_sessions.get(eng.as_str()).cloned())
-            .or_else(|| rec.engine_sessions.get(eng.as_str()).cloned());
+    if refresh {
         let local_node = ctx
             .federation
             .as_ref()
             .map(|f| f.config.node_id.clone())
             .unwrap_or_else(|| "local".to_owned());
-        let _ = super::ir::build_and_persist_canonical_ir(&super::ir::IrBuildInput {
-            state_dir: &ctx.daemon.config.state_dir,
-            actor_id: &rec.clone_id,
-            display_name: &rec.name,
-            owner_bot: &rec.owner_bot,
-            trust_domain: &rec.trust_domain,
-            source_node: &local_node,
-            source_engine: eng,
-            source_session_id: sid.as_deref(),
-            target_engine: eng,
-            target_node: &local_node,
-            model: rec.model.as_deref(),
-            effort: rec.effort.as_deref(),
-            transport: rec.transport.map(|t| t.as_str()),
-            cwd: &rec.cwd,
-            codex_home: None,
-            system_prompt_file: rec.system_prompt_file.as_deref(),
-            initial_brief: rec.initial_brief.as_deref(),
-            fencing_epoch: rec.fencing_epoch,
-            restricted_or_sandbox: false,
-            explicit_transcript: None,
-        });
+        if let Some(rec) = ctx.clones.get(&actor) {
+            let (eng, sid, explicit_tp) =
+                super::teleport::resolve_clone_source_transcript(ctx, &rec);
+            let _ = super::ir::build_and_persist_canonical_ir(&super::ir::IrBuildInput {
+                state_dir: &ctx.daemon.config.state_dir,
+                actor_id: &rec.clone_id,
+                display_name: &rec.name,
+                owner_bot: &rec.owner_bot,
+                trust_domain: &rec.trust_domain,
+                source_node: &local_node,
+                source_engine: eng,
+                source_session_id: sid.as_deref(),
+                target_engine: eng,
+                target_node: &local_node,
+                model: rec.model.as_deref(),
+                effort: rec.effort.as_deref(),
+                transport: rec.transport.map(|t| t.as_str()),
+                cwd: &rec.cwd,
+                codex_home: None,
+                system_prompt_file: rec.system_prompt_file.as_deref(),
+                initial_brief: rec.initial_brief.as_deref(),
+                fencing_epoch: rec.fencing_epoch,
+                restricted_or_sandbox: false,
+                explicit_transcript: explicit_tp.as_deref(),
+            });
+        } else if let Some(lp) = ctx.daemon.hot_local_peer(&actor) {
+            let (conv_id, explicit_tp) = super::teleport::resolve_local_peer_transcript(&lp);
+            let cwd = lp
+                .workspace_root
+                .clone()
+                .unwrap_or_else(|| ctx.daemon.config.state_dir.clone());
+            let _ = super::ir::build_and_persist_canonical_ir(&super::ir::IrBuildInput {
+                state_dir: &ctx.daemon.config.state_dir,
+                actor_id: &lp.actor_key,
+                display_name: lp.display_name.as_deref().unwrap_or(&lp.actor_key),
+                owner_bot: &lp.actor_key,
+                trust_domain: &lp.trust_domain,
+                source_node: &local_node,
+                source_engine: super::engines::ActiveEngine::Agy,
+                source_session_id: conv_id.as_deref(),
+                target_engine: super::engines::ActiveEngine::Agy,
+                target_node: &local_node,
+                model: lp.desktop_model.as_deref(),
+                effort: None,
+                transport: Some("desktop_proxy"),
+                cwd: &cwd,
+                codex_home: None,
+                system_prompt_file: None,
+                initial_brief: None,
+                fencing_epoch: 0,
+                restricted_or_sandbox: false,
+                explicit_transcript: explicit_tp.as_deref(),
+            });
+        }
     }
     match super::ir::IrStore::load_manifest(&ctx.daemon.config.state_dir, &actor) {
         Some(manifest) => json!({
@@ -3276,6 +3318,24 @@ fn handle_drain(
         }
         super::telemetry::wait_work_idle_signal(idle_gen, Duration::from_millis(200));
     }
+}
+
+fn handle_shutdown(ctx: &Arc<DesktopIpcContext>, grace_secs: Option<u64>) -> Value {
+    let effective_grace = grace_secs.unwrap_or(12).clamp(0, 60);
+    ctx.telemetry.request_shutdown(effective_grace);
+    if let Some(hub) = ctx.hub.as_ref() {
+        hub.set_draining(true);
+    }
+    let _ = super::emit(json!({
+        "shutdown_requested": "ipc",
+        "grace_secs": effective_grace,
+    }));
+    json!({
+        "ok": true,
+        "stopping": true,
+        "draining": true,
+        "grace_secs": effective_grace,
+    })
 }
 
 fn resolve_sidecar_metadata_conversation(
@@ -6644,6 +6704,19 @@ mod tests {
         assert_eq!(d_hl["drained"], true);
         assert_eq!(d_hl["headless_only"], true);
         assert_eq!(d_hl["desktop_in_flight"], json!(["bot-d"]));
+        let sh_resp = handle_desktop_ipc(
+            &ctx,
+            DesktopIpcRequest::Shutdown {
+                grace_secs: Some(99),
+            },
+        );
+        assert_eq!(sh_resp["ok"], true);
+        assert_eq!(sh_resp["stopping"], true);
+        assert_eq!(sh_resp["draining"], true);
+        assert_eq!(sh_resp["grace_secs"], 60);
+        assert!(ctx.telemetry.is_shutdown_requested());
+        assert_eq!(ctx.telemetry.shutdown_grace_secs(), 60);
+        assert!(ctx.telemetry.is_draining());
         let _ = handle_desktop_ipc(
             &ctx,
             DesktopIpcRequest::Drain {

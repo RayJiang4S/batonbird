@@ -3303,7 +3303,8 @@ fn teleport_v0230_end_to_end_plan_chunked_run_verify_rollback_commit_and_securit
     let imp_bad_owner = crate::daemon::teleport::handle_teleport_import(
         &dst_ctx,
         &bbtp_path,
-        "missing-owner",
+        Some("missing-owner"),
+        None,
         None,
         Some("offline-strong-passphrase-2026"),
         Some(&offline_cwd),
@@ -3316,7 +3317,8 @@ fn teleport_v0230_end_to_end_plan_chunked_run_verify_rollback_commit_and_securit
     let imp = crate::daemon::teleport::handle_teleport_import(
         &dst_ctx,
         &bbtp_path,
-        &dst_owner,
+        Some(&dst_owner),
+        None,
         None,
         Some("offline-strong-passphrase-2026"),
         Some(&offline_cwd),
@@ -3329,15 +3331,28 @@ fn teleport_v0230_end_to_end_plan_chunked_run_verify_rollback_commit_and_securit
     assert_eq!(imp["status"], "active");
     assert_eq!(fs::read(offline_cwd.join("notes/blob.bin")).unwrap(), big);
 
-    // 5. Security fail-closed checks: desktop proxy rejected, CrossOwnerPeer denied 403.
+    // 5. Security fail-closed checks + v0.23.1 desktop_proxy unidirectional IR & cold backfill.
+    let desk_tp = src_dir.join("desk-transcript.jsonl");
+    fs::write(
+        &desk_tp,
+        [
+            r#"{"step_index":1,"type":"USER_INPUT","created_at":"2026-12-20T09:00:00Z","content":"Audit billing batch"}"#,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-20T09:00:10Z","content":"Billing batch verified OK"}"#,
+        ]
+        .join("\n"),
+    )
+    .unwrap();
     let desk_rec = CloneRecord {
         clone_id: "clone-desk".to_owned(),
         desktop_actor: Some("desk-a".to_owned()),
-        status: CloneStatus::Active,
+        desktop_transcript_path: Some(desk_tp),
+        status: CloneStatus::Standby,
         ..clone_rec.clone()
     };
     src_ctx2.clones.insert_staged_standby(desk_rec).unwrap();
-    src_ctx2.clones.activate_staged("clone-desk", 0).unwrap();
+    src_ctx2.clones.archive_from_standby("clone-desk").unwrap();
+
+    // Unidirectional plan succeeds on archived desktop_proxy source with L2 fidelity.
     let desk_plan = handle_teleport_plan(
         &src_ctx2,
         "clone-desk",
@@ -3347,7 +3362,110 @@ fn teleport_v0230_end_to_end_plan_chunked_run_verify_rollback_commit_and_securit
         None,
         false,
     );
-    assert_eq!(desk_plan["error"], "teleport_desktop_phase2_only");
+    assert_eq!(desk_plan["ok"], true, "desktop plan failed: {desk_plan}");
+    assert_eq!(desk_plan["source_kind"], "desktop_proxy");
+    assert_eq!(desk_plan["fidelity"], "L2");
+
+    // Online backfill merges historical desktop_proxy IR into existing active clone idempotently.
+    let dst_target_cid = imp["clone_id"].as_str().unwrap();
+    let bf1 = crate::daemon::teleport::handle_teleport_backfill(
+        &src_ctx2,
+        "clone-desk",
+        "node-win",
+        dst_target_cid,
+        false,
+    );
+    assert_eq!(bf1["ok"], true, "backfill 1 failed: {bf1}");
+    assert_eq!(bf1["mode"], "backfill");
+    assert_eq!(bf1["source_kind"], "desktop_proxy");
+    assert!(bf1["added_events"].as_u64().unwrap() >= 2);
+    let hits = crate::daemon::ir::IrStore::search(
+        &dst_ctx.daemon.config.state_dir,
+        dst_target_cid,
+        "Billing batch",
+        None,
+        10,
+    );
+    assert!(!hits.is_empty());
+
+    let bf2 = crate::daemon::teleport::handle_teleport_backfill(
+        &src_ctx2,
+        "clone-desk",
+        "node-win",
+        dst_target_cid,
+        false,
+    );
+    assert_eq!(bf2["ok"], true, "backfill 2 failed: {bf2}");
+    assert_eq!(bf2["added_events"], 0);
+
+    // Offline export + import --attach merges cleanly without creating a new clone.
+    let desk_bbtp = src_dir.join("desk-offline.bbtp");
+    let desk_exp = crate::daemon::teleport::handle_teleport_export(
+        &src_ctx2,
+        "clone-desk",
+        &desk_bbtp,
+        None,
+        Some("desk-offline-pass-2026"),
+        Some("codex"),
+        false,
+    );
+    assert_eq!(desk_exp["ok"], true, "desktop export failed: {desk_exp}");
+    assert_eq!(desk_exp["source_kind"], "desktop_proxy");
+    let attach = crate::daemon::teleport::handle_teleport_import(
+        &dst_ctx,
+        &desk_bbtp,
+        None,
+        Some(dst_target_cid),
+        None,
+        Some("desk-offline-pass-2026"),
+        None,
+        None,
+        None,
+        false,
+        false,
+    );
+    assert_eq!(attach["ok"], true, "offline attach failed: {attach}");
+    assert_eq!(attach["mode"], "backfill");
+    assert_eq!(attach["added_events"], 0);
+
+    // Backfill targeting a desktop_proxy or archived clone is rejected.
+    let dst_desk_rec = CloneRecord {
+        clone_id: "dst-desk-target".to_owned(),
+        desktop_actor: Some("desk-b".to_owned()),
+        status: CloneStatus::Active,
+        ..clone_rec.clone()
+    };
+    dst_ctx.clones.insert_staged_standby(dst_desk_rec).unwrap();
+    dst_ctx
+        .clones
+        .activate_staged("dst-desk-target", 0)
+        .unwrap();
+    let bad_bf_desk = crate::daemon::teleport::handle_teleport_backfill(
+        &src_ctx2,
+        "clone-desk",
+        "node-win",
+        "dst-desk-target",
+        false,
+    );
+    assert_eq!(bad_bf_desk["error"], "teleport_target_desktop_unsupported");
+
+    // 403 federation_trust_domain_denied surfaces conflict domain diagnostic fields.
+    let (s_dom, b_dom) = crate::daemon::teleport::rpc::handle_teleport_control_rpc(
+        &dst_ctx,
+        &dst_fed,
+        &FederationNodeConfig {
+            node_id: "node-mac".to_owned(),
+            trust_tier: NodeTrustTier::SameOwner,
+            allowed_trust_domains: vec!["work".to_owned()],
+            ..Default::default()
+        },
+        PATH_CONTROL_TELEPORT_PREFLIGHT,
+        &json!({"target_owner": dst_owner, "target_engine": "codex", "trust_domain": "personal"}),
+    );
+    assert_eq!(s_dom, 403);
+    assert_eq!(b_dom["error"], "federation_trust_domain_denied");
+    assert_eq!(b_dom["source_trust_domain"], "personal");
+    assert_eq!(b_dom["allowed_trust_domains"], json!(["work"]));
 
     let cross_peer = FederationNodeConfig {
         node_id: "stranger".to_owned(),

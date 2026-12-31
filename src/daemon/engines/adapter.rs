@@ -277,7 +277,14 @@ impl EngineAdapter for CodexEngineAdapter {
         let base = codex_home
             .map(PathBuf::from)
             .or_else(|| crate::platform::paths::user_home_dir().map(|h| h.join(".codex")))?;
-        crate::daemon::context_tokens::find_codex_rollout_path(&base.join("sessions"), sid)
+        crate::daemon::context_tokens::find_codex_rollout_path(&base.join("sessions"), sid).or_else(
+            || {
+                crate::daemon::context_tokens::find_codex_rollout_path(
+                    &base.join("archived_sessions"),
+                    sid,
+                )
+            },
+        )
     }
 
     fn extract_native_ir_events(

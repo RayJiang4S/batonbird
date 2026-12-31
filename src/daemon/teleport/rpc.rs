@@ -34,6 +34,7 @@ pub const PATH_CONTROL_TELEPORT_VERIFY: &str = "/v1/federation/control/teleport/
 pub const PATH_CONTROL_TELEPORT_CUTOVER: &str = "/v1/federation/control/teleport/cutover";
 pub const PATH_CONTROL_TELEPORT_ROLLBACK: &str = "/v1/federation/control/teleport/rollback";
 pub const PATH_CONTROL_TELEPORT_COMMIT: &str = "/v1/federation/control/teleport/commit";
+pub const PATH_CONTROL_TELEPORT_BACKFILL: &str = "/v1/federation/control/teleport/backfill";
 
 pub const TELEPORT_CHUNK_MAX_BODY_BYTES: usize = 512 * 1024;
 pub const TELEPORT_RAW_CHUNK_BYTES: usize = 256 * 1024;
@@ -49,7 +50,21 @@ pub fn is_teleport_control_endpoint(path: &str) -> bool {
             | PATH_CONTROL_TELEPORT_CUTOVER
             | PATH_CONTROL_TELEPORT_ROLLBACK
             | PATH_CONTROL_TELEPORT_COMMIT
+            | PATH_CONTROL_TELEPORT_BACKFILL
     )
+}
+
+fn domain_denied_body(source: &str, target: Option<&str>, allowed: Option<&[String]>) -> Value {
+    let mut obj = json!({
+        "ok": false,
+        "error": "federation_trust_domain_denied",
+        "source_trust_domain": source,
+        "target_trust_domain": target,
+    });
+    if let (Some(map), Some(list)) = (obj.as_object_mut(), allowed) {
+        map.insert("allowed_trust_domains".to_owned(), json!(list));
+    }
+    obj
 }
 
 fn sanitize_id(raw: &str) -> Option<String> {
@@ -139,7 +154,7 @@ pub(crate) fn handle_teleport_control_rpc(
             {
                 return (
                     403,
-                    json!({"ok": false, "error": "federation_trust_domain_denied"}),
+                    domain_denied_body(domain, None, Some(&peer_cfg.allowed_trust_domains)),
                 );
             }
             let Some(owner_route) = resolve_target_owner_route(ctx, target_owner) else {
@@ -148,7 +163,7 @@ pub(crate) fn handle_teleport_control_rpc(
             if owner_route.spec.trust_domain != domain {
                 return (
                     403,
-                    json!({"ok": false, "error": "federation_trust_domain_denied"}),
+                    domain_denied_body(domain, Some(&owner_route.spec.trust_domain), None),
                 );
             }
             let manifest: super::manifest::ZeroSecretManifest =
@@ -309,7 +324,11 @@ pub(crate) fn handle_teleport_control_rpc(
             {
                 return (
                     403,
-                    json!({"ok": false, "error": "federation_trust_domain_denied"}),
+                    domain_denied_body(
+                        &payload.manifest.clone_meta.trust_domain,
+                        None,
+                        Some(&peer_cfg.allowed_trust_domains),
+                    ),
                 );
             }
             let Some(owner_route) = resolve_target_owner_route(ctx, target_owner) else {
@@ -318,7 +337,11 @@ pub(crate) fn handle_teleport_control_rpc(
             if owner_route.spec.trust_domain != payload.manifest.clone_meta.trust_domain {
                 return (
                     403,
-                    json!({"ok": false, "error": "federation_trust_domain_denied"}),
+                    domain_denied_body(
+                        &payload.manifest.clone_meta.trust_domain,
+                        Some(&owner_route.spec.trust_domain),
+                        None,
+                    ),
                 );
             }
             let Ok(cwd) = resolve_workspace_root(ctx, target_owner, body["target_cwd"].as_str())
@@ -563,6 +586,83 @@ pub(crate) fn handle_teleport_control_rpc(
                 200,
                 json!({"ok": true, "teleport_id": teleport_id, "committed": true}),
             )
+        }
+        PATH_CONTROL_TELEPORT_BACKFILL => {
+            let Some(upload_id) = body["upload_id"].as_str().and_then(sanitize_id) else {
+                return (400, json!({"ok": false, "error": "bad_upload_id"}));
+            };
+            let Some(target_clone_id) = body["target_clone_id"].as_str().and_then(sanitize_id)
+            else {
+                return (400, json!({"ok": false, "error": "bad_target_clone_id"}));
+            };
+            let udir = upload_dir(&ctx.daemon.config.state_dir, &upload_id);
+            let bundle_path = udir.join("bundle.bbtp");
+            let Ok(bbtp_bytes) = fs::read(&bundle_path) else {
+                return (404, json!({"ok": false, "error": "bundle_not_found"}));
+            };
+            let Ok(secret) = fed.load_node_secret(&peer_cfg.node_id) else {
+                let _ = fs::remove_dir_all(&udir);
+                return (
+                    403,
+                    json!({"ok": false, "error": "federation_secret_missing"}),
+                );
+            };
+            let payload =
+                match open_bundle(&bbtp_bytes, Some(BundleKdfMode::HkdfFederation), &secret) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&udir);
+                        return (400, json!({"ok": false, "error": e}));
+                    }
+                };
+            let src_domain = payload.manifest.clone_meta.trust_domain.as_str();
+            if is_restricted_shared_domain(src_domain)
+                || payload.manifest.clone_meta.sandbox
+                || !super::super::federation::auth::is_domain_allowed_for_node(peer_cfg, src_domain)
+            {
+                let _ = fs::remove_dir_all(&udir);
+                return (
+                    403,
+                    domain_denied_body(src_domain, None, Some(&peer_cfg.allowed_trust_domains)),
+                );
+            }
+            let Some(target_rec) = ctx.clones.get(&target_clone_id) else {
+                let _ = fs::remove_dir_all(&udir);
+                return (404, json!({"ok": false, "error": "target_clone_not_found"}));
+            };
+            if target_rec.trust_domain != src_domain {
+                let _ = fs::remove_dir_all(&udir);
+                return (
+                    403,
+                    domain_denied_body(src_domain, Some(&target_rec.trust_domain), None),
+                );
+            }
+            let merge_res = super::merge_bundle_ir_into_existing_clone(
+                &ctx.daemon.config.state_dir,
+                &target_rec,
+                &payload,
+                &target_rec.cwd,
+                &fed.config.node_id,
+                locale,
+            );
+            let _ = fs::remove_dir_all(&udir);
+            match merge_res {
+                Ok(report) => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mode": "backfill",
+                        "target_clone_id": target_rec.clone_id,
+                        "prior_events": report.prior_events,
+                        "incoming_events": report.incoming_events,
+                        "added_events": report.added_events,
+                        "merged_events": report.merged_events,
+                        "fidelity": report.fidelity.as_str(),
+                        "fidelity_badge": report.fidelity.badge(locale),
+                    }),
+                ),
+                Err(e) => (409, json!({"ok": false, "error": e})),
+            }
         }
         _ => (404, json!({"ok": false, "error": "not_found"})),
     }

@@ -621,7 +621,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         "socket": sock_path,
     }));
 
-    while !super::STOPPING.load(Ordering::Acquire) {
+    while !super::STOPPING.load(Ordering::Acquire) && !telemetry.is_shutdown_requested() {
         if daemon.check_daemon_legacy_guard().is_err() {
             super::STOPPING.store(true, Ordering::Release);
             let _ = super::emit(json!({"stopping": "legacy_conflict"}));
@@ -629,13 +629,16 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         }
         thread::sleep(Duration::from_millis(250));
     }
+    if telemetry.is_shutdown_requested() {
+        super::STOPPING.store(true, Ordering::Release);
+    }
     telemetry.set_draining(true);
     if let Some(ref hub) = desktop_hub {
         hub.set_draining(true);
     }
-    const SIGTERM_GRACE: Duration = Duration::from_secs(12);
+    let grace = Duration::from_secs(telemetry.shutdown_grace_secs().clamp(0, 60));
     let grace_start = Instant::now();
-    while grace_start.elapsed() < SIGTERM_GRACE {
+    while grace_start.elapsed() < grace {
         if !telemetry.has_active_work(&daemon, &clones, desktop_hub.as_deref()) {
             break;
         }
@@ -1170,6 +1173,25 @@ fn spawn_gateway_catchup(
                     }
                     super::restart_recovery::RecoveryDecision::NeedsManualButton => {}
                     super::restart_recovery::RecoveryDecision::AutoReplay => {
+                        if rec.peer_bus.is_some() {
+                            rec.replay_count = rec.replay_count.saturating_add(1);
+                            let _ = super::restart_recovery::save_pending_restart(
+                                &lctx.state_dir,
+                                &rec,
+                            );
+                            if super::peer_bus::replay_interrupted_peer_bus_turn(
+                                &spec_cu.ipc_ctx,
+                                &rec,
+                            ) {
+                                let _ = super::emit(json!({
+                                    "restart_recovery_dispatched": rec.msg_id,
+                                    "lane": r.spec.lane_key,
+                                    "peer_bus": true,
+                                    "attempt": rec.replay_count,
+                                }));
+                            }
+                            continue;
+                        }
                         let cur_wm = spec_cu.watermarks[&r.spec.lane_key].load(Ordering::Acquire);
                         if cur_wm > rec.msg_id {
                             super::restart_recovery::clear_pending_restart(&lctx.state_dir);
@@ -1239,6 +1261,22 @@ fn spawn_gateway_catchup(
                     }
                     super::restart_recovery::RecoveryDecision::NeedsManualButton => {}
                     super::restart_recovery::RecoveryDecision::AutoReplay => {
+                        if rec.peer_bus.is_some() {
+                            rec.replay_count = rec.replay_count.saturating_add(1);
+                            let _ = super::restart_recovery::save_pending_restart(&state_dir, &rec);
+                            if super::peer_bus::replay_interrupted_peer_bus_turn(
+                                &spec_cu.ipc_ctx,
+                                &rec,
+                            ) {
+                                let _ = super::emit(json!({
+                                    "restart_recovery_dispatched": rec.msg_id,
+                                    "clone_id": crec.clone_id,
+                                    "peer_bus": true,
+                                    "attempt": rec.replay_count,
+                                }));
+                            }
+                            continue;
+                        }
                         if crec.watermark > rec.msg_id {
                             super::restart_recovery::clear_pending_restart(&state_dir);
                             continue;
@@ -1810,6 +1848,26 @@ fn run_bot_gateway(
                                 );
                                 return;
                             };
+                            rec.replay_count = rec.replay_count.saturating_add(1);
+                            let _ = super::restart_recovery::save_pending_restart(
+                                &lctx.state_dir,
+                                &rec,
+                            );
+                            if rec.peer_bus.is_some() {
+                                let _ = super::peer_bus::replay_interrupted_peer_bus_turn(
+                                    &spec.ipc_ctx,
+                                    &rec,
+                                );
+                                let _ = spec.api.respond_interaction_update_v2(
+                                    &parsed.interaction_id,
+                                    &parsed.token,
+                                    crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                                    &crate::components_v2::collapsed_subtext(
+                                        crate::i18n::resumed_interrupted_notice(locale),
+                                    ),
+                                );
+                                return;
+                            }
                             let (Some(ch), Some(mid), Some(sid)) = (
                                 Id::new(rec.channel_id),
                                 Id::new(rec.msg_id),
@@ -1817,11 +1875,6 @@ fn run_bot_gateway(
                             ) else {
                                 return;
                             };
-                            rec.replay_count = rec.replay_count.saturating_add(1);
-                            let _ = super::restart_recovery::save_pending_restart(
-                                &lctx.state_dir,
-                                &rec,
-                            );
                             let origin = if rec.is_delegate {
                                 crate::lane_runtime::InboundOrigin::SoloDelegate { sender_id: sid }
                             } else {
@@ -1871,6 +1924,23 @@ fn run_bot_gateway(
                                 );
                                 return;
                             };
+                            rec.replay_count = rec.replay_count.saturating_add(1);
+                            let _ = super::restart_recovery::save_pending_restart(&state_dir, &rec);
+                            if rec.peer_bus.is_some() {
+                                let _ = super::peer_bus::replay_interrupted_peer_bus_turn(
+                                    &spec.ipc_ctx,
+                                    &rec,
+                                );
+                                let _ = spec.api.respond_interaction_update_v2(
+                                    &parsed.interaction_id,
+                                    &parsed.token,
+                                    crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                                    &crate::components_v2::collapsed_subtext(
+                                        crate::i18n::resumed_interrupted_notice(locale),
+                                    ),
+                                );
+                                return;
+                            }
                             let (Some(ch), Some(mid), Some(sid)) = (
                                 Id::new(rec.channel_id),
                                 Id::new(rec.msg_id),
@@ -1878,8 +1948,6 @@ fn run_bot_gateway(
                             ) else {
                                 return;
                             };
-                            rec.replay_count = rec.replay_count.saturating_add(1);
-                            let _ = super::restart_recovery::save_pending_restart(&state_dir, &rec);
                             let origin = if rec.is_delegate {
                                 crate::lane_runtime::InboundOrigin::SoloDelegate { sender_id: sid }
                             } else {

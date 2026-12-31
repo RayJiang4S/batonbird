@@ -77,6 +77,51 @@ pub(crate) fn parse_cli_drain_args(args: &[String]) -> Result<DrainCliArgs> {
     })
 }
 
+pub(crate) fn parse_cli_shutdown_args(args: &[String]) -> Result<(PathBuf, Option<u64>, bool)> {
+    let mut socket = default_desktop_socket_path();
+    let mut grace_secs = None;
+    let mut as_json = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--grace" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("bad_arg")?
+                    .parse::<u64>()
+                    .map_err(|_| "bad_arg")?;
+                if v > 60 {
+                    return Err("bad_arg");
+                }
+                grace_secs = Some(v);
+            }
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    Ok((socket, grace_secs, as_json))
+}
+
+pub(crate) fn format_shutdown_human(resp: &Value) -> String {
+    if resp["ok"] == true {
+        format!(
+            "Shutdown requested (draining=true, grace={}s)",
+            resp["grace_secs"].as_u64().unwrap_or(12)
+        )
+    } else {
+        format!(
+            "shutdown: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        )
+    }
+}
+
 pub(crate) fn parse_cli_reload_args(args: &[String]) -> Result<(PathBuf, bool)> {
     let mut socket = default_desktop_socket_path();
     let mut as_json = false;
@@ -1897,6 +1942,8 @@ pub(crate) fn parse_cli_teleport_args(
     let mut as_json = false;
     let mut target_node: Option<String> = None;
     let mut target_owner: Option<String> = None;
+    let mut target_clone_id: Option<String> = None;
+    let mut attach_clone_id: Option<String> = None;
     let mut target_engine: Option<String> = None;
     let mut target_cwd: Option<String> = None;
     let mut target_thread_id: Option<u64> = None;
@@ -1933,6 +1980,22 @@ pub(crate) fn parse_cli_teleport_args(
                 let v = args.get(i).ok_or("bad_arg")?.clone();
                 owner = Some(v.clone());
                 target_owner = Some(v);
+            }
+            "--target-clone" => {
+                i += 1;
+                let v = args.get(i).ok_or("bad_arg")?.trim().to_owned();
+                if v.is_empty() {
+                    return Err("bad_arg");
+                }
+                target_clone_id = Some(v);
+            }
+            "--attach" => {
+                i += 1;
+                let v = args.get(i).ok_or("bad_arg")?.trim().to_owned();
+                if v.is_empty() {
+                    return Err("bad_arg");
+                }
+                attach_clone_id = Some(v);
             }
             "--engine" => {
                 i += 1;
@@ -2041,6 +2104,12 @@ pub(crate) fn parse_cli_teleport_args(
             }
         }
         "import" => {
+            if attach_clone_id.is_some() && activate {
+                return Err("bad_arg");
+            }
+            if attach_clone_id.is_none() && owner.is_none() {
+                return Err("missing_owner");
+            }
             let env_key = passphrase_env
                 .as_deref()
                 .map(str::trim)
@@ -2051,7 +2120,8 @@ pub(crate) fn parse_cli_teleport_args(
                 input: input
                     .or_else(|| first_pos.map(PathBuf::from))
                     .ok_or("missing_input")?,
-                owner: owner.ok_or("missing_owner")?,
+                owner,
+                attach_clone_id,
                 passphrase_env,
                 passphrase,
                 target_cwd: target_cwd.map(PathBuf::from),
@@ -2061,6 +2131,12 @@ pub(crate) fn parse_cli_teleport_args(
                 skip_engine_check,
             }
         }
+        "backfill" => DesktopIpcRequest::TeleportBackfill {
+            clone_id: first_pos.ok_or("usage")?,
+            target_node: target_node.ok_or("missing_target_node")?,
+            target_clone_id: target_clone_id.ok_or("missing_target_clone")?,
+            allow_degraded,
+        },
         "status" => DesktopIpcRequest::TeleportStatus {
             teleport_id: first_pos,
         },
@@ -2142,6 +2218,18 @@ pub(crate) fn format_teleport_human(resp: &Value) -> String {
         if let Some(expl) = resp["fidelity_explanation"].as_str() {
             lines.push(format!("  Note: {expl}"));
         }
+        if resp.get("source_trust_domain").is_some()
+            || resp.get("target_trust_domain").is_some()
+            || resp.get("allowed_trust_domains").is_some()
+        {
+            let src_d = resp["source_trust_domain"].as_str().unwrap_or("-");
+            let dst_d = resp["target_trust_domain"].as_str().unwrap_or("-");
+            lines.push(format!("  Trust domain: source={src_d}, target={dst_d}"));
+            if let Some(arr) = resp["allowed_trust_domains"].as_array() {
+                let allowed: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+                lines.push(format!("  Allowed trust domains: [{}]", allowed.join(", ")));
+            }
+        }
         if let Some(plan) = resp.get("plan") {
             if let Some(arr) = plan["manual_required"].as_array() {
                 let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
@@ -2163,6 +2251,15 @@ pub(crate) fn format_teleport_human(resp: &Value) -> String {
         lines.push(format!(
             "Teleport `{id}` · phase={}",
             resp["phase"].as_str().unwrap_or("planned")
+        ));
+    } else if resp["mode"].as_str() == Some("backfill") {
+        lines.push(format!(
+            "Teleport IR backfill into `{}`: {} -> {} (+{} added, incoming={})",
+            resp["target_clone_id"].as_str().unwrap_or("-"),
+            resp["prior_events"].as_u64().unwrap_or(0),
+            resp["merged_events"].as_u64().unwrap_or(0),
+            resp["added_events"].as_u64().unwrap_or(0),
+            resp["incoming_events"].as_u64().unwrap_or(0),
         ));
     } else if let Some(bid) = resp["bundle_id"].as_str() {
         lines.push(format!("Teleport bundle `{bid}` exported"));
@@ -4590,5 +4687,80 @@ mod tests {
                 .unwrap_err(),
             "bad_arg"
         );
+    }
+
+    #[test]
+    fn parses_shutdown_backfill_and_attach_cli_args() {
+        let a = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, grace, as_json) =
+            parse_cli_shutdown_args(&a(&["shutdown", "--grace", "20", "--json"])).unwrap();
+        assert_eq!(grace, Some(20));
+        assert!(as_json);
+        assert_eq!(
+            parse_cli_shutdown_args(&a(&["shutdown", "--grace", "61"])).unwrap_err(),
+            "bad_arg"
+        );
+
+        let (_, bf, _) = parse_cli_teleport_args(&a(&[
+            "teleport",
+            "backfill",
+            "src-clone",
+            "--to",
+            "node-b",
+            "--target-clone",
+            "dst-clone",
+            "--allow-degraded",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            bf,
+            DesktopIpcRequest::TeleportBackfill {
+                ref clone_id,
+                ref target_node,
+                ref target_clone_id,
+                allow_degraded: true,
+            } if clone_id == "src-clone" && target_node == "node-b" && target_clone_id == "dst-clone"
+        ));
+
+        let (_, att, _) = parse_cli_teleport_args(&a(&[
+            "teleport",
+            "import",
+            "--input",
+            "/tmp/a.bbtp",
+            "--attach",
+            "dst-clone",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            att,
+            DesktopIpcRequest::TeleportImport {
+                owner: None,
+                ref attach_clone_id,
+                activate: false,
+                ..
+            } if attach_clone_id.as_deref() == Some("dst-clone")
+        ));
+        assert_eq!(
+            parse_cli_teleport_args(&a(&[
+                "teleport",
+                "import",
+                "--input",
+                "/tmp/a.bbtp",
+                "--attach",
+                "dst-clone",
+                "--activate",
+            ]))
+            .unwrap_err(),
+            "bad_arg"
+        );
+        let msg = format_teleport_human(&serde_json::json!({
+            "ok": false,
+            "error": "federation_trust_domain_denied",
+            "source_trust_domain": "personal",
+            "target_trust_domain": "work",
+            "allowed_trust_domains": ["work"],
+        }));
+        assert!(msg.contains("source=personal, target=work"));
+        assert!(msg.contains("[work]"));
     }
 }

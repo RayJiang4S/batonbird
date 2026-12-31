@@ -142,6 +142,9 @@ pub(crate) fn condense_handoff_user_prompt(raw: &str, max_chars: usize) -> Strin
         if trimmed.starts_with("（提示：此消息来自本机结构化任务总线")
             || trimmed.starts_with("（投递说明：本轮最终文字回复会自动发往")
             || trimmed.starts_with("附件已保存至上述本地路径")
+            || trimmed.starts_with("[RELAY_AUTO_REPLY]:")
+            || trimmed.starts_with("[CLONE_CTX]")
+            || trimmed.starts_with("[INBOUND |")
         {
             continue;
         }

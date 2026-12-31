@@ -1,8 +1,8 @@
-# Assistant Teleport & Canonical IR (`v0.23.0`)
+# Assistant Teleport & Canonical IR (`v0.23.1`)
 
-`v0.23.0` introduces **Canonical IR v1** (high-fidelity, zero-runtime-tax conversation memory) and **Phase 1 Assistant Teleport** (five-stage migration for headless Clone Threads across engines and `same_owner` nodes).
+`v0.23.1` builds on **Canonical IR v1** (high-fidelity, zero-runtime-tax conversation memory) and **Phase 1 Assistant Teleport** (five-stage migration for Clone Threads across engines and `same_owner` nodes) with **unidirectional `desktop_proxy` IR extraction**, **lossless cold-IR backfill** into existing active headless clones, **trust-domain conflict diagnostics**, and **Codex compaction/tool extraction fixes**.
 
-> Desktop-proxy Clone Threads and root bots remain Phase 2 (`teleport_desktop_phase2_only`).
+> Non-restricted `desktop_proxy` clones (active or archived) and `local_peers` can now be read **unidirectionally** as Canonical IR sources for `ir inspect --refresh`, `teleport plan|run|export|backfill`. Live bidirectional desktop-proxy targets and root-bot teleport remain Phase 2 (`teleport_target_desktop_unsupported`).
 
 ## 1. Canonical IR v1 (Zero Runtime Tax)
 
@@ -108,3 +108,18 @@ batonbird teleport import --input ./assistant.bbtp --owner <bot> [--cwd <path>] 
 ```
 
 Without `--activate`, imported clones remain safely in `standby` after running the 4-tier verification gate.
+
+## 6. Lossless Cold-IR Backfill (`v0.23.1`)
+
+When a target headless clone already exists and has live progress, **never rebuild it**. Merge historical Canonical IR from an active or archived source clone (headless or `desktop_proxy`) directly into the target clone's private `<state_dir>/ir/<target_clone_id>/` archive without touching `clones.json`, active engine sessions, or workspace files:
+
+```sh
+# Online SameOwner backfill (idempotent by event_id; 2nd run reports added_events=0):
+batonbird teleport backfill <source_clone_id> --to <node_id> --target-clone <target_clone_id> [--allow-degraded] [--json]
+
+# Offline `.bbtp` attach into an existing active headless clone:
+export BATONBIRD_TELEPORT_PASSPHRASE='<strong-passphrase>'
+batonbird teleport import --input ./assistant.bbtp --attach <target_clone_id> [--json]
+```
+
+Cross-domain requests remain strictly fail-closed (`403 federation_trust_domain_denied` / `teleport_trust_domain_mismatch`) and now report `source_trust_domain`, `target_trust_domain`, and `allowed_trust_domains` for quick alignment.

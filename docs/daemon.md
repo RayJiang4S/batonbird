@@ -89,6 +89,7 @@ batonbird-daemon reply <bot> [--channel <id|alias>] [--reply-to <id>] [--react <
 batonbird-daemon members <actor> [--channel <id|alias>] [--include-bots] [--refresh] [--json] [--socket <path>]
 batonbird-daemon progress <bot> --for <msg_id> --text <str> [--socket <path>]
 batonbird-daemon status [--json] [--socket <path>]
+batonbird-daemon shutdown [--grace <secs>] [--json] [--socket <path>]
 ```
 
 - **`v0.13.0` Single-Write Bridge (`desktop_reply_mode`) & silent `ThreadLock` receipt**:

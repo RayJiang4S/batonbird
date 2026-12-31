@@ -265,14 +265,35 @@ pub(crate) fn compute_ir_event_id(
     tool_name: Option<&str>,
     target_paths: &[String],
 ) -> String {
+    compute_ir_event_id_with_args(kind, text, tool_name, target_paths, None)
+}
+
+pub(crate) fn compute_ir_event_id_with_args(
+    kind: IrEventKind,
+    text: &str,
+    tool_name: Option<&str>,
+    target_paths: &[String],
+    args_digest: Option<&str>,
+) -> String {
     let norm_text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut material = format!(
-        "{}|{}|{}|{}",
-        kind.as_str(),
-        tool_name.unwrap_or(""),
-        target_paths.join(","),
-        norm_text
-    );
+    let mut material = if let Some(args) = args_digest.filter(|s| !s.is_empty()) {
+        format!(
+            "{}|{}|{}|{}|{}",
+            kind.as_str(),
+            tool_name.unwrap_or(""),
+            target_paths.join(","),
+            args,
+            norm_text
+        )
+    } else {
+        format!(
+            "{}|{}|{}|{}",
+            kind.as_str(),
+            tool_name.unwrap_or(""),
+            target_paths.join(","),
+            norm_text
+        )
+    };
     if material.len() > 8192 {
         let mut end = 8192;
         while end > 0 && !material.is_char_boundary(end) {
@@ -389,6 +410,111 @@ pub fn strip_injected_handoff_envelopes(raw: &str) -> (String, usize) {
     (text, stripped)
 }
 
+/// Tokenize a shell command while respecting single/double quotes, POSIX
+/// line continuations (`\\\n`), escaped spaces outside quotes, and preserving
+/// Windows backslash path separators (e.g. `D:\Work\My Project\app.py`).
+fn tokenize_shell_command_words(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => match chars.peek().copied() {
+                    Some('\n') => {
+                        chars.next();
+                    }
+                    Some('\r') => {
+                        chars.next();
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                    }
+                    Some(next @ ('"' | '\\' | '$' | '`')) => {
+                        cur.push(next);
+                        chars.next();
+                    }
+                    _ => cur.push('\\'),
+                },
+                _ => cur.push(ch),
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => match chars.peek().copied() {
+                Some('\n') => {
+                    chars.next();
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                Some(next) if next.is_whitespace() || matches!(next, '\'' | '"') => {
+                    cur.push(next);
+                    chars.next();
+                }
+                _ => cur.push('\\'),
+            },
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_candidate_path_token(raw: &str) -> bool {
+    if raw.len() < 3 || raw.len() > 240 {
+        return false;
+    }
+    if raw.contains('\n') || raw.contains('\r') || raw.starts_with('-') {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
+    {
+        return false;
+    }
+    if raw.chars().all(|c| matches!(c, '\\' | '/' | '.')) {
+        return false;
+    }
+    if raw.starts_with('(') && !raw.contains(":\\") && !raw.starts_with('/') {
+        return false;
+    }
+    let has_windows_drive = raw.len() >= 3
+        && raw.as_bytes()[0].is_ascii_alphabetic()
+        && raw.as_bytes()[1] == b':'
+        && matches!(raw.as_bytes()[2], b'\\' | b'/');
+    has_windows_drive || raw.contains('/') || raw.contains('\\')
+}
+
 fn extract_paths_from_value(val: &Value) -> Vec<String> {
     let mut paths = BTreeSet::new();
     let keys = [
@@ -415,24 +541,33 @@ fn extract_paths_from_value(val: &Value) -> Vec<String> {
             .or_else(|| obj.get("CommandLine"))
             .and_then(Value::as_str)
         {
-            for tok in cmd.split_whitespace() {
-                if tok.len() >= 3
-                    && tok.len() <= 160
-                    && !tok.starts_with('-')
-                    && (tok.contains('/') || tok.contains('\\'))
-                    && !tok.starts_with("http://")
-                    && !tok.starts_with("https://")
-                    && paths.len() < 6
+            for tok in tokenize_shell_command_words(cmd) {
+                if paths.len() >= 6 {
+                    break;
+                }
+                let trimmed = tok
+                    .trim_matches(|c: char| matches!(c, '\'' | '"' | ';' | ',' | '|' | '&'))
+                    .trim_end_matches(|c: char| c == '\\' && tok.len() <= 2);
+                let candidate = if let Some((lhs, rhs)) = trimmed.split_once('=')
+                    && (lhs.starts_with('-')
+                        || lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                 {
-                    let cleaned = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | ';' | ','));
-                    if !cleaned.is_empty() {
-                        paths.insert(redact_ir_text(cleaned, 120));
-                    }
+                    rhs.trim_matches(|c: char| matches!(c, '\'' | '"'))
+                } else {
+                    trimmed
+                };
+                if is_candidate_path_token(candidate) {
+                    paths.insert(redact_ir_text(candidate, 180));
                 }
             }
         }
     }
     paths.into_iter().take(6).collect()
+}
+
+fn compact_tool_args_preview(raw: &str, max_chars: usize) -> String {
+    let single_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    redact_ir_text(&single_line, max_chars)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -457,12 +592,25 @@ fn make_tool_summary_event(
         Some(false) => "err",
         None => "call",
     };
-    let text = if target_paths.is_empty() {
-        format!("{name} [{status_tag}]")
-    } else {
+    let text = if !target_paths.is_empty() {
         format!("{name}({}) [{status_tag}]", target_paths.join(", "))
+    } else if let Some(ref digest) = args_digest {
+        let preview = compact_tool_args_preview(digest, 120);
+        if preview.is_empty() {
+            format!("{name} [{status_tag}]")
+        } else {
+            format!("{name}({preview}) [{status_tag}]")
+        }
+    } else {
+        format!("{name} [{status_tag}]")
     };
-    let event_id = compute_ir_event_id(IrEventKind::ToolSummary, &text, Some(&name), &target_paths);
+    let event_id = compute_ir_event_id_with_args(
+        IrEventKind::ToolSummary,
+        &text,
+        Some(&name),
+        &target_paths,
+        args_digest.as_deref(),
+    );
     IrEvent {
         seq,
         event_id,
@@ -701,7 +849,20 @@ fn make_tool_summary_event_from_text(
 
 fn is_codex_injected_context(text: &str) -> bool {
     let t = text.trim_start();
-    t.starts_with("# AGENTS.md instructions") || t.starts_with("<environment_context>")
+    t.starts_with("# AGENTS.md instructions")
+        || t.starts_with("<environment_context>")
+        || t.starts_with("<heartbeat>")
+        || t.starts_with("<permissions")
+        || t.starts_with("<command_sessions>")
+        || t.starts_with("<turn_aborted>")
+}
+
+fn quote_shell_arg_for_ir(s: &str) -> String {
+    if s.chars().any(|c| c.is_whitespace()) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_owned()
+    }
 }
 
 fn join_text_parts(arr: &[Value]) -> String {
@@ -741,6 +902,9 @@ pub fn extract_codex_ir_events(path: &Path, session_id: &str) -> (Vec<IrEvent>, 
         if !trimmed.contains("UserMessage")
             && !trimmed.contains("task_complete")
             && !trimmed.contains("response_item")
+            && !trimmed.contains("\"compacted\"")
+            && !trimmed.contains("CommandExecution")
+            && !trimmed.contains("FileChange")
         {
             continue;
         }
@@ -749,48 +913,218 @@ pub fn extract_codex_ir_events(path: &Path, session_id: &str) -> (Vec<IrEvent>, 
         };
         let epoch = parse_epoch_from_value(&val);
         match val.get("type").and_then(Value::as_str) {
+            Some("compacted") => {
+                if let Some(msg) = val
+                    .pointer("/payload/message")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(ev) = make_text_event(
+                        seq,
+                        epoch,
+                        ActiveEngine::Codex,
+                        session_id,
+                        IrEventKind::SystemNote,
+                        msg,
+                    )
+                {
+                    seq += 1;
+                    events.push(ev);
+                }
+                if let Some(rh) = val
+                    .pointer("/payload/replacement_history")
+                    .and_then(Value::as_array)
+                {
+                    for item in rh {
+                        match item.get("type").and_then(Value::as_str) {
+                            Some("message") => {
+                                let role = item.get("role").and_then(Value::as_str).unwrap_or("");
+                                let Some(arr) = item.get("content").and_then(Value::as_array)
+                                else {
+                                    continue;
+                                };
+                                let raw = join_text_parts(arr);
+                                if raw.is_empty() || is_codex_injected_context(&raw) {
+                                    continue;
+                                }
+                                if role == "user" {
+                                    let (clean, stripped) = strip_injected_handoff_envelopes(&raw);
+                                    stripped_total += stripped;
+                                    let condensed = condense_handoff_user_prompt(
+                                        &clean,
+                                        MAX_IR_EVENT_TEXT_CHARS,
+                                    );
+                                    if let Some(ev) = make_text_event(
+                                        seq,
+                                        epoch,
+                                        ActiveEngine::Codex,
+                                        session_id,
+                                        IrEventKind::UserMessage,
+                                        &condensed,
+                                    ) {
+                                        seq += 1;
+                                        events.push(ev);
+                                    }
+                                } else if role == "assistant"
+                                    && let Some(ev) = make_text_event(
+                                        seq,
+                                        epoch,
+                                        ActiveEngine::Codex,
+                                        session_id,
+                                        IrEventKind::AssistantMessage,
+                                        &raw,
+                                    )
+                                {
+                                    seq += 1;
+                                    events.push(ev);
+                                }
+                            }
+                            Some("custom_tool_call" | "function_call") => {
+                                let name =
+                                    item.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let args_str = item
+                                    .get("input")
+                                    .or_else(|| item.get("arguments"))
+                                    .and_then(Value::as_str);
+                                let args_val =
+                                    args_str.and_then(|s| serde_json::from_str::<Value>(s).ok());
+                                events.push(make_tool_summary_event(
+                                    seq,
+                                    epoch,
+                                    ActiveEngine::Codex,
+                                    session_id,
+                                    name,
+                                    args_val.as_ref(),
+                                    args_str,
+                                    None,
+                                ));
+                                seq += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             Some("event_msg") => {
                 let pt = val
                     .pointer("/payload/type")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if pt == "item_completed"
-                    && val.pointer("/payload/item/type").and_then(Value::as_str)
-                        == Some("UserMessage")
-                    && let Some(arr) = val
-                        .pointer("/payload/item/content")
-                        .and_then(Value::as_array)
-                {
-                    let raw = join_text_parts(arr);
-                    if !raw.is_empty() && !is_codex_injected_context(&raw) {
-                        if let Some((ae, at)) = pending_assistant.take()
-                            && let Some(ev) = make_text_event(
+                if pt == "item_completed" {
+                    let item_type = val
+                        .pointer("/payload/item/type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if item_type == "UserMessage"
+                        && let Some(arr) = val
+                            .pointer("/payload/item/content")
+                            .and_then(Value::as_array)
+                    {
+                        let raw = join_text_parts(arr);
+                        if !raw.is_empty() && !is_codex_injected_context(&raw) {
+                            if let Some((ae, at)) = pending_assistant.take()
+                                && let Some(ev) = make_text_event(
+                                    seq,
+                                    ae,
+                                    ActiveEngine::Codex,
+                                    session_id,
+                                    IrEventKind::AssistantMessage,
+                                    &at,
+                                )
+                            {
+                                seq += 1;
+                                events.push(ev);
+                            }
+                            let (clean, stripped) = strip_injected_handoff_envelopes(&raw);
+                            stripped_total += stripped;
+                            let condensed =
+                                condense_handoff_user_prompt(&clean, MAX_IR_EVENT_TEXT_CHARS);
+                            if let Some(ev) = make_text_event(
                                 seq,
-                                ae,
+                                epoch,
                                 ActiveEngine::Codex,
                                 session_id,
-                                IrEventKind::AssistantMessage,
-                                &at,
-                            )
-                        {
-                            seq += 1;
-                            events.push(ev);
+                                IrEventKind::UserMessage,
+                                &condensed,
+                            ) {
+                                seq += 1;
+                                events.push(ev);
+                            }
                         }
-                        let (clean, stripped) = strip_injected_handoff_envelopes(&raw);
-                        stripped_total += stripped;
-                        let condensed =
-                            condense_handoff_user_prompt(&clean, MAX_IR_EVENT_TEXT_CHARS);
-                        if let Some(ev) = make_text_event(
+                    } else if item_type == "CommandExecution" {
+                        let cmd_str = match val.pointer("/payload/item/command") {
+                            Some(Value::Array(arr)) => arr
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(quote_shell_arg_for_ir)
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            Some(Value::String(s)) => s.clone(),
+                            _ => String::new(),
+                        };
+                        let cwd_opt = val
+                            .pointer("/payload/item/cwd")
+                            .and_then(Value::as_str)
+                            .map(|s| s.strip_prefix("file://").unwrap_or(s));
+                        let exit_ok = val
+                            .pointer("/payload/item/exit_code")
+                            .and_then(Value::as_i64)
+                            .map(|c| c == 0);
+                        let mut args_obj = serde_json::Map::new();
+                        if !cmd_str.is_empty() {
+                            args_obj.insert("command".to_owned(), Value::String(cmd_str));
+                        }
+                        if let Some(cwd) = cwd_opt {
+                            args_obj.insert("cwd".to_owned(), Value::String(cwd.to_owned()));
+                        }
+                        let args_val = Value::Object(args_obj);
+                        events.push(make_tool_summary_event(
                             seq,
                             epoch,
                             ActiveEngine::Codex,
                             session_id,
-                            IrEventKind::UserMessage,
-                            &condensed,
-                        ) {
-                            seq += 1;
-                            events.push(ev);
+                            "CommandExecution",
+                            Some(&args_val),
+                            None,
+                            exit_ok,
+                        ));
+                        seq += 1;
+                    } else if item_type == "FileChange" {
+                        let mut target_paths = Vec::new();
+                        if let Some(obj) = val
+                            .pointer("/payload/item/changes")
+                            .and_then(Value::as_object)
+                        {
+                            for k in obj.keys().take(6) {
+                                target_paths.push(redact_ir_text(k, 180));
+                            }
                         }
+                        let text = if target_paths.is_empty() {
+                            "FileChange [ok]".to_owned()
+                        } else {
+                            format!("FileChange({}) [ok]", target_paths.join(", "))
+                        };
+                        let event_id = compute_ir_event_id(
+                            IrEventKind::ToolSummary,
+                            &text,
+                            Some("FileChange"),
+                            &target_paths,
+                        );
+                        events.push(IrEvent {
+                            seq,
+                            event_id,
+                            epoch,
+                            engine: ActiveEngine::Codex.as_str().to_owned(),
+                            session_id: (!session_id.is_empty()).then(|| session_id.to_owned()),
+                            kind: IrEventKind::ToolSummary,
+                            text,
+                            tool_name: Some("FileChange".to_owned()),
+                            args_digest: None,
+                            target_paths,
+                            exit_ok: Some(true),
+                            attachments: Vec::new(),
+                        });
+                        seq += 1;
                     }
                 } else if pt == "task_complete"
                     && let Some(msg) = val
@@ -1197,8 +1531,20 @@ fn events_from_handoff_turns_counted(
 
 fn trim_events(mut events: Vec<IrEvent>) -> Vec<IrEvent> {
     if events.len() > MAX_IR_EVENTS_PER_ACTOR {
-        let drop = events.len() - MAX_IR_EVENTS_PER_ACTOR;
-        events.drain(..drop);
+        let mut excess = events.len() - MAX_IR_EVENTS_PER_ACTOR;
+        let mut keep = Vec::with_capacity(MAX_IR_EVENTS_PER_ACTOR);
+        for ev in events {
+            if excess > 0 && ev.kind == IrEventKind::ToolSummary {
+                excess -= 1;
+                continue;
+            }
+            keep.push(ev);
+        }
+        if keep.len() > MAX_IR_EVENTS_PER_ACTOR {
+            let drop_n = keep.len() - MAX_IR_EVENTS_PER_ACTOR;
+            keep.drain(..drop_n);
+        }
+        events = keep;
     }
     for (idx, ev) in events.iter_mut().enumerate() {
         ev.seq = (idx + 1) as u64;
@@ -2214,6 +2560,175 @@ mod tests {
         assert_eq!(IrStore::prune_stale(&state_dir, &archived, &active), 0);
         assert!(IrStore::manifest_path(&state_dir, "clone-demo-1").exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quoted_paths_codex_compaction_and_smart_trim_behave_cleanly() {
+        // 1. Shell-aware path extraction handles spaces, parens, Unicode, continuations, and Windows paths.
+        let args = serde_json::json!({
+            "CommandLine": "cat \"~/Docs/My Vault/03 Lab (notes)/PRD.md\" \\\n  '/opt/app dir/run.sh' --flag=\"D:\\Work\\My Project\\main.py\" https://example.com/skip"
+        });
+        let paths = extract_paths_from_value(&args);
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "~/Docs/My Vault/03 Lab (notes)/PRD.md"),
+            "got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "/opt/app dir/run.sh"),
+            "got {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == "D:\\Work\\My Project\\main.py"),
+            "got {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("https://") || p == "\\"),
+            "got {paths:?}"
+        );
+
+        // 2. Codex compacted replacement_history, CommandExecution, FileChange, distinct exec hashes, and legacy relay stripping.
+        let dir = temp_dir("codex-polish");
+        let log = dir.join("rollout-polish.jsonl");
+        let lines = [
+            serde_json::json!({
+                "timestamp": "2026-12-23T12:00:00Z",
+                "type": "compacted",
+                "payload": {
+                    "message": "Compacted checkpoint",
+                    "replacement_history": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<heartbeat>\nignore\n</heartbeat>"}]},
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Earlier real request before compaction"}]}
+                    ]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-12-23T12:01:00Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "UserMessage",
+                        "content": [{"type": "text", "text": "[RELAY_AUTO_REPLY]: boilerplate\n[CLONE_CTX] self=a\n[INBOUND | from=owner]\nCheck invoice batch 1"}]
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-12-23T12:01:05Z",
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call", "name": "exec", "input": "echo batch_one"}
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-12-23T12:01:06Z",
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call", "name": "exec", "input": "echo batch_two"}
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-12-23T12:01:07Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "CommandExecution",
+                        "command": ["cat", "/tmp/my dir/file.txt"],
+                        "cwd": "file:///tmp/my dir",
+                        "exit_code": 0
+                    }
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": "2026-12-23T12:01:08Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "item_completed",
+                    "item": {
+                        "type": "FileChange",
+                        "changes": {"/tmp/my dir/out.json": {"type": "add"}}
+                    }
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(&log, lines.join("\n")).unwrap();
+        let (raw_evs, _) = extract_codex_ir_events(&log, "s-pol");
+        let merged = merge_ir_events(Vec::new(), raw_evs);
+        assert!(
+            merged
+                .iter()
+                .any(|e| e.kind == IrEventKind::SystemNote
+                    && e.text.contains("Compacted checkpoint"))
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|e| e.kind == IrEventKind::UserMessage
+                    && e.text.contains("Earlier real request"))
+        );
+        assert!(!merged.iter().any(|e| e.text.contains("<heartbeat>")));
+        assert!(
+            merged
+                .iter()
+                .any(|e| e.kind == IrEventKind::UserMessage && e.text == "Check invoice batch 1")
+        );
+        assert_eq!(
+            merged
+                .iter()
+                .filter(|e| e.tool_name.as_deref() == Some("exec"))
+                .count(),
+            2
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|e| e.tool_name.as_deref() == Some("CommandExecution")
+                    && e.exit_ok == Some(true))
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|e| e.tool_name.as_deref() == Some("FileChange")
+                    && e.target_paths.iter().any(|p| p == "/tmp/my dir/out.json"))
+        );
+
+        // 3. Smart trim drops oldest tool summaries before dropping conversation messages.
+        let mut big = Vec::new();
+        big.push(
+            make_text_event(
+                1,
+                10,
+                ActiveEngine::Codex,
+                "s",
+                IrEventKind::UserMessage,
+                "Important early goal",
+            )
+            .unwrap(),
+        );
+        for i in 0..(MAX_IR_EVENTS_PER_ACTOR + 10) {
+            big.push(make_tool_summary_event(
+                (i + 2) as u64,
+                20 + i as i64,
+                ActiveEngine::Codex,
+                "s",
+                "exec",
+                None,
+                Some(&format!("cmd-{i}")),
+                Some(true),
+            ));
+        }
+        let trimmed = trim_events(big);
+        assert_eq!(trimmed.len(), MAX_IR_EVENTS_PER_ACTOR);
+        assert!(
+            trimmed
+                .iter()
+                .any(|e| e.kind == IrEventKind::UserMessage && e.text == "Important early goal")
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

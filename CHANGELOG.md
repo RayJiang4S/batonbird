@@ -4,6 +4,10 @@ All notable changes to BatonBird are documented here by version tag.
 
 ## `v0.23.0`
 
+- **Desktop auto-reply `reply_gen_advanced` race fix (`src/desktop_pull/hub.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/desktop_mirror.rs`)**:
+  - Stop internal `desktop_auto_reply` delivery, recovery, cancellation, and idle backstop paths from bumping `channel_reply_gen`, keeping `channel_reply_gen` strictly scoped to manual CLI `batonbird reply`/`send` calls (keeping `passive_fold_state` intact for trace card folding).
+  - Track a bounded per-channel `(gen, target_msg_id)` ring in `DesktopHub` (`MAX_REPLY_GEN_HISTORY_PER_CHANNEL = 16`) with fail-closed `has_manual_reply_since` matching so targeted manual replies never suppress unrelated queued auto-reply turns, while untargeted sends and wrapped histories fail closed to prevent double-sends.
+  - Refresh `turn_start_reply_gen` against live Hub state (`effective_reply_gen`) across every turn boundary and evaluate skip checks via `reply_gen_advanced_for` (preserving synthetic caller-supplied `reply_gen` advances). Add regression test `consecutive_auto_reply_pushes_deliver_both_without_reply_gen_race`.
 - **Canonical IR v1 & zero-runtime-tax memory archive (`src/daemon/ir.rs`, `src/daemon/engines/adapter.rs`, `src/daemon/engines/handoff.rs`, `src/daemon/clone.rs`, `src/daemon/cli.rs`)**:
   - Add on-demand Canonical IR v1 extraction across `AGY`, `Codex`, and `Grok Build` through zero-coupling `EngineAdapter` hooks, persisting strictly under `<state_dir>/ir/<safe_actor_id>/` (`0700` dir, `0600` `manifest.json` + `events.ndjson`) with zero workspace writes and zero background turn overhead.
   - Strip prior injected handoff/teleport envelopes during multi-hop switches and merge events chronologically by content-addressed event IDs without duplicate buildup.

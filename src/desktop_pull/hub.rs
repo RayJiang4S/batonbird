@@ -290,6 +290,8 @@ pub(super) fn finish_displaced_trace(displaced: Option<(DesktopTraceSession, Act
     }
 }
 
+const MAX_REPLY_GEN_HISTORY_PER_CHANNEL: usize = 16;
+
 pub(super) struct HubInner {
     pub(super) queues: BTreeMap<String, DesktopQueue>,
     pub(super) waiters: BTreeMap<String, ActiveWaiter>,
@@ -302,6 +304,7 @@ pub(super) struct HubInner {
     passive_peer_outcomes: BTreeMap<String, Vec<(Instant, SilentFinishOutcome)>>,
     passive_observed_actors: std::collections::BTreeSet<String>,
     channel_reply_gen: BTreeMap<u64, u64>,
+    channel_reply_gen_history: BTreeMap<u64, VecDeque<(u64, Option<u64>)>>,
     passive_progress: BTreeMap<String, (u64, String)>,
     push_actors: std::collections::BTreeSet<String>,
     sidecar_last_seen: Option<Instant>,
@@ -422,6 +425,7 @@ impl DesktopHub {
             passive_peer_outcomes: BTreeMap::new(),
             passive_observed_actors: std::collections::BTreeSet::new(),
             channel_reply_gen: BTreeMap::new(),
+            channel_reply_gen_history: BTreeMap::new(),
             passive_progress: BTreeMap::new(),
             push_actors: std::collections::BTreeSet::new(),
             sidecar_last_seen: None,
@@ -1358,10 +1362,58 @@ impl DesktopHub {
     }
 
     pub fn bump_channel_reply_gen(&self, channel_id: u64) {
+        self.bump_channel_reply_gen_for(channel_id, None);
+    }
+
+    pub fn bump_channel_reply_gen_for(&self, channel_id: u64, target_msg_id: Option<u64>) {
         if let Ok(mut inner) = self.inner.lock() {
             let entry = inner.channel_reply_gen.entry(channel_id).or_insert(0);
             *entry = entry.saturating_add(1);
+            let next_gen = *entry;
+            let hist = inner
+                .channel_reply_gen_history
+                .entry(channel_id)
+                .or_default();
+            while hist.len() >= MAX_REPLY_GEN_HISTORY_PER_CHANNEL {
+                hist.pop_front();
+            }
+            hist.push_back((next_gen, target_msg_id));
         }
+    }
+
+    pub fn has_manual_reply_since(
+        &self,
+        channel_id: u64,
+        since_gen: u64,
+        for_msg_id: Option<u64>,
+    ) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return true;
+        };
+        let cur = inner
+            .channel_reply_gen
+            .get(&channel_id)
+            .copied()
+            .unwrap_or(0);
+        if cur <= since_gen {
+            return false;
+        }
+        let Some(target) = for_msg_id else {
+            return true;
+        };
+        let Some(hist) = inner.channel_reply_gen_history.get(&channel_id) else {
+            return true;
+        };
+        let Some(&(oldest_gen, _)) = hist.front() else {
+            return true;
+        };
+        // Fail closed if the bounded ring evicted entries after `since_gen`.
+        if oldest_gen > since_gen.saturating_add(1) {
+            return true;
+        }
+        hist.iter()
+            .filter(|(g, _)| *g > since_gen)
+            .any(|(_, tid)| tid.is_none() || *tid == Some(target))
     }
 
     pub fn channel_reply_gen(&self, channel_id: u64) -> u64 {

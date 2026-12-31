@@ -1278,6 +1278,34 @@ fn extract_planner_error_summary(val: &Value, workspace_root: Option<&Path>) -> 
         .map(|s| crate::live_trace::redact_and_clip(s, workspace_root, 120))
 }
 
+fn effective_reply_gen(
+    hub: Option<&crate::desktop_pull::DesktopHub>,
+    channel: u64,
+    snapshot_reply_gen: u64,
+) -> u64 {
+    hub.map_or(snapshot_reply_gen, |h| {
+        snapshot_reply_gen.max(h.channel_reply_gen(channel))
+    })
+}
+
+fn reply_gen_advanced_for(
+    hub: Option<&crate::desktop_pull::DesktopHub>,
+    channel: u64,
+    snapshot_reply_gen: u64,
+    turn_start_reply_gen: u64,
+    for_msg_id: Option<u64>,
+) -> bool {
+    let Some(h) = hub else {
+        return snapshot_reply_gen > turn_start_reply_gen;
+    };
+    let live_gen = h.channel_reply_gen(channel);
+    // Preserve synthetic caller-supplied reply_gen advances in tests without a Hub bump.
+    if snapshot_reply_gen > live_gen && snapshot_reply_gen > turn_start_reply_gen {
+        return true;
+    }
+    h.has_manual_reply_since(channel, turn_start_reply_gen, for_msg_id)
+}
+
 impl DesktopMirrorState {
     pub fn new(
         target_key: String,
@@ -1486,8 +1514,15 @@ impl DesktopMirrorState {
             let _ = h.complete_turn(actor, Some(msg_id), false);
             h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
             h.bump_passive_fold(actor);
-            h.bump_channel_reply_gen(channel);
-            if !self.self_sent_in_turn && current_reply_gen <= self.turn_start_reply_gen {
+            if !self.self_sent_in_turn
+                && !reply_gen_advanced_for(
+                    Some(h),
+                    channel,
+                    current_reply_gen,
+                    self.turn_start_reply_gen,
+                    Some(msg_id),
+                )
+            {
                 let target_ch = Id::new(channel).unwrap_or(self.channel);
                 if let Some(reply_to) = Id::new(msg_id) {
                     let notice = crate::i18n::desktop_auto_reply_error_notice(locale, &err_reason);
@@ -1951,7 +1986,6 @@ impl DesktopMirrorState {
                 let _ = hub.complete_turn(&actor, Some(item.msg_id), true);
                 hub.clear_unreplied_human_turn(&actor, Some(item.channel), Some(item.msg_id));
                 hub.bump_passive_fold(&actor);
-                hub.bump_channel_reply_gen(item.channel);
                 if let (Some(cs), Some(cid), Some(last_id)) =
                     (clones, self.clone_id.as_deref(), sent_ids.last())
                 {
@@ -2027,7 +2061,7 @@ impl DesktopMirrorState {
         self.has_async_delegation = has_async_delegation;
         self.waiting_for_user_tool = waiting_for_user_tool;
         self.last_turn_error = last_turn_error;
-        self.turn_start_reply_gen = current_reply_gen;
+        self.turn_start_reply_gen = effective_reply_gen(Some(hub), item.channel, current_reply_gen);
         let _ = super::emit(serde_json::json!({
             "desktop_auto_reply_resumed": item.msg_id,
             "actor": actor,
@@ -2200,7 +2234,9 @@ impl DesktopMirrorState {
                                     from_async_wakeup: false,
                                     reply_user_id,
                                 });
-                                self.turn_start_reply_gen = current_reply_gen.max(push_reply_gen);
+                                self.turn_start_reply_gen =
+                                    effective_reply_gen(hub, ch, current_reply_gen)
+                                        .max(push_reply_gen);
                                 self.async_anchor_at = Some(now);
                                 self.async_auto_reply_anchor = Some((msg_id, ch, reply_user_id));
                             }
@@ -2228,7 +2264,8 @@ impl DesktopMirrorState {
                     self.reset_active_turn();
                     self.in_user_turn = true;
                     self.turn_kind = Some(MirrorTurnKind::UserExplicit);
-                    self.turn_start_reply_gen = current_reply_gen;
+                    self.turn_start_reply_gen =
+                        effective_reply_gen(hub, self.channel.get(), current_reply_gen);
                     self.async_anchor_at = Some(now);
                     if step_index > self.last_mirrored_step {
                         let formatted = format_mirrored_user_prompt(
@@ -2341,9 +2378,14 @@ impl DesktopMirrorState {
                             let _ = h.complete_turn(actor, Some(msg_id), false);
                             h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
                             h.bump_passive_fold(actor);
-                            h.bump_channel_reply_gen(channel);
                             if !self.self_sent_in_turn
-                                && current_reply_gen <= self.turn_start_reply_gen
+                                && !reply_gen_advanced_for(
+                                    Some(h),
+                                    channel,
+                                    current_reply_gen,
+                                    self.turn_start_reply_gen,
+                                    Some(msg_id),
+                                )
                             {
                                 let target_ch = Id::new(channel).unwrap_or(self.channel);
                                 if let Some(reply_to) = Id::new(msg_id) {
@@ -2429,7 +2471,11 @@ impl DesktopMirrorState {
                                     self.in_user_turn = true;
                                     self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
                                     self.self_sent_in_turn = false;
-                                    self.turn_start_reply_gen = current_reply_gen;
+                                    self.turn_start_reply_gen = effective_reply_gen(
+                                        hub,
+                                        self.channel.get(),
+                                        current_reply_gen,
+                                    );
                                     self.active_wakeup_header = Some(if is_local_notify {
                                         mirror_local_notify_header(
                                             locale,
@@ -2468,7 +2514,8 @@ impl DesktopMirrorState {
                             self.in_user_turn = true;
                             self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
                             self.self_sent_in_turn = false;
-                            self.turn_start_reply_gen = current_reply_gen;
+                            self.turn_start_reply_gen =
+                                effective_reply_gen(hub, self.channel.get(), current_reply_gen);
                             self.active_wakeup_header = Some(if is_local_notify {
                                 mirror_local_notify_header(locale, lbl.as_deref(), subj.as_deref())
                             } else {
@@ -2518,7 +2565,8 @@ impl DesktopMirrorState {
                             self.in_user_turn = true;
                             self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
                             self.self_sent_in_turn = false;
-                            self.turn_start_reply_gen = current_reply_gen;
+                            self.turn_start_reply_gen =
+                                effective_reply_gen(hub, self.channel.get(), current_reply_gen);
                             self.active_wakeup_header =
                                 Some(mirror_scheduled_wakeup_header_with_subject(
                                     locale,
@@ -2575,7 +2623,16 @@ impl DesktopMirrorState {
                         };
                         self.active_wakeup_header = None;
                         self.self_sent_in_turn = false;
-                        self.turn_start_reply_gen = current_reply_gen;
+                        let anchor_ch =
+                            if let Some(MirrorTurnKind::DiscordAutoReply { channel: ch, .. }) =
+                                self.turn_kind
+                            {
+                                ch
+                            } else {
+                                self.channel.get()
+                            };
+                        self.turn_start_reply_gen =
+                            effective_reply_gen(hub, anchor_ch, current_reply_gen);
                     } else if self.mirror_enabled
                         && self.scope == MirrorScope::All
                         && !content.trim().is_empty()
@@ -2587,7 +2644,8 @@ impl DesktopMirrorState {
                         self.in_user_turn = true;
                         self.turn_kind = Some(MirrorTurnKind::SystemWakeup);
                         self.self_sent_in_turn = false;
-                        self.turn_start_reply_gen = current_reply_gen;
+                        self.turn_start_reply_gen =
+                            effective_reply_gen(hub, self.channel.get(), current_reply_gen);
                         self.active_wakeup_header = Some(if let Some(ref tid) = finished_tid {
                             let label = self.bg_task_labels.get(tid).map(String::as_str);
                             mirror_bg_task_header_with_label(locale, label)
@@ -2699,11 +2757,16 @@ impl DesktopMirrorState {
                                 let _ = h.complete_turn(actor, Some(msg_id), false);
                                 h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
                                 h.bump_passive_fold(actor);
-                                h.bump_channel_reply_gen(channel);
                                 if let Some(step_index) = val["step_index"].as_u64()
                                     && step_index > self.last_mirrored_step
                                     && !self.self_sent_in_turn
-                                    && current_reply_gen <= self.turn_start_reply_gen
+                                    && !reply_gen_advanced_for(
+                                        Some(h),
+                                        channel,
+                                        current_reply_gen,
+                                        self.turn_start_reply_gen,
+                                        Some(msg_id),
+                                    )
                                 {
                                     let target_ch = Id::new(channel).unwrap_or(self.channel);
                                     if let Some(reply_to) = Id::new(msg_id) {
@@ -2762,7 +2825,20 @@ impl DesktopMirrorState {
                             | MirrorTurnKind::AsyncContinuation
                             | MirrorTurnKind::DiscordAutoReply { .. }
                     );
-                    if self.self_sent_in_turn || current_reply_gen > self.turn_start_reply_gen {
+                    let (kind_channel, kind_msg_id) = match kind {
+                        MirrorTurnKind::DiscordAutoReply {
+                            msg_id, channel, ..
+                        } => (channel, Some(msg_id)),
+                        _ => (self.channel.get(), None),
+                    };
+                    let reply_gen_advanced = reply_gen_advanced_for(
+                        hub,
+                        kind_channel,
+                        current_reply_gen,
+                        self.turn_start_reply_gen,
+                        kind_msg_id,
+                    );
+                    if self.self_sent_in_turn || reply_gen_advanced {
                         super::telemetry::record_mirror_skipped();
                         let is_discord_auto_reply =
                             matches!(kind, MirrorTurnKind::DiscordAutoReply { .. });
@@ -2770,11 +2846,9 @@ impl DesktopMirrorState {
                             msg_id, channel, ..
                         } = kind
                         {
-                            let skip_reason = if current_reply_gen > self.turn_start_reply_gen
-                                && self.self_sent_in_turn
-                            {
+                            let skip_reason = if reply_gen_advanced && self.self_sent_in_turn {
                                 "reply_gen_and_self_sent"
-                            } else if current_reply_gen > self.turn_start_reply_gen {
+                            } else if reply_gen_advanced {
                                 "reply_gen_advanced"
                             } else {
                                 "self_sent_command"
@@ -2886,7 +2960,6 @@ impl DesktopMirrorState {
                                         Some(msg_id),
                                     );
                                     h.bump_passive_fold(actor);
-                                    h.bump_channel_reply_gen(channel);
                                 }
                                 if let (Some(cs), Some(cid), Some(last_id)) =
                                     (clones, self.clone_id.as_deref(), sent_ids.last())
@@ -5904,5 +5977,206 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
         }));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_rec);
+    }
+
+    #[test]
+    fn consecutive_auto_reply_pushes_deliver_both_without_reply_gen_race() {
+        let dir = temp_dir("auto-reply-race");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir.join("state")).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let mut queues = BTreeMap::new();
+        queues.insert(
+            "perf".to_owned(),
+            crate::desktop_pull::DesktopQueue::open(&dir.join("q")).unwrap(),
+        );
+        let hub = crate::desktop_pull::DesktopHub::new(queues);
+        hub.set_push_actor("perf", true);
+
+        let watch = [SidecarWatchTarget {
+            actor: "perf".to_owned(),
+            conversation_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            delivery: "push".to_owned(),
+            as_user_human: true,
+            as_user_model: Some("gemini-pro-orchestrator-neon".to_owned()),
+            as_user_model_source: Some("config".to_owned()),
+        }];
+        let push_item = |seq: u64, msg_id: u64, text: &str| {
+            let mut item = human_clone_for_test();
+            item.seq = seq;
+            item.msg_id = msg_id;
+            item.chain_root = msg_id;
+            item.content = text.to_owned();
+            item.prompt = text.to_owned();
+            let _ = hub.enqueue_local_notify(item).unwrap();
+            let polled = hub.sidecar_poll(
+                &watch,
+                Locale::ZhCn,
+                Duration::from_millis(0),
+                Some("0.22.0"),
+                &AtomicBool::new(false),
+            );
+            assert_eq!(polled["items"].as_array().map(Vec::len), Some(1));
+            let ack = hub.sidecar_ack("perf", msg_id, true, None);
+            assert_eq!(ack["ok"], true);
+        };
+
+        let mut mirror = DesktopMirrorState::new(
+            "route:perf".to_owned(),
+            Id::new(222).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_auto_reply_context(Some("perf".to_owned()), None, Some(99))
+        .with_mirror_enabled(false)
+        .with_auto_reply_enabled(true);
+
+        // (a) Same-tick PLANNER_RESPONSE(DONE, A) + USER_INPUT(B) while both are pushed.
+        push_item(1, 6001, "Voice A");
+        append_line(
+            &tp,
+            r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice A\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+
+        push_item(2, 6002, "Voice B");
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Reply A"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice B\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        assert_eq!(hub.channel_reply_gen(222), 0);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        append_line(
+            &tp,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Reply B"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        assert_eq!(hub.channel_reply_gen(222), 0);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+
+        // (b) Cross-tick overlapping C & D both deliver without bumping channel_reply_gen.
+        push_item(3, 6003, "Voice C");
+        append_line(
+            &tp,
+            r#"{"step_index":5,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice C\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        push_item(4, 6004, "Voice D");
+        append_line(
+            &tp,
+            r#"{"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","content":"Reply C"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        append_line(
+            &tp,
+            r#"{"step_index":7,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice D\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        append_line(
+            &tp,
+            r#"{"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"Reply D"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        assert_eq!(hub.channel_reply_gen(222), 0);
+        assert_eq!(calls.lock().unwrap().len(), 4);
+
+        // (c) Targeted manual reply to an older message during turn F does not suppress F.
+        push_item(5, 6005, "Voice F");
+        append_line(
+            &tp,
+            r#"{"step_index":9,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice F\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        hub.bump_channel_reply_gen_for(222, Some(6001));
+        append_line(
+            &tp,
+            r#"{"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","content":"Reply F"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 1, Locale::ZhCn, Some(&hub), None);
+        assert_eq!(calls.lock().unwrap().len(), 5);
+
+        // (d) Targeted manual reply to current message skips G, untargeted send skips H,
+        // and wrapped history fails closed for I.
+        push_item(6, 6006, "Voice G");
+        append_line(
+            &tp,
+            r#"{"step_index":11,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice G\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 1, Locale::ZhCn, Some(&hub), None);
+        hub.bump_channel_reply_gen_for(222, Some(6006));
+        append_line(
+            &tp,
+            r#"{"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE","content":"Dup G"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 2, Locale::ZhCn, Some(&hub), None);
+        assert_eq!(calls.lock().unwrap().len(), 5);
+
+        push_item(7, 6007, "Voice H");
+        append_line(
+            &tp,
+            r#"{"step_index":13,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice H\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 2, Locale::ZhCn, Some(&hub), None);
+        hub.bump_channel_reply_gen_for(222, None);
+        append_line(
+            &tp,
+            r#"{"step_index":14,"type":"PLANNER_RESPONSE","status":"DONE","content":"Dup H"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 3, Locale::ZhCn, Some(&hub), None);
+        assert_eq!(calls.lock().unwrap().len(), 5);
+
+        push_item(8, 6008, "Voice I");
+        append_line(
+            &tp,
+            r#"{"step_index":15,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice I\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 3, Locale::ZhCn, Some(&hub), None);
+        for k in 0..17 {
+            hub.bump_channel_reply_gen_for(222, Some(9000 + k));
+        }
+        append_line(
+            &tp,
+            r#"{"step_index":16,"type":"PLANNER_RESPONSE","status":"DONE","content":"Wrapped I"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 20, Locale::ZhCn, Some(&hub), None);
+        assert_eq!(calls.lock().unwrap().len(), 5);
+
+        // Stale caller snapshot at turn start refreshes from live Hub gen so J still delivers.
+        push_item(9, 6009, "Voice J");
+        append_line(
+            &tp,
+            r#"{"step_index":17,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>\n📱 Discord\nVoice J\n</USER_REQUEST>"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        append_line(
+            &tp,
+            r#"{"step_index":18,"type":"PLANNER_RESPONSE","status":"DONE","content":"Reply J"}"#,
+        );
+        mirror.tick_with_context(&api, &cursors, 0, Locale::ZhCn, Some(&hub), None);
+        let recorded = calls.lock().unwrap();
+        let sent_contents: Vec<&str> = recorded
+            .iter()
+            .filter_map(|(_, _, b)| b["content"].as_str())
+            .collect();
+        assert_eq!(sent_contents.len(), 6);
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|(_, _, b)| b["message_reference"]["message_id"].as_str().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["6001", "6002", "6003", "6004", "6005", "6009"]
+        );
+        drop(recorded);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

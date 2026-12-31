@@ -1813,8 +1813,8 @@ pub(crate) fn handle_desktop_send_with_mentions(
             ctx.clones.update_watermark(&rec.clone_id, last.get());
         }
         hub.bump_passive_fold(bot);
-        hub.bump_channel_reply_gen(ch.get());
-        hub.bump_channel_reply_gen(home_ch.get());
+        hub.bump_channel_reply_gen_for(ch.get(), Some(orig.get()));
+        hub.bump_channel_reply_gen_for(home_ch.get(), Some(orig.get()));
         return Ok(json!({
             "ok": true,
             "bot": bot,
@@ -2067,7 +2067,7 @@ pub(crate) fn handle_desktop_send_with_mentions(
             ctx.clones.update_watermark(&rec.clone_id, last.get());
         }
         hub.bump_passive_fold(bot);
-        hub.bump_channel_reply_gen(ch.get());
+        hub.bump_channel_reply_gen_for(ch.get(), Some(orig.get()));
         return Ok(json!({
             "ok": true,
             "bot": bot,
@@ -2230,7 +2230,7 @@ pub(crate) fn handle_desktop_send_with_mentions(
         );
     }
     hub.bump_passive_fold_with_reply(bot, replied_in_home);
-    hub.bump_channel_reply_gen(ch.get());
+    hub.bump_channel_reply_gen_for(ch.get(), target_msg_id.map(Id::get));
     hub.clear_unreplied_human_turn(bot, Some(ch.get()), target_msg_id.map(Id::get));
     if target_msg_id.is_some() {
         Ok(json!({

@@ -26,7 +26,7 @@ When asked to set up or initialize BatonBird:
    - Scheduled `/jobs` dashboard & `batonbird wake`: `docs/recipes/scheduled-jobs.md`
    - Multi-node federation (`same_owner` Reverse-WSS / `cross_owner_peer`): `docs/recipes/multi-node-federation.md`
    - Trusted human delegates (`@Bot` co-operators): `docs/recipes/trusted-delegates.md`
-   - Assistant Teleport & Canonical IR (headless clone migration): `docs/recipes/teleport-and-ir.md`
+   - Assistant Teleport & Canonical IR (cross-engine/cross-node migration & lossless cold-IR backfill): `docs/recipes/teleport-and-ir.md`
 5. **Tiered macOS permissions**: run `batonbird permissions check` (Tier 1; never overwrite `batonbird-shim`; `--open-fda` copies its path). Only run `batonbird permissions warmup --apps <csv|all>` while at the screen if automations drive Apple apps.
 
 ## 2. Everyday Operations

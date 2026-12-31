@@ -2,11 +2,11 @@
 
 <h1>BatonBird · 接力鸟</h1>
 
-<p><strong>仅一个 9.8 MB 的单进程 Rust 二进制，让你在手机 Discord 里透明控盘本机 Codex、Antigravity (AGY)、Grok Build 与桌面 AI 会话。</strong></p>
+<p><strong>仅一个约 9.8 MB 的单进程 Rust 二进制，在 Discord 透明控盘本机 Codex、AGY、Grok Build 与桌面 AI——原生支持中途 Steer、Canonical IR v1 与跨系统助理跃迁（Assistant Teleport）。</strong></p>
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.0-2563EB?style=flat-square" alt="Version v0.23.0"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.1-2563EB?style=flat-square" alt="Version v0.23.1"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -19,6 +19,7 @@
 <p>
   <a href="#快速上手">快速上手</a> ·
   <a href="#为什么选择-batonbird">方案对比</a> ·
+  <a href="#助理跃迁与-canonical-ir-v1">助理跃迁与 IR</a> ·
   <a href="#核心能力">核心能力</a> ·
   <a href="#系统架构">系统架构</a> ·
   <a href="#引擎兼容矩阵">兼容矩阵</a> ·
@@ -30,7 +31,7 @@
 
 ---
 
-终端里的 AI 助手在电脑前很好用，离开工位就非常憋屈。BatonBird 把 Discord 直接连到你本机的 AI CLI（**Codex**、**AGY**、**Grok Build**）和桌面会话上，让你在手机上派任务、看实时进度、忙时中途插话转向、跨引擎热切换不丢记忆，还能以 **0 额外 Token** 把桌面端对话透明镜像到频道里。
+终端里的 AI 助手在电脑前很好用，离开工位就非常憋屈。BatonBird 把 Discord 直接连到你本机的 AI CLI（**Codex**、**AGY**、**Grok Build**）和桌面会话上，让你在手机上派任务、看实时进度、忙时中途插话转向、借助 **Canonical IR v1** 跨引擎热切不丢证据链、通过 **5 阶段助理跃迁（Assistant Teleport）** 跨 macOS/Windows 安全迁徙与无损补挂（`backfill`），还能以 **0 额外 Token** 把桌面端对话透明镜像到频道里。
 
 > **手机上一轮对话的实际体验**
 >
@@ -58,14 +59,19 @@ AI 会先执行 `batonbird init --check-env --json` 探测本机 CLI，引导你
 ```sh
 # 1a. 快速安装（Apple Silicon macOS）：直接下载预编译包
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.0-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.1-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.23.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.23.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.23.0-macos-arm64
+install -m 755 /tmp/batonbird-v0.23.1-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.23.1-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.23.1-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
-# 1b. 或从源码编译（主程序约 9.8 MB + 冻结 TCC 启动壳 484 KB）
+# 1b. Windows x64（PowerShell）：直接下载预编译压缩包
+# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.1-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
+# Expand-Archive -Path "$env:TEMP\batonbird.zip" -DestinationPath "$env:LOCALAPPDATA\BatonBird\bin" -Force
+# Remove-Item "$env:TEMP\batonbird.zip"
+
+# 1c. 或从源码编译（主程序约 9.8 MB + 冻结 TCC 启动壳 484 KB）
 cargo build --release --bin batonbird-daemon --bin batonbird-shim
 cp target/release/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
 cp target/release/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
@@ -89,16 +95,50 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## 为什么选择 BatonBird
 
-| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.23.0`) |
+| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.23.1`) |
 | :--- | :--- | :--- | :--- |
 | **运行体积** | 终端窗口常驻 | Node.js / Python + 大量依赖 | **单个约 9.8 MB Rust 二进制**（7 个直接依赖 + `libc`） |
 | **忙时中途 `Steer`** | 手动 Ctrl-C 或干等 | 直接中断重跑 | **原生 `turn/steer`**（`codex app-server`、`agy acp`） |
 | **控制面 Token 消耗** | 靠聊天问进度 | 每次查状态都烧大模型 Token | **7 大 0-Token 仅自己可见斜线命令** |
-| **多引擎热切换** | 工具与记忆割裂 | 锁死单一 CLI | **AGY ↔ Codex ↔ Grok** 各自保留原会话 ID |
+| **多引擎热切换** | 工具与记忆割裂 | 锁死单一 CLI | **AGY ↔ Codex ↔ Grok** + **Canonical IR v1**（0 平时开销 + `L1`/`L2`/`L3` 透明保真） |
+| **跨系统助理跃迁** | 手动复制摘要 | 不支持 | **5 阶段 AEAD `.bbtp`**、跨 OS 预检/四级零写入门禁、`fencing_epoch` 回滚与幂等冷档 `backfill` |
+| **零中断平滑升级** | 直接打断在途任务 | 硬杀丢上下文 | **`drain --headless-only` + 跨平台 `shutdown` IPC** + `[SYSTEM_RECOVERY]` 自动续跑 |
 | **桌面会话与镜像** | 绑死电脑屏幕 | 不支持 | **Antigravity Sidecar `desktop_push`（免 `wait`）+ 0-Token EOF 镜像 + 无损桌面轮转** |
 | **多任务并发隔离** | 开一堆终端标签 | 共用频道互相串上下文 | **独立分身 Thread**，双向同步 Discord 归档/锁定 |
-| **跨主机协同** | 手动 SSH | 依赖公网 Webhook | **可选 HMAC-SHA256 Tailscale/私网联邦** |
+| **跨主机协同** | 手动 SSH | 依赖公网 Webhook | **可选 Reverse-WSS（`same_owner` 零入站端口）+ HMAC-SHA256 私网联邦** |
 | **macOS TCC 权限** | 每次重编译重弹窗 | 每次重编译重弹窗 | **冻结 `batonbird-shim`** 跨升级保住磁盘/App 授权 |
+
+---
+
+## 助理跃迁与 Canonical IR v1
+
+将长期运行的分身 Thread 跨引擎（`AGY` / `Codex` / `Grok`）、跨操作系统（`macOS` ↔ `Windows`）安全迁徙或无损补挂历史证据链，完整保留决策、SOP、约束与工具记录：
+
+```mermaid
+flowchart LR
+    S1["1. 预检 plan (L1/L2/L3 · 跨 OS 扫描)"] --> S2["2. 静默打包 .bbtp (IR v1 · AEAD)"]
+    S2 --> S3["3. 分块传输 (256 KiB / 离线 PBKDF2)"]
+    S3 --> S4["4. 四级零写门禁 (校验 · 预算 · 冒烟)"]
+    S4 --> S5["5. 切流观察 (fencing_epoch 回滚/归档)"]
+```
+
+```sh
+# 1. 只读跨 OS 预检（显式披露 L1/L2/L3 保真等级 + 静态兼容检查）
+batonbird teleport plan <clone_id> --to <node_id> --engine codex
+
+# 2. 向现役活跃分身无损补挂冷 IR（不重建会话、不改工作区）
+batonbird teleport backfill <source_clone_id> --to <node_id> --target-clone <target_clone_id>
+
+# 3. 在目标机 0-Token 精确回查历史证据
+batonbird ir search <target_clone_id> --query "<keyword>"
+```
+
+- **0 平时开销 Canonical IR v1**：仅在切换/跃迁时按需抽取并私有落盘于 `<state_dir>/ir/<actor_id>/`（`0700`/`0600`，绝不写入 `cwd`）；多跳防嵌套去重，智能优先裁旧工具摘要保全对话轮次（完整兼容 Codex `compacted.replacement_history`、`CommandExecution` 与 `FileChange`）。
+- **`L1`/`L2`/`L3` 透明保真（严禁静默降级）**：`L2` 以干净新会话保留完整脱敏语义证据链（明确不含旧桌面侧边栏气泡与厂商加密思维链/云端缓存）；`L3` 摘要兜底缺省拦截，须显式传 `--allow-degraded` 才放行。
+- **零密钥清单与跨 OS Gate 4 门禁**：`.batonbird/teleport.json` 仅核验密钥槽位存在性（绝不读取明文），自动扫描 POSIX/Windows 独占导入、编码隐患、硬编码路径与引擎输入上限，并在目标机执行零写入语法/导入/`PYTHONUTF8=1` 冒烟。
+- **单向解锁 `desktop_proxy` 与幂等 `backfill`**：支持从活跃或已归档的 `desktop_proxy` / `local_peer` `transcript.jsonl` 单向抽取 Canonical IR，在线（`teleport backfill`）或离线（`teleport import --attach`）按 `event_id` 幂等归并进现役无头分身（二次执行 `added_events=0`）。
+
+完整 `.batonbird/teleport.json` 示例、回滚/提交与离线 `.bbtp` 流程详见 [`docs/recipes/teleport-and-ir.md`](docs/recipes/teleport-and-ir.md)。
 
 ---
 
@@ -107,7 +147,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 ### 1. 持久化三引擎适配与原生中途 `Steer`
 - 内置 **Codex**（`app-server` 持久传输，保留 `codex exec --json` 一键回退）、**AGY**（`acp --stdio` 持久传输，保留单次模式回退）与 **Grok Build**（`grok -p --output-format stream-json`）。
 - **声明式能力矩阵与可插拔引擎注册表（`v0.14.0`–`v0.15.0`）**：通过强类型 15 项 [`EngineCapabilities` 契约](docs/engine-capabilities.md)（`native` / `compensated` / `unsupported`）与对象安全 `EngineAdapter` 注册表（`src/daemon/engines/`）统一驱动 `/model`、`/compact`、`/cmd` 与分身 `--fork` 门控，`EngineSessionPool`（`src/daemon/session_pool.rs`）确保各引擎驱动物理零互引；持久化 `agy acp` 另支持延迟段翻转（`v0.13.2`），消除工具调用前的等待过渡废话并保留最终回复与多纪元 `Steer` 结果。
-- 通过 `/model` 或 `batonbird clone switch` 原地热切引擎。各引擎的 `session_id` 独立保存于 `runtime-overrides.json`（`0600`），首次切换自动注入精简记忆交接，切回原引擎无缝续聊。
+- 通过 `/model` 或 `batonbird clone switch` 原地热切引擎。各引擎的 `session_id` 独立保存于 `runtime-overrides.json`（`0600`），自动落盘 **Canonical IR v1** 提供三层水合注入与 0-Token 冷档检索（`batonbird ir search|show`），显式披露 `L1`/`L2`/`L3` 保真等级，切回原引擎无缝续聊。
 - 可通过 `batonbird session rotate <target>` 在不重启守护进程、不改写 `daemon.json` 的前提下无损轮换过长会话，同时覆盖无头车道/分身与桌面会话（`routes`、桌面分身、`local_peers`），旧会话以只读形式完整保留在磁盘上。
 
 ### 2. 0-Token 手机端控制面
@@ -152,16 +192,13 @@ batonbird --serve ~/.config/batonbird/daemon.json
 - **轻量可观测、长回复与容错体验（`v0.8.5` / `v0.10.5`）**：`--serve` 模式事件带毫秒时间戳，暴露 12 项无锁 `runtime_stats` 计数器与 16 MiB `stdout.log` 原地轮转；Codex `thread/resume` 启用 `excludeTurns: true` 与 `4 MiB` RPC 行上限；只读权限校验遇瞬断 3 次退避重试并显式提醒主人；正文默认 `12,000` 字以内无损分段直出（`delivery.max_inline_chars` 可配，单个长代码块单独抽附件不连坐正文），超限时自动附 0-Token 章节目录。
 - **分身直连本尊策略（`v0.10.5`）**：支持可选 `peer_bus.clone_to_root_policy`（默认 `owner_only` / `allowlist` + `allow_clone_to_roots` / `same_domain`），同域分身可 1 跳直连公共本尊；异本尊分身互连仍需显式 `clone link`，`family_restricted` / `shared_room` 永久硬锁。
 
----
-
-- **多节点 Reverse-WSS、Windows 原生 PAL、语音转写与可信协管人（`v0.16`–`v0.22`）**：
-  - **Windows 原生 PAL（`v0.17.0`–`v0.20.5`）**：`src/platform/` 统一封装命名管道、Job Object、凭据管理器、`statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`、`BATONBIRD_HOME` 隔离与 `sidecar install` `--socket` 固化。
-  - **同主人多节点 Reverse-WSS（`v0.18.0`–`v0.21.1`）**：模块化 `src/daemon/federation/` 支持零入站端口节点主动外连 Hub，精确路由跨机 `/status`、`/model`、`/quota`、`/stop`、`/compact`、`/cmd`、`/jobs`（含脱敏条目与跨机派单）与 Live Cockpit 空闲总览，同时严格隔离 `cross_owner_peer`。
-  - **可信人类协管人（`v0.19.0`）**：可选 `trusted_delegates`（上限 `4`，显式 `@Bot` 触发、身份头归因、`acting_user` + `resource_owner` JSONL 审计，绝不绕过审批与钩子边界）。
-  - **入站语音 STT 与图片轻元数据（`v0.20.0`–`v0.20.1`）**：可选 `media.audio` 有序回退（`gemini_interactions` / `openai_compatible` / 无 Shell `cli`）配可展开 L3 转写小字；常驻 0-Token `WxH` 与 `[heavy_image]` 标注。
-  - **受控成员查询与多人 `--mention`（`v0.21.0`）**：`batonbird members` 免特权 `GUILD_MEMBERS` Intent 精确查成员；`--mention <owner|uid[,uid...]>` 保持 L1 推送并与静默 `--mention-bot` 解耦。
-  - **稳态加固（`v0.20.2`–`v0.20.8`）**：跨 `setsid()` 子进程树 / Job Object 活性采样、入站回读/交互回调/CDN 附件重试、`drain --headless-only` 与重启 `[SYSTEM_RECOVERY]` 自动恢复。
-  - **Canonical IR v1 与无头分身跃迁（`v0.23.0`）**：零日常开销私有冷档（`batonbird ir search|show|inspect`、多跳防嵌套去重），`clone switch` 与 `teleport plan` 显式披露 `L1`/`L2`/`L3` 保真等级，支持 `.bbtp`（`gzip` + `AES-256-GCM`）在线 `same_owner` 分块迁移与离线 `PBKDF2` 导入导出、零密钥清单、四级零写验收门禁及 `fencing_epoch` 单写 `Standby` 回滚/提交。
+### 6. Windows 原生 PAL、Reverse-WSS 与平滑升级（`v0.16`–`v0.23.1`）
+- **Windows 原生 PAL（`v0.17.0`–`v0.20.5`）**：`src/platform/` 统一封装命名管道、Job Object、凭据管理器、`statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`、`BATONBIRD_HOME` 隔离与 `sidecar install` `--socket` 固化。
+- **同主人多节点 Reverse-WSS（`v0.18.0`–`v0.23.1`）**：模块化 `src/daemon/federation/` 支持零入站端口节点主动外连 Hub，精确路由跨机 `/status`、`/model`、`/quota`、`/stop`、`/compact`、`/cmd`、`/jobs`（含脱敏条目与跨机派单）与 Live Cockpit 空闲总览，严格隔离 `cross_owner_peer`，并在 `403` 跨域拒绝时回显非敏感 `source_trust_domain` / `target_trust_domain`。
+- **可信人类协管人（`v0.19.0`）**：可选 `trusted_delegates`（上限 `4`，显式 `@Bot` 触发、身份头归因、`acting_user` + `resource_owner` JSONL 审计，绝不绕过审批与钩子边界）。
+- **入站语音 STT 与图片轻元数据（`v0.20.0`–`v0.20.1`）**：可选 `media.audio` 有序回退（`gemini_interactions` / `openai_compatible` / 无 Shell `cli`）配可展开 L3 转写小字；常驻 0-Token `WxH` 与 `[heavy_image]` 标注。
+- **受控成员查询与多人 `--mention`（`v0.21.0`）**：`batonbird members` 免特权 `GUILD_MEMBERS` Intent 精确查成员；`--mention <owner|uid[,uid...]>` 保持 L1 推送并与静默 `--mention-bot` 解耦。
+- **平滑升级与稳态加固（`v0.20.2`–`v0.23.1`）**：跨 `setsid()` 子进程树 / Job Object 活性采样、入站回读/交互回调/CDN 附件重试、两阶段 `drain --headless-only`、跨平台协作停机 IPC `batonbird shutdown [--grace <secs>]`（对齐 macOS `SIGTERM` 告别 `TerminateProcess` 硬杀），以及覆盖个人直聊与本机 `peer_bus` `dispatch`/`followup` 的 `[SYSTEM_RECOVERY]` 自动续跑。
 
 ## 按需扩展配方（Optional Recipes）
 
@@ -297,11 +334,11 @@ cargo clippy --all-targets -- -D warnings
 TMPDIR=/tmp cargo test -- --test-threads=4
 ```
 
-当前仓库内置 **625+ 项离线单元测试**（macOS/Linux/Windows 核心库 + 3 项 `batonbird-shim`），覆盖协议状态机、Sidecar 双向命令、Reverse-WSS 与回环联邦攻防用例、Canonical IR v1 与跃迁全流程、语音 STT 回退、受控成员查询、多机 `/jobs`、流式附件、镜像脱敏与安全日志轮转。
+当前仓库内置 **630+ 项离线单元测试**（macOS/Linux/Windows 核心库 + 3 项 `batonbird-shim`），覆盖协议状态机、Sidecar 双向命令、Reverse-WSS 与回环联邦攻防用例、Canonical IR v1 与跃迁全流程（含 `backfill` 与 `desktop_proxy` 单向抽取）、协作停机 IPC、语音 STT 回退、受控成员查询、多机 `/jobs`、流式附件、镜像脱敏与安全日志轮转。
 
 ## 后续路线图
 
-- [x] 提供 `macos-arm64` 预编译 Release 附件
+- [x] 提供 `macos-arm64` 与 `windows-x86_64` 预编译 Release 附件
 - [ ] 提供 Homebrew 安装方式
 - [x] 补充实时进度卡、中途 `Steer`、0-Token `/quota` 与 `/status` 及架构展示图
 - [ ] 20s 实操 GIF 演示（中途 `Steer`）

@@ -4,6 +4,14 @@
 
 > Non-restricted `desktop_proxy` clones (active or archived) and `local_peers` can now be read **unidirectionally** as Canonical IR sources for `ir inspect --refresh`, `teleport plan|run|export|backfill`. Live bidirectional desktop-proxy targets and root-bot teleport remain Phase 2 (`teleport_target_desktop_unsupported`).
 
+### Which command should I use?
+
+| Goal | Recommended Command |
+| :--- | :--- |
+| Switch engine on the same host (`AGY` / `Codex` / `Grok`) | `batonbird clone switch <clone_id> --engine <engine>` |
+| Migrate a clone to another `same_owner` node (with rollback) | `batonbird teleport plan` → `batonbird teleport run` |
+| Backfill history into an already-active headless clone (no rebuild) | `batonbird teleport backfill` (online) or `teleport import --attach` (offline) |
+
 ## 1. Canonical IR v1 (Zero Runtime Tax)
 
 - **On-demand extraction**: BatonBird never duplicates transcripts during normal turns. Canonical IR extracts on demand from native engine transcripts (`AGY`, `Codex`, `Grok Build`) during cross-engine `clone switch` or `teleport`.

@@ -2,11 +2,11 @@
 
 <h1>BatonBird</h1>
 
-<p><strong>Run local Codex, Antigravity (AGY), Grok Build, and desktop AI sessions from Discord in one 9.8 MB Rust binary.</strong></p>
+<p><strong>Run local Codex, Antigravity (AGY), Grok Build, and desktop AI from Discord — with mid-turn Steer, Canonical IR v1, and cross-OS Assistant Teleport in one ~9.8 MB Rust binary.</strong></p>
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.0-2563EB?style=flat-square" alt="Version v0.23.0"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.1-2563EB?style=flat-square" alt="Version v0.23.1"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -19,6 +19,7 @@
 <p>
   <a href="#quick-start">Quick Start</a> ·
   <a href="#why-batonbird">Why BatonBird</a> ·
+  <a href="#assistant-teleport--canonical-ir-v1">Teleport &amp; IR</a> ·
   <a href="#core-capabilities">Features</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#engine-compatibility">Engine Matrix</a> ·
@@ -30,7 +31,7 @@
 
 ---
 
-Terminal AI agents are great at your desk and awkward on your phone. BatonBird connects Discord directly to your local AI CLIs (**Codex**, **AGY**, **Grok Build**) and desktop sessions so you can dispatch tasks, follow live progress, steer active turns mid-flight, switch engines without losing context, and mirror desktop conversations at zero extra token cost.
+Terminal AI agents are great at your desk and awkward on your phone. BatonBird connects Discord directly to your local AI CLIs (**Codex**, **AGY**, **Grok Build**) and desktop sessions so you can dispatch tasks, follow live progress, steer active turns mid-flight, switch engines with **Canonical IR v1**, migrate Clone Threads across macOS and Windows with **5-stage Assistant Teleport** (including lossless cold-IR `backfill`), and mirror desktop conversations at zero extra token cost.
 
 > **What a turn looks like on your phone**
 >
@@ -58,14 +59,19 @@ Your assistant runs `batonbird init --check-env --json`, checks installed CLIs, 
 ```sh
 # 1a. Fast path (Apple Silicon macOS): download prebuilt binaries
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.0-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.1-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.23.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.23.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.23.0-macos-arm64
+install -m 755 /tmp/batonbird-v0.23.1-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.23.1-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.23.1-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
-# 1b. Or build from source (~9.8 MB daemon + 484 KB TCC shim)
+# 1b. Windows x64 (PowerShell): download prebuilt archive
+# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.1-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
+# Expand-Archive -Path "$env:TEMP\batonbird.zip" -DestinationPath "$env:LOCALAPPDATA\BatonBird\bin" -Force
+# Remove-Item "$env:TEMP\batonbird.zip"
+
+# 1c. Or build from source (~9.8 MB daemon + 484 KB TCC shim)
 cargo build --release --bin batonbird-daemon --bin batonbird-shim
 cp target/release/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
 cp target/release/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
@@ -89,16 +95,50 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## Why BatonBird
 
-| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.23.0`) |
+| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.23.1`) |
 | :--- | :--- | :--- | :--- |
 | **Runtime footprint** | Local terminal session | Node.js / Python + extra deps | **Single ~9.8 MB Rust binary** (7 crates + `libc`) |
 | **Mid-turn `Steer`** | Manual Ctrl-C or wait | Cancels and restarts the turn | **Native `turn/steer`** (`codex app-server`, `agy acp`) |
 | **Control-plane token cost** | Prompt-driven status | Burns LLM tokens for status/quota | **7 zero-token ephemeral `/` commands** |
-| **Multi-engine hot-swap** | Separate tools & histories | Locked to one CLI | **AGY ↔ Codex ↔ Grok**, keeping each session ID |
+| **Multi-engine hot-swap** | Separate tools & histories | Locked to one CLI | **AGY ↔ Codex ↔ Grok** via **Canonical IR v1** (0 runtime tax + `L1`/`L2`/`L3` fidelity) |
+| **Cross-OS Assistant Teleport** | Copy-paste summaries | Unsupported | **5-stage AEAD `.bbtp`**, cross-OS Preflight + 4-tier gate, `fencing_epoch` rollback & cold `backfill` |
+| **Zero-downtime upgrades** | Drops running turns | Hard kill / lost context | **`drain --headless-only` + cooperative `shutdown` IPC** (macOS/Windows) + `[SYSTEM_RECOVERY]` auto-replay |
 | **Desktop sessions & mirror** | Tied to laptop screen | Unsupported | **Antigravity Sidecar `desktop_push` (no `wait`) + 0-token EOF mirror + lossless rotation** |
 | **Parallel task isolation** | Multiple terminal tabs | Shared channel overwrites context | **Clone Threads** with lock/unlock bidirectional sync |
-| **Cross-host orchestration** | Manual SSH | Requires exposed webhooks | **Optional HMAC-SHA256 Tailscale/LAN federation** |
+| **Cross-host orchestration** | Manual SSH | Requires exposed webhooks | **Optional Reverse-WSS (`same_owner`) + HMAC-SHA256 Tailscale/LAN federation** |
 | **macOS TCC permissions** | Re-prompted per rebuild | Re-prompted per rebuild | **Frozen `batonbird-shim`** keeps grants across upgrades |
+
+---
+
+## Assistant Teleport & Canonical IR v1
+
+Move long-lived Clone Threads across engines (`AGY` / `Codex` / `Grok`) and operating systems (`macOS` ↔ `Windows`) without losing decisions, SOPs, tool evidence, or live progress:
+
+```mermaid
+flowchart LR
+    S1["1. Plan (L1/L2/L3 · Cross-OS Scan)"] --> S2["2. Quiesce & Pack .bbtp (IR v1 · AEAD)"]
+    S2 --> S3["3. Stream (256 KiB / Offline PBKDF2)"]
+    S3 --> S4["4. 4-Tier Zero-Write Gate (Budget · Smoke)"]
+    S4 --> S5["5. Cutover & Soak (fencing_epoch Rollback)"]
+```
+
+```sh
+# 1. Read-only cross-OS preflight (L1/L2/L3 fidelity + static compatibility check)
+batonbird teleport plan <clone_id> --to <node_id> --engine codex
+
+# 2. Lossless cold-IR backfill into an already-active clone (never rebuilds live session)
+batonbird teleport backfill <source_clone_id> --to <node_id> --target-clone <target_clone_id>
+
+# 3. 0-token cold-archive evidence search on the target host
+batonbird ir search <target_clone_id> --query "<keyword>"
+```
+
+- **Zero-runtime-tax Canonical IR v1**: extracts on demand into private `<state_dir>/ir/<actor_id>/` (`0700`/`0600`, never in `cwd`), stripping nested handoff envelopes across hops and smartly trimming oldest tool summaries before conversation turns (including Codex `compacted.replacement_history`, `CommandExecution`, and `FileChange`).
+- **Transparent `L1`/`L2`/`L3` fidelity (no silent downgrades)**: `L2` carries full redacted semantic evidence into a clean target session (clearly excluding desktop sidebar bubbles and vendor-encrypted reasoning/KV cache); `L3` summary fallback fails closed unless `--allow-degraded` is passed.
+- **Zero-Secret Manifest & cross-OS Gate 4**: declarative `.batonbird/teleport.json` checks secret **slot existence only** (never plaintext), scans scripts for POSIX/Windows-only imports, encoding pitfalls, hardcoded paths, and engine input budgets, and runs bounded target-OS syntax/import/`PYTHONUTF8=1` smoke probes before cutover.
+- **Unidirectional `desktop_proxy` extraction & idempotent `backfill`**: extract Canonical IR read-only from active or archived `desktop_proxy` / `local_peer` transcripts and merge into an existing active headless clone online (`teleport backfill`) or offline (`teleport import --attach`) by deterministic `event_id` without touching `clones.json`, active sessions, or workspaces.
+
+See [`docs/recipes/teleport-and-ir.md`](docs/recipes/teleport-and-ir.md) for full `.batonbird/teleport.json` examples, rollback/commit flows, and air-gapped `.bbtp` exports.
 
 ---
 
@@ -107,7 +147,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 ### 1. Persistent Multi-Engine Execution & Native Mid-Turn `Steer`
 - Adapters for **Codex** (`app-server` persistent transport with `one_shot` fallback to `codex exec --json`), **AGY** (`acp --stdio` persistent transport with `one_shot` fallback), and **Grok Build** (`grok -p --output-format stream-json`).
 - **Declarative capability matrix & pluggable adapters (`v0.14.0`–`v0.15.0`)**: a typed 15-item [`EngineCapabilities` contract](docs/engine-capabilities.md) (`native` / `compensated` / `unsupported`) and object-safe `EngineAdapter` registry (`src/daemon/engines/`) drive `/model`, `/compact`, `/cmd`, and Clone `--fork` gating, while `EngineSessionPool` (`src/daemon/session_pool.rs`) keeps sibling engine drivers physically decoupled with zero cross-engine imports. Persistent `agy acp` also uses deferred segment flipping (`v0.13.2`) to drop pre-tool waiting chatter while keeping final replies and multi-epoch `Steer` outputs intact.
-- Switch engines live via `/model` or `batonbird clone switch`. BatonBird stores every engine's `session_id` independently in `runtime-overrides.json` (`0600`), injects a bounded handoff summary on first switch, and resumes the original session intact when you switch back.
+- Switch engines live via `/model` or `batonbird clone switch`. BatonBird stores every engine's `session_id` independently in `runtime-overrides.json` (`0600`), persists **Canonical IR v1** for 3-tier hydration (plus 0-token cold-archive lookup via `batonbird ir search|show`), discloses explicit `L1`/`L2`/`L3` fidelity tiers, and resumes the original session intact when you switch back.
 - Rotate overgrown contexts safely via `batonbird session rotate <target>` without restarting the daemon or editing `daemon.json` — covering both headless lanes/clones and desktop sessions (`routes`, desktop clones, and `local_peers`) while keeping the previous conversation read-only on disk.
 
 ### 2. Zero-Token Mobile Control Plane
@@ -152,16 +192,13 @@ Supporting mobile polish:
 - **Lightweight observability (`v0.8.5` / `v0.10.5`)**: serve-mode `super::emit` events carry millisecond `ts` timestamps, `status --stats --json` and `/v1/federation/health` expose 12 lock-free `runtime_stats` counters, a safe in-place 16 MiB `stdout.log` rotator preserves open `launchd` file descriptors, read-only Discord scope checks retry transient flakes (`3` backoff retries + explicit owner notice), and long replies stay segmented inline up to `12,000` chars (`delivery.max_inline_chars`) with 0-token section TOCs on overflow.
 - **Clone-to-root peer routing (`v0.10.5`)**: optional `peer_bus.clone_to_root_policy` (`owner_only` default, `allowlist` + `allow_clone_to_roots`, or `same_domain`) lets Clone Threads reach same-domain root bots in 1 hop while keeping cross-owner clone-to-clone links explicit (`clone link`) and `family_restricted` / `shared_room` permanently locked.
 
----
-
-- **Multi-node Reverse-WSS, Windows PAL, voice STT & trusted delegates (`v0.16`–`v0.22`)**:
-  - **Windows native PAL (`v0.17.0`–`v0.20.5`)**: `src/platform/` abstracts Named Pipes, Job Objects, Credential Manager, `statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`, `BATONBIRD_HOME` isolation, and hermetic `sidecar install` `--socket` pinning.
-  - **Same-owner multi-node Reverse-WSS (`v0.18.0`–`v0.21.1`)**: modular `src/daemon/federation/` connects outbound-only spoke nodes (zero inbound ports) for exact cross-node `/status`, `/model`, `/quota`, `/stop`, `/compact`, `/cmd`, `/jobs` (with sanitized entries & remote issue dispatch), and Live Cockpit Idle Overview while isolating `cross_owner_peer` nodes.
-  - **Trusted human delegates (`v0.19.0`)**: optional `trusted_delegates` (max `4`, explicit `@Bot`, speaker-attributed headers, JSONL `acting_user` + `resource_owner` audit trail, zero approval/hook bypass).
-  - **Inbound voice STT & image metadata (`v0.20.0`–`v0.20.1`)**: optional `media.audio` ordered fallback (`gemini_interactions` / `openai_compatible` / shell-free `cli`) with quiet expandable L3 transcript echoes + always-on zero-token `WxH` / `[heavy_image]` annotations.
-  - **Scoped member lookup & multi-user `--mention` (`v0.21.0`)**: `batonbird members` resolves authorized route members without privileged `GUILD_MEMBERS` intent; `--mention <owner|uid[,uid...]>` stays L1 push-enabled and decoupled from silent `--mention-bot`.
-  - **Hardening (`v0.20.2`–`v0.20.8`)**: descendant-tree / Job Object liveness across `setsid()`, resilient Discord readback/callback/CDN retries, headless-only `drain`, and `[SYSTEM_RECOVERY]` restart resume.
-  - **Canonical IR v1 & Headless Clone Teleport (`v0.23.0`)**: zero-runtime-tax private cold archive (`batonbird ir search|show|inspect`, anti-nesting across hops), explicit `L1`/`L2`/`L3` fidelity disclosure on `clone switch` and `teleport plan`, `.bbtp` (`gzip` + `AES-256-GCM`) online `same_owner` chunked migration and offline `PBKDF2` export/import, Zero-Secret Manifests, 4-tier zero-write verification gates, and `fencing_epoch` single-writer `Standby` rollback/commit.
+### 6. Windows Native PAL, Reverse-WSS & Smooth Upgrades (`v0.16`–`v0.23.1`)
+- **Windows native PAL (`v0.17.0`–`v0.20.5`)**: `src/platform/` abstracts Named Pipes, Job Objects, Credential Manager, `statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`, `BATONBIRD_HOME` isolation, and hermetic `sidecar install` `--socket` pinning.
+- **Same-owner multi-node Reverse-WSS (`v0.18.0`–`v0.23.1`)**: modular `src/daemon/federation/` connects outbound-only spoke nodes (zero inbound ports) for exact cross-node `/status`, `/model`, `/quota`, `/stop`, `/compact`, `/cmd`, `/jobs` (with sanitized entries & remote issue dispatch), and Live Cockpit Idle Overview while isolating `cross_owner_peer` nodes and surfacing non-sensitive `source_trust_domain` / `target_trust_domain` diagnostics on `403` denials.
+- **Trusted human delegates (`v0.19.0`)**: optional `trusted_delegates` (max `4`, explicit `@Bot`, speaker-attributed headers, JSONL `acting_user` + `resource_owner` audit trail, zero approval/hook bypass).
+- **Inbound voice STT & image metadata (`v0.20.0`–`v0.20.1`)**: optional `media.audio` ordered fallback (`gemini_interactions` / `openai_compatible` / shell-free `cli`) with quiet expandable L3 transcript echoes + always-on zero-token `WxH` / `[heavy_image]` annotations.
+- **Scoped member lookup & multi-user `--mention` (`v0.21.0`)**: `batonbird members` resolves authorized route members without privileged `GUILD_MEMBERS` intent; `--mention <owner|uid[,uid...]>` stays L1 push-enabled and decoupled from silent `--mention-bot`.
+- **Smooth-upgrade hardening (`v0.20.2`–`v0.23.1`)**: descendant-tree / Job Object liveness across `setsid()`, resilient Discord readback/callback/CDN retries, two-phase `drain --headless-only`, cooperative cross-platform `batonbird shutdown [--grace <secs>]` IPC (parity with macOS `SIGTERM` without `TerminateProcess` hard kills), and `[SYSTEM_RECOVERY]` auto-replay across both human solo turns and local `peer_bus` `dispatch`/`followup` turns.
 
 ## Optional Recipes
 
@@ -299,11 +336,11 @@ cargo clippy --all-targets -- -D warnings
 TMPDIR=/tmp cargo test -- --test-threads=4
 ```
 
-The test suite includes **625+ offline unit tests** (macOS/Linux/Windows lib tests + 3 `batonbird-shim` tests) covering protocol state machines, Sidecar bidirectional commands, Reverse-WSS and loopback federation attack/defense cases, Canonical IR v1 and end-to-end Teleport, media STT fallback, scoped member lookup, multi-node `/jobs`, streaming attachments, redaction, and safe log rotation.
+The test suite includes **630+ offline unit tests** (macOS/Linux/Windows lib tests + 3 `batonbird-shim` tests) covering protocol state machines, Sidecar bidirectional commands, Reverse-WSS and loopback federation attack/defense cases, Canonical IR v1 and end-to-end Teleport (including `backfill` and `desktop_proxy` extraction), cooperative shutdown IPC, media STT fallback, scoped member lookup, multi-node `/jobs`, streaming attachments, redaction, and safe log rotation.
 
 ## Roadmap
 
-- [x] Prebuilt `macos-arm64` release artifacts
+- [x] Prebuilt `macos-arm64` & `windows-x86_64` release artifacts
 - [ ] Homebrew formula
 - [x] Showcase visuals for live trace cards, mid-turn `Steer`, 0-token `/quota` & `/status`, and architecture
 - [ ] 20s GIF demo of live mid-turn `Steer`

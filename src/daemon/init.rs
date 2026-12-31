@@ -262,6 +262,7 @@ fn optional_recipes() -> Vec<String> {
         "Scheduled Jobs (/jobs & delayed wakes): docs/recipes/scheduled-jobs.md".to_owned(),
         "Multi-Node Federation (SameOwner Reverse-WSS & CrossOwnerPeer): docs/recipes/multi-node-federation.md".to_owned(),
         "Trusted Human Delegates (@Bot co-operators): docs/recipes/trusted-delegates.md".to_owned(),
+        "Assistant Teleport & Canonical IR (lossless cross-engine/cross-node migration): docs/recipes/teleport-and-ir.md".to_owned(),
     ]
 }
 
@@ -470,7 +471,8 @@ mod tests {
         assert!(human.contains("Optional Recipes"));
         assert!(human.contains("docs/recipes/reaction-hooks.md"));
         assert!(human.contains("docs/recipes/trusted-delegates.md"));
-        assert_eq!(r_force["optional_recipes"].as_array().unwrap().len(), 6);
+        assert!(human.contains("docs/recipes/teleport-and-ir.md"));
+        assert_eq!(r_force["optional_recipes"].as_array().unwrap().len(), 7);
 
         let _ = fs::remove_dir_all(&dir);
     }

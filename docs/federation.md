@@ -1,4 +1,4 @@
-# Zero-Trust Cross-Host Federation (`v0.6.0`–`v0.22.0`)
+# Zero-Trust Cross-Host Federation (`v0.6.0`–`v0.23.0`)
 
 BatonBird supports optional, fail-closed, unidirectional cross-host federation
 between independent `batonbird-daemon` nodes over private networks (loopback,
@@ -165,6 +165,7 @@ Beyond cross-owner peering (`trust_tier: "cross_owner_peer"`, default), nodes ow
   - `POST /v1/federation/control/jobs` — sanitized scheduled-job entries (omitting `last_log` bodies) for the Hub `/jobs` switcher.
   - `POST /v1/federation/control/jobs_dispatch` — one-click Hub → Spoke dispatch for failing jobs after `trust_domain` re-validation.
   - `POST /v1/federation/control/slash`, `/component`, `/autocomplete` — exact `channel_id` / `thread_id` proxying for `/status` (hiding local-only `Spawn Clone` on remote nodes), `/model`, `/stop`, `/compact`, and `/cmd`.
+  - `POST /v1/federation/control/teleport/{preflight,chunk,stage,verify,cutover,rollback,commit}` — Phase 1 headless Clone Thread Teleport (`same_owner` + matching `trust_domain` only; `cross_owner_peer` returns `403`). Only `/teleport/chunk` allows a `512 KiB` HTTP body ceiling to carry `256 KiB` base64-encoded `.bbtp` chunks (`100 MiB` total cap). See [`docs/recipes/teleport-and-ir.md`](recipes/teleport-and-ir.md).
 - **Disk observability**: `/v1/federation/health` includes read-only `disk_free_bytes` (`statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows).
 
 See [`docs/recipes/multi-node-federation.md`](recipes/multi-node-federation.md) for a minimal Hub + Spoke configuration.

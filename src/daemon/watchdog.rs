@@ -542,6 +542,26 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
         let now = now_epoch_secs();
         if last_tmp_cleanup.elapsed() >= TMP_CLEANUP_INTERVAL {
             let _ = cleanup_daemon_tmpdirs(&ctx.daemon.config.state_dir);
+            let mut archived_ids = std::collections::BTreeSet::new();
+            let mut active_actors = std::collections::BTreeSet::new();
+            if let Ok(clones) = super::clone::CloneRegistry::open(&ctx.daemon.config.state_dir) {
+                for c in clones.list(None, true) {
+                    if c.status == super::clone::CloneStatus::Archived {
+                        archived_ids.insert(c.clone_id);
+                    } else {
+                        active_actors.insert(c.clone_id);
+                    }
+                }
+            }
+            for k in ctx.daemon.bots.keys() {
+                active_actors.insert(k.clone());
+            }
+            let _ = super::ir::IrStore::prune_stale(
+                &ctx.daemon.config.state_dir,
+                &archived_ids,
+                &active_actors,
+            );
+            let _ = super::teleport::TeleportStateStore::prune_stale(&ctx.daemon.config.state_dir);
             maybe_rotate_stdout_log(STDOUT_ROTATE_MAX_BYTES);
             last_tmp_cleanup = Instant::now();
         }
@@ -1107,6 +1127,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
         clones
@@ -1144,6 +1167,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
         clones

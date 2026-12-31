@@ -1076,7 +1076,14 @@ pub(crate) fn handle_federation_rpc(
     body_json: &Value,
     body_len: usize,
 ) -> (u16, Value) {
-    if body_len > fed.config.max_body_bytes {
+    let effective_max_body = if path == super::teleport::rpc::PATH_CONTROL_TELEPORT_CHUNK {
+        fed.config
+            .max_body_bytes
+            .max(super::teleport::rpc::TELEPORT_CHUNK_MAX_BODY_BYTES)
+    } else {
+        fed.config.max_body_bytes
+    };
+    if body_len > effective_max_body {
         return (413, json!({"ok": false, "error": "body_too_large"}));
     }
     if is_control_endpoint(path) {

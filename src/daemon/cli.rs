@@ -1746,6 +1746,406 @@ pub(crate) fn format_handoff_export_human(resp: &Value) -> String {
         .to_owned()
 }
 
+pub(crate) fn parse_cli_ir_args(args: &[String]) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    let target = args
+        .get(2)
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or("usage")?
+        .to_owned();
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    let mut query: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut limit: Option<usize> = None;
+    let mut last: Option<usize> = None;
+    let mut from_seq: Option<u64> = None;
+    let mut to_seq: Option<u64> = None;
+    let mut include_tools = false;
+    let mut refresh = false;
+    let mut i = 3usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--query" | "-q" => {
+                i += 1;
+                query = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--kind" => {
+                i += 1;
+                kind = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--limit" => {
+                i += 1;
+                let n = args
+                    .get(i)
+                    .ok_or("bad_arg")?
+                    .parse::<usize>()
+                    .map_err(|_| "bad_arg")?;
+                if n == 0 {
+                    return Err("bad_arg");
+                }
+                limit = Some(n);
+            }
+            "--last" => {
+                i += 1;
+                let n = args
+                    .get(i)
+                    .ok_or("bad_arg")?
+                    .parse::<usize>()
+                    .map_err(|_| "bad_arg")?;
+                if n == 0 {
+                    return Err("bad_arg");
+                }
+                last = Some(n);
+            }
+            "--from-seq" => {
+                i += 1;
+                from_seq = Some(
+                    args.get(i)
+                        .ok_or("bad_arg")?
+                        .parse::<u64>()
+                        .map_err(|_| "bad_arg")?,
+                );
+            }
+            "--to-seq" => {
+                i += 1;
+                to_seq = Some(
+                    args.get(i)
+                        .ok_or("bad_arg")?
+                        .parse::<u64>()
+                        .map_err(|_| "bad_arg")?,
+                );
+            }
+            "--include-tools" => include_tools = true,
+            "--refresh" => refresh = true,
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+    let req = match sub {
+        "search" => DesktopIpcRequest::IrSearch {
+            target,
+            query: query.ok_or("missing_query")?,
+            kind,
+            limit,
+        },
+        "show" => DesktopIpcRequest::IrShow {
+            target,
+            last,
+            from_seq,
+            to_seq,
+            include_tools,
+        },
+        "inspect" => DesktopIpcRequest::IrInspect { target, refresh },
+        _ => return Err("usage"),
+    };
+    Ok((socket, req, as_json))
+}
+
+pub(crate) fn format_ir_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "ir: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    if let Some(m) = resp.get("manifest") {
+        return format!(
+            "Canonical IR v{} · `{}`\n  Fidelity: {}\n  Events: {} (turns={}, tool_calls={}, stripped_envelopes={})\n  Lineage hops: {}",
+            m["schema_version"],
+            m["actor_id"].as_str().unwrap_or("-"),
+            resp["fidelity_badge"].as_str().unwrap_or("-"),
+            m["total_events"],
+            m["total_turns"],
+            m["tool_calls"],
+            m["stripped_handoff_envelopes"],
+            m["lineage"].as_array().map(|a| a.len()).unwrap_or(0)
+        );
+    }
+    let mut lines = Vec::new();
+    if let Some(arr) = resp["events"].as_array() {
+        lines.push(format!(
+            "Canonical IR · `{}` ({} events)",
+            resp["target"].as_str().unwrap_or("-"),
+            arr.len()
+        ));
+        for ev in arr {
+            lines.push(format!(
+                "  #{} [{}] {}: {}",
+                ev["seq"],
+                ev["engine"].as_str().unwrap_or("-"),
+                ev["kind"].as_str().unwrap_or("-"),
+                ev["text"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn parse_cli_teleport_args(
+    args: &[String],
+) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    let mut socket = default_desktop_socket_path();
+    let mut as_json = false;
+    let mut target_node: Option<String> = None;
+    let mut target_owner: Option<String> = None;
+    let mut target_engine: Option<String> = None;
+    let mut target_cwd: Option<String> = None;
+    let mut target_thread_id: Option<u64> = None;
+    let mut stage_only = false;
+    let mut allow_degraded = false;
+    let mut soak_hours: Option<u64> = None;
+    let mut skip_engine_check = false;
+    let mut output: Option<PathBuf> = None;
+    let mut input: Option<PathBuf> = None;
+    let mut owner: Option<String> = None;
+    let mut passphrase_env: Option<String> = None;
+    let mut activate = false;
+
+    let first_pos = args
+        .get(2)
+        .map(String::as_str)
+        .filter(|s| !s.starts_with('-'))
+        .map(str::to_owned);
+    let mut i = if sub == "status" {
+        if first_pos.is_some() { 3 } else { 2 }
+    } else if first_pos.is_some() {
+        3
+    } else {
+        2
+    };
+    while i < args.len() {
+        match args[i].as_str() {
+            "--to" => {
+                i += 1;
+                target_node = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--owner" => {
+                i += 1;
+                let v = args.get(i).ok_or("bad_arg")?.clone();
+                owner = Some(v.clone());
+                target_owner = Some(v);
+            }
+            "--engine" => {
+                i += 1;
+                target_engine = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--cwd" => {
+                i += 1;
+                target_cwd = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--thread-id" => {
+                i += 1;
+                target_thread_id = Some(
+                    args.get(i)
+                        .ok_or("bad_arg")?
+                        .parse::<u64>()
+                        .map_err(|_| "bad_arg")?,
+                );
+            }
+            "--stage-only" => stage_only = true,
+            "--allow-degraded" => allow_degraded = true,
+            "--soak-hours" => {
+                i += 1;
+                let h = args
+                    .get(i)
+                    .ok_or("bad_arg")?
+                    .parse::<u64>()
+                    .map_err(|_| "bad_arg")?;
+                if h == 0 {
+                    return Err("bad_arg");
+                }
+                soak_hours = Some(h);
+            }
+            "--skip-engine-check" => skip_engine_check = true,
+            "--output" | "-o" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("bad_arg")?));
+            }
+            "--input" | "-i" => {
+                i += 1;
+                input = Some(PathBuf::from(args.get(i).ok_or("bad_arg")?));
+            }
+            "--passphrase-env" => {
+                i += 1;
+                passphrase_env = Some(args.get(i).ok_or("bad_arg")?.clone());
+            }
+            "--activate" => activate = true,
+            "--json" => as_json = true,
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            _ => return Err("unknown_flag"),
+        }
+        i += 1;
+    }
+
+    let req = match sub {
+        "plan" => DesktopIpcRequest::TeleportPlan {
+            clone_id: first_pos.ok_or("usage")?,
+            target_node: target_node.ok_or("missing_target_node")?,
+            target_owner,
+            target_engine,
+            target_cwd,
+            skip_engine_check,
+        },
+        "run" => DesktopIpcRequest::TeleportRun {
+            clone_id: first_pos.ok_or("usage")?,
+            target_node: target_node.ok_or("missing_target_node")?,
+            target_owner,
+            target_engine,
+            target_cwd,
+            target_thread_id,
+            stage_only,
+            allow_degraded,
+            soak_hours,
+            skip_engine_check,
+        },
+        "verify" => DesktopIpcRequest::TeleportVerify {
+            teleport_id: first_pos.ok_or("usage")?,
+            skip_engine_check,
+        },
+        "cutover" => DesktopIpcRequest::TeleportCutover {
+            teleport_id: first_pos.ok_or("usage")?,
+            soak_hours,
+        },
+        "rollback" => DesktopIpcRequest::TeleportRollback {
+            teleport_id: first_pos.ok_or("usage")?,
+        },
+        "commit" => DesktopIpcRequest::TeleportCommit {
+            teleport_id: first_pos.ok_or("usage")?,
+        },
+        "export" => {
+            let env_key = passphrase_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("BATONBIRD_TELEPORT_PASSPHRASE");
+            let passphrase = std::env::var(env_key).ok().filter(|s| !s.is_empty());
+            DesktopIpcRequest::TeleportExport {
+                clone_id: first_pos.ok_or("usage")?,
+                output: output.ok_or("missing_output")?,
+                passphrase_env,
+                passphrase,
+                target_engine,
+                allow_degraded,
+            }
+        }
+        "import" => {
+            let env_key = passphrase_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("BATONBIRD_TELEPORT_PASSPHRASE");
+            let passphrase = std::env::var(env_key).ok().filter(|s| !s.is_empty());
+            DesktopIpcRequest::TeleportImport {
+                input: input
+                    .or_else(|| first_pos.map(PathBuf::from))
+                    .ok_or("missing_input")?,
+                owner: owner.ok_or("missing_owner")?,
+                passphrase_env,
+                passphrase,
+                target_cwd: target_cwd.map(PathBuf::from),
+                target_engine,
+                target_thread_id,
+                activate,
+                skip_engine_check,
+            }
+        }
+        "status" => DesktopIpcRequest::TeleportStatus {
+            teleport_id: first_pos,
+        },
+        _ => return Err("usage"),
+    };
+    Ok((socket, req, as_json))
+}
+
+pub(crate) fn format_teleport_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        let mut msg = format!(
+            "teleport: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+        if let Some(badge) = resp["fidelity_badge"].as_str() {
+            msg.push_str(&format!("\n  Fidelity: {badge}"));
+        }
+        if let Some(expl) = resp["fidelity_explanation"].as_str() {
+            msg.push_str(&format!("\n  Note: {expl}"));
+        }
+        return msg;
+    }
+    let mut lines = Vec::new();
+    if let Some(id) = resp["teleport_id"].as_str() {
+        lines.push(format!(
+            "Teleport `{id}` · phase={}",
+            resp["phase"].as_str().unwrap_or("planned")
+        ));
+    } else if let Some(bid) = resp["bundle_id"].as_str() {
+        lines.push(format!("Teleport bundle `{bid}` exported"));
+    } else if let Some(recs) = resp["records"].as_array() {
+        lines.push(format!("Teleport records ({}):", recs.len()));
+        for r in recs {
+            lines.push(format!(
+                "  - `{}` {} -> {} [{}] phase={} epoch={}",
+                r["teleport_id"].as_str().unwrap_or("-"),
+                r["source_node"].as_str().unwrap_or("-"),
+                r["target_node"].as_str().unwrap_or("-"),
+                r["fidelity"].as_str().unwrap_or("-"),
+                r["phase"].as_str().unwrap_or("-"),
+                r["fencing_epoch"]
+            ));
+        }
+        return lines.join("\n");
+    } else {
+        lines.push("Teleport OK".to_owned());
+    }
+    if let Some(badge) = resp["fidelity_badge"].as_str() {
+        lines.push(format!("  Fidelity: {badge}"));
+    }
+    if let Some(expl) = resp["fidelity_explanation"].as_str() {
+        lines.push(format!("  {expl}"));
+    }
+    for (label, key) in [
+        ("✅ Satisfied", "satisfied"),
+        ("📦 Auto-carry", "auto_carry"),
+        ("⚠️ Manual required", "manual_required"),
+    ] {
+        if let Some(arr) = resp[key].as_array() {
+            let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !items.is_empty() {
+                lines.push(format!("  {label}: {}", items.join(", ")));
+            }
+        }
+    }
+    if let Some(vr) = resp.get("verify_report")
+        && let Some(checks) = vr["checks"].as_array()
+    {
+        lines.push(format!(
+            "  Verification Gate: {}",
+            if vr["passed"] == true { "PASS" } else { "FAIL" }
+        ));
+        for c in checks {
+            lines.push(format!(
+                "    T{} {} {} — {}",
+                c["tier"],
+                if c["ok"] == true { "✅" } else { "❌" },
+                c["name"].as_str().unwrap_or("-"),
+                c["detail"].as_str().unwrap_or("")
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
 pub(crate) fn parse_cli_members_args(
     args: &[String],
 ) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
@@ -3949,6 +4349,83 @@ mod tests {
                 handoff_summary: true,
                 ..
             } if clone_id == "c1" && handoff.as_deref() == Some("Done step 1")
+        ));
+    }
+
+    #[test]
+    fn ir_and_teleport_cli_flags_parse() {
+        let a = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (_, ir_s, ir_json) = parse_cli_ir_args(&a(&[
+            "ir", "search", "clone-1", "--query", "BR100", "--kind", "tool", "--limit", "10",
+            "--json",
+        ]))
+        .unwrap();
+        assert!(ir_json);
+        assert!(matches!(
+            ir_s,
+            DesktopIpcRequest::IrSearch {
+                ref target,
+                ref query,
+                limit: Some(10),
+                ..
+            } if target == "clone-1" && query == "BR100"
+        ));
+        let (_, tp_p, _) = parse_cli_teleport_args(&a(&[
+            "teleport", "plan", "clone-1", "--to", "win-node", "--engine", "codex", "--json",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            tp_p,
+            DesktopIpcRequest::TeleportPlan {
+                ref clone_id,
+                ref target_node,
+                ..
+            } if clone_id == "clone-1" && target_node == "win-node"
+        ));
+        let (_, tp_r, _) = parse_cli_teleport_args(&a(&[
+            "teleport",
+            "run",
+            "clone-1",
+            "--to",
+            "win-node",
+            "--stage-only",
+            "--allow-degraded",
+            "--soak-hours",
+            "12",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            tp_r,
+            DesktopIpcRequest::TeleportRun {
+                stage_only: true,
+                allow_degraded: true,
+                soak_hours: Some(12),
+                ..
+            }
+        ));
+        let (_, tp_exp, _) = parse_cli_teleport_args(&a(&[
+            "teleport",
+            "export",
+            "clone-1",
+            "--output",
+            "/tmp/a.bbtp",
+            "--passphrase-env",
+            "MY_PASS",
+        ]))
+        .unwrap();
+        assert!(matches!(tp_exp, DesktopIpcRequest::TeleportExport { .. }));
+        let (_, tp_imp, _) = parse_cli_teleport_args(&a(&[
+            "teleport",
+            "import",
+            "/tmp/a.bbtp",
+            "--owner",
+            "lead",
+            "--activate",
+        ]))
+        .unwrap();
+        assert!(matches!(
+            tp_imp,
+            DesktopIpcRequest::TeleportImport { activate: true, .. }
         ));
     }
 

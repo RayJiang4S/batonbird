@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.22.0-2563EB?style=flat-square" alt="Version v0.22.0"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.0-2563EB?style=flat-square" alt="Version v0.23.0"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -58,11 +58,11 @@ AI 会先执行 `batonbird init --check-env --json` 探测本机 CLI，引导你
 ```sh
 # 1a. 快速安装（Apple Silicon macOS）：直接下载预编译包
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.22.0-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.0-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.22.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.22.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.22.0-macos-arm64
+install -m 755 /tmp/batonbird-v0.23.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.23.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.23.0-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. 或从源码编译（主程序约 9.8 MB + 冻结 TCC 启动壳 484 KB）
@@ -89,7 +89,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## 为什么选择 BatonBird
 
-| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.22.0`) |
+| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.23.0`) |
 | :--- | :--- | :--- | :--- |
 | **运行体积** | 终端窗口常驻 | Node.js / Python + 大量依赖 | **单个约 9.8 MB Rust 二进制**（7 个直接依赖 + `libc`） |
 | **忙时中途 `Steer`** | 手动 Ctrl-C 或干等 | 直接中断重跑 | **原生 `turn/steer`**（`codex app-server`、`agy acp`） |
@@ -161,6 +161,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
   - **入站语音 STT 与图片轻元数据（`v0.20.0`–`v0.20.1`）**：可选 `media.audio` 有序回退（`gemini_interactions` / `openai_compatible` / 无 Shell `cli`）配可展开 L3 转写小字；常驻 0-Token `WxH` 与 `[heavy_image]` 标注。
   - **受控成员查询与多人 `--mention`（`v0.21.0`）**：`batonbird members` 免特权 `GUILD_MEMBERS` Intent 精确查成员；`--mention <owner|uid[,uid...]>` 保持 L1 推送并与静默 `--mention-bot` 解耦。
   - **稳态加固（`v0.20.2`–`v0.20.8`）**：跨 `setsid()` 子进程树 / Job Object 活性采样、入站回读/交互回调/CDN 附件重试、`drain --headless-only` 与重启 `[SYSTEM_RECOVERY]` 自动恢复。
+  - **Canonical IR v1 与无头分身跃迁（`v0.23.0`）**：零日常开销私有冷档（`batonbird ir search|show|inspect`、多跳防嵌套去重），`clone switch` 与 `teleport plan` 显式披露 `L1`/`L2`/`L3` 保真等级，支持 `.bbtp`（`gzip` + `AES-256-GCM`）在线 `same_owner` 分块迁移与离线 `PBKDF2` 导入导出、零密钥清单、四级零写验收门禁及 `fencing_epoch` 单写 `Standby` 回滚/提交。
 
 ## 按需扩展配方（Optional Recipes）
 
@@ -174,6 +175,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 | **定时任务与延迟唤醒** | 多机 `/jobs` 看板 + 持久化 `batonbird wake` | [`docs/recipes/scheduled-jobs.md`](docs/recipes/scheduled-jobs.md) |
 | **多节点联邦** | 零入站端口 Reverse-WSS 同主人多机 & 跨主人隔离联邦 | [`docs/recipes/multi-node-federation.md`](docs/recipes/multi-node-federation.md) |
 | **可信协管人** | `PrivateSolo` 频道显式 `@Bot` 临时协管与审计归因 | [`docs/recipes/trusted-delegates.md`](docs/recipes/trusted-delegates.md) |
+| **助理跃迁与 Canonical IR** | 跨引擎/跨节点高保真分身迁移与离线 `.bbtp` 导入导出 | [`docs/recipes/teleport-and-ir.md`](docs/recipes/teleport-and-ir.md) |
 
 ## 系统架构
 
@@ -267,6 +269,18 @@ batonbird clone link <clone_a> <clone_b>
 batonbird clone unlink <clone_a> <clone_b>
 batonbird clone archive <clone_id> [--summary <text>|--stdin]
 batonbird clone revive <clone_id>
+
+# Canonical IR v1 与 Phase 1 无头分身跃迁
+batonbird ir search <target> --query "<kw>" [--kind <kind>] [--limit <n>] [--json]
+batonbird ir show <target> [--last <n>] [--from-seq <n>] [--to-seq <n>] [--include-tools] [--json]
+batonbird ir inspect <target> [--refresh] [--json]
+batonbird teleport plan <clone_id> --to <node_id> [--owner <bot>] [--engine <agy|codex|grok>] [--cwd <path>] [--json]
+batonbird teleport run <clone_id> --to <node_id> [--stage-only] [--allow-degraded] [--soak-hours 24] [--json]
+batonbird teleport verify|rollback|commit <teleport_id> [--json]
+batonbird teleport cutover <teleport_id> [--soak-hours 24] [--json]
+batonbird teleport status [<teleport_id>] [--json]
+batonbird teleport export <clone_id> --output <file.bbtp> [--passphrase-env <ENV>] [--allow-degraded] [--json]
+batonbird teleport import --input <file.bbtp> --owner <bot> [--cwd <path>] [--activate] [--json]
 ```
 
 </details>
@@ -281,7 +295,7 @@ cargo clippy --all-targets -- -D warnings
 TMPDIR=/tmp cargo test -- --test-threads=4
 ```
 
-当前仓库内置 **615+ 项离线单元测试**（macOS/Linux/Windows 核心库 + 3 项 `batonbird-shim`），覆盖协议状态机、Sidecar 双向命令、Reverse-WSS 与回环联邦攻防用例、语音 STT 回退、受控成员查询、多机 `/jobs`、流式附件、镜像脱敏与安全日志轮转。
+当前仓库内置 **625+ 项离线单元测试**（macOS/Linux/Windows 核心库 + 3 项 `batonbird-shim`），覆盖协议状态机、Sidecar 双向命令、Reverse-WSS 与回环联邦攻防用例、Canonical IR v1 与跃迁全流程、语音 STT 回退、受控成员查询、多机 `/jobs`、流式附件、镜像脱敏与安全日志轮转。
 
 ## 后续路线图
 

@@ -1811,6 +1811,9 @@ mod tests {
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             initial_brief: None,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         };
         clones
             .insert(mk("c-a1", "lead-main", 1001, "personal"))
@@ -2034,6 +2037,9 @@ mod tests {
                     desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                     desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                     initial_brief: None,
+                    fencing_epoch: 0,
+                    teleport_id: None,
+                    pending_ir_hydration: false,
                 };
             clones
                 .insert(mk("c-a1", "lead-main", 2001, "personal"))

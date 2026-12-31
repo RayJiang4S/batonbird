@@ -55,6 +55,7 @@ pub struct HandoffContext<'a> {
     pub codex_home: Option<&'a Path>,
     pub cwd: Option<&'a Path>,
     pub restricted_or_sandbox: bool,
+    pub pending_ir_hydration: bool,
 }
 
 fn sanitize_actor_name(bot_actor: &str) -> String {
@@ -388,34 +389,9 @@ pub fn resolve_source_transcript_path(
     session_id: &str,
     codex_home: Option<&Path>,
 ) -> Option<PathBuf> {
-    let sid = session_id.trim();
-    if sid.is_empty() {
-        return None;
-    }
-    match engine {
-        ActiveEngine::Codex => {
-            let base = codex_home
-                .map(PathBuf::from)
-                .or_else(|| crate::platform::paths::user_home_dir().map(|h| h.join(".codex")))?;
-            let sessions_dir = base.join("sessions");
-            crate::daemon::context_tokens::find_codex_rollout_path(&sessions_dir, sid)
-        }
-        ActiveEngine::Agy => {
-            let home = crate::platform::paths::user_home_dir()?;
-            if let Some(p) = crate::daemon::context_tokens::agy_headless_transcript_path(&home, sid)
-                && p.is_file()
-            {
-                return Some(p);
-            }
-            if let Some(p) = crate::daemon::context_tokens::agy_desktop_transcript_path(&home, sid)
-                && p.is_file()
-            {
-                return Some(p);
-            }
-            None
-        }
-        ActiveEngine::Grok => None,
-    }
+    engine
+        .adapter()
+        .resolve_native_transcript_path(session_id, None, codex_home)
 }
 
 fn is_codex_injected_context(text: &str) -> bool {
@@ -786,6 +762,21 @@ pub fn build_handoff_prompt_with_context(
     base_prompt: &str,
     ctx: &HandoffContext<'_>,
 ) -> Result<String> {
+    if is_fresh_session || ctx.pending_ir_hydration {
+        let summary_note = HandoffMemoryStore::load_valid_summary(state_dir, bot_actor);
+        if let Some(hydrated) = crate::daemon::ir::build_canonical_ir_hydration_prompt(
+            state_dir,
+            bot_actor,
+            target_engine,
+            base_prompt,
+            summary_note.as_deref(),
+            ctx.restricted_or_sandbox,
+            crate::i18n::Locale::En,
+        ) {
+            return Ok(hydrated);
+        }
+    }
+
     if target_engine == ActiveEngine::Agy
         && !is_fresh_session
         && last_active_engine.is_none_or(|e| e == ActiveEngine::Agy)
@@ -1053,6 +1044,7 @@ The current local time is: 2026-12-29T10:00:00+08:00.
                 codex_home: None,
                 cwd: None,
                 restricted_or_sandbox: true,
+                pending_ir_hydration: false,
             },
         )
         .unwrap();
@@ -1179,6 +1171,7 @@ The current local time is: 2026-12-29T10:00:00+08:00.
                 codex_home: Some(&codex_home),
                 cwd: None,
                 restricted_or_sandbox: false,
+                pending_ir_hydration: false,
             },
         )
         .unwrap();

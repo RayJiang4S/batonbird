@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.22.0-2563EB?style=flat-square" alt="Version v0.22.0"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.0-2563EB?style=flat-square" alt="Version v0.23.0"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -58,11 +58,11 @@ Your assistant runs `batonbird init --check-env --json`, checks installed CLIs, 
 ```sh
 # 1a. Fast path (Apple Silicon macOS): download prebuilt binaries
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.22.0-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.0-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.22.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.22.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.22.0-macos-arm64
+install -m 755 /tmp/batonbird-v0.23.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.23.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.23.0-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. Or build from source (~9.8 MB daemon + 484 KB TCC shim)
@@ -89,7 +89,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## Why BatonBird
 
-| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.22.0`) |
+| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.23.0`) |
 | :--- | :--- | :--- | :--- |
 | **Runtime footprint** | Local terminal session | Node.js / Python + extra deps | **Single ~9.8 MB Rust binary** (7 crates + `libc`) |
 | **Mid-turn `Steer`** | Manual Ctrl-C or wait | Cancels and restarts the turn | **Native `turn/steer`** (`codex app-server`, `agy acp`) |
@@ -161,6 +161,7 @@ Supporting mobile polish:
   - **Inbound voice STT & image metadata (`v0.20.0`–`v0.20.1`)**: optional `media.audio` ordered fallback (`gemini_interactions` / `openai_compatible` / shell-free `cli`) with quiet expandable L3 transcript echoes + always-on zero-token `WxH` / `[heavy_image]` annotations.
   - **Scoped member lookup & multi-user `--mention` (`v0.21.0`)**: `batonbird members` resolves authorized route members without privileged `GUILD_MEMBERS` intent; `--mention <owner|uid[,uid...]>` stays L1 push-enabled and decoupled from silent `--mention-bot`.
   - **Hardening (`v0.20.2`–`v0.20.8`)**: descendant-tree / Job Object liveness across `setsid()`, resilient Discord readback/callback/CDN retries, headless-only `drain`, and `[SYSTEM_RECOVERY]` restart resume.
+  - **Canonical IR v1 & Headless Clone Teleport (`v0.23.0`)**: zero-runtime-tax private cold archive (`batonbird ir search|show|inspect`, anti-nesting across hops), explicit `L1`/`L2`/`L3` fidelity disclosure on `clone switch` and `teleport plan`, `.bbtp` (`gzip` + `AES-256-GCM`) online `same_owner` chunked migration and offline `PBKDF2` export/import, Zero-Secret Manifests, 4-tier zero-write verification gates, and `fencing_epoch` single-writer `Standby` rollback/commit.
 
 ## Optional Recipes
 
@@ -174,6 +175,7 @@ Keep your starter setup minimal, then enable optional workflows whenever you nee
 | **Scheduled Jobs & Wakes** | Multi-node `/jobs` dashboard + one-shot `batonbird wake` | [`docs/recipes/scheduled-jobs.md`](docs/recipes/scheduled-jobs.md) |
 | **Multi-Node Federation** | Same-owner Reverse-WSS (zero inbound ports) & cross-owner peering | [`docs/recipes/multi-node-federation.md`](docs/recipes/multi-node-federation.md) |
 | **Trusted Delegates** | Explicit `@Bot` human co-operators with audit attribution | [`docs/recipes/trusted-delegates.md`](docs/recipes/trusted-delegates.md) |
+| **Assistant Teleport & Canonical IR** | High-fidelity cross-engine & cross-node Clone migration | [`docs/recipes/teleport-and-ir.md`](docs/recipes/teleport-and-ir.md) |
 
 ## Architecture
 
@@ -269,6 +271,18 @@ batonbird clone link <clone_a> <clone_b>
 batonbird clone unlink <clone_a> <clone_b>
 batonbird clone archive <clone_id> [--summary <text>|--stdin]
 batonbird clone revive <clone_id>
+
+# Canonical IR v1 & Phase 1 headless Clone Teleport
+batonbird ir search <target> --query "<kw>" [--kind <kind>] [--limit <n>] [--json]
+batonbird ir show <target> [--last <n>] [--from-seq <n>] [--to-seq <n>] [--include-tools] [--json]
+batonbird ir inspect <target> [--refresh] [--json]
+batonbird teleport plan <clone_id> --to <node_id> [--owner <bot>] [--engine <agy|codex|grok>] [--cwd <path>] [--json]
+batonbird teleport run <clone_id> --to <node_id> [--stage-only] [--allow-degraded] [--soak-hours 24] [--json]
+batonbird teleport verify|rollback|commit <teleport_id> [--json]
+batonbird teleport cutover <teleport_id> [--soak-hours 24] [--json]
+batonbird teleport status [<teleport_id>] [--json]
+batonbird teleport export <clone_id> --output <file.bbtp> [--passphrase-env <ENV>] [--allow-degraded] [--json]
+batonbird teleport import --input <file.bbtp> --owner <bot> [--cwd <path>] [--activate] [--json]
 ```
 
 </details>
@@ -283,7 +297,7 @@ cargo clippy --all-targets -- -D warnings
 TMPDIR=/tmp cargo test -- --test-threads=4
 ```
 
-The test suite includes **615+ offline unit tests** (macOS/Linux/Windows lib tests + 3 `batonbird-shim` tests) covering protocol state machines, Sidecar bidirectional commands, Reverse-WSS and loopback federation attack/defense cases, media STT fallback, scoped member lookup, multi-node `/jobs`, streaming attachments, redaction, and safe log rotation.
+The test suite includes **625+ offline unit tests** (macOS/Linux/Windows lib tests + 3 `batonbird-shim` tests) covering protocol state machines, Sidecar bidirectional commands, Reverse-WSS and loopback federation attack/defense cases, Canonical IR v1 and end-to-end Teleport, media STT fallback, scoped member lookup, multi-node `/jobs`, streaming attachments, redaction, and safe log rotation.
 
 ## Roadmap
 

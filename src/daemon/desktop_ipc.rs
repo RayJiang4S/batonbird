@@ -530,6 +530,121 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             search,
             last,
         } => handle_handoff_export(ctx, &target, engine.as_deref(), search.as_deref(), last),
+        DesktopIpcRequest::IrSearch {
+            target,
+            query,
+            kind,
+            limit,
+        } => handle_ir_search(ctx, &target, &query, kind.as_deref(), limit),
+        DesktopIpcRequest::IrShow {
+            target,
+            last,
+            from_seq,
+            to_seq,
+            include_tools,
+        } => handle_ir_show(ctx, &target, last, from_seq, to_seq, include_tools),
+        DesktopIpcRequest::IrInspect { target, refresh } => {
+            handle_ir_inspect(ctx, &target, refresh)
+        }
+        DesktopIpcRequest::TeleportPlan {
+            clone_id,
+            target_node,
+            target_owner,
+            target_engine,
+            target_cwd,
+            skip_engine_check,
+        } => super::teleport::handle_teleport_plan(
+            ctx,
+            &clone_id,
+            &target_node,
+            target_owner.as_deref(),
+            target_engine.as_deref(),
+            target_cwd.as_deref(),
+            !skip_engine_check,
+        ),
+        DesktopIpcRequest::TeleportRun {
+            clone_id,
+            target_node,
+            target_owner,
+            target_engine,
+            target_cwd,
+            target_thread_id,
+            stage_only,
+            allow_degraded,
+            soak_hours,
+            skip_engine_check,
+        } => super::teleport::handle_teleport_run(
+            ctx,
+            &clone_id,
+            &target_node,
+            target_owner.as_deref(),
+            target_engine.as_deref(),
+            target_cwd.as_deref(),
+            target_thread_id,
+            stage_only,
+            allow_degraded,
+            soak_hours.unwrap_or(super::teleport::DEFAULT_SOAK_HOURS),
+            !skip_engine_check,
+        ),
+        DesktopIpcRequest::TeleportVerify {
+            teleport_id,
+            skip_engine_check,
+        } => super::teleport::handle_teleport_verify(ctx, &teleport_id, !skip_engine_check),
+        DesktopIpcRequest::TeleportCutover {
+            teleport_id,
+            soak_hours,
+        } => super::teleport::handle_teleport_cutover(
+            ctx,
+            &teleport_id,
+            soak_hours.unwrap_or(super::teleport::DEFAULT_SOAK_HOURS),
+        ),
+        DesktopIpcRequest::TeleportRollback { teleport_id } => {
+            super::teleport::handle_teleport_rollback(ctx, &teleport_id)
+        }
+        DesktopIpcRequest::TeleportCommit { teleport_id } => {
+            super::teleport::handle_teleport_commit(ctx, &teleport_id)
+        }
+        DesktopIpcRequest::TeleportExport {
+            clone_id,
+            output,
+            passphrase_env,
+            passphrase,
+            target_engine,
+            allow_degraded,
+        } => super::teleport::handle_teleport_export(
+            ctx,
+            &clone_id,
+            &output,
+            passphrase_env.as_deref(),
+            passphrase.as_deref(),
+            target_engine.as_deref(),
+            allow_degraded,
+        ),
+        DesktopIpcRequest::TeleportImport {
+            input,
+            owner,
+            passphrase_env,
+            passphrase,
+            target_cwd,
+            target_engine,
+            target_thread_id,
+            activate,
+            skip_engine_check,
+        } => super::teleport::handle_teleport_import(
+            ctx,
+            &input,
+            &owner,
+            passphrase_env.as_deref(),
+            passphrase.as_deref(),
+            target_cwd.as_deref(),
+            target_engine.as_deref(),
+            target_thread_id,
+            activate,
+            !skip_engine_check,
+        ),
+        DesktopIpcRequest::TeleportStatus { teleport_id } => {
+            super::teleport::handle_teleport_status(ctx, teleport_id.as_deref())
+        }
         DesktopIpcRequest::Members {
             actor,
             channel,
@@ -988,6 +1103,163 @@ fn handle_members(
         "truncated": truncated,
         "members": members_out,
     })
+}
+
+fn ensure_ir_target_allowed(ctx: &DesktopIpcContext, target: &str) -> Result<String> {
+    let key = target.trim();
+    if key.is_empty() {
+        return Err("missing_target");
+    }
+    if let Some(rec) = ctx.clones.get(key) {
+        if rec.sandbox || crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
+            return Err("ir_forbidden");
+        }
+        return Ok(rec.clone_id);
+    }
+    if let Some(route) = ctx
+        .daemon
+        .routes
+        .iter()
+        .find(|r| r.bot.actor_key == key || r.spec.lane_key == key)
+    {
+        let sandbox = matches!(
+            route.spec.runtime,
+            DaemonRuntimeSpec::Agy { sandbox: true, .. }
+        );
+        if sandbox
+            || crate::collab::is_restricted_shared_domain(&route.spec.trust_domain)
+            || matches!(
+                route.spec.surface,
+                crate::daemon_config::RouteSurfaceSpec::SharedLocked { .. }
+            )
+        {
+            return Err("ir_forbidden");
+        }
+        return Ok(route.bot.actor_key.clone());
+    }
+    if super::ir::IrStore::load_manifest(&ctx.daemon.config.state_dir, key).is_some() {
+        return Ok(key.to_owned());
+    }
+    Err("target_not_found")
+}
+
+fn handle_ir_search(
+    ctx: &DesktopIpcContext,
+    target: &str,
+    query: &str,
+    kind_raw: Option<&str>,
+    limit: Option<usize>,
+) -> Value {
+    let actor = match ensure_ir_target_allowed(ctx, target) {
+        Ok(a) => a,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let kind_filter = match kind_raw {
+        Some(raw) => match super::ir::IrEventKind::parse(raw) {
+            Some(k) => Some(k),
+            None => return json!({"ok": false, "error": "bad_ir_kind"}),
+        },
+        None => None,
+    };
+    let events = super::ir::IrStore::search(
+        &ctx.daemon.config.state_dir,
+        &actor,
+        query,
+        kind_filter,
+        limit.unwrap_or(20),
+    );
+    json!({
+        "ok": true,
+        "target": actor,
+        "query": query,
+        "count": events.len(),
+        "events": events,
+    })
+}
+
+fn handle_ir_show(
+    ctx: &DesktopIpcContext,
+    target: &str,
+    last: Option<usize>,
+    from_seq: Option<u64>,
+    to_seq: Option<u64>,
+    include_tools: bool,
+) -> Value {
+    let actor = match ensure_ir_target_allowed(ctx, target) {
+        Ok(a) => a,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    let events = super::ir::IrStore::show(
+        &ctx.daemon.config.state_dir,
+        &actor,
+        last.unwrap_or(20),
+        from_seq,
+        to_seq,
+        include_tools,
+    );
+    json!({
+        "ok": true,
+        "target": actor,
+        "count": events.len(),
+        "events": events,
+    })
+}
+
+fn handle_ir_inspect(ctx: &DesktopIpcContext, target: &str, refresh: bool) -> Value {
+    let actor = match ensure_ir_target_allowed(ctx, target) {
+        Ok(a) => a,
+        Err(e) => return json!({"ok": false, "error": e}),
+    };
+    if refresh && let Some(rec) = ctx.clones.get(&actor) {
+        let ov = ctx.overrides.get(&rec.clone_id);
+        let eng = ov
+            .as_ref()
+            .and_then(|o| o.last_active_engine)
+            .or(rec.last_active_engine)
+            .or_else(|| ov.as_ref().and_then(|o| o.engine))
+            .unwrap_or(rec.engine);
+        let sid = ov
+            .as_ref()
+            .and_then(|o| o.engine_sessions.get(eng.as_str()).cloned())
+            .or_else(|| rec.engine_sessions.get(eng.as_str()).cloned());
+        let local_node = ctx
+            .federation
+            .as_ref()
+            .map(|f| f.config.node_id.clone())
+            .unwrap_or_else(|| "local".to_owned());
+        let _ = super::ir::build_and_persist_canonical_ir(&super::ir::IrBuildInput {
+            state_dir: &ctx.daemon.config.state_dir,
+            actor_id: &rec.clone_id,
+            display_name: &rec.name,
+            owner_bot: &rec.owner_bot,
+            trust_domain: &rec.trust_domain,
+            source_node: &local_node,
+            source_engine: eng,
+            source_session_id: sid.as_deref(),
+            target_engine: eng,
+            target_node: &local_node,
+            model: rec.model.as_deref(),
+            effort: rec.effort.as_deref(),
+            transport: rec.transport.map(|t| t.as_str()),
+            cwd: &rec.cwd,
+            codex_home: None,
+            system_prompt_file: rec.system_prompt_file.as_deref(),
+            initial_brief: rec.initial_brief.as_deref(),
+            fencing_epoch: rec.fencing_epoch,
+            restricted_or_sandbox: false,
+            explicit_transcript: None,
+        });
+    }
+    match super::ir::IrStore::load_manifest(&ctx.daemon.config.state_dir, &actor) {
+        Some(manifest) => json!({
+            "ok": true,
+            "target": actor,
+            "fidelity": manifest.fidelity.as_str(),
+            "fidelity_badge": manifest.fidelity.badge(ctx.daemon.default_locale),
+            "manifest": manifest,
+        }),
+        None => json!({"ok": false, "error": "ir_not_found"}),
+    }
 }
 
 fn handle_handoff_export(
@@ -3576,6 +3848,9 @@ pub(crate) fn handle_session_rotate(
         if clone.status == super::clone::CloneStatus::Archived {
             return json!({"ok": false, "error": "clone_archived"});
         }
+        if clone.status == super::clone::CloneStatus::Standby {
+            return json!({"ok": false, "error": "clone_standby"});
+        }
         if let Some(ref actor) = clone.desktop_actor {
             let Some(old_conv) = super::clone::effective_clone_desktop_conversation_with_overrides(
                 &ctx.daemon,
@@ -3889,6 +4164,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
         let ok_clone = handle_session_rotate(&ctx, "c-1", None, None, None, None, false);
@@ -4612,6 +4890,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
         let _ = ctx_val.clones.archive(archived_id).unwrap();
@@ -5252,6 +5533,9 @@ mod tests {
                     desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                     desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                     initial_brief: None,
+                    fencing_epoch: 0,
+                    teleport_id: None,
+                    pending_ir_hydration: false,
                 })
                 .unwrap();
         }
@@ -5608,6 +5892,9 @@ mod tests {
                     desktop_delivery: delivery,
                     desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                     initial_brief: None,
+                    fencing_epoch: 0,
+                    teleport_id: None,
+                    pending_ir_hydration: false,
                 }
             };
 
@@ -7035,6 +7322,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
         let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(
@@ -7242,6 +7532,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Push,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Auto,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
         let overrides = Arc::new(super::super::overrides::RuntimeOverridesStore::open(

@@ -2,6 +2,24 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.23.0`
+
+- **Canonical IR v1 & zero-runtime-tax memory archive (`src/daemon/ir.rs`, `src/daemon/engines/adapter.rs`, `src/daemon/engines/handoff.rs`, `src/daemon/clone.rs`, `src/daemon/cli.rs`)**:
+  - Add on-demand Canonical IR v1 extraction across `AGY`, `Codex`, and `Grok Build` through zero-coupling `EngineAdapter` hooks, persisting strictly under `<state_dir>/ir/<safe_actor_id>/` (`0700` dir, `0600` `manifest.json` + `events.ndjson`) with zero workspace writes and zero background turn overhead.
+  - Strip prior injected handoff/teleport envelopes during multi-hop switches and merge events chronologically by content-addressed event IDs without duplicate buildup.
+  - Add 3-tier hydration prompts (Identity/SOP contract, hot working set, 0-token cold-archive pointer), TTL/cap garbage collection in watchdog maintenance, and `batonbird ir search|show|inspect` CLI commands (blocked on sandbox/restricted domains).
+  - Upgrade single-machine cross-engine `clone switch` to persist Canonical IR, set `pending_ir_hydration`, and disclose explicit `L1`/`L2`/`L3` fidelity tiers (`fidelity`, `fidelity_badge`, `fidelity_notice`, `ir_events`, `ir_stripped_envelopes`).
+- **Phase 1 headless Clone Thread Teleport (`src/daemon/teleport/`, `src/daemon/federation/`, `src/platform/{secrets,paths}.rs`, `src/daemon/media/mod.rs`)**:
+  - Promote already-locked `flate2 = "=1.2.0"` (`rust_backend`, zero new external crates in `Cargo.lock`) and add `platform::secrets::secret_exists` (existence-only check without reading plaintext), `platform::paths::{host_os_name, find_tool_in_path}`, and `media::base64_decode`.
+  - Implement content-addressed `.bbtp` bundles (`BBTP\x00\x01`, `gzip` + `AES-256-GCM`, `100 MiB` cap, AAD verified against `bundle_id`/`kdf_mode`, `HKDF-SHA256` online / `PBKDF2-HMAC-SHA256` `600_000` iters offline). Resolve offline passphrases on the CLI side from env (`BATONBIRD_TELEPORT_PASSPHRASE` / `--passphrase-env`) and forward strictly over the local IPC socket.
+  - Enforce declarative `.batonbird/teleport.json` Zero-Secret Manifests, `.teleportignore`, `.env` infix/suffix & token-pattern fail-closed secret scanning, symlink-safe relative Layer-C asset extraction, and bare skill-name fallback checks under `${HOME}/.codex/skills` / `${HOME}/.gemini/antigravity/skills`.
+  - Add 7 `same_owner`-only `/v1/federation/control/teleport/{preflight,chunk,stage,verify,cutover,rollback,commit}` RPCs enforcing matching `trust_domain` and target-owner resolution (`cross_owner_peer` denied `403`, only `/chunk` exempted to `512 KiB` body cap for `256 KiB` chunks).
+  - Add 5-stage `batonbird teleport plan|run|verify|cutover|rollback|commit|export|import|status` lifecycle with `L3` `--allow-degraded` guard, 4-tier zero-write verification gate, `0600` `teleport-state.json`, monotonic `fencing_epoch` `Standby` single-writer cutover/rollback (deactivating target first, evicting idle pool, cancelling wakes on cutover), automatic pre-cutover unfreeze, and `staged-*.json` GC.
+  - Keep `Standby` clones suppressed on `THREAD_UPDATE` and consistent in `clone.rs` and `session rotate`.
+- **Docs, recipes & tests (`docs/recipes/teleport-and-ir.md`, `docs/`, `README.md`, `README.zh-CN.md`, `src/daemon/init.rs`, `skills/batonbird/SKILL.md`)**:
+  - Add the 7th optional recipe guide (`teleport-and-ir.md`), update `init.rs` (`6 -> 7` recipes), architecture/federation/daemon docs, READMEs, and slim `SKILL.md`.
+  - Add unit and end-to-end tests covering multi-hop Canonical IR, `clone switch` fidelity/anti-nesting, `.bbtp` AEAD/tamper/secret checks, `>256 KiB` multi-chunk binary teleport, `--stage-only` -> `verify` -> `cutover`, rollback/commit, offline PBKDF2 export/import, unknown-owner rejection, desktop proxy rejection, and `cross_owner_peer` `403`.
+
 ## `v0.22.0`
 
 - **Quota ghost-pool elimination, `quota.disabled_pools` & cross-node force refresh (`src/daemon_config.rs`, `src/daemon/quota.rs`, `src/daemon/federation/control.rs`, `src/daemon/slash.rs`)**:

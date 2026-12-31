@@ -20,6 +20,7 @@ pub mod gateway_loop;
 pub mod grok_pty;
 pub mod hook;
 pub mod init;
+pub mod ir;
 pub mod jobs;
 pub mod lifecycle_hooks;
 pub mod media;
@@ -38,6 +39,7 @@ pub mod slash;
 pub mod slash_exec;
 pub mod slash_model;
 pub mod telemetry;
+pub mod teleport;
 pub mod trace_observer;
 pub mod turn;
 pub mod wake;
@@ -371,6 +373,40 @@ fn start() -> Result<()> {
                 Ok(())
             } else {
                 Err("handoff_export_failed")
+            }
+        }
+        "ir" => {
+            let (socket, req, as_json) = cli::parse_cli_ir_args(&args)?;
+            let resp = ipc_call_with_timeout(&socket, &req, Duration::from_secs(30))?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_ir_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ir_failed")
+            }
+        }
+        "teleport" => {
+            let (socket, req, as_json) = cli::parse_cli_teleport_args(&args)?;
+            let resp = ipc_call_with_timeout(&socket, &req, Duration::from_secs(90))?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_teleport_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("teleport_failed")
             }
         }
         "members" => {

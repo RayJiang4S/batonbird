@@ -2149,6 +2149,9 @@ fn hub_to_spoke_slash_routing_all_commands_unbound_fail_closed_hot_model_and_col
             desktop_delivery: DesktopDeliveryMode::Pull,
             desktop_reply_mode: DesktopReplyMode::Manual,
             initial_brief: None,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         })
         .unwrap();
     let spoke_hub = Arc::new(DesktopHub::new(BTreeMap::from([(
@@ -2946,4 +2949,433 @@ fn v0220_control_rpc_hides_spawn_clone_sanitizes_jobs_dispatches_and_force_refre
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn teleport_v0230_end_to_end_plan_chunked_run_verify_rollback_commit_and_security() {
+    use crate::daemon::{
+        clone::{CloneRecord, CloneStatus},
+        engines::ActiveEngine,
+        ir::{
+            CanonicalIrManifest, FidelityLevel, IR_SCHEMA_VERSION, IrEvent, IrEventKind, IrStore,
+        },
+        teleport::{
+            handle_teleport_commit, handle_teleport_plan, handle_teleport_rollback,
+            handle_teleport_run,
+            rpc::{PATH_CONTROL_TELEPORT_PREFLIGHT, PATH_CONTROL_TELEPORT_STAGE},
+        },
+    };
+
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let (src_dir, src_ctx, src_fed) = build_same_owner_context(
+        "tp-src",
+        "node-mac",
+        "127.0.0.1:0",
+        10,
+        200,
+        "work",
+        FederationNodeConfig {
+            node_id: "node-win".to_owned(),
+            base_url: "http://127.0.0.1:9".to_owned(),
+            trust_tier: NodeTrustTier::SameOwner,
+            allowed_trust_domains: vec!["work".to_owned()],
+            secret_env: Some("BB_TP_TEST_SECRET".to_owned()),
+            ..Default::default()
+        },
+        &secret,
+    );
+    let src_srv = spawn_federation_server(Arc::clone(&src_ctx), Arc::clone(&src_ctx.stopping))
+        .unwrap()
+        .unwrap();
+    let (dst_dir, dst_ctx, dst_fed) = build_same_owner_context(
+        "tp-dst",
+        "node-win",
+        "127.0.0.1:0",
+        10,
+        300,
+        "work",
+        FederationNodeConfig {
+            node_id: "node-mac".to_owned(),
+            base_url: format!("http://{}", src_srv.local_addr.unwrap()),
+            trust_tier: NodeTrustTier::SameOwner,
+            allowed_trust_domains: vec!["work".to_owned()],
+            secret_env: Some("BB_TP_TEST_SECRET".to_owned()),
+            ..Default::default()
+        },
+        &secret,
+    );
+    let dst_srv = spawn_federation_server(Arc::clone(&dst_ctx), Arc::clone(&dst_ctx.stopping))
+        .unwrap()
+        .unwrap();
+    // Point src_fed -> dst_srv live address.
+    let mut updated_src_cfg = src_fed.config.clone();
+    updated_src_cfg.nodes[0].base_url = format!("http://{}", dst_srv.local_addr.unwrap());
+    let src_fed2 = Arc::new(
+        FederationManager::open_with_config(
+            updated_src_cfg,
+            &src_dir.join("state"),
+            BTreeMap::from([("node-win".to_owned(), secret.clone())]),
+        )
+        .unwrap(),
+    );
+    let src_ctx2 = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&src_ctx.daemon),
+        hub: src_ctx.hub.clone(),
+        telemetry: Arc::clone(&src_ctx.telemetry),
+        socket_path: src_ctx.socket_path.clone(),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::clone(&src_ctx.clones),
+        conv_locks: Arc::clone(&src_ctx.conv_locks),
+        overrides: Arc::clone(&src_ctx.overrides),
+        model_catalog: Arc::clone(&src_ctx.model_catalog),
+        explicit_handbacks: Arc::clone(&src_ctx.explicit_handbacks),
+        ask_store: Arc::clone(&src_ctx.ask_store),
+        session_pool: Arc::clone(&src_ctx.session_pool),
+        lifecycle_runner: Arc::clone(&src_ctx.lifecycle_runner),
+        wakes: Arc::clone(&src_ctx.wakes),
+        federation: Some(Arc::clone(&src_fed2)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::clone(&src_ctx.stopping),
+    });
+
+    let src_cwd = src_dir.join("clone-ws");
+    let dst_cwd = dst_dir.join("clone-ws");
+    fs::create_dir_all(src_cwd.join(".batonbird")).unwrap();
+    fs::create_dir_all(src_cwd.join("notes")).unwrap();
+    fs::write(
+        src_cwd.join(".batonbird/teleport.json"),
+        serde_json::to_vec(&json!({
+            "required_tools": [],
+            "required_skills": [],
+            "required_secrets": [],
+            "carry_paths": ["notes/blob.bin"],
+            "bound_jobs": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // Write incompressible 340 KiB pseudo-random binary bytes (full 0..=255 range) so `.bbtp` stays > 256 KiB after gzip (>= 2 chunks).
+    let mut big = vec![0u8; 340 * 1024];
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for chunk in big.as_chunks_mut::<8>().0 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        chunk.copy_from_slice(&x.to_le_bytes());
+    }
+    fs::write(src_cwd.join("notes/blob.bin"), &big).unwrap();
+
+    let src_owner = src_ctx2.daemon.routes[0].bot.actor_key.clone();
+    let dst_owner = dst_ctx.daemon.routes[0].bot.actor_key.clone();
+    let clone_rec = CloneRecord {
+        clone_id: "clone-tp-1".to_owned(),
+        owner_bot: src_owner.clone(),
+        parent_channel: 200,
+        thread_id: 9001,
+        name: "Teleport Pilot".to_owned(),
+        engine: ActiveEngine::Agy,
+        model: None,
+        planner: None,
+        effort: None,
+        fast: None,
+        trust_domain: "work".to_owned(),
+        status: CloneStatus::Active,
+        engine_sessions: BTreeMap::new(),
+        last_active_engine: Some(ActiveEngine::Agy),
+        cwd: src_cwd.clone(),
+        add_dirs: Vec::new(),
+        system_prompt_file: None,
+        sandbox: false,
+        linked_clones: Default::default(),
+        linked_roots: Default::default(),
+        created_epoch: 100,
+        archived_epoch: None,
+        watermark: 0,
+        desktop_actor: None,
+        desktop_conversation: None,
+        desktop_transcript_path: None,
+        pending_fork: false,
+        transport: Some(crate::daemon_config::TransportMode::Persistent),
+        mirror_desktop_turns: false,
+        mirror_scope: crate::daemon_config::MirrorScope::All,
+        desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+        desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+        initial_brief: Some("Carry SOP & history cleanly".to_owned()),
+        fencing_epoch: 0,
+        teleport_id: None,
+        pending_ir_hydration: false,
+    };
+    src_ctx2
+        .clones
+        .insert_staged_standby(clone_rec.clone())
+        .unwrap();
+    src_ctx2.clones.activate_staged("clone-tp-1", 0).unwrap();
+
+    // 1. Without native transcript or IR, preflight honestly reports L3 and blocks run without --allow-degraded.
+    let plan_l3 = handle_teleport_plan(
+        &src_ctx2,
+        "clone-tp-1",
+        "node-win",
+        Some(&dst_owner),
+        Some("codex"),
+        Some(dst_cwd.to_str().unwrap()),
+        false,
+    );
+    assert_eq!(plan_l3["ok"], true, "plan_l3 failed: {plan_l3}");
+    assert_eq!(plan_l3["fidelity"], "L3");
+    assert_eq!(plan_l3["requires_degraded_ack"], true);
+    let blocked_l3 = handle_teleport_run(
+        &src_ctx2,
+        "clone-tp-1",
+        "node-win",
+        Some(&dst_owner),
+        Some("codex"),
+        Some(dst_cwd.to_str().unwrap()),
+        Some(9001),
+        false,
+        false,
+        24,
+        false,
+    );
+    assert_eq!(blocked_l3["error"], "teleport_degraded_ack_required");
+
+    // Seed Canonical IR archive so fidelity promotes to L2 Semantic IR.
+    let ir_man = CanonicalIrManifest {
+        schema_version: IR_SCHEMA_VERSION,
+        actor_id: "clone-tp-1".to_owned(),
+        display_name: "Teleport Pilot".to_owned(),
+        owner_bot: src_owner.clone(),
+        trust_domain: "work".to_owned(),
+        source_node: "node-mac".to_owned(),
+        source_engine: "agy".to_owned(),
+        model: None,
+        effort: None,
+        transport: Some("persistent".to_owned()),
+        cwd_logical: "${WORKSPACE_ROOT}".to_owned(),
+        system_prompt_sha256: None,
+        system_prompt_excerpt: Some("Stay concise and zero-write on verify.".to_owned()),
+        initial_brief: Some("Carry SOP & history cleanly".to_owned()),
+        hard_rules: vec!["- Never expose secrets".to_owned()],
+        decisions: Vec::new(),
+        open_tasks: Vec::new(),
+        facts: Vec::new(),
+        workspace_git: None,
+        path_mappings: BTreeMap::new(),
+        fidelity: FidelityLevel::L2SemanticIr,
+        fidelity_notes: Vec::new(),
+        lineage: Vec::new(),
+        total_events: 1,
+        total_turns: 1,
+        tool_calls: 0,
+        merged_from_prior_ir: false,
+        stripped_handoff_envelopes: 0,
+        updated_epoch: 100,
+    };
+    let ir_ev = vec![IrEvent {
+        seq: 1,
+        event_id: "ev-tp-1".to_owned(),
+        epoch: 100,
+        engine: "agy".to_owned(),
+        session_id: Some("s1".to_owned()),
+        kind: IrEventKind::UserMessage,
+        text: "Decided: keep Canonical IR outside workspace.".to_owned(),
+        tool_name: None,
+        args_digest: None,
+        target_paths: Vec::new(),
+        exit_ok: None,
+        attachments: Vec::new(),
+    }];
+    IrStore::save(&src_ctx2.daemon.config.state_dir, &ir_man, &ir_ev).unwrap();
+
+    // 2. Full 5-stage run (multi-chunk >256 KiB upload -> stage Standby -> 4-tier verify -> cutover Soaking).
+    let run1 = handle_teleport_run(
+        &src_ctx2,
+        "clone-tp-1",
+        "node-win",
+        Some(&dst_owner),
+        Some("codex"),
+        Some(dst_cwd.to_str().unwrap()),
+        Some(9001),
+        false,
+        false,
+        24,
+        false,
+    );
+    assert_eq!(run1["ok"], true, "teleport run failed: {run1}");
+    assert_eq!(run1["phase"], "soaking");
+    assert_eq!(run1["fidelity"], "L2");
+    assert!(run1["bundle_bytes"].as_u64().unwrap() > 256 * 1024);
+    assert_eq!(run1["verify_report"]["passed"], true);
+    assert_eq!(
+        src_ctx2.clones.get("clone-tp-1").unwrap().status,
+        CloneStatus::Standby
+    );
+    let target_cid1 = run1["target_clone_id"].as_str().unwrap().to_owned();
+    let dst_rec1 = dst_ctx.clones.get(&target_cid1).unwrap();
+    assert_eq!(dst_rec1.status, CloneStatus::Active);
+    assert!(dst_rec1.pending_ir_hydration);
+    assert_eq!(fs::read(dst_cwd.join("notes/blob.bin")).unwrap(), big);
+
+    // 3. One-click rollback deactivates target first and restores source to Active with bumped fencing_epoch.
+    let tp_id1 = run1["teleport_id"].as_str().unwrap().to_owned();
+    let cut_epoch = run1["fencing_epoch"].as_u64().unwrap();
+    let rb = handle_teleport_rollback(&src_ctx2, &tp_id1);
+    assert_eq!(rb["ok"], true, "rollback failed: {rb}");
+    assert_eq!(rb["phase"], "rolled_back");
+    assert!(rb["fencing_epoch"].as_u64().unwrap() > cut_epoch);
+    assert_eq!(
+        src_ctx2.clones.get("clone-tp-1").unwrap().status,
+        CloneStatus::Active
+    );
+    assert_eq!(
+        dst_ctx.clones.get(&target_cid1).unwrap().status,
+        CloneStatus::Standby
+    );
+
+    // 4. Stage-only -> verify -> cutover -> commit archives source cleanly.
+    let unknown_plan = handle_teleport_plan(
+        &src_ctx2,
+        "clone-tp-1",
+        "node-win",
+        Some("nonexistent-owner"),
+        Some("codex"),
+        Some(dst_cwd.to_str().unwrap()),
+        false,
+    );
+    assert_eq!(unknown_plan["ok"], false);
+    assert_eq!(unknown_plan["error"], "target_owner_not_found");
+
+    let stage_only = handle_teleport_run(
+        &src_ctx2,
+        "clone-tp-1",
+        "node-win",
+        Some(&dst_owner),
+        Some("codex"),
+        Some(dst_cwd.to_str().unwrap()),
+        Some(9002),
+        true,
+        false,
+        24,
+        false,
+    );
+    assert_eq!(
+        stage_only["ok"], true,
+        "stage_only run failed: {stage_only}"
+    );
+    assert_eq!(stage_only["phase"], "verified");
+    assert_eq!(
+        src_ctx2.clones.get("clone-tp-1").unwrap().status,
+        CloneStatus::Active
+    );
+    let tp_id2 = stage_only["teleport_id"].as_str().unwrap().to_owned();
+    let ver2 = crate::daemon::teleport::handle_teleport_verify(&src_ctx2, &tp_id2, false);
+    assert_eq!(ver2["ok"], true, "verify failed: {ver2}");
+    let cut2 = crate::daemon::teleport::handle_teleport_cutover(&src_ctx2, &tp_id2, 24);
+    assert_eq!(cut2["ok"], true, "cutover failed: {cut2}");
+    assert_eq!(cut2["phase"], "soaking");
+    assert_eq!(
+        src_ctx2.clones.get("clone-tp-1").unwrap().status,
+        CloneStatus::Standby
+    );
+    let cm = handle_teleport_commit(&src_ctx2, &tp_id2);
+    assert_eq!(cm["ok"], true, "commit failed: {cm}");
+    assert_eq!(
+        src_ctx2.clones.get("clone-tp-1").unwrap().status,
+        CloneStatus::Archived
+    );
+
+    // 4b. Offline `.bbtp` export/import with PBKDF2 passphrase passed via IPC argument (not daemon env).
+    let bbtp_path = src_dir.join("offline.bbtp");
+    let offline_cwd = dst_dir.join("offline-ws");
+    let exp = crate::daemon::teleport::handle_teleport_export(
+        &src_ctx2,
+        "clone-tp-1",
+        &bbtp_path,
+        None,
+        Some("offline-strong-passphrase-2026"),
+        Some("codex"),
+        false,
+    );
+    assert_eq!(exp["ok"], true, "offline export failed: {exp}");
+    let imp_bad_owner = crate::daemon::teleport::handle_teleport_import(
+        &dst_ctx,
+        &bbtp_path,
+        "missing-owner",
+        None,
+        Some("offline-strong-passphrase-2026"),
+        Some(&offline_cwd),
+        Some("codex"),
+        Some(9003),
+        true,
+        false,
+    );
+    assert_eq!(imp_bad_owner["error"], "target_owner_not_found");
+    let imp = crate::daemon::teleport::handle_teleport_import(
+        &dst_ctx,
+        &bbtp_path,
+        &dst_owner,
+        None,
+        Some("offline-strong-passphrase-2026"),
+        Some(&offline_cwd),
+        Some("codex"),
+        Some(9003),
+        true,
+        false,
+    );
+    assert_eq!(imp["ok"], true, "offline import failed: {imp}");
+    assert_eq!(imp["status"], "active");
+    assert_eq!(fs::read(offline_cwd.join("notes/blob.bin")).unwrap(), big);
+
+    // 5. Security fail-closed checks: desktop proxy rejected, CrossOwnerPeer denied 403.
+    let desk_rec = CloneRecord {
+        clone_id: "clone-desk".to_owned(),
+        desktop_actor: Some("desk-a".to_owned()),
+        status: CloneStatus::Active,
+        ..clone_rec.clone()
+    };
+    src_ctx2.clones.insert_staged_standby(desk_rec).unwrap();
+    src_ctx2.clones.activate_staged("clone-desk", 0).unwrap();
+    let desk_plan = handle_teleport_plan(
+        &src_ctx2,
+        "clone-desk",
+        "node-win",
+        Some(&dst_owner),
+        Some("agy"),
+        None,
+        false,
+    );
+    assert_eq!(desk_plan["error"], "teleport_desktop_phase2_only");
+
+    let cross_peer = FederationNodeConfig {
+        node_id: "stranger".to_owned(),
+        trust_tier: NodeTrustTier::CrossOwnerPeer,
+        allowed_trust_domains: vec!["work".to_owned()],
+        ..Default::default()
+    };
+    let (s403, _) = crate::daemon::teleport::rpc::handle_teleport_control_rpc(
+        &dst_ctx,
+        &dst_fed,
+        &cross_peer,
+        PATH_CONTROL_TELEPORT_PREFLIGHT,
+        &json!({"target_owner": dst_owner, "target_engine": "codex", "trust_domain": "work"}),
+    );
+    assert_eq!(s403, 403);
+    let (s403_stage, _) = crate::daemon::teleport::rpc::handle_teleport_control_rpc(
+        &dst_ctx,
+        &dst_fed,
+        &cross_peer,
+        PATH_CONTROL_TELEPORT_STAGE,
+        &json!({"upload_id": "up-1", "teleport_id": "tp-1", "target_owner": dst_owner, "target_engine": "codex"}),
+    );
+    assert_eq!(s403_stage, 403);
+
+    src_ctx.stopping.store(true, Ordering::Release);
+    dst_ctx.stopping.store(true, Ordering::Release);
+    src_srv.wake_and_join();
+    dst_srv.wake_and_join();
+    let _ = fs::remove_dir_all(&src_dir);
+    let _ = fs::remove_dir_all(&dst_dir);
 }

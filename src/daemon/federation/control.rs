@@ -861,6 +861,12 @@ pub(crate) fn handle_control_rpc(
     }
     let locale = parse_locale(body["locale"].as_str(), ctx.daemon.default_locale);
 
+    if crate::daemon::teleport::rpc::is_teleport_control_endpoint(path) {
+        return crate::daemon::teleport::rpc::handle_teleport_control_rpc(
+            ctx, fed, peer_cfg, path, body,
+        );
+    }
+
     match path {
         PATH_CONTROL_STATUS_ALL => {
             let snap = collect_local_topology_snapshot(ctx, fed, peer_cfg);

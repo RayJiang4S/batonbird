@@ -1,4 +1,4 @@
-# BatonBird V2 Architecture (`v0.22.0`)
+# BatonBird V2 Architecture (`v0.23.0`)
 
 BatonBird is a single-process, fail-closed Rust daemon that turns Discord into a transparent, multi-assistant control plane over local AI CLI runtimes and desktop agent sessions.
 
@@ -72,3 +72,7 @@ flowchart TB
 8. **Inbound Media Preprocessing & Trusted Delegates (`src/daemon/media/`, `src/daemon_config.rs`)**
    - Optional `media.audio` ordered STT fallback chain (`gemini_interactions` / `openai_compatible` / shell-free `cli`) runs locally on the owning Home Node after authorization, plus always-on pure-Rust image header inspection (`WxH`, `[heavy_image]`).
    - Optional `trusted_delegates` (max `4`) enables explicit `@Bot` co-operator access on non-restricted `private_solo` routes with speaker-attributed headers and RFC 8693-style JSONL audit logging (`acting_user` + `resource_owner`).
+
+9. **Canonical IR v1 & Headless Clone Thread Teleport (`src/daemon/ir.rs`, `src/daemon/teleport/`)**
+   - On-demand Canonical IR v1 extracts normalized events and tool summaries from native `AGY`, `Codex`, and `Grok Build` transcripts strictly into `<state_dir>/ir/<safe_actor_id>/` (`0700`/`0600`, zero workspace pollution, zero runtime tax), stripping prior handoff envelopes across hops and surfacing explicit `L1`/`L2`/`L3` fidelity disclosures.
+   - Phase 1 Teleport implements a 5-stage `same_owner` migration workflow (`plan`, `run`, `verify`, `cutover`, `rollback`, `commit`, `export`/`import`, `status`) with content-addressed `.bbtp` bundles (`gzip` + `AES-256-GCM`, `HKDF-SHA256` online / `PBKDF2-HMAC-SHA256` `600_000` iters offline), declarative Zero-Secret Manifest scanning, `256 KiB` chunked RPCs, 4-tier zero-write verification gates, and `fencing_epoch` single-writer `Standby` cutover/rollback.

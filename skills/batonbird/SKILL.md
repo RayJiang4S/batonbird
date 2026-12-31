@@ -19,13 +19,14 @@ When asked to set up or initialize BatonBird:
    - **Edit `daemon.json`**: fill `guild`, `owner`, `bot`, `channel`, and optional `conversation` UUID / `cwd` / `quota.jobs_dir`.
    - **Validate fail-closed**: run `batonbird --offline-check <cfg>` then `batonbird --check <cfg>`.
    - **Start & verify**: run `batonbird --serve <cfg>` (on macOS, wrap LaunchAgent with the frozen `batonbird-shim` so upgrades preserve TCC grants). Test `/status`, `/quota`, `/model`, `/jobs`, `/compact`, and `/cmd`.
-4. **Post-init optional recipes menu** — after first startup succeeds, offer these 6 optional extensions briefly without blocking setup:
+4. **Post-init optional recipes menu** — after first startup succeeds, offer these 7 optional extensions briefly without blocking setup:
    - Emoji reaction hooks (+ `examples/hooks/apple-reminders.py`): `docs/recipes/reaction-hooks.md`
    - Voice STT & `[heavy_image]` metadata: `docs/recipes/voice-transcription.md`
    - Zero-noise Live Cockpit status card: `docs/recipes/live-cockpit.md`
    - Scheduled `/jobs` dashboard & `batonbird wake`: `docs/recipes/scheduled-jobs.md`
    - Multi-node federation (`same_owner` Reverse-WSS / `cross_owner_peer`): `docs/recipes/multi-node-federation.md`
    - Trusted human delegates (`@Bot` co-operators): `docs/recipes/trusted-delegates.md`
+   - Assistant Teleport & Canonical IR (headless clone migration): `docs/recipes/teleport-and-ir.md`
 5. **Tiered macOS permissions**: run `batonbird permissions check` (Tier 1; never overwrite `batonbird-shim`; `--open-fda` copies its path). Only run `batonbird permissions warmup --apps <csv|all>` while at the screen if automations drive Apple apps.
 
 ## 2. Everyday Operations
@@ -72,6 +73,9 @@ When asked to set up or initialize BatonBird:
   - `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>) [--mirror-desktop]`
   - `batonbird clone delivery <clone_id> <pull|push>` / `mirror <clone_id> <on|off> [--scope <all|user_only>]` / `rename <clone_id> --name "<title>"` / `switch <clone_id> --engine <agy|codex|grok> [--model <m>] [--effort <e>]` / `list [--owner <bot>] [--all]` / `link <a> <b>` / `unlink <a> <b>` / `archive <clone_id> --stdin` / `revive <clone_id>`
   - `batonbird handoff export <target> [--engine <agy|codex>] [--search <kw>] [--last <n>] [--json]`
+  - **Canonical IR v1 & Teleport (`v0.23.0`, headless clones only)**:
+    - `batonbird ir search|show|inspect <target>` (0-token private archive under `<state_dir>/ir/`; never in `cwd`). Cross-engine `clone switch` persists IR and discloses `L1`/`L2`/`L3` fidelity.
+    - `batonbird teleport plan|run|verify|cutover|rollback|commit|status` (`same_owner` only, Zero-Secret `.batonbird/teleport.json`, 4-tier gate, `--allow-degraded` for `L3`, `fencing_epoch` `Standby` rollback) and offline `export|import` (`BATONBIRD_TELEPORT_PASSPHRASE` env, never CLI arg). See `docs/recipes/teleport-and-ir.md`.
   - Discord Thread sync: `Close Thread` = cold standby `Active`; `Lock Thread` = archive + 0-token L3 receipt; `Unlock` = lossless revive.
 - **Permissions**: `batonbird permissions check|warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`.
 

@@ -2,6 +2,24 @@
 use crate::lane_runtime::Result;
 
 #[cfg(unix)]
+pub fn secret_exists(service: &str, account: &str) -> bool {
+    use std::process::{Command, Stdio};
+
+    if service.is_empty() || account.is_empty() {
+        return false;
+    }
+    // Deliberately omit `-w` so plaintext secret bytes are never read or printed.
+    Command::new("/usr/bin/security")
+        .env_clear()
+        .args(["find-generic-password", "-s", service, "-a", account])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(unix)]
 pub fn load_secret(service: &str, account: &str) -> Result<String> {
     use std::process::{Command, Stdio};
 
@@ -86,6 +104,35 @@ fn read_generic_cred(target: &str) -> Result<Option<String>> {
 }
 
 #[cfg(windows)]
+pub fn secret_exists(service: &str, account: &str) -> bool {
+    use std::{ffi::c_void, ptr::null_mut};
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW,
+    };
+
+    if service.is_empty() || account.is_empty() {
+        return false;
+    }
+    for target in [
+        format!("{service}:{account}"),
+        format!("{service}/{account}"),
+    ] {
+        let target_w = crate::platform::fs::to_wide_null(&target);
+        let mut ptr: *mut CREDENTIALW = null_mut();
+        // SAFETY: valid NUL-terminated target string and output pointer.
+        let ok = unsafe { CredReadW(target_w.as_ptr(), CRED_TYPE_GENERIC, 0, &mut ptr) };
+        if ok != 0 {
+            if !ptr.is_null() {
+                // Immediately release without copying or decoding `CredentialBlob`.
+                unsafe { CredFree(ptr.cast::<c_void>()) };
+            }
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
 pub fn load_secret(service: &str, account: &str) -> Result<String> {
     if service.is_empty() || account.is_empty() {
         return Err("keychain_ref");
@@ -150,6 +197,21 @@ pub fn delete_secret(service: &str, account: &str) -> Result<()> {
         return Err("keychain_missing");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn secret_exists_rejects_empty_and_missing_slots() {
+        assert!(!secret_exists("", "acct"));
+        assert!(!secret_exists("svc", ""));
+        assert!(!secret_exists(
+            "batonbird-nonexistent-service-v0230",
+            "missing-account-v0230"
+        ));
+    }
 }
 
 #[cfg(all(test, windows))]

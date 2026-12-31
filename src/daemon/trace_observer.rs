@@ -5078,6 +5078,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
 

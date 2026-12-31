@@ -196,6 +196,18 @@ fn unix_socket_ipc_wait_replace_and_progress_work_offline() {
             DesktopIpcRequest::SidecarCommandResult { .. } => json!({"ok": true}),
             DesktopIpcRequest::SidecarMetadata { .. } => json!({"ok": true}),
             DesktopIpcRequest::HandoffExport { .. } => json!({"ok": true}),
+            DesktopIpcRequest::IrSearch { .. }
+            | DesktopIpcRequest::IrShow { .. }
+            | DesktopIpcRequest::IrInspect { .. }
+            | DesktopIpcRequest::TeleportPlan { .. }
+            | DesktopIpcRequest::TeleportRun { .. }
+            | DesktopIpcRequest::TeleportVerify { .. }
+            | DesktopIpcRequest::TeleportCutover { .. }
+            | DesktopIpcRequest::TeleportRollback { .. }
+            | DesktopIpcRequest::TeleportCommit { .. }
+            | DesktopIpcRequest::TeleportExport { .. }
+            | DesktopIpcRequest::TeleportImport { .. }
+            | DesktopIpcRequest::TeleportStatus { .. } => json!({"ok": true}),
             DesktopIpcRequest::Members { .. } => json!({"ok": true, "members": []}),
         }),
     )

@@ -231,6 +231,112 @@ pub enum DesktopIpcRequest {
         #[serde(default)]
         last: Option<usize>,
     },
+    IrSearch {
+        target: String,
+        query: String,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    IrShow {
+        target: String,
+        #[serde(default)]
+        last: Option<usize>,
+        #[serde(default)]
+        from_seq: Option<u64>,
+        #[serde(default)]
+        to_seq: Option<u64>,
+        #[serde(default)]
+        include_tools: bool,
+    },
+    IrInspect {
+        target: String,
+        #[serde(default)]
+        refresh: bool,
+    },
+    TeleportPlan {
+        clone_id: String,
+        target_node: String,
+        #[serde(default)]
+        target_owner: Option<String>,
+        #[serde(default)]
+        target_engine: Option<String>,
+        #[serde(default)]
+        target_cwd: Option<String>,
+        #[serde(default)]
+        skip_engine_check: bool,
+    },
+    TeleportRun {
+        clone_id: String,
+        target_node: String,
+        #[serde(default)]
+        target_owner: Option<String>,
+        #[serde(default)]
+        target_engine: Option<String>,
+        #[serde(default)]
+        target_cwd: Option<String>,
+        #[serde(default)]
+        target_thread_id: Option<u64>,
+        #[serde(default)]
+        stage_only: bool,
+        #[serde(default)]
+        allow_degraded: bool,
+        #[serde(default)]
+        soak_hours: Option<u64>,
+        #[serde(default)]
+        skip_engine_check: bool,
+    },
+    TeleportVerify {
+        teleport_id: String,
+        #[serde(default)]
+        skip_engine_check: bool,
+    },
+    TeleportCutover {
+        teleport_id: String,
+        #[serde(default)]
+        soak_hours: Option<u64>,
+    },
+    TeleportRollback {
+        teleport_id: String,
+    },
+    TeleportCommit {
+        teleport_id: String,
+    },
+    TeleportExport {
+        clone_id: String,
+        output: PathBuf,
+        #[serde(default)]
+        passphrase_env: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<String>,
+        #[serde(default)]
+        target_engine: Option<String>,
+        #[serde(default)]
+        allow_degraded: bool,
+    },
+    TeleportImport {
+        input: PathBuf,
+        owner: String,
+        #[serde(default)]
+        passphrase_env: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<String>,
+        #[serde(default)]
+        target_cwd: Option<PathBuf>,
+        #[serde(default)]
+        target_engine: Option<String>,
+        #[serde(default)]
+        target_thread_id: Option<u64>,
+        #[serde(default)]
+        activate: bool,
+        #[serde(default)]
+        skip_engine_check: bool,
+    },
+    TeleportStatus {
+        #[serde(default)]
+        teleport_id: Option<String>,
+    },
     Members {
         actor: String,
         #[serde(default)]

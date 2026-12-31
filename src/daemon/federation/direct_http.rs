@@ -213,7 +213,12 @@ fn read_http_request(stream: &mut TcpStream, max_body_bytes: usize) -> ReadReque
         },
         None => 0,
     };
-    if content_len > max_body_bytes {
+    let effective_max_body = if path == crate::daemon::teleport::rpc::PATH_CONTROL_TELEPORT_CHUNK {
+        max_body_bytes.max(crate::daemon::teleport::rpc::TELEPORT_CHUNK_MAX_BODY_BYTES)
+    } else {
+        max_body_bytes
+    };
+    if content_len > effective_max_body {
         return ReadRequestResult::TooLarge;
     }
     let body_start = header_end + 4;

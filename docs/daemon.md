@@ -866,3 +866,33 @@ annotation inside `[User Attachments]`).
   read-only `disk_free_bytes` using native `statvfs` (Unix) and
   `GetDiskFreeSpaceExW` (Windows), walking up to the nearest existing ancestor
   directory.
+
+## Canonical IR v1 & Headless Clone Teleport (`v0.23.0`)
+
+- **Canonical IR v1 (`src/daemon/ir.rs`)**: Extracts normalized conversation
+  history, decisions, open tasks, and redacted tool call summaries on demand
+  from `AGY`, `Codex`, and `Grok Build` transcripts strictly into
+  `<state_dir>/ir/<safe_actor_id>/` (`0700`/`0600`, zero workspace files, zero
+  runtime tax). Multi-hop switches strip prior handoff/teleport envelopes and
+  deduplicate events chronologically. Queryable at 0 tokens via:
+  ```sh
+  batonbird ir search <target> --query "<kw>" [--kind <kind>] [--limit <n>] [--json]
+  batonbird ir show <target> [--last <n>] [--from-seq <n>] [--to-seq <n>] [--include-tools] [--json]
+  batonbird ir inspect <target> [--refresh] [--json]
+  ```
+- **Explicit fidelity disclosure (`clone switch`)**: Cross-engine switches
+  persist Canonical IR and return `fidelity` (`L1`/`L2`/`L3`),
+  `fidelity_badge`, `fidelity_notice`, `ir_events`, and
+  `ir_stripped_envelopes`, flagging `pending_ir_hydration` for the next turn.
+- **5-stage headless Clone Thread Teleport (`src/daemon/teleport/`)**:
+  - `batonbird teleport plan|run|verify|cutover|rollback|commit|export|import|status`
+  - Uses `.bbtp` (`BBTP\x00\x01`, `gzip` + `AES-256-GCM`, `100 MiB` cap,
+    AAD header bound to `bundle_id` and `kdf_mode`, `HKDF-SHA256` online /
+    `PBKDF2-HMAC-SHA256` `600_000` iters offline). Offline passphrases are read
+    from env on the CLI side (`BATONBIRD_TELEPORT_PASSPHRASE` or
+    `--passphrase-env`) and passed strictly over the local IPC socket.
+  - Enforces `.batonbird/teleport.json` Zero-Secret Manifests, `.teleportignore`,
+    symlink-safe Layer-C writes, fail-closed secret scanning, `same_owner` +
+    matching `trust_domain` checks, 4-tier zero-write verification gates, and
+    `fencing_epoch` single-writer `Standby` cutover/soak/rollback.
+  - Full guide: [`docs/recipes/teleport-and-ir.md`](recipes/teleport-and-ir.md).

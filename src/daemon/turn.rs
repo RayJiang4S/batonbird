@@ -595,6 +595,7 @@ fn run_headless_engine_turn(
             codex_home: codex_home_opt,
             cwd: Some(cwd),
             restricted_or_sandbox: restricted || sandbox,
+            pending_ir_hydration: false,
         },
     )?;
 

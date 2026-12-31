@@ -301,6 +301,17 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         if pruned > 0 {
             let _ = super::emit(json!({"handoff_stale_pruned": pruned}));
         }
+        let ir_pruned = super::ir::IrStore::prune_stale(
+            &daemon.config.state_dir,
+            &archived_ids,
+            &known_active_actors,
+        );
+        let tp_pruned = super::teleport::TeleportStateStore::prune_stale(&daemon.config.state_dir);
+        if ir_pruned > 0 || tp_pruned > 0 {
+            let _ = super::emit(
+                json!({"ir_stale_pruned": ir_pruned, "teleport_stale_pruned": tp_pruned}),
+            );
+        }
     }
     let mut desktop_queues: BTreeMap<String, DesktopQueue> = BTreeMap::new();
     for route in &daemon.routes {

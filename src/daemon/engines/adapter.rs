@@ -16,6 +16,8 @@ use crate::{
     presentation::RenderEngine,
 };
 
+use std::path::{Path, PathBuf};
+
 /// Object-safe metadata and policy contract for a headless AI engine adapter.
 pub trait EngineAdapter: Sync {
     fn engine(&self) -> ActiveEngine;
@@ -33,6 +35,21 @@ pub trait EngineAdapter: Sync {
     fn configured_session_id<'a>(&self, runtime: &'a DaemonRuntimeSpec) -> Option<&'a str>;
     fn configured_transport(&self, runtime: &DaemonRuntimeSpec) -> TransportMode;
     fn quota_pool_for_model(&self, model: &str) -> QuotaPool;
+    fn resolve_native_transcript_path(
+        &self,
+        _session_id: &str,
+        _cwd: Option<&Path>,
+        _codex_home: Option<&Path>,
+    ) -> Option<PathBuf> {
+        None
+    }
+    fn extract_native_ir_events(
+        &self,
+        _path: &Path,
+        _session_id: &str,
+    ) -> (Vec<crate::daemon::ir::IrEvent>, usize) {
+        (Vec::new(), 0)
+    }
 }
 
 fn validate_non_flag_model(raw: &str) -> std::result::Result<(), &'static str> {
@@ -116,6 +133,38 @@ impl EngineAdapter for AgyEngineAdapter {
     fn quota_pool_for_model(&self, model: &str) -> QuotaPool {
         pool_for_model(model, "agy")
     }
+
+    fn resolve_native_transcript_path(
+        &self,
+        session_id: &str,
+        _cwd: Option<&Path>,
+        _codex_home: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        let home = crate::platform::paths::user_home_dir()?;
+        if let Some(p) = crate::daemon::context_tokens::agy_headless_transcript_path(&home, sid)
+            && p.is_file()
+        {
+            return Some(p);
+        }
+        if let Some(p) = crate::daemon::context_tokens::agy_desktop_transcript_path(&home, sid)
+            && p.is_file()
+        {
+            return Some(p);
+        }
+        None
+    }
+
+    fn extract_native_ir_events(
+        &self,
+        path: &Path,
+        session_id: &str,
+    ) -> (Vec<crate::daemon::ir::IrEvent>, usize) {
+        crate::daemon::ir::extract_agy_ir_events(path, session_id)
+    }
 }
 
 pub struct CodexEngineAdapter;
@@ -193,6 +242,30 @@ impl EngineAdapter for CodexEngineAdapter {
     fn quota_pool_for_model(&self, _model: &str) -> QuotaPool {
         QuotaPool::Codex
     }
+
+    fn resolve_native_transcript_path(
+        &self,
+        session_id: &str,
+        _cwd: Option<&Path>,
+        codex_home: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let sid = session_id.trim();
+        if sid.is_empty() {
+            return None;
+        }
+        let base = codex_home
+            .map(PathBuf::from)
+            .or_else(|| crate::platform::paths::user_home_dir().map(|h| h.join(".codex")))?;
+        crate::daemon::context_tokens::find_codex_rollout_path(&base.join("sessions"), sid)
+    }
+
+    fn extract_native_ir_events(
+        &self,
+        path: &Path,
+        session_id: &str,
+    ) -> (Vec<crate::daemon::ir::IrEvent>, usize) {
+        crate::daemon::ir::extract_codex_ir_events(path, session_id)
+    }
 }
 
 pub struct GrokEngineAdapter;
@@ -264,6 +337,23 @@ impl EngineAdapter for GrokEngineAdapter {
 
     fn quota_pool_for_model(&self, _model: &str) -> QuotaPool {
         QuotaPool::Grok
+    }
+
+    fn resolve_native_transcript_path(
+        &self,
+        session_id: &str,
+        cwd: Option<&Path>,
+        _codex_home: Option<&Path>,
+    ) -> Option<PathBuf> {
+        crate::daemon::ir::resolve_grok_session_transcript_path(session_id, cwd)
+    }
+
+    fn extract_native_ir_events(
+        &self,
+        path: &Path,
+        session_id: &str,
+    ) -> (Vec<crate::daemon::ir::IrEvent>, usize) {
+        crate::daemon::ir::extract_grok_ir_events(path, session_id)
     }
 }
 

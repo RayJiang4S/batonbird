@@ -136,6 +136,7 @@ pub fn parse_thread_update_event(frame: &Value, expected_guild: Id) -> Option<Th
 #[serde(rename_all = "snake_case")]
 pub enum CloneStatus {
     Active,
+    Standby,
     Archived,
 }
 
@@ -143,6 +144,7 @@ impl CloneStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::Standby => "standby",
             Self::Archived => "archived",
         }
     }
@@ -206,6 +208,12 @@ pub struct CloneRecord {
     pub desktop_reply_mode: crate::daemon_config::DesktopReplyMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_brief: Option<String>,
+    #[serde(default)]
+    pub fencing_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teleport_id: Option<String>,
+    #[serde(default)]
+    pub pending_ir_hydration: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -790,6 +798,129 @@ impl CloneRegistry {
         let out = rec.clone();
         self.persist_locked(&state)?;
         Ok(Some(out))
+    }
+
+    pub fn set_standby(
+        &self,
+        clone_id: &str,
+        teleport_id: &str,
+        fencing_epoch: u64,
+    ) -> Result<CloneRecord> {
+        if self.is_in_flight(clone_id) {
+            return Err("clone_busy");
+        }
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if rec.status != CloneStatus::Active {
+            return Err("clone_not_active");
+        }
+        rec.status = CloneStatus::Standby;
+        rec.teleport_id = Some(teleport_id.to_owned());
+        rec.fencing_epoch = fencing_epoch.max(rec.fencing_epoch);
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok(out)
+    }
+
+    pub fn restore_from_standby(
+        &self,
+        clone_id: &str,
+        new_fencing_epoch: u64,
+    ) -> Result<CloneRecord> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if rec.status != CloneStatus::Standby {
+            return Err("clone_not_standby");
+        }
+        if new_fencing_epoch < rec.fencing_epoch {
+            return Err("fencing_epoch_stale");
+        }
+        rec.status = CloneStatus::Active;
+        rec.fencing_epoch = new_fencing_epoch;
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok(out)
+    }
+
+    pub fn insert_staged_standby(&self, mut rec: CloneRecord) -> Result<CloneRecord> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        if state.clones.contains_key(&rec.clone_id) {
+            return Err("clone_exists");
+        }
+        rec.status = CloneStatus::Standby;
+        rec.pending_ir_hydration = true;
+        let out = rec.clone();
+        state.clones.insert(rec.clone_id.clone(), rec);
+        self.persist_locked(&state)?;
+        Ok(out)
+    }
+
+    pub fn activate_staged(&self, clone_id: &str, fencing_epoch: u64) -> Result<CloneRecord> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if rec.status != CloneStatus::Standby {
+            return Err("clone_not_standby");
+        }
+        if fencing_epoch < rec.fencing_epoch {
+            return Err("fencing_epoch_stale");
+        }
+        rec.status = CloneStatus::Active;
+        rec.fencing_epoch = fencing_epoch;
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok(out)
+    }
+
+    pub fn deactivate_to_standby(&self, clone_id: &str, fencing_epoch: u64) -> Result<CloneRecord> {
+        if self.is_in_flight(clone_id) {
+            return Err("clone_busy");
+        }
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if rec.status == CloneStatus::Archived {
+            return Err("clone_archived");
+        }
+        if fencing_epoch < rec.fencing_epoch {
+            return Err("fencing_epoch_stale");
+        }
+        rec.status = CloneStatus::Standby;
+        rec.fencing_epoch = fencing_epoch;
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok(out)
+    }
+
+    pub fn archive_from_standby(&self, clone_id: &str) -> Result<CloneRecord> {
+        let mut state = self.state.lock().map_err(|_| "clones_lock")?;
+        let Some(rec) = state.clones.get_mut(clone_id) else {
+            return Err("clone_not_found");
+        };
+        if !matches!(rec.status, CloneStatus::Standby | CloneStatus::Active) {
+            return Err("clone_already_archived");
+        }
+        rec.status = CloneStatus::Archived;
+        rec.archived_epoch = Some(now_epoch_secs());
+        let out = rec.clone();
+        self.persist_locked(&state)?;
+        Ok(out)
+    }
+
+    pub fn set_pending_ir_hydration(&self, clone_id: &str, pending: bool) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(rec) = state.clones.get_mut(clone_id)
+            && rec.pending_ir_hydration != pending
+        {
+            rec.pending_ir_hydration = pending;
+            let _ = self.persist_locked(&state);
+        }
     }
 
     pub fn begin_thread_sync(&self, thread_id: u64, now: Instant) {
@@ -1902,6 +2033,7 @@ fn execute_clone_turn_inner(
             cwd: Some(&rec.cwd),
             restricted_or_sandbox: rec.sandbox
                 || crate::collab::is_restricted_shared_domain(&rec.trust_domain),
+            pending_ir_hydration: rec.pending_ir_hydration,
         },
     )?;
 
@@ -2172,7 +2304,7 @@ fn execute_clone_turn_inner(
     let progress_card = progress.finish_with_v2_outcome(run_result.as_ref().err().copied());
     if clones
         .get(clone_id)
-        .is_some_and(|r| r.status == CloneStatus::Archived)
+        .is_some_and(|r| r.status != CloneStatus::Active)
     {
         cleanup_archived_clone_turn(
             api,
@@ -2326,6 +2458,9 @@ fn execute_clone_turn_inner(
         &out.text,
     );
     engines::consume_handoff_summary(&daemon.config.state_dir, clone_id);
+    if rec.pending_ir_hydration {
+        clones.set_pending_ir_hydration(clone_id, false);
+    }
 
     let trimmed = out.text.trim();
     if trimmed.is_empty()
@@ -2357,7 +2492,7 @@ fn execute_clone_turn_inner(
     let reply_anchor = notify_mode.reply_anchor(daemon.config.notify_replied_user);
     if clones
         .get(clone_id)
-        .is_some_and(|r| r.status == CloneStatus::Archived)
+        .is_some_and(|r| r.status != CloneStatus::Active)
     {
         cleanup_archived_clone_turn(api, thread_ch, clone_id, msg_id, None, true);
         return Err("clone_archived");
@@ -3146,6 +3281,9 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Push,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             };
             ctx.clones.insert(rec.clone())?;
             sync_push_actor_state(ctx, &clone_id);
@@ -3263,6 +3401,9 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             initial_brief,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         };
         ctx.clones.insert(rec.clone())?;
         let differs_from_agy_baseline = engine != ActiveEngine::Agy
@@ -3603,6 +3744,7 @@ pub(crate) fn handle_thread_update_sync(
         return ThreadSyncDecision::IgnoredSuppressed;
     }
     match (rec.status, ev.archived, ev.locked) {
+        (CloneStatus::Standby, _, _) => ThreadSyncDecision::IgnoredSuppressed,
         (CloneStatus::Active, _, true) => {
             let Ok(Some(archived_rec)) = ctx.clones.archive_if_active(&rec.clone_id) else {
                 return ThreadSyncDecision::IgnoredAlreadyInState;
@@ -4230,6 +4372,9 @@ pub(crate) fn handle_clone_adopt(
             desktop_delivery,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             initial_brief: None,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         };
         ctx.clones.insert(rec.clone())?;
         if let Some(ref actor) = desktop_actor {
@@ -4614,7 +4759,49 @@ pub(crate) fn handle_clone_switch_ex(
             handoff_summary_generated = true;
         }
         let mut notices = Vec::new();
+        let mut ir_fidelity: Option<super::ir::FidelityLevel> = None;
+        let mut ir_events_count: Option<usize> = None;
+        let mut ir_stripped_envelopes: Option<usize> = None;
         if prev_engine != new_engine {
+            let prev_sid = seeded
+                .engine_sessions
+                .get(prev_engine.as_str())
+                .map(String::as_str);
+            let local_node = ctx
+                .federation
+                .as_ref()
+                .map(|f| f.config.node_id.as_str())
+                .unwrap_or("local");
+            if !(rec.sandbox || crate::collab::is_restricted_shared_domain(&rec.trust_domain))
+                && let Ok((manifest, evs)) =
+                    super::ir::build_and_persist_canonical_ir(&super::ir::IrBuildInput {
+                        state_dir: &ctx.daemon.config.state_dir,
+                        actor_id: cid,
+                        display_name: &rec.name,
+                        owner_bot: &rec.owner_bot,
+                        trust_domain: &rec.trust_domain,
+                        source_node: local_node,
+                        source_engine: prev_engine,
+                        source_session_id: prev_sid,
+                        target_engine: new_engine,
+                        target_node: local_node,
+                        model: model_opt.or(prev_model.as_deref()),
+                        effort: effort_opt.or(prev_effort.as_deref()),
+                        transport: rec.transport.map(|t| t.as_str()),
+                        cwd: &rec.cwd,
+                        codex_home: None,
+                        system_prompt_file: rec.system_prompt_file.as_deref(),
+                        initial_brief: rec.initial_brief.as_deref(),
+                        fencing_epoch: rec.fencing_epoch,
+                        restricted_or_sandbox: false,
+                        explicit_transcript: None,
+                    })
+            {
+                ir_fidelity = Some(manifest.fidelity);
+                ir_events_count = Some(evs.len());
+                ir_stripped_envelopes = Some(manifest.stripped_handoff_envelopes);
+                ctx.clones.set_pending_ir_hydration(cid, true);
+            }
             ctx.session_pool.evict_scope_if_idle(cid);
             notices.push(super::slash_model::apply_engine_switch(
                 &ctx.daemon,
@@ -4623,6 +4810,15 @@ pub(crate) fn handle_clone_switch_ex(
                 in_flight,
                 new_engine,
             ));
+            if let Some(fid) = ir_fidelity {
+                let loc = ctx.daemon.default_locale;
+                notices.push(format!(
+                    "{}: {} — {}",
+                    loc.pick("Fidelity", "保真等级"),
+                    fid.badge(loc),
+                    fid.explanation(loc)
+                ));
+            }
         }
         if model_opt.is_some() || effort_opt.is_some() {
             let catalog = ctx.model_catalog.cached_agy();
@@ -4662,6 +4858,11 @@ pub(crate) fn handle_clone_switch_ex(
             "effective_on": if in_flight { "next_turn" } else { "immediate" },
             "handoff_summary_saved": handoff_summary_saved,
             "handoff_summary_generated": handoff_summary_generated,
+            "fidelity": ir_fidelity.map(super::ir::FidelityLevel::as_str),
+            "fidelity_badge": ir_fidelity.map(|f| f.badge(ctx.daemon.default_locale)),
+            "fidelity_notice": ir_fidelity.map(|f| f.explanation(ctx.daemon.default_locale)),
+            "ir_events": ir_events_count,
+            "ir_stripped_envelopes": ir_stripped_envelopes,
             "notice": notices.join("\n"),
         }))
     })();
@@ -4833,6 +5034,9 @@ mod tests {
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             initial_brief: None,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         };
         reg.insert(make_rec(&id_a, "lead-main", 1001, "personal"))
             .unwrap();
@@ -4929,6 +5133,9 @@ mod tests {
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             initial_brief: None,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         })
         .unwrap();
 
@@ -6172,6 +6379,9 @@ mod tests {
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             initial_brief: None,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         };
         let en = build_clone_identity_prompt(&rec, "Owner", crate::i18n::Locale::En);
         assert!(en.contains("independent Clone Thread"));
@@ -6505,6 +6715,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
         let ctx = Arc::new(DesktopIpcContext {
@@ -6854,6 +7067,9 @@ mod tests {
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             initial_brief: None,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         };
         clones.insert(rec).unwrap();
 
@@ -7012,6 +7228,9 @@ mod tests {
             desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
             desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
             initial_brief: None,
+            fencing_epoch: 0,
+            teleport_id: None,
+            pending_ir_hydration: false,
         };
         clones
             .insert(mk_clone("c-dyn", 8001, "dyn-actor-1", "personal"))
@@ -7278,6 +7497,9 @@ mod tests {
                 desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
                 desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
                 initial_brief: None,
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
             })
             .unwrap();
 
@@ -7453,6 +7675,156 @@ mod tests {
                 .iter()
                 .any(|(m, p)| m == "PATCH" && p == "/api/v10/channels/8101/messages/9200")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clone_switch_persists_canonical_ir_and_strips_nested_envelopes() {
+        let dir = temp_dir("switch-ir");
+        let state_dir = dir.join("state");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let cfg = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": state_dir,
+            "bots": [{
+                "actor_key": "lead-work",
+                "bot": 10,
+                "display_name": "Lead Work",
+                "keychain_service": "s",
+                "keychain_account": "a"
+            }],
+            "routes": [{
+                "lane_key": "lead-work-solo",
+                "channel": 200,
+                "bot_actor": "lead-work",
+                "trust_domain": "work",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "agy",
+                    "cwd": ws,
+                    "executable": crate::platform::paths::test_dummy_executable(),
+                    "conversation": "22222222-2222-3333-4444-555555555555",
+                    "profile": 7,
+                    "worker": 6,
+                    "models": [MODEL, PLANNER],
+                    "transport": "persistent"
+                }
+            }]
+        });
+        let daemon = Arc::new(
+            ValidatedDaemon::compile(
+                DaemonConfig::from_json_bytes(&serde_json::to_vec(&cfg).unwrap()).unwrap(),
+            )
+            .unwrap(),
+        );
+        let clones = Arc::new(CloneRegistry::open(&state_dir).unwrap());
+        clones
+            .insert(CloneRecord {
+                clone_id: "c-ir-sw".to_owned(),
+                owner_bot: "lead-work".to_owned(),
+                parent_channel: 200,
+                thread_id: 9101,
+                name: "IR Switch Test".to_owned(),
+                engine: ActiveEngine::Agy,
+                model: None,
+                planner: None,
+                effort: None,
+                fast: None,
+                trust_domain: "work".to_owned(),
+                status: CloneStatus::Active,
+                engine_sessions: BTreeMap::new(),
+                last_active_engine: Some(ActiveEngine::Agy),
+                cwd: ws.clone(),
+                add_dirs: Vec::new(),
+                system_prompt_file: None,
+                sandbox: false,
+                linked_clones: BTreeSet::new(),
+                linked_roots: BTreeSet::new(),
+                created_epoch: 100,
+                archived_epoch: None,
+                watermark: 0,
+                desktop_actor: None,
+                desktop_conversation: None,
+                desktop_transcript_path: None,
+                pending_fork: false,
+                transport: Some(crate::daemon_config::TransportMode::Persistent),
+                mirror_desktop_turns: false,
+                mirror_scope: crate::daemon_config::MirrorScope::All,
+                desktop_delivery: crate::daemon_config::DesktopDeliveryMode::Pull,
+                desktop_reply_mode: crate::daemon_config::DesktopReplyMode::Manual,
+                initial_brief: Some("Keep SOP intact".to_owned()),
+                fencing_epoch: 0,
+                teleport_id: None,
+                pending_ir_hydration: false,
+            })
+            .unwrap();
+        // Seed handoff history containing a nested envelope from an earlier switch.
+        engines::record_handoff_turn(
+            &state_dir,
+            "c-ir-sw",
+            ActiveEngine::Agy,
+            "[CROSS_ENGINE_HANDOFF | from=codex | target=agy]\nold envelope\n[/CROSS_ENGINE_HANDOFF]\nActual request: preserve audit trail",
+            "Done: audit trail preserved.",
+        );
+        let ctx = DesktopIpcContext {
+            daemon: Arc::clone(&daemon),
+            hub: None,
+            telemetry: Arc::new(super::super::telemetry::DaemonTelemetry::new(&daemon)),
+            socket_path: dir.join("desktop.sock"),
+            clients: BTreeMap::new(),
+            homes: BTreeMap::new(),
+            lane_contexts: BTreeMap::new(),
+            collab_ledger: None,
+            clones: Arc::clone(&clones),
+            conv_locks: Arc::new(ConversationLocks::default()),
+            overrides: Arc::new(RuntimeOverridesStore::open(&state_dir)),
+            model_catalog: Arc::new(super::super::model_catalog::ModelCatalogStore::from_daemon(
+                &daemon,
+            )),
+            explicit_handbacks: Arc::new(super::super::peer_bus::ExplicitHandbackTracker::default()),
+            ask_store: Arc::new(super::super::ask::AskStore::new()),
+            session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+            lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
+            wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            federation: None,
+            live: Arc::new(AtomicBool::new(true)),
+            stopping: Arc::new(AtomicBool::new(false)),
+        };
+        // First switch has no native transcript -> honestly reports L3 fallback while still stripping nested envelopes.
+        let sw = handle_clone_switch_ex(&ctx, "c-ir-sw", "codex", None, None, None, false);
+        assert_eq!(sw["ok"], true, "switch failed: {sw}");
+        assert_eq!(sw["fidelity"], "L3");
+        assert!(sw["ir_events"].as_u64().unwrap() >= 1);
+        assert!(sw["ir_stripped_envelopes"].as_u64().unwrap() >= 1);
+        assert!(clones.get("c-ir-sw").unwrap().pending_ir_hydration);
+        let saved_evs = super::super::ir::IrStore::load_events(&state_dir, "c-ir-sw");
+        assert!(
+            saved_evs
+                .iter()
+                .any(|e| e.text.contains("preserve audit trail"))
+        );
+        assert!(
+            !saved_evs
+                .iter()
+                .any(|e| e.text.contains("CROSS_ENGINE_HANDOFF"))
+        );
+        // Switching again without a native transcript must NOT silently promote L3 to L2.
+        let sw_l3_again = handle_clone_switch_ex(&ctx, "c-ir-sw", "grok", None, None, None, false);
+        assert_eq!(sw_l3_again["ok"], true);
+        assert_eq!(sw_l3_again["fidelity"], "L3");
+        // Seed an L2 archive and confirm subsequent switch preserves L2 honestly.
+        let mut man = super::super::ir::IrStore::load_manifest(&state_dir, "c-ir-sw").unwrap();
+        man.fidelity = super::super::ir::FidelityLevel::L2SemanticIr;
+        super::super::ir::IrStore::save(&state_dir, &man, &saved_evs).unwrap();
+        let sw_l2 = handle_clone_switch_ex(&ctx, "c-ir-sw", "agy", None, None, None, false);
+        assert_eq!(sw_l2["ok"], true);
+        assert_eq!(sw_l2["fidelity"], "L2");
+        // Workspace cwd stays strictly free of cold IR files.
+        assert!(!ws.join("ir").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -410,6 +410,85 @@ pub(crate) fn test_abs_path(unix_path: &str) -> PathBuf {
     }
 }
 
+/// Short canonical host OS name used in Teleport manifests and cross-OS path mapping.
+pub fn host_os_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn is_safe_tool_name(tool: &str) -> bool {
+    !tool.is_empty()
+        && tool.len() <= 64
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !tool.starts_with('.')
+        && !tool.contains("..")
+}
+
+fn is_executable_candidate(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Discover a safe executable tool name in `PATH` (plus standard user bins on Unix
+/// and standard executable suffixes on Windows).
+pub fn find_tool_in_path(tool: &str) -> Option<PathBuf> {
+    let trimmed = tool.trim();
+    if !is_safe_tool_name(trimmed) {
+        return None;
+    }
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut names = vec![trimmed.to_owned()];
+    #[cfg(windows)]
+    {
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.ends_with(".exe") && !lower.ends_with(".cmd") && !lower.ends_with(".bat") {
+            names.push(format!("{trimmed}.exe"));
+            names.push(format!("{trimmed}.cmd"));
+            names.push(format!("{trimmed}.bat"));
+        }
+    }
+    let mut search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    #[cfg(unix)]
+    {
+        if let Some(home) = user_home_dir() {
+            search_dirs.push(home.join(".local/bin"));
+        }
+        search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        search_dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    for dir in search_dirs {
+        for name in &names {
+            let cand = dir.join(name);
+            if is_executable_candidate(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +539,15 @@ mod tests {
         let picked = find_windows_store_codex_in_root(&root).unwrap();
         assert_eq!(picked, v2.join("resources").join("codex.exe"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn find_tool_in_path_rejects_traversal_and_reports_host_os() {
+        assert!(find_tool_in_path("../sh").is_none());
+        assert!(find_tool_in_path("/bin/sh").is_none());
+        assert!(find_tool_in_path("").is_none());
+        assert!(matches!(host_os_name(), "macos" | "linux" | "windows"));
+        #[cfg(unix)]
+        assert!(find_tool_in_path("sh").is_some());
     }
 }

@@ -13,6 +13,8 @@ All notable changes to BatonBird are documented here by version tag.
   - Show `Other` tier counts in both V2 and legacy embed `Overview` summaries whenever `Other > 0`.
 - **Docs alignment (`README.md`, `README.zh-CN.md`, `docs/daemon.md`, `docs/recipes/scheduled-jobs.md`, `skills/batonbird/SKILL.md`)**:
   - Update version references to `v0.23.2`, replace stale `Disabled` with `Tier` in the 5-view `/jobs` lists, and document the adaptive `Tier` sub-filters.
+- **Test stability (`src/daemon/federation/tests.rs`)**:
+  - Replace hardcoded `observed_at` timestamps in `v0220_control_rpc_hides_spawn_clone_sanitizes_jobs_dispatches_and_force_refreshes_quota` with timestamps relative to the current UTC epoch so the fixture no longer expires after 24 hours.
 
 ## `v0.23.1`
 

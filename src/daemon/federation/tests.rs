@@ -2729,11 +2729,14 @@ fn v0220_control_rpc_hides_spawn_clone_sanitizes_jobs_dispatches_and_force_refre
     );
     let grok_cache = dir.join("grok-quota.json");
     let codex_cache = dir.join("codex-quota.json");
+    let now_epoch = crate::live_trace::now_epoch_secs();
+    let fresh_ts_1 = crate::daemon::wake::format_utc_rfc3339(now_epoch.saturating_sub(300));
+    let fresh_ts_2 = crate::daemon::wake::format_utc_rfc3339(now_epoch.saturating_sub(60));
     fs::write(
         &grok_cache,
         serde_json::to_vec(&json!({
             "windows": [{"remaining_percent": 60}],
-            "observed_at": "2026-12-30T08:00:00Z"
+            "observed_at": fresh_ts_1
         }))
         .unwrap(),
     )
@@ -2742,7 +2745,7 @@ fn v0220_control_rpc_hides_spawn_clone_sanitizes_jobs_dispatches_and_force_refre
         &codex_cache,
         serde_json::to_vec(&json!({
             "windows": [{"remaining_percent": 80}],
-            "observed_at": "2026-12-30T08:00:00Z"
+            "observed_at": fresh_ts_1
         }))
         .unwrap(),
     )
@@ -2923,7 +2926,7 @@ fn v0220_control_rpc_hides_spawn_clone_sanitizes_jobs_dispatches_and_force_refre
         &grok_cache,
         serde_json::to_vec(&json!({
             "windows": [{"remaining_percent": 45}],
-            "observed_at": "2026-12-30T08:05:00Z"
+            "observed_at": fresh_ts_2
         }))
         .unwrap(),
     )

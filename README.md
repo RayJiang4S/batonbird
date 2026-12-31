@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.1-2563EB?style=flat-square" alt="Version v0.23.1"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.2-2563EB?style=flat-square" alt="Version v0.23.2"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -59,15 +59,15 @@ Your assistant runs `batonbird init --check-env --json`, checks installed CLIs, 
 ```sh
 # 1a. Fast path (Apple Silicon macOS): download prebuilt binaries
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.1-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.2-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.23.1-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.23.1-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.23.1-macos-arm64
+install -m 755 /tmp/batonbird-v0.23.2-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.23.2-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.23.2-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. Windows x64 (PowerShell): download prebuilt archive
-# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.1-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
+# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.2-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
 # Expand-Archive -Path "$env:TEMP\batonbird.zip" -DestinationPath "$env:LOCALAPPDATA\BatonBird\bin" -Force
 # Remove-Item "$env:TEMP\batonbird.zip"
 
@@ -95,7 +95,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## Why BatonBird
 
-| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.23.1`) |
+| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.23.2`) |
 | :--- | :--- | :--- | :--- |
 | **Runtime footprint** | Local terminal session | Node.js / Python + extra deps | **Single ~9.8 MB Rust binary** (7 crates + `libc`) |
 | **Mid-turn `Steer`** | Manual Ctrl-C or wait | Cancels and restarts the turn | **Native `turn/steer`** (`codex app-server`, `agy acp`) |
@@ -156,7 +156,7 @@ Seven owner-only ephemeral slash commands (`flags: 64`) registered on a single c
 - `/quota` — flat Components V2 overview (`v0.13.3`–`v0.22.0`) with 10-block colored progress bars for AGY (Gemini + Claude/GPT), Codex (`app-server`), and Grok (native PTY `/usage`), 5-minute SWR keepalive, `quota.disabled_pools` hot-reloadable pool opt-out, automatic hiding of stray unlogged-in binaries, and cross-node `force: true` refresh.
 - `/model` — zero-parameter card for live model, reasoning effort, fast mode, and engine switching on headless lanes (with two-step cross-engine confirmation), plus bidirectional timestamped LWW desktop model switching on `desktop_pull` lanes (`v0.20.1`).
 - `/stop` — interrupts active headless turns or engages the collaboration brake.
-- `/jobs` — multi-node (`same_owner`) scheduled-jobs dashboard (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with node switcher, dual cadence/recency sub-filters, `🟢 T0 / 🔵 T1 / 🟣 T2` tier dots, generic short `engine` tags, sanitized remote entries, one-click local/remote issue dispatch, and pending persistent one-shot wakes (`batonbird wake add|list|cancel`).
+- `/jobs` — multi-node (`same_owner`) scheduled-jobs dashboard (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with node switcher, cadence/recency/adaptive tier sub-filters (`v0.23.2`), `🟢 T0 / 🔵 T1 / 🟣 T2` tier dots, generic short `engine` tags, sanitized remote entries, one-click local/remote issue dispatch, and pending persistent one-shot wakes (`batonbird wake add|list|cancel`).
 - `/compact [focus]` — owner-only native compaction on idle private 1:1 channels and clone threads with before/after context watermarks.
 - `/cmd <command> [prompt]` — dynamic autocomplete filtered per active engine.
 
@@ -192,7 +192,7 @@ Supporting mobile polish:
 - **Lightweight observability (`v0.8.5` / `v0.10.5`)**: serve-mode `super::emit` events carry millisecond `ts` timestamps, `status --stats --json` and `/v1/federation/health` expose 12 lock-free `runtime_stats` counters, a safe in-place 16 MiB `stdout.log` rotator preserves open `launchd` file descriptors, read-only Discord scope checks retry transient flakes (`3` backoff retries + explicit owner notice), and long replies stay segmented inline up to `12,000` chars (`delivery.max_inline_chars`) with 0-token section TOCs on overflow.
 - **Clone-to-root peer routing (`v0.10.5`)**: optional `peer_bus.clone_to_root_policy` (`owner_only` default, `allowlist` + `allow_clone_to_roots`, or `same_domain`) lets Clone Threads reach same-domain root bots in 1 hop while keeping cross-owner clone-to-clone links explicit (`clone link`) and `family_restricted` / `shared_room` permanently locked.
 
-### 6. Windows Native PAL, Reverse-WSS & Smooth Upgrades (`v0.16`–`v0.23.1`)
+### 6. Windows Native PAL, Reverse-WSS & Smooth Upgrades (`v0.16`–`v0.23.2`)
 - **Windows native PAL (`v0.17.0`–`v0.20.5`)**: `src/platform/` abstracts Named Pipes, Job Objects, Credential Manager, `statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`, `BATONBIRD_HOME` isolation, and hermetic `sidecar install` `--socket` pinning.
 - **Same-owner multi-node Reverse-WSS (`v0.18.0`–`v0.23.1`)**: modular `src/daemon/federation/` connects outbound-only spoke nodes (zero inbound ports) for exact cross-node `/status`, `/model`, `/quota`, `/stop`, `/compact`, `/cmd`, `/jobs` (with sanitized entries & remote issue dispatch), and Live Cockpit Idle Overview while isolating `cross_owner_peer` nodes and surfacing non-sensitive `source_trust_domain` / `target_trust_domain` diagnostics on `403` denials.
 - **Trusted human delegates (`v0.19.0`)**: optional `trusted_delegates` (max `4`, explicit `@Bot`, speaker-attributed headers, JSONL `acting_user` + `resource_owner` audit trail, zero approval/hook bypass).

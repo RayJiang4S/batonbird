@@ -855,9 +855,11 @@ annotation inside `[User Attachments]`).
   `"force": true` on `PATH_CONTROL_QUOTA`.
 - **Multi-node `/jobs` dashboard**: Supports `same_owner` node switcher (`All`
   or individual node; `cross_owner_peer` stays isolated), 5 views (`Overview`,
-  `Issues`, `Cadence`, `Recent`, `Disabled`) with a header `🔄 Refresh`
-  accessory, dual sub-filters (Cadence: `Frequent` / `Daily` / `Weekly` /
-  `Monthly/Long`; Recent: `Today` / `3d` / `7d` / `Older/New`), 3-color tier
+  `Cadence`, `Recent`, `Tier`, `Issues`) with a header `🔄 Refresh`
+  accessory, sub-filters (Cadence: `Frequent` / `Daily` / `Weekly` /
+  `Monthly/Long`; Recent: `Today` / `3d` / `7d` / `Older/New`; adaptive Tier in
+  `v0.23.2`: `All` / `T0 (N)` / `T1 (N)` / `T2 (N)`, plus `Other (N)` when
+  present or selected), 3-color tier
   dots (`🟢 T0` / `🔵 T1` / `🟣 T2`), sanitized generic short `engine` tags
   from job JSON (zero hardcoded vendor names), sanitized remote entries (no
   `last_log`), and one-click local/remote issue dispatch

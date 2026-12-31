@@ -45,7 +45,7 @@ When asked to set up or initialize BatonBird:
   - `/status [current|all]` (context watermark; remote `/status` omits local-only `Spawn Clone`).
   - `/quota` (flat V2 bars, 5m SWR, hides stray unlogged-in binaries, honors `quota.disabled_pools`, cross-node `force: true` refresh).
   - `/model` (headless engine switches require two-step confirm; desktop routes support bidirectional timestamped LWW model switches via `USER_INPUT.created_at`; Orchestrator ACP hides non-switchable effort row).
-  - `/jobs` (multi-node `same_owner` switcher, 5 views with `🔄 Refresh`, Cadence/Recent sub-filters, `🟢 T0 / 🔵 T1 / 🟣 T2` dots, generic short `engine` tags, sanitized remote entries, one-click local/remote issue dispatch, plus conditional pending `wake` items).
+  - `/jobs` (multi-node `same_owner` switcher, 5 views with `🔄 Refresh`, Cadence/Recent/adaptive Tier sub-filters, `🟢 T0 / 🔵 T1 / 🟣 T2` dots, generic short `engine` tags, sanitized remote entries, one-click local/remote issue dispatch, plus conditional pending `wake` items).
   - `/stop`, `/compact [focus]` (AGY headless & Codex persistent), and `/cmd <command> [prompt]` (AGY: `goal`/`plan`/`grill-me`/`boost`/`learn`; Codex persistent: `review`/`plan`).
 - **Desktop / Sidecar consumer**:
   - `batonbird wait <actor> --replace` (auto-reconnects across restarts; exits with `mode: "desktop_push"` when Sidecar push is enabled).

@@ -213,7 +213,19 @@ fn valid_jobs_view(s: &str) -> bool {
 fn valid_jobs_subfilter(s: &str) -> bool {
     matches!(
         s,
-        "all" | "rt" | "day" | "wk" | "mo" | "today" | "3d" | "7d" | "old"
+        "all"
+            | "rt"
+            | "day"
+            | "wk"
+            | "mo"
+            | "today"
+            | "3d"
+            | "7d"
+            | "old"
+            | "t0"
+            | "t1"
+            | "t2"
+            | "other"
     )
 }
 
@@ -1207,6 +1219,127 @@ mod tests {
             assert!(
                 parse_button_interaction(&btn_frame(2, bad, json!([]), "1"), guild, owner)
                     .is_none(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_jobs_tier_subfilters_and_rejects_unknown_tokens() {
+        let guild = Id::new(3).unwrap();
+        let owner = Id::new(1).unwrap();
+        let frame = |comp_type: u64, custom_id: &str, values: Value| {
+            json!({
+                "t": "INTERACTION_CREATE",
+                "d": {
+                    "id": "9100",
+                    "application_id": "40",
+                    "token": "tok",
+                    "type": 3,
+                    "guild_id": "3",
+                    "channel_id": "200",
+                    "message": {"id": "556", "flags": 32768, "content": ""},
+                    "member": {"user": {"id": "1", "bot": false}},
+                    "data": {"component_type": comp_type, "custom_id": custom_id, "values": values}
+                }
+            })
+        };
+
+        for sub in ["all", "t0", "t1", "t2", "other"] {
+            let cid = format!("bb:jobs_sub:tier:{sub}:all:all");
+            let parsed = parse_button_interaction(&frame(2, &cid, json!([])), guild, owner)
+                .unwrap_or_else(|| panic!("expected valid {cid}"));
+            assert_eq!(
+                parsed.action,
+                ButtonAction::JobsSubfilter {
+                    view: "tier".to_owned(),
+                    subfilter: sub.to_owned(),
+                    node: "all".to_owned(),
+                    owner: "all".to_owned(),
+                }
+            );
+        }
+
+        assert_eq!(
+            parse_button_interaction(
+                &frame(3, "bb:jobs_node:tier:t1:all", json!(["node-b"])),
+                guild,
+                owner,
+            )
+            .unwrap()
+            .action,
+            ButtonAction::JobsNode {
+                view: "tier".to_owned(),
+                subfilter: "t1".to_owned(),
+                node: "node-b".to_owned(),
+                owner: "all".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_button_interaction(
+                &frame(3, "bb:jobs_owner:tier:t2:node-b", json!(["worker-a"])),
+                guild,
+                owner,
+            )
+            .unwrap()
+            .action,
+            ButtonAction::JobsOwner {
+                view: "tier".to_owned(),
+                subfilter: "t2".to_owned(),
+                node: "node-b".to_owned(),
+                owner: "worker-a".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_button_interaction(
+                &frame(2, "bb:jobs_refresh:tier:other:all:all", json!([])),
+                guild,
+                owner,
+            )
+            .unwrap()
+            .action,
+            ButtonAction::JobsRefresh {
+                view: "tier".to_owned(),
+                subfilter: "other".to_owned(),
+                node: "all".to_owned(),
+                owner: "all".to_owned(),
+            }
+        );
+        assert_eq!(
+            parse_button_interaction(
+                &frame(3, "bb:jobs_dispatch:tier:t0:all:all", json!(["job-1"])),
+                guild,
+                owner,
+            )
+            .unwrap()
+            .action,
+            ButtonAction::JobsDispatch {
+                view: "tier".to_owned(),
+                subfilter: "t0".to_owned(),
+                node: "all".to_owned(),
+                owner: "all".to_owned(),
+                target_node: None,
+                job_id: "job-1".to_owned(),
+            }
+        );
+
+        for bad in [
+            "bb:jobs_sub:tier:t3:all:all",
+            "bb:jobs_sub:tier:../bad:all:all",
+            "bb:jobs_refresh:tier:t3:all:all",
+        ] {
+            assert!(
+                parse_button_interaction(&frame(2, bad, json!([])), guild, owner).is_none(),
+                "expected rejection for {bad}"
+            );
+        }
+        for bad in [
+            "bb:jobs_node:tier:t3:all",
+            "bb:jobs_owner:tier:../bad:node-b",
+            "bb:jobs_dispatch:tier:t3:all:all",
+        ] {
+            assert!(
+                parse_button_interaction(&frame(3, bad, json!(["x"])), guild, owner).is_none(),
                 "expected rejection for {bad}"
             );
         }

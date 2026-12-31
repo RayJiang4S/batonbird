@@ -1,6 +1,6 @@
 # Recipe: Scheduled Jobs Dashboard (`/jobs`) & Delayed Wakes
 
-Browse your local and `same_owner` remote scheduled-job JSON inventory directly inside Discord with `/jobs` — zero LLM tokens, dual cadence/recency sub-filters, tier indicators (`🟢 T0 / 🔵 T1 / 🟣 T2`), generic short `engine` tags, and one-click owner dispatch to investigate failing jobs.
+Browse your local and `same_owner` remote scheduled-job JSON inventory directly inside Discord with `/jobs` — zero LLM tokens, triple cadence/recency/adaptive tier sub-filters, tier indicators (`🟢 T0 / 🔵 T1 / 🟣 T2`), generic short `engine` tags, and one-click owner dispatch to investigate failing jobs.
 
 For one-off reminders or delayed follow-ups inside a running assistant, pair `/jobs` with persistent `batonbird wake`.
 
@@ -57,9 +57,10 @@ Notes:
 ## 2. Sub-Filters in Discord `/jobs`
 
 - **Node Switcher** (shown automatically when `same_owner` peers are configured): `All` or a specific node.
-- **5 Views**: `Overview`, `Issues`, `Cadence`, `Recent`, `Disabled` (plus a compact `🔄 Refresh` header accessory).
+- **5 Views**: `Overview`, `Cadence`, `Recent`, `Tier`, `Issues` (plus a compact `🔄 Refresh` header accessory).
 - **Cadence sub-filters**: `All`, `Frequent`, `Daily`, `Weekly`, `Monthly/Long`.
 - **Recent sub-filters**: `All`, `Today`, `3d`, `7d`, `Older/New`.
+- **Tier sub-filters (`v0.23.2`)**: `All`, `🟢 T0 (N)`, `🔵 T1 (N)`, `🟣 T2 (N)` (plus adaptive `⚪ Other (N)` when custom tiers exist or are selected).
 
 ## 3. One-Shot Delayed Wakes (`batonbird wake`)
 

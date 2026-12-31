@@ -98,6 +98,16 @@ impl CadenceFilter {
             (Self::MonthlyLong, Locale::ZhCn) => "🗓️ 月/长期",
         }
     }
+
+    fn heading_in(self, locale: Locale) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Realtime => JobCadence::Realtime.heading_in(locale),
+            Self::Daily => JobCadence::Daily.heading_in(locale),
+            Self::Weekly => JobCadence::Weekly.heading_in(locale),
+            Self::MonthlyLong => locale.pick("🗓️ Monthly / Long-Term", "🗓️ 每月 / 长期"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,6 +166,64 @@ impl RecentFilter {
             (Self::ThreeDays, Locale::ZhCn) => "近3天",
             (Self::Week, Locale::ZhCn) => "本周",
             (Self::Older, Locale::ZhCn) => "更早/未跑",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TierFilter {
+    All,
+    T0,
+    T1,
+    T2,
+    Other,
+}
+
+impl TierFilter {
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "t0" => Self::T0,
+            "t1" => Self::T1,
+            "t2" => Self::T2,
+            "other" => Self::Other,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::T0 => "t0",
+            Self::T1 => "t1",
+            Self::T2 => "t2",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn target_tier(self) -> Option<JobTier> {
+        match self {
+            Self::All => None,
+            Self::T0 => Some(JobTier::T0),
+            Self::T1 => Some(JobTier::T1),
+            Self::T2 => Some(JobTier::T2),
+            Self::Other => Some(JobTier::Other),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn matches(self, t: JobTier) -> bool {
+        self.target_tier().is_none_or(|target| target == t)
+    }
+
+    fn button_label_in(self, count: usize, locale: Locale) -> String {
+        match (self, locale) {
+            (Self::All, Locale::En) => "All".to_owned(),
+            (Self::All, Locale::ZhCn) => "全部".to_owned(),
+            (Self::T0, _) => format!("🟢 T0 ({count})"),
+            (Self::T1, _) => format!("🔵 T1 ({count})"),
+            (Self::T2, _) => format!("🟣 T2 ({count})"),
+            (Self::Other, Locale::En) => format!("⚪ Other ({count})"),
+            (Self::Other, Locale::ZhCn) => format!("⚪ 其他 ({count})"),
         }
     }
 }
@@ -1100,6 +1168,7 @@ pub fn build_jobs_panel_with_wakes_in(
                 let mut t0 = 0usize;
                 let mut t1 = 0usize;
                 let mut t2 = 0usize;
+                let mut t_other = 0usize;
                 let mut c_rt = 0usize;
                 let mut c_day = 0usize;
                 let mut c_wk = 0usize;
@@ -1111,7 +1180,7 @@ pub fn build_jobs_panel_with_wakes_in(
                         JobTier::T0 => t0 += 1,
                         JobTier::T1 => t1 += 1,
                         JobTier::T2 => t2 += 1,
-                        JobTier::Other => {}
+                        JobTier::Other => t_other += 1,
                     }
                     match j.cadence {
                         JobCadence::Realtime => c_rt += 1,
@@ -1122,17 +1191,25 @@ pub fn build_jobs_panel_with_wakes_in(
                     }
                     *by_owner.entry(j.owner.as_str()).or_insert(0) += 1;
                 }
+                let other_tier_part = if t_other > 0 {
+                    match locale {
+                        Locale::En => format!(" · ⚪ Other `{t_other}`"),
+                        Locale::ZhCn => format!(" · ⚪ 其他 `{t_other}`"),
+                    }
+                } else {
+                    String::new()
+                };
                 desc.push_str(&match locale {
                     Locale::En => format!(
                         "**Active `{}`** · Disabled `{disabled_count}`\n\
-                         **By tier**: 🟢 T0 `{t0}` · 🔵 T1 `{t1}` · 🟣 T2 `{t2}`\n\
+                         **By tier**: 🟢 T0 `{t0}` · 🔵 T1 `{t1}` · 🟣 T2 `{t2}`{other_tier_part}\n\
                          **By cadence**: ⚡ Frequent `{c_rt}` · 📅 Daily `{c_day}` · 📆 Weekly `{c_wk}` · 🗓️ Monthly/Long `{}`",
                         active.len(),
                         c_mo + c_lt
                     ),
                     Locale::ZhCn => format!(
                         "**运行中 `{}` 项** · 已停用 `{disabled_count}` 项\n\
-                         **按档位**：🟢 T0 零 Token `{t0}` · 🔵 T1 轻量 `{t1}` · 🟣 T2 强模型 `{t2}`\n\
+                         **按档位**：🟢 T0 零 Token `{t0}` · 🔵 T1 轻量 `{t1}` · 🟣 T2 强模型 `{t2}`{other_tier_part}\n\
                          **按周期**：⚡ 高频 `{c_rt}` · 📅 每日 `{c_day}` · 📆 每周 `{c_wk}` · 🗓️ 月/长期 `{}`",
                         active.len(),
                         c_mo + c_lt
@@ -1495,6 +1572,7 @@ pub fn build_jobs_v2_dashboard_in(
     let subfilter = match view {
         JobsView::Cadence => CadenceFilter::parse(subfilter_raw).as_str(),
         JobsView::Recent => RecentFilter::parse(subfilter_raw).as_str(),
+        JobsView::Tier => TierFilter::parse(subfilter_raw).as_str(),
         _ => "all",
     };
 
@@ -1555,10 +1633,25 @@ pub fn build_jobs_v2_dashboard_in(
         });
     }
     let total_node_active = scoped_entries.len();
+    let owner = if owner != "all" && !owner_counts.contains_key(owner) {
+        "all"
+    } else {
+        owner
+    };
     let active: Vec<&JobEntry> = scoped_entries
         .into_iter()
         .filter(|j| owner == "all" || j.owner == owner)
         .collect();
+    let (mut t0_count, mut t1_count, mut t2_count, mut t_other_count) =
+        (0usize, 0usize, 0usize, 0usize);
+    for j in &active {
+        match j.tier {
+            JobTier::T0 => t0_count += 1,
+            JobTier::T1 => t1_count += 1,
+            JobTier::T2 => t2_count += 1,
+            JobTier::Other => t_other_count += 1,
+        }
+    }
     let show_node_tag = has_remotes && node_scope == "all";
     let show_owner_tag = owner == "all";
 
@@ -1834,6 +1927,29 @@ pub fn build_jobs_v2_dashboard_in(
         })
         .collect();
         rows.push(json!({ "type": 1, "components": btns }));
+    } else if view == JobsView::Tier {
+        let tf = TierFilter::parse(subfilter);
+        let mut items = vec![
+            (TierFilter::All, active.len()),
+            (TierFilter::T0, t0_count),
+            (TierFilter::T1, t1_count),
+            (TierFilter::T2, t2_count),
+        ];
+        if t_other_count > 0 || tf == TierFilter::Other {
+            items.push((TierFilter::Other, t_other_count));
+        }
+        let btns: Vec<Value> = items
+            .into_iter()
+            .map(|(item, cnt)| {
+                json!({
+                    "type": 2,
+                    "style": if item == tf { 1 } else { 2 },
+                    "label": item.button_label_in(cnt, locale),
+                    "custom_id": format!("bb:jobs_sub:tier:{}:{node_scope}:{owner}", item.as_str())
+                })
+            })
+            .collect();
+        rows.push(json!({ "type": 1, "components": btns }));
     }
 
     // Issue Dispatch Select (local `<job_id>` + remote `<node_id>:<job_id>`).
@@ -1970,16 +2086,9 @@ pub fn build_jobs_v2_dashboard_in(
     } else {
         match view {
             JobsView::Overview => {
-                let (mut t0, mut t1, mut t2) = (0usize, 0usize, 0usize);
                 let (mut c_rt, mut c_day, mut c_wk, mut c_mo) = (0usize, 0usize, 0usize, 0usize);
                 let mut by_owner: BTreeMap<String, usize> = BTreeMap::new();
                 for j in &active {
-                    match j.tier {
-                        JobTier::T0 => t0 += 1,
-                        JobTier::T1 => t1 += 1,
-                        JobTier::T2 => t2 += 1,
-                        JobTier::Other => {}
-                    }
                     match j.cadence {
                         JobCadence::Realtime => c_rt += 1,
                         JobCadence::Daily => c_day += 1,
@@ -1988,16 +2097,24 @@ pub fn build_jobs_v2_dashboard_in(
                     }
                     *by_owner.entry(j.owner.clone()).or_insert(0) += 1;
                 }
+                let other_tier_part = if t_other_count > 0 {
+                    match locale {
+                        Locale::En => format!(" · ⚪ Other `{t_other_count}`"),
+                        Locale::ZhCn => format!(" · ⚪ 其他 `{t_other_count}`"),
+                    }
+                } else {
+                    String::new()
+                };
                 let mut hdr = match locale {
                     Locale::En => format!(
                         "**Active `{}`** · Disabled `{disabled_total}`\n\
-                         **By tier**: 🟢 T0 `{t0}` · 🔵 T1 `{t1}` · 🟣 T2 `{t2}`\n\
+                         **By tier**: 🟢 T0 `{t0_count}` · 🔵 T1 `{t1_count}` · 🟣 T2 `{t2_count}`{other_tier_part}\n\
                          **By cadence**: ⚡ Frequent `{c_rt}` · 📅 Daily `{c_day}` · 📆 Weekly `{c_wk}` · 🗓️ Mo/Long `{c_mo}`",
                         active.len()
                     ),
                     Locale::ZhCn => format!(
                         "**运行中 `{}` 项** · 已停用 `{disabled_total}` 项\n\
-                         **按档位**：🟢 T0 零 Token `{t0}` · 🔵 T1 轻量 `{t1}` · 🟣 T2 强模型 `{t2}`\n\
+                         **按档位**：🟢 T0 零 Token `{t0_count}` · 🔵 T1 轻量 `{t1_count}` · 🟣 T2 强模型 `{t2_count}`{other_tier_part}\n\
                          **按频率**：⚡ 高频 `{c_rt}` · 📅 每日 `{c_day}` · 📆 每周 `{c_wk}` · 🗓️ 月/长期 `{c_mo}`",
                         active.len()
                     ),
@@ -2113,12 +2230,16 @@ pub fn build_jobs_v2_dashboard_in(
                     if group.is_empty() {
                         continue;
                     }
-                    lines.push(match locale {
-                        Locale::En => format!("**{} ({})**", cad.heading_in(locale), group.len()),
-                        Locale::ZhCn => {
-                            format!("**{}（{}）**", cad.heading_in(locale), group.len())
-                        }
-                    });
+                    if cf == CadenceFilter::All {
+                        lines.push(match locale {
+                            Locale::En => {
+                                format!("**{} ({})**", cad.heading_in(locale), group.len())
+                            }
+                            Locale::ZhCn => {
+                                format!("**{}（{}）**", cad.heading_in(locale), group.len())
+                            }
+                        });
+                    }
                     for j in group {
                         lines.push(format_job_line_with_node(
                             j,
@@ -2130,14 +2251,31 @@ pub fn build_jobs_v2_dashboard_in(
                     }
                 }
                 let hdr = if lines.is_empty() {
-                    Some(
-                        locale
-                            .pick(
-                                "No active jobs match this cadence filter.",
-                                "当前频率筛选下暂无运行中任务。",
-                            )
-                            .to_owned(),
-                    )
+                    let mut msg = locale
+                        .pick(
+                            "No active jobs match this cadence filter.",
+                            "当前频率筛选下暂无运行中任务。",
+                        )
+                        .to_owned();
+                    if !status_notes.is_empty() {
+                        msg.push_str("\n\n");
+                        msg.push_str(&status_notes.join("\n"));
+                    }
+                    Some(msg)
+                } else if cf != CadenceFilter::All {
+                    let mut h = match locale {
+                        Locale::En => {
+                            format!("**{} · `{}` job(s)**", cf.heading_in(locale), lines.len())
+                        }
+                        Locale::ZhCn => {
+                            format!("**{} · `{}` 项**", cf.heading_in(locale), lines.len())
+                        }
+                    };
+                    if !status_notes.is_empty() {
+                        h.push('\n');
+                        h.push_str(&status_notes.join("\n"));
+                    }
+                    Some(h)
                 } else if !status_notes.is_empty() {
                     Some(status_notes.join("\n"))
                 } else {
@@ -2190,31 +2328,81 @@ pub fn build_jobs_v2_dashboard_in(
                 (hdr, lines)
             }
             JobsView::Tier => {
-                let mut lines = Vec::new();
-                for tier in [JobTier::T0, JobTier::T1, JobTier::T2, JobTier::Other] {
-                    let group: Vec<&JobEntry> =
-                        active.iter().copied().filter(|j| j.tier == tier).collect();
-                    if group.is_empty() {
-                        continue;
-                    }
-                    lines.push(match locale {
-                        Locale::En => format!("**{} ({})**", tier.heading_in(locale), group.len()),
-                        Locale::ZhCn => {
-                            format!("**{}（{}）**", tier.heading_in(locale), group.len())
+                let tf = TierFilter::parse(subfilter);
+                if let Some(target) = tf.target_tier() {
+                    let lines: Vec<String> = active
+                        .iter()
+                        .copied()
+                        .filter(|j| j.tier == target)
+                        .map(|j| {
+                            format_job_line_with_node(
+                                j,
+                                show_owner_tag,
+                                show_node_tag,
+                                daemon,
+                                locale,
+                            )
+                        })
+                        .collect();
+                    let hdr = if lines.is_empty() {
+                        let mut msg = locale
+                            .pick(
+                                "No active jobs match this tier filter.",
+                                "当前档位筛选下暂无运行中任务。",
+                            )
+                            .to_owned();
+                        if !status_notes.is_empty() {
+                            msg.push_str("\n\n");
+                            msg.push_str(&status_notes.join("\n"));
                         }
-                    });
-                    for j in group {
-                        lines.push(format_job_line_with_node(
-                            j,
-                            show_owner_tag,
-                            show_node_tag,
-                            daemon,
-                            locale,
-                        ));
+                        Some(msg)
+                    } else {
+                        let mut h = match locale {
+                            Locale::En => format!(
+                                "**{} · `{}` job(s)**",
+                                target.heading_in(locale),
+                                lines.len()
+                            ),
+                            Locale::ZhCn => {
+                                format!("**{} · `{}` 项**", target.heading_in(locale), lines.len())
+                            }
+                        };
+                        if !status_notes.is_empty() {
+                            h.push('\n');
+                            h.push_str(&status_notes.join("\n"));
+                        }
+                        Some(h)
+                    };
+                    (hdr, lines)
+                } else {
+                    let mut lines = Vec::new();
+                    for tier in [JobTier::T0, JobTier::T1, JobTier::T2, JobTier::Other] {
+                        let group: Vec<&JobEntry> =
+                            active.iter().copied().filter(|j| j.tier == tier).collect();
+                        if group.is_empty() {
+                            continue;
+                        }
+                        lines.push(match locale {
+                            Locale::En => {
+                                format!("**{} ({})**", tier.heading_in(locale), group.len())
+                            }
+                            Locale::ZhCn => {
+                                format!("**{}（{}）**", tier.heading_in(locale), group.len())
+                            }
+                        });
+                        for j in group {
+                            lines.push(format_job_line_with_node(
+                                j,
+                                show_owner_tag,
+                                show_node_tag,
+                                daemon,
+                                locale,
+                            ));
+                        }
                     }
+                    let hdr = (!status_notes.is_empty()).then(|| status_notes.join("\n"));
+                    (hdr, lines)
                 }
-                let hdr = (!status_notes.is_empty()).then(|| status_notes.join("\n"));
-                (hdr, lines)
             }
             JobsView::Issues => {
                 if issues.is_empty() {
@@ -2809,5 +2997,369 @@ mod tests {
                 .unwrap()
                 .contains("Pending One-Shot Wakes")
         );
+    }
+
+    #[test]
+    fn jobs_tier_subfilter_adaptive_buttons_sticky_header_and_overview_other() {
+        let now = 1_800_000_000i64;
+        let mk = |id: &str, owner: &str, tier: JobTier, health: JobHealth| JobEntry {
+            id: id.to_owned(),
+            owner: owner.to_owned(),
+            title: format!("Job {id}"),
+            tier,
+            engine: Some("local-script".to_owned()),
+            cadence: JobCadence::Daily,
+            nature: JobNature::Watch,
+            enabled: true,
+            cron: "0 9 * * *".to_owned(),
+            last_status: Some(if health == JobHealth::Failed {
+                "FAILED".to_owned()
+            } else {
+                "OK".to_owned()
+            }),
+            last_timestamp: None,
+            last_time_short: Some("12-30 09:00".to_owned()),
+            last_run_epoch: Some(now - 600),
+            last_rc: Some(i64::from(health == JobHealth::Failed)),
+            last_log: None,
+            health,
+            node_id: None,
+            owner_label_override: None,
+        };
+
+        // 1. Default without `Other` tier: 4 adaptive buttons with live counts.
+        let mut entries: Vec<JobEntry> = (1..=12)
+            .map(|i| mk(&format!("t0-{i:02}"), "bot-a", JobTier::T0, JobHealth::Ok))
+            .collect();
+        entries.push(mk("t1-01", "bot-a", JobTier::T1, JobHealth::Ok));
+        let snap_no_other = JobsSnapshot {
+            entries: entries.clone(),
+            source_missing: false,
+        };
+        let store = super::super::pagination::PaginationStore::new();
+        let tier_card = build_jobs_v2_dashboard_in(
+            &snap_no_other,
+            &[],
+            "all",
+            JobsView::Tier,
+            "t0",
+            "all",
+            now,
+            None,
+            Locale::ZhCn,
+            Some(&store),
+            &[],
+        );
+        let tier_rows: Vec<&Value> = tier_card[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == 1)
+            .collect();
+        let tier_btns = tier_rows[2]["components"].as_array().unwrap();
+        assert_eq!(tier_btns.len(), 4);
+        assert_eq!(tier_btns[0]["label"], "全部");
+        assert_eq!(tier_btns[0]["style"], 2);
+        assert_eq!(tier_btns[1]["label"], "🟢 T0 (12)");
+        assert_eq!(tier_btns[1]["style"], 1);
+        assert_eq!(tier_btns[1]["custom_id"], "bb:jobs_sub:tier:t0:all:all");
+        assert_eq!(tier_btns[2]["label"], "🔵 T1 (1)");
+        assert_eq!(tier_btns[3]["label"], "🟣 T2 (0)");
+
+        // Sticky header persists on page 2 with exact 10/2 split (no header counted as list item).
+        let body1 = tier_card[0]["components"][0]["components"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(body1.contains("**🟢 T0 零 Token 本地哨兵 · `12` 项**"));
+        assert!(body1.contains("Job t0-10"));
+        assert!(!body1.contains("Job t0-11"));
+        let nav_row = tier_rows.last().unwrap()["components"].as_array().unwrap();
+        assert_eq!(nav_row[1]["label"], "第 1/2 页");
+        let tok = nav_row[2]["custom_id"]
+            .as_str()
+            .unwrap()
+            .split(':')
+            .nth(3)
+            .unwrap();
+        let page2 = store.render_page("jobs", tok, 2).unwrap();
+        let body2 = page2[0]["components"][0]["components"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(body2.contains("**🟢 T0 零 Token 本地哨兵 · `12` 项**"));
+        assert!(body2.contains("Job t0-11"));
+        assert!(body2.contains("Job t0-12"));
+        assert!(!body2.contains("Job t0-10"));
+
+        // Empty selected tier shows dedicated empty-state message.
+        let empty_t2 = build_jobs_v2_dashboard_in(
+            &snap_no_other,
+            &[],
+            "all",
+            JobsView::Tier,
+            "t2",
+            "all",
+            now,
+            None,
+            Locale::En,
+            Some(&store),
+            &[],
+        );
+        assert!(
+            empty_t2
+                .to_string()
+                .contains("No active jobs match this tier filter.")
+        );
+
+        // Selecting `other` even with 0 items keeps the 5th button visible so user sees active state.
+        let sel_empty_other = build_jobs_v2_dashboard_in(
+            &snap_no_other,
+            &[],
+            "all",
+            JobsView::Tier,
+            "other",
+            "all",
+            now,
+            None,
+            Locale::En,
+            Some(&store),
+            &[],
+        );
+        let sel_rows: Vec<&Value> = sel_empty_other[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == 1)
+            .collect();
+        let sel_btns = sel_rows[2]["components"].as_array().unwrap();
+        assert_eq!(sel_btns.len(), 5);
+        assert_eq!(sel_btns[4]["label"], "⚪ Other (0)");
+        assert_eq!(sel_btns[4]["style"], 1);
+
+        // 2. With `Other > 0`, multi-node, issue dispatch, and pagination: 5th button appears and stays <= 40 V2 components.
+        entries.push(mk("oth-01", "bot-a", JobTier::Other, JobHealth::Failed));
+        let snap_with_other = JobsSnapshot {
+            entries,
+            source_missing: false,
+        };
+        let remote = parse_remote_node_jobs(
+            "node-b",
+            &Ok(json!({
+                "ok": true,
+                "source_missing": false,
+                "disabled_count": 0,
+                "pending_wakes_count": 0,
+                "entries": [{
+                    "id": "rem-01",
+                    "owner": "worker-b",
+                    "owner_label": "Worker B",
+                    "title": "Remote Job",
+                    "tier": "T1",
+                    "cron": "0 9 * * *",
+                    "enabled": true,
+                    "health": "ok"
+                }]
+            })),
+        );
+        let full_card = build_jobs_v2_dashboard_in(
+            &snap_with_other,
+            std::slice::from_ref(&remote),
+            "all",
+            JobsView::Tier,
+            "t0",
+            "all",
+            now,
+            None,
+            Locale::En,
+            Some(&store),
+            &[],
+        );
+        let full_count = crate::components_v2::count_v2_components(&full_card);
+        assert!(
+            full_count <= crate::components_v2::MAX_V2_COMPONENTS,
+            "expected <= 40 components, got {full_count}"
+        );
+        let full_rows: Vec<&Value> = full_card[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == 1)
+            .collect();
+        assert_eq!(full_rows.len(), 6);
+        assert_eq!(full_rows[3]["components"].as_array().unwrap().len(), 5);
+        assert_eq!(full_rows[3]["components"][4]["label"], "⚪ Other (1)");
+
+        // 3. Overview displays `Other` count in both V2 and legacy embed when > 0.
+        let ov_v2 = build_jobs_v2_dashboard_in(
+            &snap_with_other,
+            &[],
+            "all",
+            JobsView::Overview,
+            "all",
+            "all",
+            now,
+            None,
+            Locale::En,
+            Some(&store),
+            &[],
+        );
+        assert!(ov_v2.to_string().contains("⚪ Other `1`"));
+        let (ov_embed, _) = build_jobs_panel_with_wakes_in(
+            &snap_with_other,
+            JobsView::Overview,
+            "all",
+            None,
+            Locale::ZhCn,
+            &[],
+        );
+        assert!(
+            ov_embed["description"]
+                .as_str()
+                .unwrap()
+                .contains("⚪ 其他 `1`")
+        );
+
+        // `TierFilter::matches` sanity check.
+        assert!(TierFilter::All.matches(JobTier::Other));
+        assert!(TierFilter::T0.matches(JobTier::T0));
+        assert!(!TierFilter::T0.matches(JobTier::T1));
+        assert!(TierFilter::Other.matches(JobTier::Other));
+    }
+
+    #[test]
+    fn jobs_node_switch_normalizes_orphan_owner_and_cadence_single_filter_pins_header() {
+        let now = 1_800_000_000i64;
+        let entries: Vec<JobEntry> = (1..=11)
+            .map(|i| JobEntry {
+                id: format!("loc-{i:02}"),
+                owner: "local-bot".to_owned(),
+                title: format!("Daily {i:02}"),
+                tier: JobTier::T0,
+                engine: None,
+                cadence: JobCadence::Daily,
+                nature: JobNature::Watch,
+                enabled: true,
+                cron: "0 9 * * *".to_owned(),
+                last_status: Some("OK".to_owned()),
+                last_timestamp: None,
+                last_time_short: Some("12-30 09:00".to_owned()),
+                last_run_epoch: Some(now - 3600),
+                last_rc: Some(0),
+                last_log: None,
+                health: JobHealth::Ok,
+                node_id: None,
+                owner_label_override: None,
+            })
+            .collect();
+        let local_snap = JobsSnapshot {
+            entries,
+            source_missing: false,
+        };
+        let remote = parse_remote_node_jobs(
+            "node-b",
+            &Ok(json!({
+                "ok": true,
+                "source_missing": false,
+                "disabled_count": 0,
+                "pending_wakes_count": 0,
+                "entries": [{
+                    "id": "rem-1",
+                    "owner": "remote-bot",
+                    "owner_label": "Remote Bot",
+                    "title": "Remote Daily",
+                    "tier": "T1",
+                    "cron": "0 8 * * *",
+                    "enabled": true,
+                    "health": "ok"
+                }]
+            })),
+        );
+        let store = super::super::pagination::PaginationStore::new();
+
+        // Switching to `node-b` with stale `local-bot` resets owner to `all`.
+        let switched = build_jobs_v2_dashboard_in(
+            &local_snap,
+            std::slice::from_ref(&remote),
+            "node-b",
+            JobsView::Overview,
+            "all",
+            "local-bot",
+            now,
+            None,
+            Locale::En,
+            Some(&store),
+            &[],
+        );
+        let s = switched.to_string();
+        assert!(s.contains("**Active `1`**"), "{s}");
+        assert!(s.contains("Remote Bot `1`"), "{s}");
+        assert!(!s.contains("No active jobs in this filter"), "{s}");
+        assert!(s.contains("bb:jobs_view:overview:node-b:all"), "{s}");
+        assert!(s.contains("bb:jobs_refresh:overview:all:node-b:all"), "{s}");
+        let rows: Vec<&Value> = switched[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == 1)
+            .collect();
+        let owner_opts = rows[1]["components"][0]["options"].as_array().unwrap();
+        assert_eq!(owner_opts[0]["value"], "all");
+        assert_eq!(owner_opts[0]["default"], true);
+
+        let switched_tier = build_jobs_v2_dashboard_in(
+            &local_snap,
+            std::slice::from_ref(&remote),
+            "node-b",
+            JobsView::Tier,
+            "t1",
+            "local-bot",
+            now,
+            None,
+            Locale::En,
+            Some(&store),
+            &[],
+        );
+        let st = switched_tier.to_string();
+        assert!(st.contains("Remote Daily"), "{st}");
+        assert!(st.contains("bb:jobs_sub:tier:t1:node-b:all"), "{st}");
+
+        // Single-filter `Cadence` pins heading in header_block across pages.
+        let cad = build_jobs_v2_dashboard_in(
+            &local_snap,
+            &[],
+            "all",
+            JobsView::Cadence,
+            "day",
+            "all",
+            now,
+            None,
+            Locale::En,
+            Some(&store),
+            &[],
+        );
+        let cad_body1 = cad[0]["components"][0]["components"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(cad_body1.contains("**📅 Daily · `11` job(s)**"));
+        assert!(cad_body1.contains("Daily 10"));
+        assert!(!cad_body1.contains("Daily 11"));
+        let cad_rows: Vec<&Value> = cad[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == 1)
+            .collect();
+        let tok = cad_rows.last().unwrap()["components"][2]["custom_id"]
+            .as_str()
+            .unwrap()
+            .split(':')
+            .nth(3)
+            .unwrap();
+        let cad_p2 = store.render_page("jobs", tok, 2).unwrap();
+        let cad_body2 = cad_p2[0]["components"][0]["components"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(cad_body2.contains("**📅 Daily · `11` job(s)**"));
+        assert!(cad_body2.contains("Daily 11"));
+        assert!(!cad_body2.contains("Daily 10"));
     }
 }

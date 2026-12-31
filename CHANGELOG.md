@@ -2,6 +2,18 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.23.2`
+
+- **Adaptive `/jobs` `Tier` sub-filter row (`src/daemon/jobs.rs`, `src/discord_interactions.rs`)**:
+  - Add `TierFilter { All, T0, T1, T2, Other }` reusing `bb:jobs_sub:tier:<all|t0|t1|t2|other>:<node>:<owner>` and extend `valid_jobs_subfilter` with `"t0" | "t1" | "t2" | "other"`.
+  - Render 4 compact buttons with live counts by default (`All`, `T0 (N)`, `T1 (N)`, `T2 (N)`), dynamically appending `Other (N)` as a 5th button only when `Other > 0` or currently selected, while staying well within Discord's 40-component Components V2 budget (28/40 worst case across multi-node + dispatch + pagination).
+- **`/jobs` multi-node filter polish (`src/daemon/jobs.rs`)**:
+  - Normalize stale `owner` filters back to `"all"` when switching nodes if the previous owner is absent from the target node's active jobs, preventing false empty lists and keeping dropdown defaults accurate.
+  - Pin single-filter headings and totals into `header_block` for both `Tier` and `Cadence` views (matching `Recent`) so pagination preserves context across pages.
+  - Show `Other` tier counts in both V2 and legacy embed `Overview` summaries whenever `Other > 0`.
+- **Docs alignment (`README.md`, `README.zh-CN.md`, `docs/daemon.md`, `docs/recipes/scheduled-jobs.md`, `skills/batonbird/SKILL.md`)**:
+  - Update version references to `v0.23.2`, replace stale `Disabled` with `Tier` in the 5-view `/jobs` lists, and document the adaptive `Tier` sub-filters.
+
 ## `v0.23.1`
 
 - **Cooperative cross-platform graceful shutdown IPC (`src/daemon/telemetry.rs`, `src/desktop_pull/ipc.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/cli.rs`, `src/daemon/mod.rs`)**:

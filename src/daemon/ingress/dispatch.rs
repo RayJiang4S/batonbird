@@ -25,15 +25,186 @@ use crate::{
     lane_runtime::AttachmentMeta,
     live_trace::now_epoch_secs,
     presentation::CodeAttachment,
-    preview::{DiscordPreview, WebhookSendOutcome},
+    preview::{ChannelWebhookCreds, DiscordPreview, WebhookSendOutcome},
 };
 use serde_json::json;
 use std::{
     num::NonZeroU64 as Id,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
+
+pub(crate) const VOICE_PLACEHOLDER_DELAY: Duration = Duration::from_millis(800);
+
+#[derive(Clone, Debug)]
+pub(crate) struct VoicePlaceholderAnchor {
+    pub(crate) target: ResolvedIngressTarget,
+    pub(crate) delay: Duration,
+}
+
+#[derive(Clone)]
+struct PostedPlaceholder {
+    api: Arc<DiscordPreview>,
+    creds: ChannelWebhookCreds,
+    message_id: Id,
+    parent_channel: Id,
+    thread_id: Option<Id>,
+    actor_key: String,
+    target_channel_id: u64,
+}
+
+enum PlaceholderPhase {
+    Pending,
+    Posting,
+    Posted(PostedPlaceholder),
+    Settled,
+}
+
+/// Race-free coordinator between the 0.8s L3 webhook placeholder timer and STT completion.
+/// Transitions strictly follow `Pending -> Posting -> Posted | Settled` so STT finishing
+/// before or during a placeholder POST can never leave an orphaned message behind.
+struct VoicePlaceholderHandle {
+    shared: Arc<(Mutex<PlaceholderPhase>, Condvar)>,
+}
+
+impl VoicePlaceholderHandle {
+    fn spawn(
+        req_id: &str,
+        ctx: &DesktopIpcContext,
+        echo_store: &Arc<TranscriptEchoStore>,
+        anchor: VoicePlaceholderAnchor,
+        locale: Locale,
+    ) -> Option<Self> {
+        let api = find_client_for_target(ctx, &anchor.target)?;
+        let channel_id = Id::new(anchor.target.channel_id())?;
+        let parent_channel =
+            Id::new(anchor.target.webhook_parent_channel_id()).unwrap_or(channel_id);
+        let thread_id = anchor.target.webhook_thread_id().and_then(Id::new);
+        let actor_key = match &anchor.target {
+            ResolvedIngressTarget::SoloRoute { actor_key, .. } => actor_key.clone(),
+            ResolvedIngressTarget::ActiveClone { owner_bot, .. } => owner_bot.clone(),
+        };
+        let owner_id = ctx.daemon.config.owner;
+        let delay = anchor.delay;
+        let shared = Arc::new((Mutex::new(PlaceholderPhase::Pending), Condvar::new()));
+        let shared_bg = Arc::clone(&shared);
+        let echo_bg = Arc::clone(echo_store);
+        let _ = std::thread::Builder::new()
+            .name(format!("ingress-ph-{req_id}"))
+            .spawn(move || {
+                let fire_at = Instant::now() + delay;
+                // 0ms immediate typing indicator (skipped only if already settled).
+                let still_pending = shared_bg
+                    .0
+                    .lock()
+                    .ok()
+                    .is_some_and(|g| matches!(*g, PlaceholderPhase::Pending));
+                if still_pending {
+                    let _ = api.trigger_typing(channel_id);
+                }
+                let proceed = {
+                    let (lock, cvar) = &*shared_bg;
+                    let Ok(mut g) = lock.lock() else {
+                        return;
+                    };
+                    loop {
+                        if !matches!(*g, PlaceholderPhase::Pending) {
+                            return;
+                        }
+                        let Some(rem) = fire_at.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        let (next, res) =
+                            cvar.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+                        g = next;
+                        if !matches!(*g, PlaceholderPhase::Pending) {
+                            return;
+                        }
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                    *g = PlaceholderPhase::Posting;
+                    true
+                };
+                if !proceed {
+                    return;
+                }
+                let echo_cache = echo_bg.webhook_cache();
+                let Some(creds) = echo_cache.resolve_webhook(&api, &actor_key, parent_channel)
+                else {
+                    // 403 cooldown or webhook unavailable: keep 0ms typing only, no Bot placeholder.
+                    if let Ok(mut g) = shared_bg.0.lock() {
+                        *g = PlaceholderPhase::Settled;
+                        shared_bg.1.notify_all();
+                    }
+                    return;
+                };
+                let profile = echo_cache.get_or_fetch_owner_profile(&api, owner_id);
+                let owner_name = profile
+                    .as_ref()
+                    .map(|p| p.display_name.as_str())
+                    .unwrap_or_else(|| locale.pick("Owner", "主人"));
+                let avatar_url = profile.as_ref().and_then(|p| p.avatar_url.as_deref());
+                let username = format_webhook_echo_username(owner_name, true, locale);
+                let content = locale.pick("-# 🎙️ Transcribing voice…", "-# 🎙️ 正在转写语音…");
+                let outcome = api.send_webhook_message(
+                    &creds,
+                    channel_id,
+                    thread_id,
+                    &username,
+                    avatar_url,
+                    content,
+                    FLAG_SUPPRESS_NOTIFICATIONS,
+                    &[],
+                    &[],
+                );
+                if let Ok(mut g) = shared_bg.0.lock() {
+                    *g = match outcome {
+                        WebhookSendOutcome::Sent(mid) => {
+                            PlaceholderPhase::Posted(PostedPlaceholder {
+                                api,
+                                creds,
+                                message_id: mid,
+                                parent_channel,
+                                thread_id,
+                                actor_key,
+                                target_channel_id: channel_id.get(),
+                            })
+                        }
+                        WebhookSendOutcome::NotFoundOrInvalid => {
+                            echo_cache.invalidate_webhook(&actor_key, parent_channel.get());
+                            PlaceholderPhase::Settled
+                        }
+                        WebhookSendOutcome::Failed => PlaceholderPhase::Settled,
+                    };
+                    shared_bg.1.notify_all();
+                }
+            });
+        Some(Self { shared })
+    }
+
+    fn take_or_cancel(self) -> Option<PostedPlaceholder> {
+        let (lock, cvar) = &*self.shared;
+        let mut g = lock.lock().ok()?;
+        while matches!(*g, PlaceholderPhase::Posting) {
+            g = cvar.wait(g).ok()?;
+        }
+        let prev = std::mem::replace(&mut *g, PlaceholderPhase::Settled);
+        cvar.notify_all();
+        match prev {
+            PlaceholderPhase::Posted(posted) => Some(posted),
+            _ => None,
+        }
+    }
+}
+
+fn cleanup_placeholder(posted: PostedPlaceholder) {
+    let _ = posted
+        .api
+        .delete_webhook_message(&posted.creds, posted.message_id, posted.thread_id);
+}
 
 /// Produce a strictly ASCII-safe multipart filename matching native Discord voice messages
 /// (`voice-message.<ext>`) so localized mobile filenames never trip `build_multipart_body`.
@@ -70,6 +241,7 @@ pub(crate) struct IngressDispatchJob {
     pub(crate) direct_text: Option<String>,
     pub(crate) audio: Option<IngressAudioInput>,
     pub(crate) pre_resolved: Option<(ResolvedIngressTarget, &'static str, bool)>,
+    pub(crate) placeholder_anchor: Option<VoicePlaceholderAnchor>,
     pub(crate) soft_warn: Option<SoftWarnInfo>,
     pub(crate) started: Instant,
 }
@@ -141,6 +313,132 @@ fn format_webhook_echo_username(owner_name: &str, is_audio: bool, locale: Locale
     }
 }
 
+fn build_webhook_echo_payload(
+    echo_store: &TranscriptEchoStore,
+    channel: Id,
+    text: &str,
+    audio_transcript: Option<&AudioTranscriptResult>,
+    is_audio: bool,
+    is_steer: bool,
+    locale: Locale,
+) -> (String, Vec<serde_json::Value>) {
+    if is_audio
+        && let Some(tr) = audio_transcript
+        && let Some(pair) =
+            media::build_transcript_echo_payload(echo_store, channel.get(), tr, is_steer, locale)
+    {
+        return pair;
+    }
+    if is_steer {
+        let hdr = match (is_audio, locale) {
+            (true, Locale::ZhCn) => "-# 🎙️ 已融入当前回合",
+            (true, Locale::En) => "-# 🎙️ Steered into active turn",
+            (false, Locale::ZhCn) => "-# ⌨️ 已融入当前回合",
+            (false, Locale::En) => "-# ⌨️ Steered into active turn",
+        };
+        return (clip_blockquote_for_header(hdr, text), Vec::new());
+    }
+    let body: String = text.trim().chars().take(1800).collect();
+    let quoted: String = body
+        .lines()
+        .map(|l| format!("> {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (quoted, Vec::new())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_or_patch_echo_message(
+    api: &DiscordPreview,
+    echo_store: &TranscriptEchoStore,
+    actor_key: &str,
+    owner_id: Id,
+    parent_channel: Id,
+    thread_id: Option<Id>,
+    channel: Id,
+    text: &str,
+    audio_transcript: Option<&AudioTranscriptResult>,
+    is_audio: bool,
+    is_steer: bool,
+    attachment: Option<&CodeAttachment>,
+    placeholder: Option<PostedPlaceholder>,
+    locale: Locale,
+) -> Option<Id> {
+    if let Some(ph) = placeholder {
+        let echo_cache = echo_store.webhook_cache();
+        let (wh_content, wh_components) = build_webhook_echo_payload(
+            echo_store,
+            channel,
+            text,
+            audio_transcript,
+            is_audio,
+            is_steer,
+            locale,
+        );
+        let att_slice = attachment.map(std::slice::from_ref).unwrap_or(&[]);
+        match api.edit_webhook_message(
+            &ph.creds,
+            ph.message_id,
+            ph.thread_id,
+            &wh_content,
+            &wh_components,
+            att_slice,
+        ) {
+            WebhookSendOutcome::Sent(mid) => return Some(mid),
+            WebhookSendOutcome::NotFoundOrInvalid => {
+                echo_cache.invalidate_webhook(&ph.actor_key, ph.parent_channel.get());
+                let _ = crate::daemon::emit(json!({
+                    "ingress_webhook_fallback": true,
+                    "channel": channel.get(),
+                    "reason": "placeholder_patch_invalid",
+                }));
+            }
+            WebhookSendOutcome::Failed => {
+                if let Some(att) = attachment {
+                    let _ = crate::daemon::emit(json!({
+                        "ingress_audio_echo_fallback": true,
+                        "channel": channel.get(),
+                        "bytes": att.bytes.len(),
+                    }));
+                    match api.edit_webhook_message(
+                        &ph.creds,
+                        ph.message_id,
+                        ph.thread_id,
+                        &wh_content,
+                        &wh_components,
+                        &[],
+                    ) {
+                        WebhookSendOutcome::Sent(mid) => return Some(mid),
+                        WebhookSendOutcome::NotFoundOrInvalid => {
+                            echo_cache.invalidate_webhook(&ph.actor_key, ph.parent_channel.get());
+                        }
+                        WebhookSendOutcome::Failed => {
+                            cleanup_placeholder(ph);
+                        }
+                    }
+                } else {
+                    cleanup_placeholder(ph);
+                }
+            }
+        }
+    }
+    send_echo_message(
+        api,
+        echo_store,
+        actor_key,
+        owner_id,
+        parent_channel,
+        thread_id,
+        channel,
+        text,
+        audio_transcript,
+        is_audio,
+        is_steer,
+        attachment,
+        locale,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_echo_message(
     api: &DiscordPreview,
@@ -169,33 +467,15 @@ pub(crate) fn send_echo_message(
     // Plan A: Owner-branded Channel Webhook (`BatonBird Voice Echo`, L3 silent, zero mentions).
     if let Some(creds) = echo_cache.resolve_webhook(api, actor_key, parent_channel) {
         let username = format_webhook_echo_username(owner_name, is_audio, locale);
-        let (wh_content, wh_components) = if is_audio
-            && let Some(tr) = audio_transcript
-            && let Some(pair) = media::build_transcript_echo_payload(
-                echo_store,
-                channel.get(),
-                tr,
-                is_steer,
-                locale,
-            ) {
-            pair
-        } else if is_steer {
-            let hdr = match (is_audio, locale) {
-                (true, Locale::ZhCn) => "-# 🎙️ 已融入当前回合",
-                (true, Locale::En) => "-# 🎙️ Steered into active turn",
-                (false, Locale::ZhCn) => "-# ⌨️ 已融入当前回合",
-                (false, Locale::En) => "-# ⌨️ Steered into active turn",
-            };
-            (clip_blockquote_for_header(hdr, text), Vec::new())
-        } else {
-            let body: String = text.trim().chars().take(1800).collect();
-            let quoted: String = body
-                .lines()
-                .map(|l| format!("> {l}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            (quoted, Vec::new())
-        };
+        let (wh_content, wh_components) = build_webhook_echo_payload(
+            echo_store,
+            channel,
+            text,
+            audio_transcript,
+            is_audio,
+            is_steer,
+            locale,
+        );
         match api.send_webhook_message(
             &creds,
             channel,
@@ -523,6 +803,7 @@ pub(crate) fn process_ingress_job(
 
     // 1. Resolve text via STT (for audio) or direct text payload.
     let mut audio_transcript: Option<AudioTranscriptResult> = None;
+    let mut placeholder_handle: Option<VoicePlaceholderHandle> = None;
     let raw_text = if let Some(ref audio) = job.audio {
         if !media_cfg.audio.enabled {
             let _ = crate::daemon::emit(json!({
@@ -549,6 +830,10 @@ pub(crate) fn process_ingress_job(
             );
             return;
         }
+        if let Some(anchor) = job.placeholder_anchor.clone() {
+            placeholder_handle =
+                VoicePlaceholderHandle::spawn(&job.request_id, ctx, echo_store, anchor, locale);
+        }
         let meta = AttachmentMeta {
             id: Id::new(next_local_msg_id().max(1)).expect("nonzero"),
             filename: audio.filename.clone(),
@@ -566,6 +851,11 @@ pub(crate) fn process_ingress_job(
             }
             AudioPreprocessOutcome::Failed { reason }
             | AudioPreprocessOutcome::Skipped { reason } => {
+                if let Some(ph) = placeholder_handle.take()
+                    && let Some(posted) = ph.take_or_cancel()
+                {
+                    cleanup_placeholder(posted);
+                }
                 let _ = crate::daemon::emit(json!({
                     "ingress_stt_failed": true,
                     "request_id": job.request_id,
@@ -624,6 +914,11 @@ pub(crate) fn process_ingress_job(
                     target_name,
                     target_domain,
                 }) => {
+                    if let Some(ph) = placeholder_handle.take()
+                        && let Some(posted) = ph.take_or_cancel()
+                    {
+                        cleanup_placeholder(posted);
+                    }
                     let _ = crate::daemon::emit(json!({
                         "ingress_route_denied": true,
                         "request_id": job.request_id,
@@ -646,6 +941,11 @@ pub(crate) fn process_ingress_job(
                     return;
                 }
                 Some(RouteResolution::ExplicitForbidden) | None => {
+                    if let Some(ph) = placeholder_handle.take()
+                        && let Some(posted) = ph.take_or_cancel()
+                    {
+                        cleanup_placeholder(posted);
+                    }
                     on_route_resolved(None, "forbidden", false);
                     if let Some(ref audio) = job.audio {
                         media::retain::retain_and_cleanup_temp_async(
@@ -665,6 +965,18 @@ pub(crate) fn process_ingress_job(
 
     on_route_resolved(Some(target.clone()), route_source, in_target_channel);
 
+    // Finalize any 0.8s placeholder: reuse for in-place PATCH when staying on the same channel,
+    // or DELETE immediately with zero residue on Strategy Y cross-channel redirects.
+    let posted_placeholder = placeholder_handle.take().and_then(|ph| ph.take_or_cancel());
+    let reusable_placeholder = match posted_placeholder {
+        Some(p) if p.target_channel_id == target.channel_id() => Some(p),
+        Some(p) => {
+            cleanup_placeholder(p);
+            None
+        }
+        None => None,
+    };
+
     let is_audio = job.audio.is_some();
     let audio_bytes_len = job.audio.as_ref().map(|a| a.size).unwrap_or(0);
     let actor_label = target.actor_or_clone_id().to_owned();
@@ -683,6 +995,9 @@ pub(crate) fn process_ingress_job(
     // 3. Emit L3 silent echo (with `.m4a` if <= 9.5 MiB) and dispatch internally.
     let synth_id = next_local_msg_id();
     let Some(api) = find_client_for_target(ctx, &target) else {
+        if let Some(p) = reusable_placeholder {
+            cleanup_placeholder(p);
+        }
         if let Some(ref audio) = job.audio {
             media::retain::retain_and_cleanup_temp_async(
                 media_cfg,
@@ -697,6 +1012,9 @@ pub(crate) fn process_ingress_job(
         return;
     };
     let Some(channel_id) = Id::new(target.channel_id()) else {
+        if let Some(p) = reusable_placeholder {
+            cleanup_placeholder(p);
+        }
         if let Some(ref audio) = job.audio {
             media::retain::retain_and_cleanup_temp_async(
                 media_cfg,
@@ -738,7 +1056,7 @@ pub(crate) fn process_ingress_job(
                         SteerOutcome::Steered
                     )
             });
-            let echo_msg_id = send_echo_message(
+            let echo_msg_id = send_or_patch_echo_message(
                 &api,
                 echo_store,
                 webhook_actor_key,
@@ -751,6 +1069,7 @@ pub(crate) fn process_ingress_job(
                 is_audio,
                 steered,
                 audio_att.as_ref(),
+                reusable_placeholder,
                 locale,
             );
             if !steered {
@@ -793,7 +1112,7 @@ pub(crate) fn process_ingress_job(
                     ctx.session_pool.try_steer(clone_id, &final_prompt, locale),
                     SteerOutcome::Steered
                 );
-            let echo_msg_id = send_echo_message(
+            let echo_msg_id = send_or_patch_echo_message(
                 &api,
                 echo_store,
                 webhook_actor_key,
@@ -806,6 +1125,7 @@ pub(crate) fn process_ingress_job(
                 is_audio,
                 steered,
                 audio_att.as_ref(),
+                reusable_placeholder,
                 locale,
             );
             if !steered {

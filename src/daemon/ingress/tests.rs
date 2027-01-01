@@ -2570,3 +2570,501 @@ fn screen_header_thread_isolation_and_leading_icon_only_stripping() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn voice_placeholder_fast_skip_slow_patch_redirect_fail_delete_and_403_cooldown() {
+    #[derive(Clone)]
+    struct PhReq {
+        method: String,
+        path: String,
+        content_type: String,
+        body: String,
+    }
+    struct PhMockMw {
+        calls: Arc<Mutex<Vec<PhReq>>>,
+        next_msg_id: Arc<AtomicU64>,
+        delete_status: Arc<Mutex<u16>>,
+        webhook_403_channels: Arc<Mutex<BTreeSet<String>>>,
+    }
+    impl ureq::middleware::Middleware for PhMockMw {
+        fn handle(
+            &self,
+            req: ureq::http::Request<ureq::SendBody<'_>>,
+            _next: ureq::middleware::MiddlewareNext<'_>,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let method = req.method().as_str().to_owned();
+            let path = req
+                .uri()
+                .path_and_query()
+                .map(|p| p.as_str().to_owned())
+                .unwrap_or_else(|| req.uri().path().to_owned());
+            let ct = req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let mut buf = Vec::new();
+            let _ = req.into_body().into_reader().read_to_end(&mut buf);
+            let body = String::from_utf8_lossy(&buf).into_owned();
+            self.calls.lock().unwrap().push(PhReq {
+                method: method.clone(),
+                path: path.clone(),
+                content_type: ct,
+                body,
+            });
+            if method == "GET" && path == "/api/v10/users/@me" {
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(r#"{"id":"10","bot":true}"#))
+                    .unwrap());
+            }
+            if method == "GET" && path == "/api/v10/users/1" {
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(
+                        r#"{"id":"1","username":"owner","global_name":"OwnerDisplay","avatar":"av1"}"#,
+                    ))
+                    .unwrap());
+            }
+            if path.ends_with("/typing") {
+                return Ok(ureq::http::Response::builder()
+                    .status(204)
+                    .body(ureq::Body::builder().data(""))
+                    .unwrap());
+            }
+            if path.ends_with("/webhooks") {
+                if self
+                    .webhook_403_channels
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|ch| path.contains(&format!("/channels/{ch}/webhooks")))
+                {
+                    return Ok(ureq::http::Response::builder()
+                        .status(403)
+                        .body(ureq::Body::builder().data(r#"{"code":50013}"#))
+                        .unwrap());
+                }
+                if method == "GET" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data("[]"))
+                        .unwrap());
+                }
+                let wh_id = if path.contains("/channels/100/") {
+                    "7100"
+                } else {
+                    "7200"
+                };
+                let wh_json = format!(r#"{{"id":"{wh_id}","token":"tok-{wh_id}"}}"#);
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(wh_json))
+                    .unwrap());
+            }
+            if method == "DELETE" && path.contains("/webhooks/") {
+                let st = *self.delete_status.lock().unwrap();
+                return Ok(ureq::http::Response::builder()
+                    .status(st)
+                    .body(ureq::Body::builder().data(""))
+                    .unwrap());
+            }
+            if method == "PATCH" && path.contains("/webhooks/") {
+                let mid = path
+                    .split("/messages/")
+                    .nth(1)
+                    .unwrap_or("90001")
+                    .split('?')
+                    .next()
+                    .unwrap_or("90001");
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(format!(r#"{{"id":"{mid}"}}"#)))
+                    .unwrap());
+            }
+            let mid = self
+                .next_msg_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(ureq::http::Response::builder()
+                .status(200)
+                .body(ureq::Body::builder().data(format!(r#"{{"id":"{mid}"}}"#)))
+                .unwrap())
+        }
+    }
+
+    let dir = unique_dir("voice-ph");
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let long_transcript = "语音长文本测试。".repeat(80); // > 500 chars -> expand button
+
+    let stt_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stt_addr = stt_listener.local_addr().unwrap();
+    let script = vec![
+        (200u16, "快速消息".to_owned(), 0u64),
+        (200u16, long_transcript, 220u64),
+        (200u16, "Alpha，帮我查磁盘".to_owned(), 220u64),
+        (400u16, "bad".to_owned(), 220u64),
+        (200u16, "降级测试".to_owned(), 220u64),
+    ];
+    let stt_thread = thread::spawn(move || {
+        for (status, text, delay_ms) in script {
+            let (mut sock, _) = stt_listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let cl: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut have = buf.len() - (header_end + 4);
+            while have < cl {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                have += n;
+            }
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            let body = if status == 200 {
+                json!({ "text": text }).to_string()
+            } else {
+                json!({ "error": text }).to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                if status == 200 { "OK" } else { "Bad Request" },
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+
+    let doc = json!({
+        "version": 1,
+        "locale": "zh-CN",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "desktop_socket": dir.join("desktop.sock"),
+        "bots": [
+            {"actor_key": "coordinator", "bot": 10, "display_name": "👑 Alpha", "keychain_service": "s", "keychain_account": "a"},
+            {"actor_key": "builder", "bot": 20, "display_name": "🔧 Builder", "keychain_service": "s", "keychain_account": "b"}
+        ],
+        "routes": [
+            {
+                "lane_key": "coordinator-solo",
+                "channel": 100,
+                "bot_actor": "coordinator",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-c"), "conversation": "11111111-2222-3333-4444-555555555555"}
+            },
+            {
+                "lane_key": "builder-solo",
+                "channel": 200,
+                "bot_actor": "builder",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-b"), "conversation": "22222222-2222-3333-4444-555555555555"}
+            }
+        ],
+        "media": {
+            "audio": {
+                "enabled": true,
+                "providers": [{
+                    "kind": "openai_compatible",
+                    "base_url": format!("http://{stt_addr}/v1"),
+                    "model": "mock-stt"
+                }]
+            }
+        },
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18499",
+            "aliases": {"builder": ["工匠"]},
+            "tokens": [{
+                "id": "phone-personal",
+                "token_env": "BATONBIRD_TEST_PH_TOK",
+                "default_target": "coordinator",
+                "allowed_trust_domains": ["personal"],
+                "allow_clones": true
+            }]
+        }
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let secret = b"super-secret-placeholder-token-at-least-32-bytes-long!".to_vec();
+    let tok_cfg = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+    let tokens = IngressTokenRegistry::from_fixtures(vec![(tok_cfg, secret.clone())]);
+
+    let calls = Arc::new(Mutex::new(Vec::<PhReq>::new()));
+    let delete_status = Arc::new(Mutex::new(204u16));
+    let webhook_403_channels = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+    let api = Arc::new(
+        DiscordPreview::connect(
+            PreviewHttp::fixture(PhMockMw {
+                calls: Arc::clone(&calls),
+                next_msg_id: Arc::new(AtomicU64::new(900_000)),
+                delete_status: Arc::clone(&delete_status),
+                webhook_403_channels: Arc::clone(&webhook_403_channels),
+            }),
+            Id::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let clones = Arc::new(CloneRegistry::open(&dir.join("state")).unwrap());
+    clones
+        .insert(mk_headless_clone(
+            "clone-ph-1",
+            "builder",
+            200,
+            9401,
+            "占位线程测试",
+            "personal",
+            dir.clone(),
+        ))
+        .unwrap();
+
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: None,
+        telemetry: Arc::new(crate::daemon::telemetry::DaemonTelemetry::new(&daemon)),
+        socket_path: dir.join("d.sock"),
+        clients: BTreeMap::from([
+            ("coordinator".to_owned(), Arc::clone(&api)),
+            ("builder".to_owned(), Arc::clone(&api)),
+        ]),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones,
+        conv_locks: Arc::new(crate::daemon::turn::ConversationLocks::default()),
+        overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+            &dir.join("state"),
+        )),
+        model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        explicit_handbacks: Arc::new(crate::daemon::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(crate::daemon::ask::AskStore::open(&dir.join("state")).unwrap()),
+        session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(crate::daemon::wake::WakeStore::open(&dir.join("state")).unwrap()),
+        image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
+        federation: None,
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+    let mut raw_state =
+        IngressServerState::new(ctx, Arc::new(TranscriptEchoStore::new()), tokens).unwrap();
+    raw_state.placeholder_delay = Duration::from_millis(60);
+    let state = Arc::new(raw_state);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth_hdr = format!("Bearer {}", String::from_utf8_lossy(&secret));
+
+    let send_voice = |hdr: &str, idem: &str| -> (u16, Value) {
+        let mut mp = Vec::new();
+        mp.extend_from_slice(
+            format!(
+                "--PHBOUND\r\nContent-Disposition: form-data; name=\"screen_header\"\r\n\r\n{hdr}\r\n"
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(
+            format!(
+                "--PHBOUND\r\nContent-Disposition: form-data; name=\"idempotency_key\"\r\n\r\n{idem}\r\n"
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(
+            b"--PHBOUND\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"voice.m4a\"\r\nContent-Type: audio/m4a\r\n\r\n\x00\x00\x00\x18ftypM4A \x01\x02\x03\x04\r\n--PHBOUND--\r\n",
+        );
+        let mut raw = format!(
+            "POST /v1/ingress/voice HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: multipart/form-data; boundary=PHBOUND\r\nContent-Length: {}\r\n\r\n",
+            mp.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&mp);
+        let st = Arc::clone(&state);
+        let l = listener.try_clone().unwrap();
+        let h = thread::spawn(move || {
+            let (sock, _) = l.accept().unwrap();
+            handle_connection(sock, st);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&raw).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        h.join().unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, serde_json::from_str(body).unwrap())
+    };
+    let wait_until = |pred: &dyn Fn(&[PhReq]) -> bool| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            let snap = calls.lock().unwrap().clone();
+            if pred(&snap) {
+                return snap;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        calls.lock().unwrap().clone()
+    };
+
+    // 1. Fast STT (< 60ms): typing fired, NO placeholder posted, single normal webhook echo.
+    let (s1, b1) = send_voice("# 🔧·工匠", "ph-1");
+    assert_eq!(s1, 202);
+    assert_eq!(b1["target_id"], "builder");
+    let _ = wait_until(&|cs| {
+        cs.iter()
+            .any(|r| r.method == "POST" && r.path.contains("/webhooks/7200/"))
+    });
+    thread::sleep(Duration::from_millis(100));
+    let c1 = calls.lock().unwrap().clone();
+    assert!(c1.iter().any(|r| r.path == "/api/v10/channels/200/typing"));
+    assert!(
+        !c1.iter().any(|r| r.body.contains("正在转写语音")),
+        "fast STT must not post placeholder: {:?}",
+        c1.iter().map(|r| (&r.method, &r.path)).collect::<Vec<_>>()
+    );
+    assert!(
+        !c1.iter()
+            .any(|r| r.method == "PATCH" && r.path.contains("/webhooks/"))
+    );
+
+    // 2. Slow STT (> 60ms) in clone thread: placeholder POST (?thread_id=9401) -> in-place PATCH
+    //    with `with_components=true`, `thread_id=9401`, `attachments`, and `voice-message.m4a`.
+    calls.lock().unwrap().clear();
+    let (s2, b2) = send_voice("占位线程测试\n# 🔧·工匠", "ph-2");
+    assert_eq!(s2, 202);
+    assert_eq!(b2["target_id"], "clone-ph-1");
+    assert_eq!(b2["in_target_channel"], true);
+    let c2 = wait_until(&|cs| {
+        cs.iter()
+            .any(|r| r.method == "PATCH" && r.path.contains("/webhooks/7200/"))
+    });
+    assert!(c2.iter().any(|r| r.path == "/api/v10/channels/9401/typing"));
+    let ph_post = c2
+        .iter()
+        .find(|r| {
+            r.method == "POST"
+                && r.path.contains("/webhooks/7200/")
+                && r.body.contains("正在转写语音")
+        })
+        .expect("placeholder POST expected");
+    assert!(ph_post.path.contains("thread_id=9401"));
+    assert!(ph_post.body.contains("\"flags\":4096"));
+    assert!(ph_post.body.contains("\"parse\":[]"));
+    let ph_patch = c2
+        .iter()
+        .find(|r| r.method == "PATCH" && r.path.contains("/webhooks/7200/"))
+        .expect("in-place PATCH expected");
+    assert!(ph_patch.path.contains("thread_id=9401"));
+    assert!(ph_patch.path.contains("with_components=true"));
+    assert!(ph_patch.content_type.starts_with("multipart/form-data"));
+    assert!(ph_patch.body.contains("voice-message.m4a"));
+    assert!(ph_patch.body.contains("\"attachments\""));
+
+    // 3. Slow STT (> 60ms) with Strategy Y cross-channel redirect -> DELETE placeholder in 200,
+    //    real echo posted in 100.
+    calls.lock().unwrap().clear();
+    let (s3, b3) = send_voice("# 🔧·工匠", "ph-3");
+    assert_eq!(s3, 202);
+    assert_eq!(b3["target_id"], "coordinator");
+    assert_eq!(b3["in_target_channel"], false);
+    let c3 = wait_until(&|cs| {
+        cs.iter()
+            .any(|r| r.method == "DELETE" && r.path.contains("/webhooks/7200/"))
+            && cs
+                .iter()
+                .any(|r| r.method == "POST" && r.path.contains("/webhooks/7100/"))
+    });
+    assert!(
+        c3.iter()
+            .any(|r| r.method == "POST" && r.path.contains("/webhooks/7200/"))
+    );
+    assert!(
+        c3.iter()
+            .any(|r| r.method == "DELETE" && r.path.contains("/webhooks/7200/"))
+    );
+    assert!(
+        c3.iter()
+            .any(|r| r.method == "POST" && r.path.contains("/webhooks/7100/"))
+    );
+
+    // 4. Slow STT (> 60ms) failing with 400 -> DELETE placeholder (404 swallowed cleanly).
+    calls.lock().unwrap().clear();
+    *delete_status.lock().unwrap() = 404;
+    let (s4, b4) = send_voice("# 🔧·工匠", "ph-4");
+    assert_eq!(s4, 202);
+    assert_eq!(b4["matched_by"], "stt_failed");
+    let c4 = wait_until(&|cs| {
+        cs.iter()
+            .any(|r| r.method == "DELETE" && r.path.contains("/webhooks/7200/"))
+    });
+    assert!(
+        c4.iter()
+            .any(|r| r.method == "POST" && r.body.contains("正在转写语音"))
+    );
+
+    // 5. 403 webhook cooldown channel -> typing fired, NO Bot placeholder, final echo falls back to Bot.
+    calls.lock().unwrap().clear();
+    state
+        .echo_store
+        .webhook_cache()
+        .invalidate_webhook("builder", 200);
+    webhook_403_channels
+        .lock()
+        .unwrap()
+        .insert("200".to_owned());
+    let (s5, b5) = send_voice("# 🔧·工匠", "ph-5");
+    assert_eq!(s5, 202);
+    assert_eq!(b5["target_id"], "builder");
+    let c5 = wait_until(&|cs| {
+        cs.iter()
+            .any(|r| r.method == "POST" && r.path == "/api/v10/channels/200/messages")
+    });
+    assert!(c5.iter().any(|r| r.path == "/api/v10/channels/200/typing"));
+    assert!(
+        !c5.iter().any(|r| r.body.contains("正在转写语音")),
+        "403 cooldown channel must skip Bot placeholder"
+    );
+
+    stt_thread.join().unwrap();
+    thread::sleep(Duration::from_millis(60));
+    let _ = fs::remove_dir_all(&dir);
+}

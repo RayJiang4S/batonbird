@@ -564,12 +564,13 @@ impl PreviewHttp {
         Some(result)
     }
 
-    /// Single non-retried webhook execute POST without bot `Authorization` header
-    /// (Discord authenticates webhook executions using the secret token in the URL path).
-    fn send_webhook_post(
+    /// Single non-retried webhook request (`POST`/`PATCH`/`DELETE`) without bot `Authorization`
+    /// header (Discord authenticates webhook executions using the secret token in the URL path).
+    fn send_webhook_request(
         &self,
+        method: &str,
         path: &str,
-        content_type: &str,
+        content_type: Option<&str>,
         body: Vec<u8>,
         large_upload: bool,
     ) -> Option<Value> {
@@ -581,12 +582,13 @@ impl PreviewHttp {
         } else {
             self.post_agent.as_ref().unwrap_or(&self.agent)
         };
-        let request = Request::builder()
-            .method("POST")
-            .uri(format!("https://discord.com/api/v10{path}"))
-            .header("Content-Type", content_type)
-            .body(body)
-            .ok()?;
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(format!("https://discord.com/api/v10{path}"));
+        if let Some(ct) = content_type {
+            builder = builder.header("Content-Type", ct);
+        }
+        let request = builder.body(body).ok()?;
         let mut reply = agent.run(request).ok()?;
         let status = reply.status().as_u16();
         let mut result = json!({"status": status});
@@ -612,6 +614,16 @@ impl PreviewHttp {
             .ok()?;
         result["body"] = json!(String::from_utf8(data).ok()?);
         Some(result)
+    }
+
+    fn send_webhook_post(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        large_upload: bool,
+    ) -> Option<Value> {
+        self.send_webhook_request("POST", path, Some(content_type), body, large_upload)
     }
 }
 
@@ -2836,6 +2848,134 @@ impl DiscordPreview {
             Some(id) => WebhookSendOutcome::Sent(id),
             None => WebhookSendOutcome::Failed,
         }
+    }
+
+    /// Edit an existing webhook message in place (`PATCH /webhooks/{id}/{token}/messages/{msg}`),
+    /// optionally upgrading it with components and newly uploaded attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn edit_webhook_message(
+        &self,
+        creds: &ChannelWebhookCreds,
+        message_id: NonZeroU64,
+        thread_id: Option<NonZeroU64>,
+        text: &str,
+        components: &[Value],
+        attachments: &[CodeAttachment],
+    ) -> WebhookSendOutcome {
+        if !valid_webhook_id(&creds.id)
+            || !valid_webhook_token(&creds.token)
+            || text.trim().is_empty()
+            || text.encode_utf16().count() > 2000
+            || text.contains('\0')
+            || text.trim() == "NO_REPLY"
+        {
+            return WebhookSendOutcome::Failed;
+        }
+        let mut path = format!(
+            "/webhooks/{}/{}/messages/{message_id}",
+            creds.id, creds.token
+        );
+        let mut params = Vec::new();
+        if let Some(tid) = thread_id {
+            params.push(format!("thread_id={tid}"));
+        }
+        if !components.is_empty() {
+            params.push("with_components=true".to_owned());
+        }
+        if !params.is_empty() {
+            path.push('?');
+            path.push_str(&params.join("&"));
+        }
+        let mut payload = json!({
+            "content": text,
+            "allowed_mentions": { "parse": [] },
+        });
+        if !components.is_empty() {
+            payload["components"] = Value::Array(components.to_vec());
+        }
+        if !attachments.is_empty() {
+            let meta: Vec<Value> = attachments
+                .iter()
+                .enumerate()
+                .map(|(i, att)| json!({"id": i, "filename": att.filename}))
+                .collect();
+            payload["attachments"] = Value::Array(meta);
+        }
+        let Ok(payload_bytes) = serde_json::to_vec(&payload) else {
+            return WebhookSendOutcome::Failed;
+        };
+        let resp = if attachments.is_empty() {
+            self.send_webhook_request_patch_or_post(&path, "application/json", payload_bytes, false)
+        } else {
+            let total_file_bytes: usize = attachments.iter().map(|f| f.bytes.len()).sum();
+            let Some((boundary, body)) = build_multipart_body(&payload_bytes, attachments) else {
+                return WebhookSendOutcome::Failed;
+            };
+            let ct = format!("multipart/form-data; boundary={boundary}");
+            self.send_webhook_request_patch_or_post(
+                &path,
+                &ct,
+                body,
+                total_file_bytes > LARGE_UPLOAD_THRESHOLD_BYTES,
+            )
+        };
+        let Some(resp) = resp else {
+            return WebhookSendOutcome::Failed;
+        };
+        let status = resp["status"].as_u64().unwrap_or(0);
+        if matches!(status, 401 | 404) {
+            return WebhookSendOutcome::NotFoundOrInvalid;
+        }
+        if !matches!(status, 200 | 201) {
+            return WebhookSendOutcome::Failed;
+        }
+        if let Some(raw) = resp["body"].as_str()
+            && let Ok(ack) = crate::turn_stream::decode_json(raw.as_bytes())
+            && let Some(id) = ack["id"]
+                .as_str()
+                .and_then(|s| s.parse::<NonZeroU64>().ok())
+        {
+            return WebhookSendOutcome::Sent(id);
+        }
+        WebhookSendOutcome::Sent(message_id)
+    }
+
+    fn send_webhook_request_patch_or_post(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        large_upload: bool,
+    ) -> Option<Value> {
+        self.http
+            .send_webhook_request("PATCH", path, Some(content_type), body, large_upload)
+    }
+
+    /// Delete a previously posted webhook message (`DELETE /webhooks/{id}/{token}/messages/{msg}`).
+    /// Swallows `404` as already gone.
+    pub(crate) fn delete_webhook_message(
+        &self,
+        creds: &ChannelWebhookCreds,
+        message_id: NonZeroU64,
+        thread_id: Option<NonZeroU64>,
+    ) -> bool {
+        if !valid_webhook_id(&creds.id) || !valid_webhook_token(&creds.token) {
+            return false;
+        }
+        let mut path = format!(
+            "/webhooks/{}/{}/messages/{message_id}",
+            creds.id, creds.token
+        );
+        if let Some(tid) = thread_id {
+            path.push_str(&format!("?thread_id={tid}"));
+        }
+        let Some(resp) = self
+            .http
+            .send_webhook_request("DELETE", &path, None, Vec::new(), false)
+        else {
+            return false;
+        };
+        matches!(resp["status"].as_u64().unwrap_or(0), 200 | 204 | 404)
     }
 
     /// Fetch an owner message authoritatively with structured error reporting

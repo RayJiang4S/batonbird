@@ -201,6 +201,7 @@ pub(crate) struct IngressServerState {
     pub(crate) channel_names: Arc<std::sync::RwLock<BTreeMap<u64, String>>>,
     pub(crate) active_conns: Arc<AtomicUsize>,
     pub(crate) next_req_id: AtomicU64,
+    pub(crate) placeholder_delay: Duration,
 }
 
 impl IngressServerState {
@@ -220,6 +221,7 @@ impl IngressServerState {
             channel_names: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             active_conns: Arc::new(AtomicUsize::new(0)),
             next_req_id: AtomicU64::new(1),
+            placeholder_delay: dispatch::VOICE_PLACEHOLDER_DELAY,
         })
     }
 
@@ -1052,6 +1054,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             direct_text: Some(eff_text),
             audio: None,
             pre_resolved,
+            placeholder_anchor: None,
             soft_warn,
             started,
         };
@@ -1178,6 +1181,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
     // matched screen channel as the timeout/deferred fallback with `in_target_channel = true`.
     let mut voice_fallback_target = fallback_target;
     let mut voice_fallback_in_target = false;
+    let mut placeholder_anchor = None;
     let pre_resolved = if explicit_target.is_some() {
         match resolve_ingress_route(
             &state.ctx.daemon,
@@ -1219,6 +1223,10 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                 header,
             )
         {
+            placeholder_anchor = Some(dispatch::VoicePlaceholderAnchor {
+                target: screen_target.clone(),
+                delay: state.placeholder_delay,
+            });
             voice_fallback_target = screen_target;
             voice_fallback_in_target = true;
         }
@@ -1299,6 +1307,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             bytes: audio_bytes,
         }),
         pre_resolved,
+        placeholder_anchor,
         soft_warn,
         started,
     };

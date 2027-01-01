@@ -879,9 +879,10 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
     assert_eq!(b202["deep_link"], "discord://discord.com/channels/3/200");
     assert_eq!(b202["open_url"], "discord://discord.com/channels/3/200");
 
-    // 3b. JSON `screen_header` hit locks to current channel with `in_target_channel: true`
-    //     even when text starts with another assistant's alias.
-    let hdr_hit = r##"{"text":"Alpha帮我看看配置","screen_header":"# 🔧·工匠","idempotency_key":"idem-hdr-1"}"##;
+    // 3b. Strategy Y on `/v1/ingress/text`: inside `# 🔧·工匠`, verb/delegation stays on
+    //     `screen_header` (`in_target_channel: true`), bare vocative to another channel redirects
+    //     (`in_target_channel: false`), and bare vocative to the same channel stays (`true`).
+    let hdr_hit = r##"{"text":"让Alpha帮我看看配置","screen_header":"# 🔧·工匠","idempotency_key":"idem-hdr-1"}"##;
     let raw_hdr_hit = format!(
         "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hdr_hit}",
         hdr_hit.len()
@@ -893,6 +894,32 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
     assert_eq!(bh1["route_source"], "screen_header");
     assert_eq!(bh1["in_target_channel"], true);
     assert_eq!(bh1["deep_link"], "discord://discord.com/channels/3/200");
+
+    let hdr_redirect = r##"{"text":"Alpha，帮我看看配置","screen_header":"# 🔧·工匠","idempotency_key":"idem-hdr-1b"}"##;
+    let raw_hdr_redirect = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hdr_redirect}",
+        hdr_redirect.len()
+    );
+    let (sh1b, bh1b) = send_raw(raw_hdr_redirect.as_bytes());
+    assert_eq!(sh1b, 202);
+    assert_eq!(bh1b["target_id"], "coordinator");
+    assert_eq!(bh1b["matched_by"], "voice_prefix");
+    assert_eq!(bh1b["route_source"], "voice_prefix");
+    assert_eq!(bh1b["in_target_channel"], false);
+    assert_eq!(bh1b["deep_link"], "discord://discord.com/channels/3/100");
+
+    let hdr_self = r##"{"text":"工匠，帮我看看配置","screen_header":"# 🔧·工匠","idempotency_key":"idem-hdr-1c"}"##;
+    let raw_hdr_self = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hdr_self}",
+        hdr_self.len()
+    );
+    let (sh1c, bh1c) = send_raw(raw_hdr_self.as_bytes());
+    assert_eq!(sh1c, 202);
+    assert_eq!(bh1c["target_id"], "builder");
+    assert_eq!(bh1c["matched_by"], "voice_prefix");
+    assert_eq!(bh1c["route_source"], "voice_prefix");
+    assert_eq!(bh1c["in_target_channel"], true);
+    assert_eq!(bh1c["deep_link"], "discord://discord.com/channels/3/200");
 
     // 3c. JSON `screen_header` miss (server name on channel list) falls back smoothly with `in_target_channel: false`.
     let hdr_miss = r#"{"text":"帮我总结今天安排","screen_header":"My Personal AI Server","idempotency_key":"idem-hdr-2"}"#;
@@ -907,8 +934,10 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
     assert_eq!(bh2["in_target_channel"], false);
     assert_eq!(bh2["deep_link"], "discord://discord.com/channels/3/100");
 
-    // 3d. Multipart `/v1/ingress/voice` with `screen_header` (and legacy `screen_hint` alias)
-    //     hits `< 50ms` fast path and returns `in_target_channel: true`.
+    // 3d. Strategy Y: multipart `/v1/ingress/voice` with `screen_header` (and legacy `screen_hint`
+    //     alias) no longer short-circuits before STT; with `media.audio` disabled in this fixture
+    //     the worker returns `stt_disabled` while keeping the matched screen channel as fallback
+    //     with `in_target_channel: true`.
     let mp_ct = "multipart/form-data; boundary=HDRBOUND";
     for field_name in ["screen_header", "screen_hint"] {
         let mut mp = Vec::new();
@@ -927,7 +956,7 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
         let (smp, bmp) = send_raw(&raw_mp);
         assert_eq!(smp, 202);
         assert_eq!(bmp["target_id"], "builder");
-        assert_eq!(bmp["matched_by"], "screen_header");
+        assert_eq!(bmp["matched_by"], "stt_disabled");
         assert_eq!(bmp["in_target_channel"], true);
         assert_eq!(bmp["deep_link"], "discord://discord.com/channels/3/200");
         assert_eq!(bmp["open_url"], "discord://discord.com/channels/3/200");
@@ -1131,7 +1160,8 @@ fn screen_header_exact_emoji_clone_truncation_ambiguity_and_domain_guards() {
         assert_eq!(hit.actor_or_clone_id(), "builder", "hdr={hdr:?}");
     }
 
-    // 2. Locking priority: hitting `builder` via `screen_header` MUST NOT be stolen by `voice_prefix`.
+    // 2. Strategy Y inside `# 🔧·工匠`: bare vocative redirects across channels
+    //    (`in_target_channel = false`), while verb/delegation stays on `screen_header` (`true`).
     match resolve_ingress_route(
         &daemon,
         &clones,
@@ -1147,10 +1177,38 @@ fn screen_header_exact_emoji_clone_truncation_ambiguity_and_domain_guards() {
         RouteResolution::Matched {
             target,
             route_source,
-            ..
+            stripped_text,
+            in_target_channel,
+        } => {
+            assert_eq!(route_source, "voice_prefix");
+            assert_eq!(target.actor_or_clone_id(), "coordinator");
+            assert_eq!(stripped_text.as_deref(), Some("帮我看看日志"));
+            assert!(!in_target_channel);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_ingress_route(
+        &daemon,
+        &clones,
+        &aliases,
+        &channel_names,
+        &token,
+        None,
+        Some("# 🔧·工匠"),
+        Some("让Alpha帮我看看日志"),
+    )
+    .unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            route_source,
+            stripped_text,
+            in_target_channel,
         } => {
             assert_eq!(route_source, "screen_header");
             assert_eq!(target.actor_or_clone_id(), "builder");
+            assert_eq!(stripped_text, None);
+            assert!(in_target_channel);
         }
         other => panic!("unexpected {other:?}"),
     }
@@ -1909,5 +1967,426 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
         )
         .is_none()
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn strategy_y_vocative_redirect_delegation_stay_and_outside_verbs() {
+    let dir = unique_dir("strategy-y");
+    let daemon = build_fixture_daemon(&dir);
+    let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+    let aliases = daemon.hot_ingress_aliases();
+    let channels = BTreeMap::new();
+    let token = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+
+    // 1. Inside `# 👑·Alpha`, bare vocative (with or without filler) redirects to `builder`
+    //    with `in_target_channel = false`.
+    for text in ["工匠，帮我查磁盘", "喂，工匠，帮我查磁盘"] {
+        match resolve_ingress_route(
+            &daemon,
+            &clones,
+            &aliases,
+            &channels,
+            &token,
+            None,
+            Some("# 👑·Alpha"),
+            Some(text),
+        )
+        .unwrap()
+        {
+            RouteResolution::Matched {
+                target,
+                route_source,
+                stripped_text,
+                in_target_channel,
+            } => {
+                assert_eq!(target.actor_or_clone_id(), "builder", "text={text}");
+                assert_eq!(route_source, "voice_prefix", "text={text}");
+                assert_eq!(stripped_text.as_deref(), Some("帮我查磁盘"), "text={text}");
+                assert!(!in_target_channel, "text={text}");
+            }
+            other => panic!("unexpected {other:?} for {text}"),
+        }
+    }
+
+    // 2. Inside `# 🔧·Builder`, bare vocative naming the same channel keeps `in_target_channel = true`.
+    match resolve_ingress_route(
+        &daemon,
+        &clones,
+        &aliases,
+        &channels,
+        &token,
+        None,
+        Some("# 🔧·Builder"),
+        Some("工匠，帮我查磁盘"),
+    )
+    .unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            route_source,
+            stripped_text,
+            in_target_channel,
+        } => {
+            assert_eq!(target.actor_or_clone_id(), "builder");
+            assert_eq!(route_source, "voice_prefix");
+            assert_eq!(stripped_text.as_deref(), Some("帮我查磁盘"));
+            assert!(in_target_channel);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 3 & 4. Inside `# 👑·Alpha`, delegated phrases, command verbs, polite lead-ins, and
+    //        possessive/narrative prose ALL stay on `coordinator` (`screen_header`, `true`).
+    for stay_text in [
+        "你去跟工匠说一声",
+        "让工匠查一下",
+        "跟工匠说一下",
+        "请工匠查一下",
+        "ask builder check disk",
+        "工匠的方案没改完",
+        "工匠昨天说重启",
+    ] {
+        match resolve_ingress_route(
+            &daemon,
+            &clones,
+            &aliases,
+            &channels,
+            &token,
+            None,
+            Some("# 👑·Alpha"),
+            Some(stay_text),
+        )
+        .unwrap()
+        {
+            RouteResolution::Matched {
+                target,
+                route_source,
+                stripped_text,
+                in_target_channel,
+            } => {
+                assert_eq!(
+                    target.actor_or_clone_id(),
+                    "coordinator",
+                    "text={stay_text}"
+                );
+                assert_eq!(route_source, "screen_header", "text={stay_text}");
+                assert_eq!(stripped_text, None, "text={stay_text}");
+                assert!(in_target_channel, "text={stay_text}");
+            }
+            other => panic!("unexpected {other:?} for {stay_text}"),
+        }
+    }
+
+    // 5. Outside Discord (`screen_header = None`), verb commands still route via `voice_prefix`
+    //    with longest-first verb suffix stripping and `in_target_channel = false`.
+    match resolve_ingress_route(
+        &daemon,
+        &clones,
+        &aliases,
+        &channels,
+        &token,
+        None,
+        None,
+        Some("跟工匠说一下重启"),
+    )
+    .unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            route_source,
+            stripped_text,
+            in_target_channel,
+        } => {
+            assert_eq!(target.actor_or_clone_id(), "builder");
+            assert_eq!(route_source, "voice_prefix");
+            assert_eq!(stripped_text.as_deref(), Some("重启"));
+            assert!(!in_target_channel);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 6. Cross-domain bare vocative inside `# 👑·Alpha` fails closed (`DomainDenied`).
+    assert!(matches!(
+        resolve_ingress_route(
+            &daemon,
+            &clones,
+            &aliases,
+            &channels,
+            &token,
+            None,
+            Some("# 👑·Alpha"),
+            Some("小工，帮我发版本"),
+        ),
+        Some(RouteResolution::DomainDenied { target_domain, .. }) if target_domain == "work"
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn voice_ingress_strategy_y_waits_for_stt_and_falls_back_to_screen_channel() {
+    let dir = unique_dir("voice-strategy-y");
+    fs::create_dir_all(dir.join("state")).unwrap();
+
+    // Local loopback mock OpenAI-compatible STT server handling 4 sequential multipart requests.
+    let stt_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stt_addr = stt_listener.local_addr().unwrap();
+    let script = vec![
+        ("工匠，帮我查磁盘", 0u64),
+        ("工匠，帮我查磁盘", 0u64),
+        ("让工匠查一下", 0u64),
+        ("工匠，帮我查磁盘", 400u64),
+    ];
+    let stt_thread = thread::spawn(move || {
+        for (reply_text, delay_ms) in script {
+            let (mut sock, _) = stt_listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut tmp).unwrap();
+                assert!(n > 0, "unexpected EOF reading mock STT headers");
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let cl: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut have = buf.len() - (header_end + 4);
+            while have < cl {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                have += n;
+            }
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            let body = json!({ "text": reply_text }).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+
+    let doc = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "desktop_socket": dir.join("desktop.sock"),
+        "bots": [
+            {"actor_key": "coordinator", "bot": 10, "display_name": "👑 Alpha", "keychain_service": "s", "keychain_account": "a"},
+            {"actor_key": "builder", "bot": 20, "display_name": "🔧 Builder", "keychain_service": "s", "keychain_account": "b"}
+        ],
+        "routes": [
+            {
+                "lane_key": "coordinator-solo",
+                "channel": 100,
+                "bot_actor": "coordinator",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-coord"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            },
+            {
+                "lane_key": "builder-solo",
+                "channel": 200,
+                "bot_actor": "builder",
+                "trust_domain": "family",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-builder"),
+                    "conversation": "22222222-2222-3333-4444-555555555555"
+                }
+            }
+        ],
+        "media": {
+            "audio": {
+                "enabled": true,
+                "providers": [
+                    {
+                        "kind": "openai_compatible",
+                        "base_url": format!("http://{stt_addr}/v1"),
+                        "model": "mock-stt"
+                    }
+                ]
+            }
+        },
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18499",
+            "aliases": {
+                "builder": ["工匠"]
+            },
+            "tokens": [
+                {
+                    "id": "phone-personal",
+                    "token_env": "BATONBIRD_TEST_INGRESS_TOK",
+                    "default_target": "coordinator",
+                    "allowed_trust_domains": ["personal", "family"],
+                    "allow_clones": true
+                }
+            ]
+        }
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let secret = b"super-secret-strategy-y-token-at-least-32-bytes-long!".to_vec();
+    let tok_cfg = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+    let tokens = IngressTokenRegistry::from_fixtures(vec![(tok_cfg, secret.clone())]);
+    let api = Arc::new(
+        DiscordPreview::connect(
+            PreviewHttp::fixture(CaptureJsonMw(Arc::new(Mutex::new(Vec::new())))),
+            Id::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: None,
+        telemetry: Arc::new(crate::daemon::telemetry::DaemonTelemetry::new(&daemon)),
+        socket_path: dir.join("d.sock"),
+        clients: BTreeMap::from([
+            ("coordinator".to_owned(), Arc::clone(&api)),
+            ("builder".to_owned(), Arc::clone(&api)),
+        ]),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::new(CloneRegistry::open(&dir.join("state")).unwrap()),
+        conv_locks: Arc::new(crate::daemon::turn::ConversationLocks::default()),
+        overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+            &dir.join("state"),
+        )),
+        model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        explicit_handbacks: Arc::new(crate::daemon::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(crate::daemon::ask::AskStore::open(&dir.join("state")).unwrap()),
+        session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(crate::daemon::wake::WakeStore::open(&dir.join("state")).unwrap()),
+        image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
+        federation: None,
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+    let state = Arc::new(
+        IngressServerState::new(ctx, Arc::new(TranscriptEchoStore::new()), tokens).unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth_hdr = format!("Bearer {}", String::from_utf8_lossy(&secret));
+
+    let send_voice = |screen_header: &str, wait_ms: u64, idem: &str| -> (u16, Value) {
+        let mut mp = Vec::new();
+        mp.extend_from_slice(
+            format!(
+                "--SYBOUND\r\nContent-Disposition: form-data; name=\"screen_header\"\r\n\r\n{screen_header}\r\n"
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(
+            format!(
+                "--SYBOUND\r\nContent-Disposition: form-data; name=\"wait_route_ms\"\r\n\r\n{wait_ms}\r\n"
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(
+            format!(
+                "--SYBOUND\r\nContent-Disposition: form-data; name=\"idempotency_key\"\r\n\r\n{idem}\r\n"
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(
+            b"--SYBOUND\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"voice.m4a\"\r\nContent-Type: audio/m4a\r\n\r\n\x00\x00\x00\x18ftypM4A \x01\x02\x03\x04\r\n--SYBOUND--\r\n",
+        );
+        let mut raw = format!(
+            "POST /v1/ingress/voice HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: multipart/form-data; boundary=SYBOUND\r\nContent-Length: {}\r\n\r\n",
+            mp.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&mp);
+        let st = Arc::clone(&state);
+        let l = listener.try_clone().unwrap();
+        let h = thread::spawn(move || {
+            let (sock, _) = l.accept().unwrap();
+            handle_connection(sock, st);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&raw).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        h.join().unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, serde_json::from_str(body).unwrap())
+    };
+
+    // 1. Inside `# 👑·Alpha`, STT "工匠，帮我查磁盘" waits for STT and redirects to `builder` (`false`).
+    let (s1, b1) = send_voice("# 👑·Alpha", 3000, "sy-1");
+    assert_eq!(s1, 202);
+    assert_eq!(b1["target_id"], "builder");
+    assert_eq!(b1["matched_by"], "voice_prefix");
+    assert_eq!(b1["in_target_channel"], false);
+    assert_eq!(b1["open_url"], "discord://discord.com/channels/3/200");
+
+    // 2. Inside `# 🔧·工匠`, STT "工匠，帮我查磁盘" stays on `builder` (`true`).
+    let (s2, b2) = send_voice("# 🔧·工匠", 3000, "sy-2");
+    assert_eq!(s2, 202);
+    assert_eq!(b2["target_id"], "builder");
+    assert_eq!(b2["matched_by"], "voice_prefix");
+    assert_eq!(b2["in_target_channel"], true);
+
+    // 3. Inside `# 👑·Alpha`, STT "让工匠查一下" stays on `coordinator` (`screen_header`, `true`).
+    let (s3, b3) = send_voice("# 👑·Alpha", 3000, "sy-3");
+    assert_eq!(s3, 202);
+    assert_eq!(b3["target_id"], "coordinator");
+    assert_eq!(b3["matched_by"], "screen_header");
+    assert_eq!(b3["in_target_channel"], true);
+
+    // 4. Inside `# 🔧·工匠`, slow STT (> `wait_route_ms=120`) falls back to `builder` (`true`).
+    let (s4, b4) = send_voice("# 🔧·工匠", 120, "sy-4");
+    assert_eq!(s4, 202);
+    assert_eq!(b4["target_id"], "builder");
+    assert_eq!(b4["matched_by"], "timeout_fallback");
+    assert_eq!(b4["in_target_channel"], true);
+
+    stt_thread.join().unwrap();
+    thread::sleep(Duration::from_millis(80));
     let _ = fs::remove_dir_all(&dir);
 }

@@ -69,7 +69,7 @@ pub(crate) struct IngressDispatchJob {
     pub(crate) channel_names: std::collections::BTreeMap<u64, String>,
     pub(crate) direct_text: Option<String>,
     pub(crate) audio: Option<IngressAudioInput>,
-    pub(crate) pre_resolved: Option<(ResolvedIngressTarget, &'static str)>,
+    pub(crate) pre_resolved: Option<(ResolvedIngressTarget, &'static str, bool)>,
     pub(crate) soft_warn: Option<SoftWarnInfo>,
     pub(crate) started: Instant,
 }
@@ -511,7 +511,7 @@ pub(crate) fn process_ingress_job(
     ctx: &Arc<DesktopIpcContext>,
     echo_store: &Arc<TranscriptEchoStore>,
     job: IngressDispatchJob,
-    on_route_resolved: impl FnOnce(Option<ResolvedIngressTarget>, &'static str),
+    on_route_resolved: impl FnOnce(Option<ResolvedIngressTarget>, &'static str, bool),
 ) {
     let locale = ctx.daemon.default_locale;
     let media_cfg = ctx.daemon.hot_media();
@@ -530,7 +530,7 @@ pub(crate) fn process_ingress_job(
                 "request_id": job.request_id,
                 "reason": "media_audio_disabled",
             }));
-            on_route_resolved(None, "stt_disabled");
+            on_route_resolved(None, "stt_disabled", false);
             let notice = match locale {
                 Locale::ZhCn => "⚠️ 外部语音入口已收到音频，但本机未开启 `media.audio` 转写服务。",
                 Locale::En => {
@@ -571,7 +571,7 @@ pub(crate) fn process_ingress_job(
                     "request_id": job.request_id,
                     "reason": reason,
                 }));
-                on_route_resolved(None, "stt_failed");
+                on_route_resolved(None, "stt_failed", false);
                 let notice = match locale {
                     Locale::ZhCn => format!("⚠️ 快捷语音转写失败（`{reason}`），未派发任务。"),
                     Locale::En => {
@@ -597,71 +597,73 @@ pub(crate) fn process_ingress_job(
 
     // 2. Finalize routing.
     let aliases = ctx.daemon.hot_ingress_aliases();
-    let (target, route_source, final_prompt) = if let Some((t, src)) = job.pre_resolved {
-        (t, src, raw_text.trim().to_owned())
-    } else {
-        match resolve_ingress_route(
-            &ctx.daemon,
-            &ctx.clones,
-            &aliases,
-            &job.channel_names,
-            &job.token,
-            job.explicit_target.as_deref(),
-            job.screen_header.as_deref(),
-            Some(&raw_text),
-        ) {
-            Some(RouteResolution::Matched {
-                target,
-                route_source,
-                stripped_text,
-            }) => {
-                let body = stripped_text.unwrap_or_else(|| raw_text.trim().to_owned());
-                (target, route_source, body)
-            }
-            Some(RouteResolution::DomainDenied {
-                target_name,
-                target_domain,
-            }) => {
-                let _ = crate::daemon::emit(json!({
-                    "ingress_route_denied": true,
-                    "request_id": job.request_id,
-                    "token_id": job.token.id,
-                    "target_domain": target_domain,
-                }));
-                on_route_resolved(None, "domain_denied");
-                emit_domain_denied_alert(ctx, &job.token, &target_name);
-                if let Some(ref audio) = job.audio {
-                    media::retain::retain_and_cleanup_temp_async(
-                        media_cfg,
-                        state_dir,
-                        "ingress",
-                        job.token.default_target.clone(),
-                        job.request_id,
-                        audio.temp_path.clone(),
-                        audio_transcript,
-                    );
+    let (target, route_source, in_target_channel, final_prompt) =
+        if let Some((t, src, in_target)) = job.pre_resolved {
+            (t, src, in_target, raw_text.trim().to_owned())
+        } else {
+            match resolve_ingress_route(
+                &ctx.daemon,
+                &ctx.clones,
+                &aliases,
+                &job.channel_names,
+                &job.token,
+                job.explicit_target.as_deref(),
+                job.screen_header.as_deref(),
+                Some(&raw_text),
+            ) {
+                Some(RouteResolution::Matched {
+                    target,
+                    route_source,
+                    stripped_text,
+                    in_target_channel,
+                }) => {
+                    let body = stripped_text.unwrap_or_else(|| raw_text.trim().to_owned());
+                    (target, route_source, in_target_channel, body)
                 }
-                return;
-            }
-            Some(RouteResolution::ExplicitForbidden) | None => {
-                on_route_resolved(None, "forbidden");
-                if let Some(ref audio) = job.audio {
-                    media::retain::retain_and_cleanup_temp_async(
-                        media_cfg,
-                        state_dir,
-                        "ingress",
-                        job.token.default_target.clone(),
-                        job.request_id,
-                        audio.temp_path.clone(),
-                        audio_transcript,
-                    );
+                Some(RouteResolution::DomainDenied {
+                    target_name,
+                    target_domain,
+                }) => {
+                    let _ = crate::daemon::emit(json!({
+                        "ingress_route_denied": true,
+                        "request_id": job.request_id,
+                        "token_id": job.token.id,
+                        "target_domain": target_domain,
+                    }));
+                    on_route_resolved(None, "domain_denied", false);
+                    emit_domain_denied_alert(ctx, &job.token, &target_name);
+                    if let Some(ref audio) = job.audio {
+                        media::retain::retain_and_cleanup_temp_async(
+                            media_cfg,
+                            state_dir,
+                            "ingress",
+                            job.token.default_target.clone(),
+                            job.request_id,
+                            audio.temp_path.clone(),
+                            audio_transcript,
+                        );
+                    }
+                    return;
                 }
-                return;
+                Some(RouteResolution::ExplicitForbidden) | None => {
+                    on_route_resolved(None, "forbidden", false);
+                    if let Some(ref audio) = job.audio {
+                        media::retain::retain_and_cleanup_temp_async(
+                            media_cfg,
+                            state_dir,
+                            "ingress",
+                            job.token.default_target.clone(),
+                            job.request_id,
+                            audio.temp_path.clone(),
+                            audio_transcript,
+                        );
+                    }
+                    return;
+                }
             }
-        }
-    };
+        };
 
-    on_route_resolved(Some(target.clone()), route_source);
+    on_route_resolved(Some(target.clone()), route_source, in_target_channel);
 
     let is_audio = job.audio.is_some();
     let audio_bytes_len = job.audio.as_ref().map(|a| a.size).unwrap_or(0);
@@ -673,6 +675,7 @@ pub(crate) fn process_ingress_job(
         "kind": if is_audio { "voice" } else { "text" },
         "bytes": audio_bytes_len,
         "route_source": route_source,
+        "in_target_channel": in_target_channel,
         "target": actor_label,
         "elapsed_ms": job.started.elapsed().as_millis() as u64,
     }));

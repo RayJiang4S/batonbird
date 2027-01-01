@@ -593,10 +593,10 @@ fn build_accepted_response(
     req_id: &str,
     target: &router::ResolvedIngressTarget,
     route_source: &str,
+    in_target_channel: bool,
     guild_id: u64,
 ) -> Value {
     let url = target.open_url(guild_id);
-    let in_target_channel = route_source == "screen_header";
     json!({
         "accepted": true,
         "id": req_id,
@@ -615,37 +615,48 @@ fn dispatch_with_optional_wait(
     job: IngressDispatchJob,
     wait_route_ms: u64,
     fallback_target: router::ResolvedIngressTarget,
+    fallback_in_target_channel: bool,
 ) -> Value {
     let req_id = job.request_id.clone();
     let guild_id = state.ctx.daemon.config.guild.get();
-    let immediate_known = job.pre_resolved.as_ref().map(|(t, src)| (t.clone(), *src));
+    let immediate_known = job
+        .pre_resolved
+        .as_ref()
+        .map(|(t, src, in_target)| (t.clone(), *src, *in_target));
 
-    if let Some((target, route_source)) = immediate_known {
-        let resp = build_accepted_response(&req_id, &target, route_source, guild_id);
+    if let Some((target, route_source, in_target_channel)) = immediate_known {
+        let resp =
+            build_accepted_response(&req_id, &target, route_source, in_target_channel, guild_id);
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
         let _ = thread::Builder::new()
             .name(format!("ingress-worker-{req_id}"))
             .spawn(move || {
-                process_ingress_job(&ctx_bg, &echo_bg, job, |_, _| {});
+                process_ingress_job(&ctx_bg, &echo_bg, job, |_, _, _| {});
             });
         return resp;
     }
 
     if wait_route_ms == 0 {
-        let resp = build_accepted_response(&req_id, &fallback_target, "deferred", guild_id);
+        let resp = build_accepted_response(
+            &req_id,
+            &fallback_target,
+            "deferred",
+            fallback_in_target_channel,
+            guild_id,
+        );
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
         let _ = thread::Builder::new()
             .name(format!("ingress-worker-{req_id}"))
             .spawn(move || {
-                process_ingress_job(&ctx_bg, &echo_bg, job, |_, _| {});
+                process_ingress_job(&ctx_bg, &echo_bg, job, |_, _, _| {});
             });
         return resp;
     }
 
     let pair = Arc::new((
-        Mutex::new(None::<(Option<router::ResolvedIngressTarget>, &'static str)>),
+        Mutex::new(None::<(Option<router::ResolvedIngressTarget>, &'static str, bool)>),
         Condvar::new(),
     ));
     let pair_bg = Arc::clone(&pair);
@@ -654,10 +665,10 @@ fn dispatch_with_optional_wait(
     let _ = thread::Builder::new()
         .name(format!("ingress-worker-{req_id}"))
         .spawn(move || {
-            process_ingress_job(&ctx_bg, &echo_bg, job, move |resolved, src| {
+            process_ingress_job(&ctx_bg, &echo_bg, job, move |resolved, src, in_target| {
                 let (lock, cvar) = &*pair_bg;
                 if let Ok(mut g) = lock.lock() {
-                    *g = Some((resolved, src));
+                    *g = Some((resolved, src, in_target));
                     cvar.notify_one();
                 }
             });
@@ -682,13 +693,23 @@ fn dispatch_with_optional_wait(
     };
 
     match outcome {
-        Some((Some(target), route_source)) => {
-            build_accepted_response(&req_id, &target, route_source, guild_id)
+        Some((Some(target), route_source, in_target_channel)) => {
+            build_accepted_response(&req_id, &target, route_source, in_target_channel, guild_id)
         }
-        Some((None, reason)) => {
-            build_accepted_response(&req_id, &fallback_target, reason, guild_id)
-        }
-        None => build_accepted_response(&req_id, &fallback_target, "timeout_fallback", guild_id),
+        Some((None, reason, _)) => build_accepted_response(
+            &req_id,
+            &fallback_target,
+            reason,
+            fallback_in_target_channel,
+            guild_id,
+        ),
+        None => build_accepted_response(
+            &req_id,
+            &fallback_target,
+            "timeout_fallback",
+            fallback_in_target_channel,
+            guild_id,
+        ),
     }
 }
 
@@ -962,7 +983,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             screen_header.as_deref(),
             Some(text),
         );
-        let (pre_resolved, route_source, eff_text) = match resolution {
+        let (pre_resolved, eff_text) = match resolution {
             Some(RouteResolution::ExplicitForbidden) => {
                 reject_json_response(
                     &mut stream,
@@ -991,14 +1012,13 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                 target,
                 route_source,
                 stripped_text,
+                in_target_channel,
             }) => (
-                Some((target, route_source)),
-                route_source,
+                Some((target, route_source, in_target_channel)),
                 stripped_text.unwrap_or_else(|| text.to_owned()),
             ),
-            None => (None, "default", text.to_owned()),
+            None => (None, text.to_owned()),
         };
-        let _ = route_source;
         let soft_warn =
             match state
                 .limiter
@@ -1035,7 +1055,8 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             soft_warn,
             started,
         };
-        let resp = dispatch_with_optional_wait(Arc::clone(&state), job, wait_ms, fallback_target);
+        let resp =
+            dispatch_with_optional_wait(Arc::clone(&state), job, wait_ms, fallback_target, false);
         if let Some(ref key) = idem_key {
             state
                 .idempotency
@@ -1151,7 +1172,12 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         return;
     }
 
-    // Fast pre-check explicit target / screen_header before consuming budget.
+    // Strategy Y: pre-resolve only `explicit_target` before STT. When `screen_header` matches
+    // without an explicit target, keep `pre_resolved = None` so `dispatch_with_optional_wait`
+    // waits for STT (allowing bare position-0 vocatives to switch channels), while using the
+    // matched screen channel as the timeout/deferred fallback with `in_target_channel = true`.
+    let mut voice_fallback_target = fallback_target;
+    let mut voice_fallback_in_target = false;
     let pre_resolved = if explicit_target.is_some() {
         match resolve_ingress_route(
             &state.ctx.daemon,
@@ -1166,8 +1192,9 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             Some(RouteResolution::Matched {
                 target,
                 route_source,
+                in_target_channel,
                 ..
-            }) => Some((target, route_source)),
+            }) => Some((target, route_source, in_target_channel)),
             _ => {
                 reject_json_response(
                     &mut stream,
@@ -1181,17 +1208,20 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                 return;
             }
         }
-    } else if let Some(ref header) = screen_header {
-        router::resolve_screen_header(
-            &state.ctx.daemon,
-            &state.ctx.clones,
-            &aliases,
-            &channel_names,
-            &token,
-            header,
-        )
-        .map(|t| (t, "screen_header"))
     } else {
+        if let Some(ref header) = screen_header
+            && let Some(screen_target) = router::resolve_screen_header(
+                &state.ctx.daemon,
+                &state.ctx.clones,
+                &aliases,
+                &channel_names,
+                &token,
+                header,
+            )
+        {
+            voice_fallback_target = screen_target;
+            voice_fallback_in_target = true;
+        }
         None
     };
 
@@ -1272,7 +1302,13 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         soft_warn,
         started,
     };
-    let resp = dispatch_with_optional_wait(Arc::clone(&state), job, wait_ms, fallback_target);
+    let resp = dispatch_with_optional_wait(
+        Arc::clone(&state),
+        job,
+        wait_ms,
+        voice_fallback_target,
+        voice_fallback_in_target,
+    );
     if let Some(ref key) = idem_key {
         state
             .idempotency

@@ -1,7 +1,11 @@
-//! Deterministic 0-token 4-tier routing for External Voice Ingress:
+//! Deterministic 0-token 4-tier routing for External Voice Ingress (Strategy Y):
 //! 1. Explicit `target` (fail-closed `403` when unknown or outside token ACL)
-//! 2. `screen_header` (read-only top-bar OCR index, never injected into prompts; legacy alias `screen_hint`; ambiguity falls through)
-//! 3. `voice_prefix` (position-0 imperative verb or bare vocative alias, blocking `的` & third-person prose)
+//! 2. `screen_header` (read-only top-bar OCR index, never injected into prompts; legacy alias
+//!    `screen_hint`; ambiguity falls through). Inside a matched channel, a bare position-0
+//!    vocative redirects across channels (`in_target_channel = false`, or `true` when naming the
+//!    same channel), while delegated/verb phrases and ordinary speech stay on `screen_header`.
+//! 3. `voice_prefix` (outside a matched channel: position-0 imperative verb or bare vocative
+//!    alias, blocking `的` & third-person prose)
 //! 4. `default_target` (verified inside token ACL)
 use crate::{
     collab::is_restricted_shared_domain,
@@ -16,6 +20,9 @@ pub const MAX_SCREEN_HEADER_CHARS: usize = 256;
 pub const MIN_TRUNCATED_CLONE_PREFIX_CHARS: usize = 4;
 
 const FILLER_PREFIXES: &[&str] = &["喂", "哎", "诶", "嗯", "啊", "那个", "请", "麻烦"];
+// Bare-vocative mode inside a matched `screen_header` deliberately excludes polite delegation
+// lead-ins (`请`/`麻烦`) so requests like "请工匠查一下" stay in the current channel.
+const VOCATIVE_FILLER_PREFIXES: &[&str] = &["喂", "哎", "诶", "嗯", "啊", "那个"];
 const ZH_COMMAND_VERBS: &[&str] = &[
     "问一下",
     "问下",
@@ -113,6 +120,7 @@ pub enum RouteResolution {
         target: ResolvedIngressTarget,
         route_source: &'static str,
         stripped_text: Option<String>,
+        in_target_channel: bool,
     },
     /// Caller explicitly passed an unknown or forbidden `target`.
     ExplicitForbidden,
@@ -551,11 +559,11 @@ pub fn resolve_explicit_target(
     is_target_allowed_for_token(&found, token).then_some(found)
 }
 
-fn strip_leading_fillers(raw: &str) -> &str {
+fn strip_leading_fillers<'a>(raw: &'a str, fillers: &[&str]) -> &'a str {
     let mut cur = raw.trim_start();
     loop {
         let mut stripped_any = false;
-        for filler in FILLER_PREFIXES {
+        for filler in fillers {
             if let Some(rest) = cur.strip_prefix(filler) {
                 let next = rest.trim_start_matches(|c: char| {
                     c.is_whitespace() || matches!(c, ',' | '，' | '、' | '。' | '！' | '!')
@@ -625,7 +633,16 @@ fn strip_trailing_alias_particles(rest: &str, had_verb: bool) -> Option<String> 
     }
     let mut after = rest;
     if had_verb {
-        for suffix in ["说", "讲", "一声", "一下"] {
+        for suffix in [
+            "说一下",
+            "说一声",
+            "讲一下",
+            "讲一声",
+            "说",
+            "讲",
+            "一声",
+            "一下",
+        ] {
             if let Some(r) = after.trim_start().strip_prefix(suffix) {
                 after = r;
                 break;
@@ -679,20 +696,24 @@ fn build_alias_table(
     table
 }
 
-/// Evaluate position-0 deterministic `voice_prefix` routing across ALL active solo routes
-/// so cross-domain references trigger `DomainDenied` instead of silently misrouting.
-pub fn resolve_voice_prefix(
+fn resolve_voice_prefix_with_mode(
     daemon: &ValidatedDaemon,
     aliases: &BTreeMap<String, Vec<String>>,
     token: &IngressTokenConfig,
     transcript: &str,
+    allow_verbs: bool,
 ) -> Option<RouteResolution> {
     let trimmed = transcript.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let after_filler = strip_leading_fillers(trimmed);
-    let (candidate_text, had_verb) = strip_leading_verb(after_filler);
+    let (candidate_text, had_verb) = if allow_verbs {
+        let after_filler = strip_leading_fillers(trimmed, FILLER_PREFIXES);
+        strip_leading_verb(after_filler)
+    } else {
+        let after_filler = strip_leading_fillers(trimmed, VOCATIVE_FILLER_PREFIXES);
+        (after_filler, false)
+    };
     let table = build_alias_table(daemon, aliases);
 
     for (alias, target) in table {
@@ -704,6 +725,7 @@ pub fn resolve_voice_prefix(
                     target,
                     route_source: "voice_prefix",
                     stripped_text: Some(body),
+                    in_target_channel: false,
                 });
             }
             return Some(RouteResolution::DomainDenied {
@@ -715,7 +737,18 @@ pub fn resolve_voice_prefix(
     None
 }
 
-/// Unified 4-tier ingress router.
+/// Evaluate position-0 deterministic `voice_prefix` routing across ALL active solo routes
+/// so cross-domain references trigger `DomainDenied` instead of silently misrouting.
+pub fn resolve_voice_prefix(
+    daemon: &ValidatedDaemon,
+    aliases: &BTreeMap<String, Vec<String>>,
+    token: &IngressTokenConfig,
+    transcript: &str,
+) -> Option<RouteResolution> {
+    resolve_voice_prefix_with_mode(daemon, aliases, token, transcript, true)
+}
+
+/// Unified 4-tier ingress router (Strategy Y).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_ingress_route(
     daemon: &ValidatedDaemon,
@@ -733,21 +766,52 @@ pub fn resolve_ingress_route(
                 target,
                 route_source: "explicit",
                 stripped_text: None,
+                in_target_channel: false,
             }),
             None => Some(RouteResolution::ExplicitForbidden),
         };
     }
+    let clean_text = transcript.map(str::trim).filter(|s| !s.is_empty());
     if let Some(header) = screen_header.and_then(sanitize_screen_header)
-        && let Some(target) =
+        && let Some(screen_target) =
             resolve_screen_header(daemon, clones, aliases, channel_names, token, &header)
     {
+        if let Some(text) = clean_text {
+            match resolve_voice_prefix_with_mode(daemon, aliases, token, text, false) {
+                Some(RouteResolution::Matched {
+                    target,
+                    route_source,
+                    stripped_text,
+                    ..
+                }) => {
+                    let in_target_channel = target.channel_id() == screen_target.channel_id();
+                    return Some(RouteResolution::Matched {
+                        target,
+                        route_source,
+                        stripped_text,
+                        in_target_channel,
+                    });
+                }
+                Some(RouteResolution::DomainDenied {
+                    target_name,
+                    target_domain,
+                }) => {
+                    return Some(RouteResolution::DomainDenied {
+                        target_name,
+                        target_domain,
+                    });
+                }
+                Some(RouteResolution::ExplicitForbidden) | None => {}
+            }
+        }
         return Some(RouteResolution::Matched {
-            target,
+            target: screen_target,
             route_source: "screen_header",
             stripped_text: None,
+            in_target_channel: true,
         });
     }
-    if let Some(text) = transcript.map(str::trim).filter(|s| !s.is_empty())
+    if let Some(text) = clean_text
         && let Some(res) = resolve_voice_prefix(daemon, aliases, token, text)
     {
         return Some(res);
@@ -756,5 +820,6 @@ pub fn resolve_ingress_route(
         target,
         route_source: "default",
         stripped_text: None,
+        in_target_channel: false,
     })
 }

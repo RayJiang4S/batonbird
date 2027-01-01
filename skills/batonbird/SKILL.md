@@ -35,7 +35,8 @@ When asked to set up or initialize BatonBird:
   - `batonbird status [--json] [--stats]` (exposes `disk_free_bytes`, `federation` listener state, 12 `runtime_stats` counters, `last_verified_model`, and `verified_clone_models`).
   - `batonbird drain [--wait-idle <secs>] [--headless-only] [--timeout <secs>] [--cancel] [--json]` (`--headless-only` ignores external Antigravity desktop turns that survive daemon restarts while still reporting `desktop_in_flight`).
   - `batonbird shutdown [--grace <secs>] [--json] [--socket <path>]` (cooperative IPC stop honoring `0..=60s` grace, default `12s`, and persisting `restart-pending.json` symmetrically with macOS `SIGTERM`).
-  - `batonbird reload [--json]` (hot-reloads `routes.delivery`, `routes.desktop_reply_mode`, `routes.desktop_model`, `local_peers`, `lifecycle_hooks`, `reaction_hooks`, `peer_bus`, `quota.jobs_dir`, `quota.disabled_pools`, and `media` without restarting or editing `daemon.json`; lists structural edits in `restart_required`).
+  - `batonbird reload [--json]` (hot-reloads `delivery.model_badge`, `routes.model_badge`, `routes.delivery`, `routes.desktop_reply_mode`, `routes.desktop_model`, `local_peers`, `lifecycle_hooks`, `reaction_hooks`, `peer_bus`, `quota.jobs_dir`, `quota.disabled_pools`, and `media` without restarting or editing `daemon.json`; lists structural edits in `restart_required`).
+  - Compact `model_badge` (`always` default | `on_change` | `off`, no context `%`) merges into top `-# ` headers or trailing `-# <@uid>` lines; Model Drift Guard stays always-on and alerts once per unexpected model drift.
   - `batonbird delivery set <actor|all> <pull|push> [--json]` (in-memory emergency override).
   - `batonbird cockpit seen <channel_id|actor_key|clone_id|--all> [--json]` (dismiss Live Cockpit unread completions; owner checkmark reactions `✅`/`☑️`/`✔️` also clear items; never `👍`/`👌`).
 - **Session rotation (no restart, old session preserved read-only)**:

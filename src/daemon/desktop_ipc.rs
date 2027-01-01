@@ -1708,6 +1708,52 @@ pub(crate) fn handle_desktop_send_with_mentions(
     let mut sent_ids: Vec<Id> = Vec::new();
     let mut home_first_id: Option<Id> = None;
 
+    let badge_dec: Option<super::model_badge::BadgeDecoration> = if !strict_silent && !is_collab {
+        let eff_tp = match scope_route.spec.runtime {
+            DaemonRuntimeSpec::DesktopPull { .. } => {
+                let ov = ctx.overrides.get(&scope_route.spec.lane_key);
+                super::overrides::effective_route_desktop_transcript_path(scope_route, ov.as_ref())
+            }
+            _ => None,
+        };
+        eff_tp
+            .as_deref()
+            .and_then(crate::desktop_pull::read_latest_transcript_model_observation)
+            .and_then(|obs| {
+                super::model_badge::format_agy_badge_model(
+                    &obs.info.model,
+                    obs.info.effort.as_deref(),
+                )
+            })
+            .map(|executed| {
+                let ov = ctx.overrides.get(&scope_route.spec.lane_key);
+                let cfg_m = match &scope_route.spec.runtime {
+                    DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => {
+                        ctx.daemon.effective_route_desktop_model(
+                            &scope_route.spec.lane_key,
+                            desktop_model.as_deref(),
+                        )
+                    }
+                    _ => None,
+                };
+                let expected = ov
+                    .and_then(|o| o.model)
+                    .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    .or(cfg_m)
+                    .and_then(|m| super::model_badge::format_agy_badge_model(&m, None));
+                super::model_badge::evaluate_turn(
+                    &format!("route:{}", scope_route.spec.lane_key),
+                    ctx.daemon
+                        .effective_route_model_badge(&scope_route.spec.lane_key),
+                    &executed,
+                    expected.as_deref(),
+                    ctx.daemon.default_locale,
+                )
+            })
+    } else {
+        None
+    };
+
     let matching_item = active_item
         .as_ref()
         .filter(|i| target_msg_id.is_some_and(|m| m.get() == i.msg_id && i.channel == ch.get()));
@@ -1918,14 +1964,18 @@ pub(crate) fn handle_desktop_send_with_mentions(
         };
         let mut overflow_fallback_text: Option<String> = None;
         let (parts, reply_attachments) = if let Some(ref pkg) = overflow_pkg {
-            let sum_text = if !reply_human_mentions.is_empty() {
+            let base_sum = if !reply_human_mentions.is_empty() {
                 append_user_subtext_mentions(&pkg.summary_text, &reply_human_mentions)
             } else if use_l2_human_reply || use_l1_replied_user {
                 pkg.summary_text.clone()
             } else {
                 ensure_mention_prefix(&pkg.summary_text, allowed_bot_mention)
             };
-            if sum_text.encode_utf16().count() <= 2000 {
+            let sum_opt = match badge_dec.as_ref() {
+                Some(dec) => super::model_badge::try_apply_decoration_to_summary(&base_sum, dec),
+                None => (base_sum.encode_utf16().count() <= 2000).then_some(base_sum),
+            };
+            if let Some(sum_text) = sum_opt {
                 overflow_fallback_text = Some(prepared_text.clone());
                 (vec![sum_text], vec![pkg.attachment.clone()])
             } else {
@@ -1934,7 +1984,11 @@ pub(crate) fn handle_desktop_send_with_mentions(
                     2000usize.saturating_sub(suffix_utf16),
                 )
                 .map_err(SplitReplyError::as_code)?;
-                let segs = append_user_subtext_to_first_segment(raw_parts, &reply_human_mentions);
+                let mut segs =
+                    append_user_subtext_to_first_segment(raw_parts, &reply_human_mentions);
+                if let Some(dec) = badge_dec.as_ref() {
+                    segs = super::model_badge::append_decoration_to_segments(segs, dec);
+                }
                 (segs, attachments.clone())
             }
         } else {
@@ -1943,7 +1997,10 @@ pub(crate) fn handle_desktop_send_with_mentions(
                 2000usize.saturating_sub(suffix_utf16),
             )
             .map_err(SplitReplyError::as_code)?;
-            let segs = append_user_subtext_to_first_segment(raw_parts, &reply_human_mentions);
+            let mut segs = append_user_subtext_to_first_segment(raw_parts, &reply_human_mentions);
+            if let Some(dec) = badge_dec.as_ref() {
+                segs = super::model_badge::append_decoration_to_segments(segs, dec);
+            }
             (segs, attachments.clone())
         };
 
@@ -2177,7 +2234,7 @@ pub(crate) fn handle_desktop_send_with_mentions(
         } else {
             base_flags
         };
-        sent_ids.extend(super::turn::send_standalone_with_mentions(
+        sent_ids.extend(super::turn::send_standalone_with_mentions_and_decoration(
             api,
             ch,
             &reply_plan,
@@ -2185,6 +2242,7 @@ pub(crate) fn handle_desktop_send_with_mentions(
             reply_bot_mention,
             &reply_human_mentions,
             Some((orig, use_l1_replied_user)),
+            badge_dec.as_ref(),
         )?);
     } else {
         // Proactive send (no target reply message ID).
@@ -2295,17 +2353,22 @@ pub(crate) fn handle_desktop_send_with_mentions(
     }
 }
 
-/// Bidirectional timestamped last-writer-wins (LWW) desktop model resolver.
+/// Intent-only last-writer-wins (LWW) desktop model resolver.
 ///
-/// Precedence:
-/// 1. If a valid runtime `/model` override exists, a valid non-tiered transcript
-///    observation wins only when its newest `USER_INPUT.created_at` epoch is
-///    strictly newer than the override's `updated_epoch`.
-/// 2. Otherwise, a valid non-tiered transcript observation beats static
-///    `config.desktop_model` so switching models inside the desktop UI sticks.
-/// 3. Otherwise, static `config.desktop_model` rescues fresh or `-tiered-`
-///    drifted sessions.
-/// 4. Otherwise, returns `(None, "unresolved")`.
+/// Precedence (prevents internal Orchestrator execution sub-models such as
+/// `gemini-helium-high` observed in `PLANNER_RESPONSE` from overwriting
+/// `config.desktop_model` or `/model` overrides and locking the session down):
+/// 1. If a valid runtime `/model` override exists, an **explicit**
+///    `<USER_SETTINGS_CHANGE>` transcript selection wins only when its
+///    `created_at` epoch is strictly newer than the override's `updated_epoch`.
+/// 2. Otherwise, an explicit `<USER_SETTINGS_CHANGE>` transcript selection
+///    beats static `config.desktop_model`.
+/// 3. Otherwise, static `config.desktop_model` stays authoritative (even when
+///    `PLANNER_RESPONSE` reports a sub-model or `-tiered-` fallback).
+/// 4. Only for bare sessions with no override, no explicit settings change, and
+///    no static `config.desktop_model`, falls back to valid telemetry
+///    `PLANNER_RESPONSE` observations.
+/// 5. Otherwise, returns `(None, "unresolved")`.
 pub(crate) fn resolve_desktop_effective_model(
     override_model: Option<(&str, i64)>,
     config_model: Option<&str>,
@@ -2314,27 +2377,38 @@ pub(crate) fn resolve_desktop_effective_model(
     let valid_ov = override_model
         .map(|(m, ep)| (m.trim(), ep))
         .filter(|(m, _)| crate::neon::is_valid_desktop_model(m));
-    let valid_tr = observed.and_then(|o| {
+    let valid_explicit_tr = observed.and_then(|o| {
+        if !o.from_explicit_user_setting {
+            return None;
+        }
         let m = o.info.model.trim();
-        crate::neon::is_valid_desktop_model(m).then_some((m, o.last_user_input_epoch))
+        let ep = o.last_settings_change_epoch.or(o.last_user_input_epoch);
+        crate::neon::is_valid_desktop_model(m).then_some((m, ep))
+    });
+    let valid_telemetry_tr = observed.and_then(|o| {
+        let m = o.info.model.trim();
+        crate::neon::is_valid_desktop_model(m).then_some(m)
     });
     let valid_cfg = config_model
         .map(str::trim)
         .filter(|m| crate::neon::is_valid_desktop_model(m));
 
     if let Some((ov_m, ov_ep)) = valid_ov {
-        if let Some((tr_m, Some(tr_ep))) = valid_tr
+        if let Some((tr_m, Some(tr_ep))) = valid_explicit_tr
             && tr_ep > ov_ep
         {
             return (Some(tr_m.to_owned()), "transcript");
         }
         return (Some(ov_m.to_owned()), "override");
     }
-    if let Some((tr_m, _)) = valid_tr {
+    if let Some((tr_m, _)) = valid_explicit_tr {
         return (Some(tr_m.to_owned()), "transcript");
     }
     if let Some(cfg_m) = valid_cfg {
         return (Some(cfg_m.to_owned()), "config");
+    }
+    if let Some(tr_m) = valid_telemetry_tr {
+        return (Some(tr_m.to_owned()), "transcript");
     }
     (None, "unresolved")
 }
@@ -3607,14 +3681,11 @@ Previous conversation `{old_conv}` is preserved read-only",
                 .map(str::trim)
                 .filter(|m| crate::neon::is_valid_desktop_model(m))
                 .map(str::to_owned)
-        })
-        .or_else(|| {
-            old_tp
-                .as_deref()
-                .and_then(crate::desktop_pull::read_latest_transcript_model_info)
-                .map(|i| i.model)
-                .filter(|m| crate::neon::is_valid_desktop_model(m))
         });
+    let rotate_expected_label = effective_create_model
+        .as_deref()
+        .and_then(|m| super::model_badge::format_agy_badge_model(m, None));
+    let rotate_had_explicit_model = model_opt.is_some_and(|s| !s.trim().is_empty());
 
     let created = match hub.execute_sidecar_command(
         crate::desktop_pull::SidecarCommandKind::CreateConversation {
@@ -3684,6 +3755,12 @@ Previous conversation `{old_conv}` is preserved read-only",
         DesktopRotateTarget::Route {
             lane_key, actor, ..
         } => {
+            if rotate_had_explicit_model {
+                super::model_badge::record_intentional_switch(
+                    &format!("route:{lane_key}"),
+                    rotate_expected_label.as_deref(),
+                );
+            }
             let _ = super::emit(json!({
                 "session_rotated": lane_key,
                 "bot": actor,
@@ -3710,6 +3787,12 @@ Previous conversation `{old_conv}` is preserved read-only",
         DesktopRotateTarget::Clone {
             clone_id, actor, ..
         } => {
+            if rotate_had_explicit_model {
+                super::model_badge::record_intentional_switch(
+                    &format!("clone:{clone_id}"),
+                    rotate_expected_label.as_deref(),
+                );
+            }
             let _ = super::emit(json!({
                 "session_rotated": clone_id,
                 "clone_id": clone_id,
@@ -3817,9 +3900,22 @@ pub(crate) fn handle_session_rotate(
                 super::overrides::effective_route_desktop_transcript_path(route, ov.as_ref());
             let siblings = super::overrides::sibling_lane_keys(&ctx.daemon, route);
             let display_name = ctx.daemon.actor_display_name(&route.bot.actor_key);
-            let configured_model = ctx
-                .daemon
-                .effective_route_desktop_model(&route.spec.lane_key, desktop_model.as_deref());
+            let configured_model = {
+                let ov_model = ov.as_ref().and_then(|o| {
+                    o.model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                        .map(|m| (m, o.updated_epoch))
+                });
+                let cfg_model = ctx
+                    .daemon
+                    .effective_route_desktop_model(&route.spec.lane_key, desktop_model.as_deref());
+                let old_obs = old_tp
+                    .as_deref()
+                    .and_then(crate::desktop_pull::read_latest_transcript_model_observation);
+                resolve_desktop_effective_model(ov_model, cfg_model.as_deref(), old_obs.as_ref()).0
+            };
             return rotate_desktop_target(
                 ctx,
                 DesktopRotateTarget::Route {
@@ -3925,24 +4021,31 @@ pub(crate) fn handle_session_rotate(
                 &clone,
             )
             .and_then(|(_, tp, _)| tp);
-            let configured_model = ctx
-                .overrides
-                .get(&clone.clone_id)
-                .and_then(|o| o.model)
-                .filter(|m| crate::neon::is_valid_desktop_model(m))
-                .or_else(|| {
-                    clone
-                        .model
+            let configured_model = {
+                let ov = ctx.overrides.get(&clone.clone_id);
+                let ov_model = ov.as_ref().and_then(|o| {
+                    o.model
                         .as_deref()
+                        .map(str::trim)
                         .filter(|m| crate::neon::is_valid_desktop_model(m))
-                        .map(str::to_owned)
-                })
-                .or_else(|| {
-                    ctx.daemon
-                        .hot_local_peer(actor)
-                        .and_then(|lp| lp.desktop_model)
-                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                        .map(|m| (m, o.updated_epoch))
                 });
+                let cfg_model = clone
+                    .model
+                    .as_deref()
+                    .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        ctx.daemon
+                            .hot_local_peer(actor)
+                            .and_then(|lp| lp.desktop_model)
+                            .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    });
+                let old_obs = old_tp
+                    .as_deref()
+                    .and_then(crate::desktop_pull::read_latest_transcript_model_observation);
+                resolve_desktop_effective_model(ov_model, cfg_model.as_deref(), old_obs.as_ref()).0
+            };
             return rotate_desktop_target(
                 ctx,
                 DesktopRotateTarget::Clone {
@@ -4021,9 +4124,22 @@ pub(crate) fn handle_session_rotate(
             .display_name
             .clone()
             .unwrap_or_else(|| lp.actor_key.clone());
-        let configured_model = ctx
-            .daemon
-            .effective_local_peer_desktop_model(&lp.actor_key, lp.desktop_model.as_deref());
+        let configured_model = {
+            let ov_model = ov.as_ref().and_then(|o| {
+                o.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    .map(|m| (m, o.updated_epoch))
+            });
+            let cfg_model = ctx
+                .daemon
+                .effective_local_peer_desktop_model(&lp.actor_key, lp.desktop_model.as_deref());
+            let old_obs = old_tp
+                .as_deref()
+                .and_then(crate::desktop_pull::read_latest_transcript_model_observation);
+            resolve_desktop_effective_model(ov_model, cfg_model.as_deref(), old_obs.as_ref()).0
+        };
         return rotate_desktop_target(
             ctx,
             DesktopRotateTarget::LocalPeer {
@@ -7758,23 +7874,45 @@ mod tests {
         let t200 = crate::daemon::quota::parse_iso8601_utc_epoch("2026-12-30T02:00:00Z").unwrap();
         let t300 = crate::daemon::quota::parse_iso8601_utc_epoch("2026-12-30T03:00:00Z").unwrap();
 
-        // 1. Valid non-tiered transcript beats static config.desktop_model.
+        // 1. Bare PLANNER_RESPONSE without `<USER_SETTINGS_CHANGE>` must NOT overwrite
+        //    static `config.desktop_model` (prevents Orchestrator downgrade lock-in).
         std::fs::write(
             &tr,
             "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T01:00:00Z\",\"content\":\"hi\"}\n\
-             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T01:00:05Z\",\"model\":\"gemini-4-hydrogen-xhigh\"}\n",
+             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T01:00:05Z\",\"model\":\"gemini-helium-high\"}\n",
         )
         .unwrap();
         let (m1, s1) = resolve_desktop_as_user_model(
+            None,
+            Some("gemini-pro-orchestrator-neon".to_owned()),
+            Some(&tr),
+            cid,
+        );
+        assert_eq!(m1.as_deref(), Some("gemini-pro-orchestrator-neon"));
+        assert_eq!(s1, "config");
+
+        // 1b. Bare session with NO config/override/settings still falls back to telemetry.
+        let (m1b, s1b) = resolve_desktop_as_user_model(None, None, Some(&tr), cid);
+        assert_eq!(m1b.as_deref(), Some("gemini-helium-high"));
+        assert_eq!(s1b, "transcript");
+
+        // 2. Explicit `<USER_SETTINGS_CHANGE>` beats static config.desktop_model.
+        std::fs::write(
+            &tr,
+            "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T01:00:00Z\",\"content\":\"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini Hydrogen (XHigh).</USER_SETTINGS_CHANGE>\"}\n\
+             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T01:00:05Z\",\"model\":\"gemini-4-hydrogen-xhigh\"}\n",
+        )
+        .unwrap();
+        let (m1c, s1c) = resolve_desktop_as_user_model(
             None,
             Some("gemini-4-carbon-high".to_owned()),
             Some(&tr),
             cid,
         );
-        assert_eq!(m1.as_deref(), Some("gemini-4-hydrogen-xhigh"));
-        assert_eq!(s1, "transcript");
+        assert_eq!(m1c.as_deref(), Some("gemini-4-hydrogen-xhigh"));
+        assert_eq!(s1c, "transcript");
 
-        // 2. Newer Discord override beats older transcript.
+        // 3. Newer Discord override beats older explicit settings change.
         let (m2, s2) = resolve_desktop_as_user_model(
             Some(("gemini-pro-orchestrator-neon".to_owned(), t200)),
             Some("gemini-4-carbon-high".to_owned()),
@@ -7784,13 +7922,13 @@ mod tests {
         assert_eq!(m2.as_deref(), Some("gemini-pro-orchestrator-neon"));
         assert_eq!(s2, "override");
 
-        // 3. Background SYSTEM_MESSAGE + PLANNER_RESPONSE newer than override,
-        //    with older USER_INPUT, must NOT overwrite the pending override.
+        // 4. Newer bare USER_INPUT + SYSTEM_MESSAGE + PLANNER_RESPONSE without
+        //    `<USER_SETTINGS_CHANGE>` must NOT overwrite the pending override.
         std::fs::write(
             &tr,
             "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T01:00:00Z\",\"content\":\"hi\"}\n\
              {\"type\":\"SYSTEM_MESSAGE\",\"created_at\":\"2026-12-30T03:00:00Z\",\"content\":\"task done\"}\n\
-             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T03:00:05Z\",\"model\":\"gemini-4-hydrogen-xhigh\"}\n",
+             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T03:00:05Z\",\"model\":\"gemini-helium-high\"}\n",
         )
         .unwrap();
         let (m3, s3) = resolve_desktop_as_user_model(
@@ -7802,10 +7940,10 @@ mod tests {
         assert_eq!(m3.as_deref(), Some("gemini-pro-orchestrator-neon"));
         assert_eq!(s3, "override");
 
-        // 4. Newer USER_INPUT transcript beats older Discord override.
+        // 5. Newer explicit `<USER_SETTINGS_CHANGE>` beats older Discord override.
         std::fs::write(
             &tr,
-            "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T03:00:00Z\",\"content\":\"switched in ui\"}\n\
+            "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T03:00:00Z\",\"content\":\"<USER_REQUEST>switched in ui</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from Orchestrator (Neon) to Gemini Neon (High).</USER_SETTINGS_CHANGE>\"}\n\
              {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T03:00:05Z\",\"model\":\"gemini-4-neon-high\"}\n",
         )
         .unwrap();
@@ -7817,7 +7955,7 @@ mod tests {
         );
         assert_eq!(m4.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(s4, "transcript");
-        // Sanity: invalid override falls back to valid newer transcript.
+        // Sanity: invalid override falls back to valid newer explicit transcript.
         let (m4b, s4b) = resolve_desktop_as_user_model(
             Some(("gemini-4-hydrogen-tiered-xhigh".to_owned(), t300 + 60)),
             Some("gemini-4-carbon-high".to_owned()),
@@ -7827,7 +7965,7 @@ mod tests {
         assert_eq!(m4b.as_deref(), Some("gemini-4-neon-high"));
         assert_eq!(s4b, "transcript");
 
-        // 5. Tiered-only or missing transcript falls back to static config.
+        // 6. Tiered-only or missing transcript falls back to static config.
         std::fs::write(
             &tr,
             "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T03:00:00Z\",\"content\":\"hi\"}\n\
@@ -7852,15 +7990,15 @@ mod tests {
         assert_eq!(m5b.as_deref(), Some("gemini-4-carbon-high"));
         assert_eq!(s5b, "config");
 
-        // Missing everything -> unresolved.
+        // 7. Missing everything -> unresolved.
         let (m6, s6) =
             resolve_desktop_as_user_model(None, None, Some(&dir.join("missing.jsonl")), cid);
         assert!(m6.is_none());
         assert_eq!(s6, "unresolved");
         assert!(t100 < t200 && t200 < t300);
 
-        // Large transcript observation caches cleanly and preserves USER_INPUT epoch
-        // when `<USER_SETTINGS_CHANGE>` ages past the 768 KiB tail window.
+        // 8. Large transcript observation caches cleanly, preserves USER_INPUT epoch,
+        //    and marks explicit user settings accurately.
         let tr_big = dir.join("big_transcript.jsonl");
         let mut big = String::new();
         big.push_str(
@@ -7876,6 +8014,7 @@ mod tests {
         std::fs::write(&tr_big, big).unwrap();
         let obs = crate::desktop_pull::read_latest_transcript_model_observation(&tr_big).unwrap();
         assert_eq!(obs.info.model, "gemini-4-neon-high");
+        assert!(obs.from_explicit_user_setting);
         assert_eq!(
             obs.last_user_input_epoch,
             crate::daemon::quota::parse_iso8601_utc_epoch("2026-12-30T02:30:00Z")

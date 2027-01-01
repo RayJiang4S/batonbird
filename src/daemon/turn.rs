@@ -202,6 +202,29 @@ pub(crate) fn send_standalone_with_options(
     mention_owner: Option<u64>,
     reply_anchor: Option<(Id, bool)>,
 ) -> Result<Vec<Id>> {
+    send_standalone_with_options_and_decoration(
+        api,
+        channel,
+        plan,
+        base_flags,
+        mention_bot,
+        mention_owner,
+        reply_anchor,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_standalone_with_options_and_decoration(
+    api: &DiscordPreview,
+    channel: Id,
+    plan: &DeliveryPlan,
+    base_flags: u64,
+    mention_bot: Option<u64>,
+    mention_owner: Option<u64>,
+    reply_anchor: Option<(Id, bool)>,
+    decoration: Option<&super::model_badge::BadgeDecoration>,
+) -> Result<Vec<Id>> {
     let suppress_owner_text = reply_anchor.is_some_and(|(_, ping)| ping);
     let eff_owner = if suppress_owner_text {
         None
@@ -209,7 +232,7 @@ pub(crate) fn send_standalone_with_options(
         mention_owner.filter(|id| *id != 0)
     };
     let users = eff_owner.as_slice();
-    send_standalone_with_mentions(
+    send_standalone_with_mentions_and_decoration(
         api,
         channel,
         plan,
@@ -217,6 +240,7 @@ pub(crate) fn send_standalone_with_options(
         mention_bot,
         users,
         reply_anchor,
+        decoration,
     )
 }
 
@@ -237,6 +261,29 @@ pub(crate) fn send_standalone_with_mentions(
     mention_users: &[u64],
     reply_anchor: Option<(Id, bool)>,
 ) -> Result<Vec<Id>> {
+    send_standalone_with_mentions_and_decoration(
+        api,
+        channel,
+        plan,
+        base_flags,
+        mention_bot,
+        mention_users,
+        reply_anchor,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_standalone_with_mentions_and_decoration(
+    api: &DiscordPreview,
+    channel: Id,
+    plan: &DeliveryPlan,
+    base_flags: u64,
+    mention_bot: Option<u64>,
+    mention_users: &[u64],
+    reply_anchor: Option<(Id, bool)>,
+    decoration: Option<&super::model_badge::BadgeDecoration>,
+) -> Result<Vec<Id>> {
     let eff_users = crate::lane_runtime::dedup_mention_users(mention_users);
     let mut seg0_allowed = eff_users.clone();
     if let Some(bot_id) = mention_bot.filter(|id| *id != 0)
@@ -250,9 +297,13 @@ pub(crate) fn send_standalone_with_mentions(
         .unwrap_or(0);
 
     if let Some(ref pkg) = plan.overflow {
-        let sum_text =
+        let base_sum =
             crate::lane_runtime::append_user_subtext_mentions(&pkg.summary_text, &eff_users);
-        if sum_text.encode_utf16().count() <= 2000 {
+        let sum_opt = match decoration {
+            Some(dec) => super::model_badge::try_apply_decoration_to_summary(&base_sum, dec),
+            None => (base_sum.encode_utf16().count() <= 2000).then_some(base_sum),
+        };
+        if let Some(sum_text) = sum_opt {
             let seg_flags = segment_flags(base_flags, 0, &sum_text);
             let sent = if let Some((anchor, ping)) = reply_anchor {
                 api.send_reply_segment_with_mentions(
@@ -292,7 +343,11 @@ pub(crate) fn send_standalone_with_mentions(
         2000usize.saturating_sub(suffix_utf16),
     )
     .map_err(|_| "split_reply_failed")?;
-    let parts = crate::lane_runtime::append_user_subtext_to_first_segment(raw_parts, &eff_users);
+    let mut parts =
+        crate::lane_runtime::append_user_subtext_to_first_segment(raw_parts, &eff_users);
+    if let Some(dec) = decoration {
+        parts = super::model_badge::append_decoration_to_segments(parts, dec);
+    }
     let mut sent_ids = Vec::with_capacity(parts.len());
     for (idx, part) in parts.iter().enumerate() {
         let seg_flags = segment_flags(base_flags, idx, part);
@@ -507,6 +562,41 @@ fn resolve_agy_runtime_for_route(
     }
 }
 
+struct HeadlessTurnModelMeta {
+    engine: ActiveEngine,
+    requested_model: String,
+    requested_effort: Option<String>,
+    observed_model: Option<String>,
+}
+
+impl HeadlessTurnModelMeta {
+    fn evaluate_badge(
+        &self,
+        scope_key: &str,
+        mode: crate::daemon_config::ModelBadgeMode,
+        locale: crate::i18n::Locale,
+    ) -> Option<super::model_badge::BadgeDecoration> {
+        let executed = super::model_badge::resolve_headless_executed_badge(
+            self.engine,
+            &self.requested_model,
+            self.requested_effort.as_deref(),
+            self.observed_model.as_deref(),
+        )?;
+        let baseline = super::model_badge::format_badge_model(
+            self.engine,
+            &self.requested_model,
+            self.requested_effort.as_deref(),
+        );
+        Some(super::model_badge::evaluate_turn(
+            scope_key,
+            mode,
+            &executed,
+            baseline.as_deref(),
+            locale,
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_headless_engine_turn(
     ctx: &LaneContext,
@@ -517,7 +607,7 @@ fn run_headless_engine_turn(
     progress_tx: Option<std::sync::mpsc::SyncSender<crate::live_trace::LiveEvent>>,
     running: &dyn Fn() -> bool,
     on_first_step: impl FnMut(),
-) -> Result<(EngineTurnOutput, RenderEngine)> {
+) -> Result<(EngineTurnOutput, RenderEngine, HeadlessTurnModelMeta)> {
     let guild = ctx.daemon.config.guild;
     let owner = ctx.daemon.config.owner;
     let bot_id = ctx.route.bot.bot;
@@ -599,7 +689,7 @@ fn run_headless_engine_turn(
         },
     )?;
 
-    let out = match active_engine {
+    let (out, requested_model, requested_effort) = match active_engine {
         ActiveEngine::Agy => {
             let (executable, profile, worker, models, transport) =
                 resolve_agy_runtime_for_route(&ctx.daemon, &ctx.route)?;
@@ -629,7 +719,12 @@ fn run_headless_engine_turn(
                 effort_override: agy_ov.and_then(|o| o.effort.as_deref()),
                 dynamic_models: &dynamic_models,
             };
-            match transport {
+            let req_m = agy_ov
+                .and_then(|o| o.model.as_deref())
+                .unwrap_or(crate::neon::MODEL)
+                .to_owned();
+            let req_e = agy_ov.and_then(|o| o.effort.as_deref()).map(str::to_owned);
+            let turn_out = match transport {
                 crate::daemon_config::TransportMode::Persistent => {
                     let resume_sid = existing_sid
                         .as_deref()
@@ -671,7 +766,8 @@ fn run_headless_engine_turn(
                         observed_model,
                     }
                 }
-            }
+            };
+            (turn_out, req_m, req_e)
         }
         ActiveEngine::Codex => {
             let (cfg_exe, cfg_home, def_m, def_e, def_f, cfg_transport) =
@@ -725,7 +821,7 @@ fn run_headless_engine_turn(
                 session_id: existing_sid.as_deref(),
                 fork_session: false,
             };
-            match cfg_transport {
+            let turn_out = match cfg_transport {
                 crate::daemon_config::TransportMode::Persistent => {
                     let dev_inst = if existing_sid.is_none() {
                         crate::lane_runtime::load_system_prompt_prefix(system_prompt_file)?
@@ -749,7 +845,8 @@ fn run_headless_engine_turn(
                     running,
                     on_first_step,
                 )?,
-            }
+            };
+            (turn_out, model.to_owned(), Some(effort.to_owned()))
         }
         ActiveEngine::Grok => {
             let exe = engines::resolve_grok_executable(None);
@@ -773,19 +870,26 @@ fn run_headless_engine_turn(
                 session_id: existing_sid.as_deref(),
                 fork_session: false,
             };
-            engines::run_grok_turn(
+            let turn_out = engines::run_grok_turn(
                 &spec,
                 &effective_prompt,
                 progress_tx,
                 running,
                 on_first_step,
-            )?
+            )?;
+            (turn_out, model.to_owned(), Some(effort.to_owned()))
         }
     };
 
     if let Some(ref vm) = out.observed_model {
         super::telemetry::record_global_lane_verified_model(&ctx.route.spec.lane_key, vm);
     }
+    let meta = HeadlessTurnModelMeta {
+        engine: active_engine,
+        requested_model,
+        requested_effort,
+        observed_model: out.observed_model.clone(),
+    };
     let _ =
         ctx.overrides
             .record_engine_session(&siblings, active_engine, out.session_id.as_deref());
@@ -797,7 +901,7 @@ fn run_headless_engine_turn(
         &out.text,
     );
     engines::consume_handoff_summary(&ctx.daemon.config.state_dir, &ctx.route.bot.actor_key);
-    Ok((out, active_engine.render_engine()))
+    Ok((out, active_engine.render_engine(), meta))
 }
 
 /// Acquire the per-bot serialization lock BEFORE clearing `active_cancelled`,
@@ -920,7 +1024,7 @@ pub(crate) fn execute_local_notify_agy_with_header(
             let _ = super::emit(json!({"local_notify_first_step": notify_id, "lane": lane_key}));
         },
     );
-    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
+    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _, _)| {
         let t = out.text.trim();
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
@@ -951,7 +1055,7 @@ pub(crate) fn execute_local_notify_agy_with_header(
                 .trace_collapse_v2(channel, synth_id, card, &collapse_summary);
         }
     }
-    let (out, render_engine) = run_result?;
+    let (out, render_engine, model_meta) = run_result?;
     let trimmed = out.text.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("NO_REPLY")
@@ -960,6 +1064,12 @@ pub(crate) fn execute_local_notify_agy_with_header(
         super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok(());
     }
+    let badge_dec = model_meta.evaluate_badge(
+        &format!("route:{}", ctx.route.spec.lane_key),
+        ctx.daemon
+            .effective_route_model_badge(&ctx.route.spec.lane_key),
+        ctx.daemon.default_locale,
+    );
     let home_dir = crate::platform::paths::user_home_dir();
     let plan = render_for_discord_delivery_with_options(
         trimmed,
@@ -977,8 +1087,16 @@ pub(crate) fn execute_local_notify_agy_with_header(
     } else {
         0
     };
-    let sent_ids =
-        send_standalone_with_overflow_fallback(&ctx.api, channel, &plan, base_flags, None)?;
+    let sent_ids = send_standalone_with_options_and_decoration(
+        &ctx.api,
+        channel,
+        &plan,
+        base_flags,
+        None,
+        None,
+        None,
+        badge_dec.as_ref(),
+    )?;
     if let Some(last) = sent_ids.last() {
         bump_watermark(&ctx.watermark, &ctx.state_dir, *last);
     }
@@ -1198,7 +1316,7 @@ pub(crate) fn execute_peer_bus_headless_with_recovery(
             let _ = super::emit(json!({"peer_bus_first_step": msg_id, "lane": lane_key}));
         },
     );
-    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
+    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _, _)| {
         let t = out.text.trim();
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
@@ -1278,7 +1396,7 @@ pub(crate) fn execute_peer_bus_headless_with_recovery(
                 .trace_collapse_v2(channel, synth_id, card, &collapse_summary);
         }
     }
-    let (out, render_engine) = match run_result {
+    let (out, render_engine, model_meta) = match run_result {
         Ok(v) => {
             if let Some(pending) = super::restart_recovery::load_pending_restart(&ctx.state_dir)
                 && pending.msg_id == msg_id
@@ -1302,10 +1420,27 @@ pub(crate) fn execute_peer_bus_headless_with_recovery(
         super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok((trimmed.to_owned(), None));
     }
+    let badge_dec = model_meta.evaluate_badge(
+        &format!("route:{}", ctx.route.spec.lane_key),
+        ctx.daemon
+            .effective_route_model_badge(&ctx.route.spec.lane_key),
+        ctx.daemon.default_locale,
+    );
     let home_dir = crate::platform::paths::user_home_dir();
     let full_text = format!("{header_note}\n\n{trimmed}");
+    let (body_for_render, trailing_dec) = if header_note.starts_with("-# ") {
+        match badge_dec.as_ref() {
+            Some(dec) => (
+                super::model_badge::apply_decoration_to_top_header_text(&full_text, dec),
+                None,
+            ),
+            None => (full_text, None),
+        }
+    } else {
+        (full_text, badge_dec.as_ref())
+    };
     let plan = render_for_discord_delivery_with_options(
-        &full_text,
+        &body_for_render,
         &RenderContext {
             engine: render_engine,
             workspace_root: Some(cwd),
@@ -1316,8 +1451,16 @@ pub(crate) fn execute_peer_bus_headless_with_recovery(
         ctx.daemon.config.delivery.render_diagrams,
     );
     let base_flags = peer_reply_base_flags(reply_notify);
-    let sent_ids =
-        send_standalone_with_overflow_fallback(&ctx.api, channel, &plan, base_flags, None)?;
+    let sent_ids = send_standalone_with_options_and_decoration(
+        &ctx.api,
+        channel,
+        &plan,
+        base_flags,
+        None,
+        None,
+        None,
+        trailing_dec,
+    )?;
     let first_sent_id = sent_ids.first().copied();
     if let Some(last) = sent_ids.last() {
         bump_watermark(&ctx.watermark, &ctx.state_dir, *last);
@@ -1762,8 +1905,8 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         },
     );
     let progress_card = progress.finish_err(engine_res.as_ref().err().copied());
-    let (run_result, render_engine) = match engine_res {
-        Ok((out, re)) => (Ok(out.text), re),
+    let (run_result, render_engine, model_meta) = match engine_res {
+        Ok((out, re, meta)) => (Ok(out.text), re, Some(meta)),
         Err(e) => (
             Err(e),
             effective_engine_for_route(
@@ -1771,6 +1914,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
                 ctx.overrides.get(&ctx.route.spec.lane_key).as_ref(),
             )
             .render_engine(),
+            None,
         ),
     };
 
@@ -1957,6 +2101,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
         trace_channel,
         run_result,
         failure,
+        model_meta.as_ref(),
         &mark,
         &active,
     )
@@ -3017,11 +3162,23 @@ fn deliver_inline_turn(
     trace_channel: Id,
     run_result: Result<String>,
     failure: Option<&'static str>,
+    model_meta: Option<&HeadlessTurnModelMeta>,
     mark: &dyn Fn(&str) -> Result<bool>,
     active: &dyn Fn() -> bool,
 ) -> Result<()> {
     let guild = ctx.daemon.config.guild;
     let bot_id = ctx.route.bot.bot;
+    let badge_dec = (collab_route.is_none() && failure.is_none())
+        .then_some(model_meta)
+        .flatten()
+        .and_then(|meta| {
+            meta.evaluate_badge(
+                &format!("route:{}", ctx.route.spec.lane_key),
+                ctx.daemon
+                    .effective_route_model_badge(&ctx.route.spec.lane_key),
+                ctx.daemon.default_locale,
+            )
+        });
     // Inline delivery (solo routes or collab routes with deliver_to_home == false).
     let mut collab_directive: Option<(OutboundDirective, bool)> = None;
     let mut overflow_fallback_text: Option<String> = None;
@@ -3067,13 +3224,24 @@ fn deliver_inline_turn(
             };
             if collab_route.is_none()
                 && let Some(pkg) = plan.overflow
-                && pkg.summary_text.encode_utf16().count() <= 2000
+                && let Some(sum_text) = match badge_dec.as_ref() {
+                    Some(dec) => {
+                        super::model_badge::try_apply_decoration_to_summary(&pkg.summary_text, dec)
+                    }
+                    None => (pkg.summary_text.encode_utf16().count() <= 2000)
+                        .then_some(pkg.summary_text),
+                }
             {
                 overflow_fallback_text = Some(final_text);
-                (vec![pkg.summary_text], vec![pkg.attachment])
+                (vec![sum_text], vec![pkg.attachment])
             } else {
                 match split_reply_typed(wire_text(&final_text)) {
-                    Ok(parts) => (parts, plan.inline.attachments),
+                    Ok(mut parts) => {
+                        if let Some(dec) = badge_dec.as_ref() {
+                            parts = super::model_badge::append_decoration_to_segments(parts, dec);
+                        }
+                        (parts, plan.inline.attachments)
+                    }
                     Err(err) => {
                         mark(err.as_code())?;
                         let _ = super::emit(json!({
@@ -4301,7 +4469,7 @@ for raw in sys.stdin:
 
         // Turn 1 with empty configured conversation calls session/new (never Err("policy")).
         let bot_guard = ctx.conv_locks.lock("bot", &ctx.route.bot.actor_key);
-        let (out1, _) = run_headless_engine_turn(
+        let (out1, _, _) = run_headless_engine_turn(
             &ctx,
             &bot_guard,
             Id::new(1).unwrap(),
@@ -4328,7 +4496,7 @@ for raw in sys.stdin:
         );
 
         // Turn 2 resumes the minted session.
-        let (out2, _) = run_headless_engine_turn(
+        let (out2, _, _) = run_headless_engine_turn(
             &ctx,
             &bot_guard,
             Id::new(2).unwrap(),
@@ -4349,7 +4517,7 @@ for raw in sys.stdin:
         ctx.overrides
             .rotate_engine_session(&["bot-a-solo".to_owned()], ActiveEngine::Agy)
             .unwrap();
-        let (out3, _) = run_headless_engine_turn(
+        let (out3, _, _) = run_headless_engine_turn(
             &ctx,
             &bot_guard,
             Id::new(3).unwrap(),

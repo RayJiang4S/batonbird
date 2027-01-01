@@ -24,6 +24,7 @@ pub mod ir;
 pub mod jobs;
 pub mod lifecycle_hooks;
 pub mod media;
+pub mod model_badge;
 pub mod model_catalog;
 pub mod overrides;
 pub mod pagination;

@@ -1309,6 +1309,21 @@ pub fn build_model_panel_in(
     (embed, Value::Array(rows))
 }
 
+fn record_intentional_switch_for_lanes(
+    daemon: &ValidatedDaemon,
+    lane_keys: &[String],
+    expected_label: Option<&str>,
+) {
+    for lane_key in lane_keys {
+        let scope_key = if daemon.routes.iter().any(|r| r.spec.lane_key == *lane_key) {
+            format!("route:{lane_key}")
+        } else {
+            format!("clone:{lane_key}")
+        };
+        super::model_badge::record_intentional_switch(&scope_key, expected_label);
+    }
+}
+
 pub fn apply_engine_switch(
     daemon: &ValidatedDaemon,
     target: &CompiledRoute,
@@ -1364,6 +1379,15 @@ pub fn apply_engine_switch(
     if overrides.set_for_lanes(&siblings, next).is_err() {
         return "写入 `runtime-overrides.json` 失败。".to_owned();
     }
+    let expected = super::model_badge::format_badge_model(
+        new_engine,
+        &def_model,
+        match new_engine {
+            ActiveEngine::Agy => None,
+            ActiveEngine::Codex | ActiveEngine::Grok => Some(def_effort.as_str()),
+        },
+    );
+    record_intentional_switch_for_lanes(daemon, &siblings, expected.as_deref());
     let busy_note = if in_flight {
         "\n- ⏳ 当前车道正在执行中，如需立即生效可先敲 `/stop`。"
     } else {
@@ -1487,9 +1511,15 @@ pub fn apply_model_command(
             let (_, baseline_label, _, _, _) =
                 effective_lane_model_and_pool(target, None, catalog, daemon.default_locale);
             return match overrides.reset_for_lanes(&siblings) {
-                Ok(true) => format!(
-                    "✅ 已恢复桌面目标模型：{before_label} → {baseline_label}（下次推送生效）{busy_note}"
-                ),
+                Ok(true) => {
+                    let expected = desktop_model
+                        .as_deref()
+                        .and_then(|m| super::model_badge::format_agy_badge_model(m, None));
+                    record_intentional_switch_for_lanes(daemon, &siblings, expected.as_deref());
+                    format!(
+                        "✅ 已恢复桌面目标模型：{before_label} → {baseline_label}（下次推送生效）{busy_note}"
+                    )
+                }
                 Ok(false) => format!(
                     "当前桌面车道 `{}` 已处于默认基线 `{baseline_label}`。",
                     target.spec.lane_key
@@ -1509,7 +1539,7 @@ pub fn apply_model_command(
             .map(|m| format_desktop_model_label(catalog, m, None))
             .unwrap_or_else(|| "未配置".to_owned());
         let mut next = current.unwrap_or_default();
-        next.model = Some(resolved_id);
+        next.model = Some(resolved_id.clone());
         next.planner = None;
         next.effort = None;
         next.fast = None;
@@ -1517,6 +1547,8 @@ pub fn apply_model_command(
         if overrides.set_for_lanes(&siblings, next).is_err() {
             return "写入 `runtime-overrides.json` 失败。".to_owned();
         }
+        let expected = super::model_badge::format_agy_badge_model(&resolved_id, None);
+        record_intentional_switch_for_lanes(daemon, &siblings, expected.as_deref());
         return format!(
             "✅ 已切换桌面目标模型：{before_label} → {display_label}（下次 Discord 推送生效；恢复默认敲 /model reset）{busy_note}"
         );
@@ -1529,9 +1561,12 @@ pub fn apply_model_command(
         let (_, baseline_label, _, _, _) =
             effective_lane_model_and_pool(target, None, catalog, daemon.default_locale);
         return match overrides.reset_for_lanes(&siblings) {
-            Ok(true) => format!(
-                "✅ 已切换：{before_label} → {baseline_label}（已恢复默认，下一条消息生效）{busy_note}"
-            ),
+            Ok(true) => {
+                record_intentional_switch_for_lanes(daemon, &siblings, None);
+                format!(
+                    "✅ 已切换：{before_label} → {baseline_label}（已恢复默认，下一条消息生效）{busy_note}"
+                )
+            }
             Ok(false) => format!(
                 "当前 `{}` 已处于默认基线 `{baseline_label}`。",
                 target.spec.lane_key
@@ -1603,7 +1638,7 @@ pub fn apply_model_command(
             // Store `effort: None` so suffixed normal models and orchestrators never emit `--effort`.
             let next = LaneRuntimeOverride {
                 engine: preserved_engine,
-                model: Some(resolved.cli_model),
+                model: Some(resolved.cli_model.clone()),
                 planner: resolved.planner,
                 effort: None,
                 fast: None,
@@ -1619,6 +1654,8 @@ pub fn apply_model_command(
             if overrides.set_for_lanes(&siblings, next).is_err() {
                 return "写入 `runtime-overrides.json` 失败。".to_owned();
             }
+            let expected = super::model_badge::format_agy_badge_model(&resolved.cli_model, None);
+            record_intentional_switch_for_lanes(daemon, &siblings, expected.as_deref());
             format!(
                 "✅ 已切换：{before_label} → {}（下一条消息生效；恢复默认敲 /model reset）{busy_note}{fast_note}\n-# 同步 {} 条共享会话车道 · 已写入 `runtime-overrides.json`（0600），未改 `daemon.json`",
                 resolved.display_label,
@@ -1670,6 +1707,8 @@ pub fn apply_model_command(
             let m = next.model.as_deref().unwrap_or(&def_m);
             let e = next.effort.as_deref().unwrap_or(&def_e);
             let f = next.fast.unwrap_or(def_f);
+            let expected = super::model_badge::format_badge_model(ActiveEngine::Codex, m, Some(e));
+            record_intentional_switch_for_lanes(daemon, &siblings, expected.as_deref());
             format!(
                 "✅ 已切换：{before_label} → {m} · {e}（fast={f}，下一条消息生效；恢复默认敲 /model reset）{busy_note}"
             )
@@ -1705,6 +1744,8 @@ pub fn apply_model_command(
             }
             let m = next.model.as_deref().unwrap_or(adapter.default_model());
             let e = next.effort.as_deref().unwrap_or(adapter.default_effort());
+            let expected = super::model_badge::format_badge_model(ActiveEngine::Grok, m, Some(e));
+            record_intentional_switch_for_lanes(daemon, &siblings, expected.as_deref());
             format!(
                 "✅ 已切换：{before_label} → {m} · {e}（下一条消息生效；恢复默认敲 /model reset）{busy_note}"
             )
@@ -2413,13 +2454,12 @@ mod tests {
             "expected explicit rejection for desktop orchestrator effort: {rej}"
         );
 
-        // When a newer USER_INPUT in the desktop transcript supersedes an older
-        // /model override, the panel must show the observed model cleanly with
-        // no stale "overridden" badge or dual-label mismatch.
+        // Bare USER_INPUT + PLANNER_RESPONSE without `<USER_SETTINGS_CHANGE>` must NOT
+        // overwrite an explicit `/model` override.
         std::fs::write(
             &tr,
             "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T03:00:00Z\",\"content\":\"hi\"}\n\
-             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T03:00:05Z\",\"model\":\"gemini-4-neon-high\"}\n",
+             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T03:00:05Z\",\"model\":\"gemini-helium-high\"}\n",
         )
         .unwrap();
         let older_ov = LaneRuntimeOverride {
@@ -2428,6 +2468,22 @@ mod tests {
                 .unwrap(),
             ..Default::default()
         };
+        let (_, keep_ov_label, _, _, _) =
+            effective_lane_model_and_pool(route, Some(&older_ov), &catalog, Locale::ZhCn);
+        assert!(
+            keep_ov_label.contains("Gemini Carbon"),
+            "bare PLANNER_RESPONSE must not override explicit /model: {keep_ov_label}"
+        );
+
+        // When a newer explicit `<USER_SETTINGS_CHANGE>` in the desktop transcript
+        // supersedes an older `/model` override, the panel shows the observed model
+        // cleanly with no stale "overridden" badge or dual-label mismatch.
+        std::fs::write(
+            &tr,
+            "{\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T03:00:00Z\",\"content\":\"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from Gemini Carbon (High) to Gemini Neon (High).</USER_SETTINGS_CHANGE>\"}\n\
+             {\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T03:00:05Z\",\"model\":\"gemini-4-neon-high\"}\n",
+        )
+        .unwrap();
         let (_, lww_label, _, _, _) =
             effective_lane_model_and_pool(route, Some(&older_ov), &catalog, Locale::ZhCn);
         assert!(lww_label.contains("Gemini Neon"), "got {lww_label}");

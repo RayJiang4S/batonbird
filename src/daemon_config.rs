@@ -315,6 +315,8 @@ pub struct RouteSpec {
     pub trust_domain: String,
     #[serde(default)]
     pub mode: LaneMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_badge: Option<ModelBadgeMode>,
     pub surface: RouteSurfaceSpec,
     pub runtime: DaemonRuntimeSpec,
 }
@@ -439,6 +441,15 @@ fn default_render_diagrams() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelBadgeMode {
+    #[default]
+    Always,
+    OnChange,
+    Off,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeliveryConfig {
@@ -446,6 +457,8 @@ pub struct DeliveryConfig {
     pub max_inline_chars: usize,
     #[serde(default = "default_render_diagrams")]
     pub render_diagrams: bool,
+    #[serde(default)]
+    pub model_badge: ModelBadgeMode,
 }
 
 impl Default for DeliveryConfig {
@@ -453,6 +466,7 @@ impl Default for DeliveryConfig {
         Self {
             max_inline_chars: default_max_inline_chars(),
             render_diagrams: default_render_diagrams(),
+            model_badge: ModelBadgeMode::default(),
         }
     }
 }
@@ -1339,6 +1353,8 @@ pub(crate) struct HotDaemonState {
     pub(crate) jobs_dir: Option<PathBuf>,
     pub(crate) disabled_quota_pools: BTreeSet<String>,
     pub(crate) media: MediaConfig,
+    pub(crate) delivery_model_badge: ModelBadgeMode,
+    pub(crate) route_model_badges: BTreeMap<String, Option<ModelBadgeMode>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2050,7 +2066,9 @@ impl ValidatedDaemon {
         let mut route_deliveries = BTreeMap::new();
         let mut route_reply_modes = BTreeMap::new();
         let mut route_desktop_models = BTreeMap::new();
+        let mut route_model_badges = BTreeMap::new();
         for route in &routes {
+            route_model_badges.insert(route.spec.lane_key.clone(), route.spec.model_badge);
             if let DaemonRuntimeSpec::DesktopPull {
                 delivery,
                 desktop_reply_mode,
@@ -2080,6 +2098,8 @@ impl ValidatedDaemon {
             jobs_dir: cfg.quota.jobs_dir.clone(),
             disabled_quota_pools,
             media: cfg.media.clone(),
+            delivery_model_badge: cfg.delivery.model_badge,
+            route_model_badges,
         }));
         let compiled = Self {
             config: cfg,
@@ -2177,6 +2197,34 @@ impl ValidatedDaemon {
             }
         }
         fallback
+    }
+
+    pub fn hot_default_model_badge(&self) -> ModelBadgeMode {
+        self.hot
+            .read()
+            .map(|h| h.delivery_model_badge)
+            .unwrap_or(self.config.delivery.model_badge)
+    }
+
+    pub fn effective_route_model_badge(&self, lane_key: &str) -> ModelBadgeMode {
+        if let Ok(hot) = self.hot.read() {
+            if let Some(Some(mode)) = hot.route_model_badges.get(lane_key) {
+                return *mode;
+            }
+            return hot.delivery_model_badge;
+        }
+        self.config.delivery.model_badge
+    }
+
+    pub fn effective_clone_model_badge(&self, owner_bot: &str) -> ModelBadgeMode {
+        if let Some(route) = self.routes.iter().find(|r| {
+            r.spec.mode.is_live()
+                && r.bot.actor_key == owner_bot
+                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+        }) {
+            return self.effective_route_model_badge(&route.spec.lane_key);
+        }
+        self.hot_default_model_badge()
     }
 
     pub(crate) fn effective_route_reply_mode(
@@ -2419,6 +2467,7 @@ impl ValidatedDaemon {
                 .iter()
                 .map(|r| {
                     let mut copy = r.clone();
+                    copy.model_badge = None;
                     if let DaemonRuntimeSpec::DesktopPull {
                         delivery,
                         desktop_reply_mode,
@@ -2455,14 +2504,20 @@ impl ValidatedDaemon {
         if self.config.watchdog != fresh.config.watchdog {
             restart_required.push("watchdog".to_owned());
         }
-        if self.config.delivery != fresh.config.delivery {
+        let mut old_delivery = self.config.delivery.clone();
+        old_delivery.model_badge = ModelBadgeMode::default();
+        let mut new_delivery = fresh.config.delivery.clone();
+        new_delivery.model_badge = ModelBadgeMode::default();
+        if old_delivery != new_delivery {
             restart_required.push("delivery".to_owned());
         }
 
         let mut fresh_route_deliveries = BTreeMap::new();
         let mut fresh_route_reply_modes = BTreeMap::new();
         let mut fresh_route_desktop_models = BTreeMap::new();
+        let mut fresh_route_model_badges = BTreeMap::new();
         for route in &fresh.routes {
+            fresh_route_model_badges.insert(route.spec.lane_key.clone(), route.spec.model_badge);
             if let DaemonRuntimeSpec::DesktopPull {
                 delivery,
                 desktop_reply_mode,
@@ -2542,6 +2597,12 @@ impl ValidatedDaemon {
             if hot.media != fresh.config.media {
                 reloaded_fields.push("media".to_owned());
             }
+            if hot.delivery_model_badge != fresh.config.delivery.model_badge {
+                reloaded_fields.push("delivery.model_badge".to_owned());
+            }
+            if hot.route_model_badges != fresh_route_model_badges {
+                reloaded_fields.push("routes.model_badge".to_owned());
+            }
             hot.route_deliveries = fresh_route_deliveries;
             hot.route_reply_modes = fresh_route_reply_modes;
             hot.route_desktop_models = fresh_route_desktop_models;
@@ -2553,6 +2614,8 @@ impl ValidatedDaemon {
             hot.jobs_dir = fresh.config.quota.jobs_dir.clone();
             hot.disabled_quota_pools = fresh_disabled_pools;
             hot.media = fresh.config.media.clone();
+            hot.delivery_model_badge = fresh.config.delivery.model_badge;
+            hot.route_model_badges = fresh_route_model_badges;
         }
         HotReloadReport {
             reloaded_fields,
@@ -5200,6 +5263,52 @@ mod tests {
         assert!(!audit_str.contains("svc-gem"));
         assert!(!audit_str.contains("acct-gem"));
         assert!(!audit_str.contains("/local/bin/"));
+    }
+
+    #[test]
+    fn model_badge_defaults_always_supports_route_override_and_hot_reloads() {
+        let mut doc = synthetic_multi_bot_json();
+        let d_default = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(d_default.hot_default_model_badge(), ModelBadgeMode::Always);
+        let first_lane = d_default.routes[0].spec.lane_key.clone();
+        assert_eq!(
+            d_default.effective_route_model_badge(&first_lane),
+            ModelBadgeMode::Always
+        );
+
+        doc["delivery"] = json!({"model_badge": "on_change"});
+        doc["routes"][0]["model_badge"] = json!("off");
+        let fresh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = d_default.apply_hot_reload(&fresh);
+        assert!(
+            report.restart_required.is_empty(),
+            "unexpected restart_required: {:?}",
+            report.restart_required
+        );
+        assert!(
+            report
+                .reloaded_fields
+                .contains(&"delivery.model_badge".to_owned())
+        );
+        assert!(
+            report
+                .reloaded_fields
+                .contains(&"routes.model_badge".to_owned())
+        );
+        assert_eq!(
+            d_default.hot_default_model_badge(),
+            ModelBadgeMode::OnChange
+        );
+        assert_eq!(
+            d_default.effective_route_model_badge(&first_lane),
+            ModelBadgeMode::Off
+        );
     }
 }
 

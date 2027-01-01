@@ -1162,11 +1162,14 @@ pub struct TranscriptModelInfo {
 }
 
 /// Detected model paired with the Unix epoch of the newest `USER_INPUT`
-/// record (`created_at`) for bidirectional last-writer-wins reconciliation.
+/// record (`created_at`) and whether the selection came from an explicit
+/// Antigravity Desktop `<USER_SETTINGS_CHANGE>` record outside `<USER_REQUEST>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptModelObservation {
     pub info: TranscriptModelInfo,
     pub last_user_input_epoch: Option<i64>,
+    pub from_explicit_user_setting: bool,
+    pub last_settings_change_epoch: Option<i64>,
 }
 
 pub(super) fn strip_model_effort_suffix(model: &str) -> &str {
@@ -1198,10 +1201,25 @@ pub(crate) fn is_orchestrator_worker_model(model: &str) -> bool {
     lower == "gemini-flash-worker-agy" || lower.starts_with("gemini-flash-worker-")
 }
 
+/// Returns true for models that Antigravity `Orchestrator` may dispatch as
+/// internal execution sub-steps (`gemini-flash-worker-*`, `gemini-helium-*`,
+/// `gemini-4-helium-*`, `gemini-4-hydrogen-*`). Only treated as Orchestrator
+/// sub-steps when paired with an active Orchestrator or `plan_execute` signal.
+pub(crate) fn is_orchestrator_exec_submodel(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    is_orchestrator_worker_model(&lower)
+        || lower == "gemini-helium"
+        || lower.starts_with("gemini-helium-")
+        || lower == "gemini-4-helium"
+        || lower.starts_with("gemini-4-helium-")
+        || lower == "gemini-4-hydrogen"
+        || lower.starts_with("gemini-4-hydrogen-")
+}
+
 /// Merge an incoming live-trace model name against the currently recorded one
-/// so `gemini-flash-worker-*` execution turns never overwrite an active
-/// `Orchestrator (Neon / Carbon)` label (and normalize worker-only streams to
-/// `Orchestrator (Neon)`).
+/// so `gemini-flash-worker-*` execution turns and internal Orchestrator
+/// planner/executor steps never overwrite an active `Orchestrator (Neon / Carbon)`
+/// label (and normalize worker-only streams to `Orchestrator (Neon)`).
 pub(crate) fn merge_trace_model(current: Option<&str>, incoming: &str) -> String {
     let trimmed = incoming.trim();
     if is_orchestrator_worker_model(trimmed) {
@@ -1211,6 +1229,12 @@ pub(crate) fn merge_trace_model(current: Option<&str>, incoming: &str) -> String
             return cur.to_owned();
         }
         return crate::neon::MODEL.to_owned();
+    }
+    if let Some(cur) = current
+        && crate::neon::is_agy_orchestrator(cur)
+        && (is_orchestrator_exec_submodel(trimmed) || is_desktop_planner_candidate(trimmed))
+    {
+        return cur.to_owned();
     }
     trimmed.to_owned()
 }
@@ -1534,7 +1558,7 @@ pub(super) fn is_desktop_plan_execute_system_message(val: &Value) -> bool {
         || content.contains("Plan mode is on: this turn runs on the planning model")
 }
 
-pub(super) fn is_desktop_planner_candidate(model: &str) -> bool {
+pub(crate) fn is_desktop_planner_candidate(model: &str) -> bool {
     let lower = model.to_ascii_lowercase();
     lower.starts_with("gemini-4-neon")
         || lower.starts_with("gemini-neon")
@@ -1625,6 +1649,7 @@ pub fn read_latest_transcript_model_observation(path: &Path) -> Option<Transcrip
     let mut nearest_orchestrator: Option<String> = None;
     let mut nearest_desktop_planner: Option<String> = None;
     let mut latest_settings: Option<(TranscriptModelInfo, bool /*after_latest_planner*/)> = None;
+    let mut latest_settings_epoch: Option<i64> = None;
     let mut saw_latest_user_input = false;
     let mut last_user_input_epoch: Option<i64> = None;
     let mut saw_plan_exec_after_settings = false;
@@ -1667,17 +1692,19 @@ pub fn read_latest_transcript_model_observation(path: &Path) -> Option<Transcrip
                 }
             }
             Some("USER_INPUT") => {
+                let ui_epoch = val["created_at"]
+                    .as_str()
+                    .and_then(crate::daemon::quota::parse_iso8601_utc_epoch);
                 if !saw_latest_user_input {
                     saw_latest_user_input = true;
-                    last_user_input_epoch = val["created_at"]
-                        .as_str()
-                        .and_then(crate::daemon::quota::parse_iso8601_utc_epoch);
+                    last_user_input_epoch = ui_epoch;
                 }
                 if latest_settings.is_none()
                     && let Some(content) = val["content"].as_str()
                     && let Some(info) = parse_user_settings_model_selection(content)
                 {
                     latest_settings = Some((info, latest_planner_model.is_none()));
+                    latest_settings_epoch = ui_epoch;
                 }
             }
             _ => {}
@@ -1691,13 +1718,14 @@ pub fn read_latest_transcript_model_observation(path: &Path) -> Option<Transcrip
         }
     }
 
-    // Reverse chunked fallback when `<USER_SETTINGS_CHANGE>` aged out of the 768 KiB tail.
+    // Reverse chunked fallback when `<USER_SETTINGS_CHANGE>` or the Orchestrator planner
+    // step aged out of the 768 KiB tail.
     if start > 0
         && latest_settings.is_none()
         && let Some(ref latest) = latest_planner_model
         && !crate::neon::is_agy_orchestrator(latest)
         && (is_gemini_plan_exec_family(latest)
-            || is_orchestrator_worker_model(latest)
+            || is_orchestrator_exec_submodel(latest)
             || is_tiered_fallback_model(latest))
     {
         let mut cursor = start;
@@ -1741,27 +1769,46 @@ pub fn read_latest_transcript_model_observation(path: &Path) -> Option<Transcrip
                 let has_plan_mode =
                     !saw_plan_exec_after_settings && trimmed.contains("Plan mode is ");
                 let has_user_input = !saw_latest_user_input && trimmed.contains("\"USER_INPUT\"");
-                if !has_settings && !has_plan_mode && !has_user_input {
+                let has_planner = (nearest_orchestrator.is_none()
+                    || nearest_desktop_planner.is_none())
+                    && trimmed.contains("PLANNER_RESPONSE");
+                if !has_settings && !has_plan_mode && !has_user_input && !has_planner {
                     continue;
                 }
                 let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+                if has_planner
+                    && val["type"].as_str() == Some("PLANNER_RESPONSE")
+                    && let Some(m) = val["model"]
+                        .as_str()
+                        .map(unquote_json_string)
+                        .filter(|s| !s.is_empty())
+                {
+                    if nearest_orchestrator.is_none() && crate::neon::is_agy_orchestrator(&m) {
+                        nearest_orchestrator = Some(m.clone());
+                    }
+                    if nearest_desktop_planner.is_none() && is_desktop_planner_candidate(&m) {
+                        nearest_desktop_planner = Some(m);
+                    }
+                }
                 if has_plan_mode && is_desktop_plan_execute_system_message(&val) {
                     saw_plan_exec_after_settings = true;
                 }
                 if val["type"].as_str() == Some("USER_INPUT") {
+                    let ui_epoch = val["created_at"]
+                        .as_str()
+                        .and_then(crate::daemon::quota::parse_iso8601_utc_epoch);
                     if !saw_latest_user_input {
                         saw_latest_user_input = true;
-                        last_user_input_epoch = val["created_at"]
-                            .as_str()
-                            .and_then(crate::daemon::quota::parse_iso8601_utc_epoch);
+                        last_user_input_epoch = ui_epoch;
                     }
                     if has_settings
                         && let Some(content) = val["content"].as_str()
                         && let Some(info) = parse_user_settings_model_selection(content)
                     {
                         latest_settings = Some((info, false));
+                        latest_settings_epoch = ui_epoch;
                         break;
                     }
                 }
@@ -1772,17 +1819,20 @@ pub fn read_latest_transcript_model_observation(path: &Path) -> Option<Transcrip
 
     let effective_plan_exec = ann_plan_exec.unwrap_or(saw_plan_exec_after_settings);
 
-    let result_info = if let Some((sel, true)) = latest_settings {
-        Some(upgrade_desktop_orchestrator(
-            sel,
-            ann_plan_exec.unwrap_or(false),
+    let resolved: Option<(TranscriptModelInfo, bool)> = if let Some((sel, true)) = latest_settings {
+        Some((
+            upgrade_desktop_orchestrator(sel, ann_plan_exec.unwrap_or(false)),
+            true,
         ))
     } else if let Some(latest) = latest_planner_model {
         if crate::neon::is_agy_orchestrator(&latest) {
-            Some(TranscriptModelInfo {
-                model: latest,
-                effort: None,
-            })
+            Some((
+                TranscriptModelInfo {
+                    model: latest,
+                    effort: None,
+                },
+                false,
+            ))
         } else if is_orchestrator_worker_model(&latest) {
             let resolved = nearest_orchestrator
                 .or_else(|| {
@@ -1791,10 +1841,13 @@ pub fn read_latest_transcript_model_observation(path: &Path) -> Option<Transcrip
                     })
                 })
                 .unwrap_or_else(|| crate::neon::MODEL.to_owned());
-            Some(TranscriptModelInfo {
-                model: resolved,
-                effort: None,
-            })
+            Some((
+                TranscriptModelInfo {
+                    model: resolved,
+                    effort: None,
+                },
+                false,
+            ))
         } else if let Some((sel, false)) = latest_settings
             && ((is_gemini_plan_exec_family(&latest)
                 && (is_gemini_plan_exec_family(&sel.model)
@@ -1802,31 +1855,63 @@ pub fn read_latest_transcript_model_observation(path: &Path) -> Option<Transcrip
                 || is_tiered_fallback_model(&latest)
                 || same_model_family(&sel.model, &latest))
         {
-            Some(upgrade_desktop_orchestrator(sel, effective_plan_exec))
-        } else if effective_plan_exec && is_gemini_plan_exec_family(&latest) {
-            let base = nearest_desktop_planner.unwrap_or(latest);
-            let eff = extract_model_effort_suffix(&base.to_ascii_lowercase());
-            Some(upgrade_desktop_orchestrator(
+            Some((upgrade_desktop_orchestrator(sel, effective_plan_exec), true))
+        } else if effective_plan_exec
+            && (is_gemini_plan_exec_family(&latest) || is_orchestrator_exec_submodel(&latest))
+        {
+            let info = if let Some(orch) = nearest_orchestrator {
                 TranscriptModelInfo {
-                    model: base,
-                    effort: eff,
-                },
-                true,
-            ))
+                    model: orch,
+                    effort: None,
+                }
+            } else if let Some(planner) = nearest_desktop_planner {
+                let eff = extract_model_effort_suffix(&planner.to_ascii_lowercase());
+                upgrade_desktop_orchestrator(
+                    TranscriptModelInfo {
+                        model: planner,
+                        effort: eff,
+                    },
+                    true,
+                )
+            } else if is_orchestrator_exec_submodel(&latest) {
+                TranscriptModelInfo {
+                    model: crate::neon::MODEL.to_owned(),
+                    effort: None,
+                }
+            } else {
+                let eff = extract_model_effort_suffix(&latest.to_ascii_lowercase());
+                upgrade_desktop_orchestrator(
+                    TranscriptModelInfo {
+                        model: latest,
+                        effort: eff,
+                    },
+                    true,
+                )
+            };
+            Some((info, false))
         } else {
-            Some(TranscriptModelInfo {
-                effort: extract_model_effort_suffix(&latest.to_ascii_lowercase()),
-                model: latest,
-            })
+            Some((
+                TranscriptModelInfo {
+                    effort: extract_model_effort_suffix(&latest.to_ascii_lowercase()),
+                    model: latest,
+                },
+                false,
+            ))
         }
     } else {
         None
     };
 
-    let result = result_info.map(|info| TranscriptModelObservation {
-        info,
-        last_user_input_epoch,
-    });
+    let result = resolved.map(
+        |(info, from_explicit_user_setting)| TranscriptModelObservation {
+            info,
+            last_user_input_epoch,
+            from_explicit_user_setting,
+            last_settings_change_epoch: from_explicit_user_setting
+                .then_some(latest_settings_epoch)
+                .flatten(),
+        },
+    );
 
     if let Some(h) = head_64 {
         let cache = LARGE_TRANSCRIPT_MODEL_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));

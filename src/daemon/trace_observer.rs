@@ -1780,11 +1780,13 @@ pub(crate) fn spawn_passive_observers(
             mirror_scope,
             delivery,
             desktop_reply_mode,
+            desktop_model,
             ..
         } = &route.spec.runtime
         else {
             continue;
         };
+        let route_desktop_model = desktop_model.clone();
         let mirror_scope = *mirror_scope;
         let mirror_enabled = *mirror_desktop_turns;
         let route_default_delivery = *delivery;
@@ -1853,8 +1855,15 @@ pub(crate) fn spawn_passive_observers(
                 == crate::daemon_config::DesktopDeliveryMode::Push
             && daemon_bg.effective_route_reply_mode(&lane_key, route_default_reply_mode)
                 == crate::daemon_config::DesktopReplyMode::Auto;
+        let init_route_mode = daemon_bg.effective_route_model_badge(&lane_key);
+        let init_route_expected = daemon_bg
+            .effective_route_desktop_model(&lane_key, desktop_model.as_deref())
+            .or_else(|| initial_ov.as_ref().and_then(|o| o.model.clone()));
+        let init_route_expected_lbl = init_route_expected
+            .as_deref()
+            .and_then(|m| super::model_badge::format_agy_badge_model(m, None));
         let mut init_mirror = can_attach_bridge.then(|| {
-            super::desktop_mirror::DesktopMirrorState::new(
+            let mut m = super::desktop_mirror::DesktopMirrorState::new(
                 format!("route:{bot_key}"),
                 ch,
                 initial_path.clone(),
@@ -1868,6 +1877,9 @@ pub(crate) fn spawn_passive_observers(
             .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
             .with_mirror_enabled(enable_mirror)
             .with_auto_reply_enabled(init_auto_reply)
+            .with_badge_scope_key(format!("route:{lane_key}"));
+            m.set_model_badge_config(init_route_mode, init_route_expected_lbl);
+            m
         });
         let mut resume_offset: Option<u64> = None;
         let mut route_adopted_entry: Option<ActiveTraceEntry> = None;
@@ -2064,22 +2076,37 @@ pub(crate) fn spawn_passive_observers(
                                     &lane_key,
                                     route_default_reply_mode,
                                 ) == crate::daemon_config::DesktopReplyMode::Auto;
-                            mirror = Some(
-                                super::desktop_mirror::DesktopMirrorState::new(
-                                    format!("route:{bot_key}"),
-                                    ch,
-                                    current_path.clone(),
-                                    ws.clone(),
-                                    &cursors_bg,
-                                    reply_gen,
-                                )
-                                .with_scope(mirror_scope)
-                                .with_max_inline_chars(max_inline_chars)
-                                .with_render_diagrams(render_diagrams)
-                                .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
-                                .with_mirror_enabled(enable_mirror)
-                                .with_auto_reply_enabled(auto_reply_now),
+                            let mut new_m = super::desktop_mirror::DesktopMirrorState::new(
+                                format!("route:{bot_key}"),
+                                ch,
+                                current_path.clone(),
+                                ws.clone(),
+                                &cursors_bg,
+                                reply_gen,
+                            )
+                            .with_scope(mirror_scope)
+                            .with_max_inline_chars(max_inline_chars)
+                            .with_render_diagrams(render_diagrams)
+                            .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
+                            .with_mirror_enabled(enable_mirror)
+                            .with_auto_reply_enabled(auto_reply_now)
+                            .with_badge_scope_key(format!("route:{lane_key}"));
+                            let exp_lbl = ov_now
+                                .as_ref()
+                                .and_then(|o| o.model.clone())
+                                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                                .or_else(|| {
+                                    daemon_bg.effective_route_desktop_model(
+                                        &lane_key,
+                                        route_desktop_model.as_deref(),
+                                    )
+                                })
+                                .and_then(|m| super::model_badge::format_agy_badge_model(&m, None));
+                            new_m.set_model_badge_config(
+                                daemon_bg.effective_route_model_badge(&lane_key),
+                                exp_lbl,
                             );
+                            mirror = Some(new_m);
                         }
                         let new_offset = state
                             .as_ref()
@@ -2131,6 +2158,21 @@ pub(crate) fn spawn_passive_observers(
                         );
                     }
                     if let Some(ref mut m) = mirror {
+                        let exp_lbl = ov_now
+                            .as_ref()
+                            .and_then(|o| o.model.clone())
+                            .filter(|m| crate::neon::is_valid_desktop_model(m))
+                            .or_else(|| {
+                                daemon_bg.effective_route_desktop_model(
+                                    &lane_key,
+                                    route_desktop_model.as_deref(),
+                                )
+                            })
+                            .and_then(|m| super::model_badge::format_agy_badge_model(&m, None));
+                        m.set_model_badge_config(
+                            daemon_bg.effective_route_model_badge(&lane_key),
+                            exp_lbl,
+                        );
                         m.set_mirror_enabled(enable_mirror);
                         m.set_auto_reply_enabled(auto_reply_now);
                         if let Some(batch) = shared_batch.as_ref() {
@@ -2220,7 +2262,28 @@ pub(crate) fn spawn_passive_observers(
                 owner_id,
             )
             .with_mirror_enabled(rec.mirror_desktop_turns)
-            .with_auto_reply_enabled(eff_auto_reply);
+            .with_auto_reply_enabled(eff_auto_reply)
+            .with_badge_scope_key(format!("clone:{}", rec.clone_id));
+            let clone_exp_lbl = overrides
+                .get(&rec.clone_id)
+                .and_then(|o| o.model)
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .or_else(|| {
+                    rec.model
+                        .clone()
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                })
+                .or_else(|| {
+                    daemon
+                        .hot_local_peer(actor_key)
+                        .and_then(|lp| lp.desktop_model)
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                })
+                .and_then(|m| super::model_badge::format_agy_badge_model(&m, None));
+            m.set_model_badge_config(
+                daemon.effective_clone_model_badge(&rec.owner_bot),
+                clone_exp_lbl,
+            );
             if eff_auto_reply && let Some(h) = hub.as_deref() {
                 match m.recover_in_flight_auto_reply_on_startup(
                     api,
@@ -2342,6 +2405,23 @@ pub(crate) fn spawn_passive_observers(
                         .as_deref()
                         .map(|h| h.channel_reply_gen(thread_id.get()))
                         .unwrap_or(0);
+                    let clone_exp_lbl = overrides_sup
+                        .get(&rec.clone_id)
+                        .and_then(|o| o.model)
+                        .filter(|m| crate::neon::is_valid_desktop_model(m))
+                        .or_else(|| {
+                            rec.model
+                                .clone()
+                                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                        })
+                        .or_else(|| {
+                            daemon_sup
+                                .hot_local_peer(actor_key)
+                                .and_then(|lp| lp.desktop_model)
+                                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                        })
+                        .and_then(|m| super::model_badge::format_agy_badge_model(&m, None));
+                    let clone_badge_mode = daemon_sup.effective_clone_model_badge(&rec.owner_bot);
                     let entry = active_mirrors
                         .entry(rec.clone_id.clone())
                         .or_insert_with(|| {
@@ -2363,6 +2443,7 @@ pub(crate) fn spawn_passive_observers(
                             )
                             .with_mirror_enabled(rec.mirror_desktop_turns)
                             .with_auto_reply_enabled(eff_auto_reply)
+                            .with_badge_scope_key(format!("clone:{}", rec.clone_id))
                         });
                     if entry.channel() != thread_id || entry.transcript_path() != tp.as_path() {
                         if entry.transcript_path() != tp.as_path() {
@@ -2385,7 +2466,8 @@ pub(crate) fn spawn_passive_observers(
                             owner_id,
                         )
                         .with_mirror_enabled(rec.mirror_desktop_turns)
-                        .with_auto_reply_enabled(eff_auto_reply);
+                        .with_auto_reply_enabled(eff_auto_reply)
+                        .with_badge_scope_key(format!("clone:{}", rec.clone_id));
                     } else {
                         if entry.scope() != rec.mirror_scope {
                             entry.set_scope(rec.mirror_scope);
@@ -2393,6 +2475,7 @@ pub(crate) fn spawn_passive_observers(
                         entry.set_mirror_enabled(rec.mirror_desktop_turns);
                         entry.set_auto_reply_enabled(eff_auto_reply);
                     }
+                    entry.set_model_badge_config(clone_badge_mode, clone_exp_lbl);
                     entry.tick_with_context(
                         api,
                         &cursors_sup,

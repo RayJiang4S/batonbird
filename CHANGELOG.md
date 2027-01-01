@@ -2,6 +2,17 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.23.3`
+
+- **Fix desktop `Orchestrator` silent downgrade lock-in (`src/desktop_pull/transcript.rs`, `src/daemon/desktop_ipc.rs`)**:
+  - Switch desktop model reconciliation (`resolve_desktop_effective_model`) to intent-only last-writer-wins: only explicit `<USER_SETTINGS_CHANGE>` records (outside `<USER_REQUEST>`), `/model` overrides, and static `config.desktop_model` are authoritative. Bare `PLANNER_RESPONSE` observations remain read-only telemetry for unconfigured sessions and can never overwrite `config.desktop_model` or feed internal execution sub-models back into `--as-user --model=`.
+  - Add `is_orchestrator_exec_submodel` (`gemini-flash-worker-*`, `gemini-helium-*`, `gemini-4-helium-*`, `gemini-4-hydrogen-*`), keep `merge_trace_model` from overwriting active `Orchestrator` labels with planner/executor sub-steps, and scan `PLANNER_RESPONSE` during reverse chunked backscans past the 768 KiB tail window so long `plan_execute` sessions resolve back to `Orchestrator (Neon)` / `Orchestrator (Carbon)` instead of latching onto `gemini-helium-high`.
+  - Align desktop route `session rotate` model resolution with `resolve_desktop_effective_model` so rotated sessions do not inherit misattributed sub-models.
+- **Compact Discord `model_badge` & always-on Model Drift Guard (`src/daemon/model_badge.rs`, `src/daemon_config.rs`, `src/daemon/turn.rs`, `src/daemon/clone.rs`, `src/daemon/desktop_mirror.rs`, `src/daemon/trace_observer.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/slash_model.rs`)**:
+  - Add hot-reloadable `delivery.model_badge` (default `"always"`) and per-route `routes[].model_badge` (`"always" | "on_change" | "off"`), rendering concise `<Short Name> · <Effort>` labels (`Gemini Neon · High`, `Codex 5.4 · Medium`, `Claude Opus · High`) and clean `Orchestrator (Neon)` / `Orchestrator (Carbon)` labels with no context percentage clutter.
+  - Enforce anti-sandwich placement: merge badges inline into existing top `-# ` source headers (`-# 💻 Desktop reply · Orchestrator (Neon)`) or trailing `-# <@uid>` lines (`-# <@uid> · Orchestrator (Neon)`), otherwise append a single `-# <badge>` line on the last segment only.
+  - Enable an always-on Model Drift Guard (even when `model_badge` is `"off"`) that warns once per unexpected session-level drift (`> ⚠️ Model changed: ...`) without false-firing on intentional `/model`, `clone switch`, `session rotate --model`, or internal `Orchestrator` sub-steps.
+
 ## `v0.23.2`
 
 - **Adaptive `/jobs` `Tier` sub-filter row (`src/daemon/jobs.rs`, `src/discord_interactions.rs`)**:

@@ -1011,15 +1011,29 @@ pub fn format_mirrored_user_prompt(
     format!("{}\n{quoted}", mirror_desktop_prompt_header(locale))
 }
 
+pub(crate) fn format_mirrored_assistant_reply_with_decoration(
+    raw: &str,
+    workspace_root: Option<&Path>,
+    home_dir: Option<&Path>,
+    locale: Locale,
+    decoration: Option<&super::model_badge::BadgeDecoration>,
+) -> String {
+    let stripped = strip_accidental_silent_directives(raw);
+    let cleaned = redact_mirror_text(stripped.trim(), workspace_root, home_dir);
+    let formatted = format!("{}\n{cleaned}", mirror_desktop_reply_header(locale));
+    match decoration {
+        Some(dec) => super::model_badge::apply_decoration_to_top_header_text(&formatted, dec),
+        None => formatted,
+    }
+}
+
 pub fn format_mirrored_assistant_reply(
     raw: &str,
     workspace_root: Option<&Path>,
     home_dir: Option<&Path>,
     locale: Locale,
 ) -> String {
-    let stripped = strip_accidental_silent_directives(raw);
-    let cleaned = redact_mirror_text(stripped.trim(), workspace_root, home_dir);
-    format!("{}\n{cleaned}", mirror_desktop_reply_header(locale))
+    format_mirrored_assistant_reply_with_decoration(raw, workspace_root, home_dir, locale, None)
 }
 
 fn emit_mirror_failure(mut obj: serde_json::Value, err: Option<crate::preview::DiscordHttpError>) {
@@ -1080,6 +1094,7 @@ fn send_l1_auto_reply(
     locale: Locale,
     max_inline_chars: usize,
     render_diagrams: bool,
+    decoration: Option<&super::model_badge::BadgeDecoration>,
 ) -> Option<Vec<Id>> {
     let sanitized = strip_accidental_silent_directives(raw);
     let cleaned = redact_mirror_text(sanitized.trim(), workspace_root, home_dir);
@@ -1094,7 +1109,7 @@ fn send_l1_auto_reply(
         max_inline_chars,
         render_diagrams,
     );
-    super::turn::send_standalone_with_options(
+    super::turn::send_standalone_with_options_and_decoration(
         api,
         channel,
         &plan,
@@ -1102,6 +1117,7 @@ fn send_l1_auto_reply(
         None,
         owner_id,
         Some((reply_to, true)),
+        decoration,
     )
     .ok()
     .filter(|ids| !ids.is_empty())
@@ -1268,6 +1284,10 @@ pub struct DesktopMirrorState {
     last_turn_error: Option<String>,
     waiting_for_user_tool: bool,
     auto_reply_idle_since: Option<Instant>,
+    badge_scope_key: String,
+    model_badge_mode: crate::daemon_config::ModelBadgeMode,
+    expected_model_label: Option<String>,
+    turn_observed_model: Option<String>,
 }
 
 fn extract_planner_error_summary(val: &Value, workspace_root: Option<&Path>) -> Option<String> {
@@ -1318,6 +1338,7 @@ impl DesktopMirrorState {
         let tail_offset = fs::metadata(&transcript_path).map(|m| m.len()).unwrap_or(0);
         let home_dir = crate::platform::paths::user_home_dir();
         let last_mirrored_step = cursors.get(&target_key);
+        let badge_scope_key = target_key.clone();
         Self {
             target_key,
             channel,
@@ -1356,6 +1377,10 @@ impl DesktopMirrorState {
             last_turn_error: None,
             waiting_for_user_tool: false,
             auto_reply_idle_since: None,
+            badge_scope_key,
+            model_badge_mode: crate::daemon_config::ModelBadgeMode::default(),
+            expected_model_label: None,
+            turn_observed_model: None,
         }
     }
 
@@ -1394,6 +1419,44 @@ impl DesktopMirrorState {
     pub fn with_auto_reply_enabled(mut self, enabled: bool) -> Self {
         self.auto_reply_enabled = enabled;
         self
+    }
+
+    pub fn with_badge_scope_key(mut self, scope_key: String) -> Self {
+        self.badge_scope_key = scope_key;
+        self
+    }
+
+    pub fn set_model_badge_config(
+        &mut self,
+        mode: crate::daemon_config::ModelBadgeMode,
+        expected_label: Option<String>,
+    ) {
+        self.model_badge_mode = mode;
+        self.expected_model_label = expected_label;
+    }
+
+    fn resolve_turn_badge_decoration(
+        &self,
+        locale: Locale,
+    ) -> Option<super::model_badge::BadgeDecoration> {
+        let obs = crate::desktop_pull::read_latest_transcript_model_observation(self.reader.path());
+        let label = obs
+            .as_ref()
+            .and_then(|o| {
+                super::model_badge::format_agy_badge_model(&o.info.model, o.info.effort.as_deref())
+            })
+            .or_else(|| {
+                self.turn_observed_model
+                    .as_deref()
+                    .and_then(|m| super::model_badge::format_agy_badge_model(m, None))
+            })?;
+        Some(super::model_badge::evaluate_turn(
+            &self.badge_scope_key,
+            self.model_badge_mode,
+            &label,
+            self.expected_model_label.as_deref(),
+            locale,
+        ))
     }
 
     pub fn set_mirror_enabled(&mut self, enabled: bool) {
@@ -1464,6 +1527,7 @@ impl DesktopMirrorState {
         self.last_turn_error = None;
         self.waiting_for_user_tool = false;
         self.auto_reply_idle_since = None;
+        self.turn_observed_model = None;
     }
 
     fn check_auto_reply_idle_backstop(
@@ -1537,6 +1601,7 @@ impl DesktopMirrorState {
                         locale,
                         self.max_inline_chars,
                         self.render_diagrams,
+                        None,
                     );
                 }
             }
@@ -1966,6 +2031,7 @@ impl DesktopMirrorState {
             }
             let target_ch = Id::new(item.channel).unwrap_or(self.channel);
             let cleaned_raw = strip_accidental_silent_directives(&raw);
+            let badge_dec = self.resolve_turn_badge_decoration(locale);
             let sent_opt = Id::new(item.msg_id).and_then(|reply_to| {
                 send_l1_auto_reply(
                     api,
@@ -1978,6 +2044,7 @@ impl DesktopMirrorState {
                     locale,
                     self.max_inline_chars,
                     self.render_diagrams,
+                    badge_dec.as_ref(),
                 )
             });
             if let Some(sent_ids) = sent_opt {
@@ -2400,6 +2467,7 @@ impl DesktopMirrorState {
                                         locale,
                                         self.max_inline_chars,
                                         self.render_diagrams,
+                                        None,
                                     );
                                 }
                             }
@@ -2667,6 +2735,16 @@ impl DesktopMirrorState {
                     }
                 }
                 Some("PLANNER_RESPONSE") => {
+                    if let Some(m) = val["model"]
+                        .as_str()
+                        .map(unquote_json_string)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.turn_observed_model = Some(crate::desktop_pull::merge_trace_model(
+                            self.turn_observed_model.as_deref(),
+                            &m,
+                        ));
+                    }
                     if let Some(calls) = val["tool_calls"].as_array()
                         && !calls.is_empty()
                     {
@@ -2786,6 +2864,7 @@ impl DesktopMirrorState {
                                             locale,
                                             self.max_inline_chars,
                                             self.render_diagrams,
+                                            None,
                                         )
                                         .is_some()
                                         {
@@ -2937,6 +3016,7 @@ impl DesktopMirrorState {
                             }
                             let target_ch = Id::new(channel).unwrap_or(self.channel);
                             let cleaned_raw = strip_accidental_silent_directives(&raw);
+                            let badge_dec = self.resolve_turn_badge_decoration(locale);
                             let sent_opt = Id::new(msg_id).and_then(|reply_to| {
                                 send_l1_auto_reply(
                                     api,
@@ -2949,6 +3029,7 @@ impl DesktopMirrorState {
                                     locale,
                                     self.max_inline_chars,
                                     self.render_diagrams,
+                                    badge_dec.as_ref(),
                                 )
                             });
                             if let Some(sent_ids) = sent_opt {
@@ -3035,19 +3116,29 @@ impl DesktopMirrorState {
                         if sent_in_tick && !cfg!(test) {
                             thread::sleep(Duration::from_millis(SAME_TICK_PACE_MS));
                         }
+                        let badge_dec = self.resolve_turn_badge_decoration(locale);
                         let formatted = if let Some(hdr) = wakeup_header.as_deref() {
                             let cleaned = redact_mirror_text(
                                 raw.trim(),
                                 self.workspace_root.as_deref(),
                                 self.home_dir.as_deref(),
                             );
-                            format!("{hdr}\n{cleaned}")
+                            let base = format!("{hdr}\n{cleaned}");
+                            match badge_dec.as_ref() {
+                                Some(dec) => {
+                                    super::model_badge::apply_decoration_to_top_header_text(
+                                        &base, dec,
+                                    )
+                                }
+                                None => base,
+                            }
                         } else {
-                            format_mirrored_assistant_reply(
+                            format_mirrored_assistant_reply_with_decoration(
                                 &raw,
                                 self.workspace_root.as_deref(),
                                 self.home_dir.as_deref(),
                                 locale,
+                                badge_dec.as_ref(),
                             )
                         };
                         if send_l3_silent(
@@ -6177,6 +6268,67 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             vec!["6001", "6002", "6003", "6004", "6005", "6009"]
         );
         drop(recorded);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_badge_merges_into_mirror_header_and_adds_bottom_line_on_auto_reply() {
+        let dir = temp_dir("mirror-badge-v0233");
+        let tp = dir.join("transcript.jsonl");
+        fs::write(&tp, "").unwrap();
+        let cursors = MirrorCursorStore::open(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let api = mock_api(Arc::clone(&calls));
+        let scope = "test:mirror-badge-v0233";
+        crate::daemon::model_badge::clear_scope_for_test(scope);
+
+        let mut mirror = DesktopMirrorState::new(
+            "route:demo".to_owned(),
+            Id::new(200).unwrap(),
+            tp.clone(),
+            None,
+            &cursors,
+            0,
+        )
+        .with_badge_scope_key(scope.to_owned());
+        mirror.set_model_badge_config(
+            crate::daemon_config::ModelBadgeMode::Always,
+            Some("Orchestrator (Neon)".to_owned()),
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"hello"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-pro-orchestrator-neon","content":"All clear."}"#,
+        );
+        mirror.tick(&api, &cursors, 0, Locale::ZhCn);
+        {
+            let recorded = calls.lock().unwrap();
+            let reply = recorded.last().unwrap().2["content"].as_str().unwrap();
+            assert_eq!(reply, "-# 💻 桌面端回复 · Orchestrator (Neon)\nAll clear.");
+            assert!(!reply.contains('%'));
+        }
+        // Unexpected drift on mirrored reply appends one concise drift warning while merging badge on line 1.
+        append_line(
+            &tp,
+            r#"{"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"<USER_REQUEST>next</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from Orchestrator (Neon) to Gemini Helium (High).</USER_SETTINGS_CHANGE>"}"#,
+        );
+        append_line(
+            &tp,
+            r#"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-helium-high","content":"Done."}"#,
+        );
+        mirror.tick(&api, &cursors, 0, Locale::ZhCn);
+        {
+            let recorded = calls.lock().unwrap();
+            let reply = recorded.last().unwrap().2["content"].as_str().unwrap();
+            assert!(reply.starts_with("-# 💻 桌面端回复 · Gemini Helium · High\nDone."));
+            assert!(reply.contains(
+                "> ⚠️ 模型已变化：Orchestrator (Neon) → Gemini Helium · High（可用 /model 切回）"
+            ));
+        }
+        crate::daemon::model_badge::clear_scope_for_test(scope);
         let _ = fs::remove_dir_all(&dir);
     }
 }

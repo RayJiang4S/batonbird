@@ -1210,7 +1210,7 @@ fn annotation_plan_execute_and_tiered_fallback_recovery_and_cache_invalidation()
     ));
 
     let root = temp_dir("ann-model-resolve");
-    let cid = "29b4090c-db1c-4d43-9fff-873501204f2d";
+    let cid = "00000000-0000-4000-8000-000000000001";
     let logs = root.join("brain").join(cid).join(".system_generated/logs");
     let ann_dir = root.join("annotations");
     fs::create_dir_all(&logs).unwrap();
@@ -1218,9 +1218,9 @@ fn annotation_plan_execute_and_tiered_fallback_recovery_and_cache_invalidation()
     let tr = logs.join("transcript.jsonl");
     let ann = ann_dir.join(format!("{cid}.pbtxt"));
 
-    // 1. aiaa exact regression: annotation exists WITHOUT plan_execute:true,
+    // 1. Single-model exact regression: annotation exists WITHOUT plan_execute:true,
     // older Plan mode message exists, and PLANNER_RESPONSE drifted to tiered fallback.
-    let content_aiaa = concat!(
+    let content_single = concat!(
         r#"{"type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini Neon (High).</USER_SETTINGS_CHANGE>"}"#,
         "\n",
         r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"Plan mode is off: this turn runs on the execution model."}"#,
@@ -1228,8 +1228,8 @@ fn annotation_plan_execute_and_tiered_fallback_recovery_and_cache_invalidation()
         r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-hydrogen-tiered-xhigh","tool_calls":[]}"#,
         "\n",
     );
-    fs::write(&tr, content_aiaa).unwrap();
-    fs::write(&ann, r#"title:"aiaa" pinned:true"#).unwrap();
+    fs::write(&tr, content_single).unwrap();
+    fs::write(&ann, r#"title:"single" pinned:true"#).unwrap();
     assert_eq!(
         read_latest_transcript_model_info(&tr),
         Some(TranscriptModelInfo {
@@ -1301,6 +1301,60 @@ fn annotation_plan_execute_and_tiered_fallback_recovery_and_cache_invalidation()
         read_latest_transcript_model_info(&tr).map(|i| i.model),
         Some(crate::neon::MODEL.to_owned())
     );
+
+    // 5. Long Orchestrator (Neon) session regression: planner (`gemini-4-neon-high`)
+    // and `Plan mode is off` aged past the 768 KiB tail, leaving only `gemini-helium-high`
+    // execution sub-steps and a later tiered fallback with NO `<USER_SETTINGS_CHANGE>`.
+    // Must resolve back to `Orchestrator (Neon)` and never mark explicit user setting.
+    let mut long_orch =
+        String::from(r#"{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","tool_calls":[]}"#);
+    long_orch.push('\n');
+    long_orch.push_str(
+        r#"{"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"Plan mode is off: this turn runs on the execution model. Carry out the plan."}"#,
+    );
+    long_orch.push('\n');
+    while long_orch.len() < (MODEL_TAIL_WINDOW_BYTES as usize) + 8192 {
+        long_orch.push_str(&pad);
+    }
+    long_orch
+        .push_str(r#"{"type":"PLANNER_RESPONSE","model":"gemini-helium-high","tool_calls":[]}"#);
+    long_orch.push('\n');
+    long_orch.push_str(
+        r#"{"type":"USER_INPUT","created_at":"2026-12-29T03:32:00Z","content":"<USER_REQUEST>discord ping</USER_REQUEST>"}"#,
+    );
+    long_orch.push('\n');
+    long_orch.push_str(
+        r#"{"type":"PLANNER_RESPONSE","model":"gemini-helium-tiered-xhigh","tool_calls":[]}"#,
+    );
+    long_orch.push('\n');
+    fs::write(&tr, &long_orch).unwrap();
+    let _ = fs::remove_file(&ann);
+    let obs_long = read_latest_transcript_model_observation(&tr).expect("obs");
+    assert_eq!(obs_long.info.model, crate::neon::MODEL);
+    assert!(!obs_long.from_explicit_user_setting);
+
+    // Same tail with `plan_execute:true` annotation and NO planner anywhere in file
+    // still rescues `gemini-helium-high` back to `Orchestrator (Neon)`.
+    let helium_only = r#"{"type":"PLANNER_RESPONSE","model":"gemini-helium-high","tool_calls":[]}"#;
+    fs::write(&tr, helium_only).unwrap();
+    fs::write(&ann, r#"title:"ann-only" plan_execute:true"#).unwrap();
+    let obs_ann_only = read_latest_transcript_model_observation(&tr).expect("obs");
+    assert_eq!(obs_ann_only.info.model, crate::neon::MODEL);
+    assert!(!obs_ann_only.from_explicit_user_setting);
+
+    // Explicit `<USER_SETTINGS_CHANGE>` to standalone Gemini Helium (High) without
+    // plan_execute stays Gemini Helium (High) with `from_explicit_user_setting = true`.
+    let explicit_helium = concat!(
+        r#"{"type":"USER_INPUT","created_at":"2026-12-30T05:00:00Z","content":"<USER_REQUEST>hi</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from Orchestrator (Neon) to Gemini Helium (High).</USER_SETTINGS_CHANGE>"}"#,
+        "\n",
+        r#"{"type":"PLANNER_RESPONSE","model":"gemini-helium-high","tool_calls":[]}"#,
+        "\n",
+    );
+    fs::write(&tr, explicit_helium).unwrap();
+    fs::write(&ann, r#"title:"standalone""#).unwrap();
+    let obs_explicit = read_latest_transcript_model_observation(&tr).expect("obs");
+    assert_eq!(obs_explicit.info.model, "gemini-helium-high");
+    assert!(obs_explicit.from_explicit_user_setting);
 
     let _ = fs::remove_dir_all(&root);
 }

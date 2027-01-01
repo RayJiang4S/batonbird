@@ -1549,6 +1549,7 @@ pub fn synthesize_compiled_route(
         } else {
             LaneMode::Disabled
         },
+        model_badge: None,
         surface: RouteSurfaceSpec::PrivateSolo,
         runtime,
     };
@@ -2112,6 +2113,8 @@ fn execute_clone_turn_inner(
             && !cancel_flag.load(Ordering::Acquire)
     };
     let cid_owned = clone_id.to_owned();
+    let mut requested_model_str = String::new();
+    let mut requested_effort_opt: Option<String> = None;
     let run_result: Result<EngineTurnOutput> = (|| match active_engine {
         ActiveEngine::Agy => {
             let (profile, worker, models) = fallback_agy_ids(
@@ -2156,6 +2159,8 @@ fn execute_clone_turn_inner(
                         .then_some(rec.effort.as_deref())
                         .flatten()
                 });
+            requested_model_str = model_ov.unwrap_or(crate::neon::MODEL).to_owned();
+            requested_effort_opt = effort_ov.map(str::to_owned);
             let conv_str = existing_sid.as_deref().unwrap_or(PLACEHOLDER_AGY_CONV_ID);
             let spec = AgyTurnSpec {
                 guild: daemon.config.guild,
@@ -2264,6 +2269,8 @@ fn execute_clone_turn_inner(
                         .flatten()
                 })
                 .unwrap_or(false);
+            requested_model_str = model.to_owned();
+            requested_effort_opt = Some(effort.to_owned());
             let spec = CodexTurnSpec {
                 executable: &exe,
                 cwd: &rec.cwd,
@@ -2331,6 +2338,8 @@ fn execute_clone_turn_inner(
                         .flatten()
                 })
                 .unwrap_or(DEFAULT_GROK_EFFORT);
+            requested_model_str = model.to_owned();
+            requested_effort_opt = Some(effort.to_owned());
             let spec = GrokTurnSpec {
                 executable: &exe,
                 cwd: &rec.cwd,
@@ -2557,13 +2566,45 @@ fn execute_clone_turn_inner(
         }
         return Ok((trimmed.to_owned(), None));
     }
+    let badge_dec = super::model_badge::resolve_headless_executed_badge(
+        active_engine,
+        &requested_model_str,
+        requested_effort_opt.as_deref(),
+        out.observed_model.as_deref(),
+    )
+    .map(|executed| {
+        let baseline = super::model_badge::format_badge_model(
+            active_engine,
+            &requested_model_str,
+            requested_effort_opt.as_deref(),
+        );
+        super::model_badge::evaluate_turn(
+            &format!("clone:{clone_id}"),
+            daemon.effective_clone_model_badge(&rec.owner_bot),
+            &executed,
+            baseline.as_deref(),
+            daemon.default_locale,
+        )
+    });
     let home_dir = crate::platform::paths::user_home_dir();
     let full_text = match header_note {
         Some(ref hdr) if !hdr.trim().is_empty() => format!("{hdr}\n\n{trimmed}"),
         _ => trimmed.to_owned(),
     };
+    let (body_for_render, trailing_dec) =
+        if header_note.as_deref().is_some_and(|h| h.starts_with("-# ")) {
+            match badge_dec.as_ref() {
+                Some(dec) => (
+                    super::model_badge::apply_decoration_to_top_header_text(&full_text, dec),
+                    None,
+                ),
+                None => (full_text, None),
+            }
+        } else {
+            (full_text, badge_dec.as_ref())
+        };
     let plan = render_for_discord_delivery_with_options(
-        &full_text,
+        &body_for_render,
         &RenderContext {
             engine: active_engine.render_engine(),
             workspace_root: Some(&rec.cwd),
@@ -2582,7 +2623,7 @@ fn execute_clone_turn_inner(
         cleanup_archived_clone_turn(api, thread_ch, clone_id, msg_id, None, true);
         return Err("clone_archived");
     }
-    let sent_ids = super::turn::send_standalone_with_options(
+    let sent_ids = super::turn::send_standalone_with_options_and_decoration(
         api,
         thread_ch,
         &plan,
@@ -2590,6 +2631,7 @@ fn execute_clone_turn_inner(
         None,
         None,
         reply_anchor,
+        trailing_dec,
     )?;
     let first_sent_id = sent_ids.first().copied();
     if !crate::collab::is_restricted_shared_domain(&rec.trust_domain) {
@@ -4930,6 +4972,15 @@ pub(crate) fn handle_clone_switch_ex(
         ctx.clones
             .sync_override_from_slash(cid, ctx.overrides.get(cid))?;
         let updated = ctx.clones.get(cid).ok_or("clone_not_found")?;
+        if prev_engine != new_engine || model_opt.is_some() || effort_opt.is_some() {
+            let expected_label = updated.model.as_deref().and_then(|m| {
+                super::model_badge::format_badge_model(updated.engine, m, updated.effort.as_deref())
+            });
+            super::model_badge::record_intentional_switch(
+                &format!("clone:{cid}"),
+                expected_label.as_deref(),
+            );
+        }
         Ok(json!({
             "ok": true,
             "clone_id": updated.clone_id,

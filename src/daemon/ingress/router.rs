@@ -312,14 +312,96 @@ fn split_ui_separator_segments(line: &str) -> Vec<&str> {
     parts
 }
 
-fn split_tight_channel_segments(frag: &str) -> Vec<&str> {
-    frag.split(['-', '·', '•', '・', '_'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Strip a single leading channel-icon prefix (pure emoji/symbol, or `<= 2` chars such as an
+/// OCR-misread emoji glyph like `豳`/`率`) immediately followed by a tight channel separator
+/// (`-`, `·`, `•`, `・`, `_`), returning the FULL remaining channel name intact so suffixed
+/// channel names (e.g. `#🏢·蓝星工坊-远端机`) are never fragmented into a bare base name.
+fn strip_leading_icon_prefix(after_hash: &str) -> Option<&str> {
+    let trimmed = strip_header_chrome(after_hash);
+    let sep_idx = trimmed.find(['-', '·', '•', '・', '_'])?;
+    let prefix = trimmed[..sep_idx].trim();
+    let sep_char = trimmed[sep_idx..].chars().next()?;
+    let rest = trimmed[sep_idx + sep_char.len_utf8()..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let is_pure_symbol = !prefix.chars().any(char::is_alphanumeric);
+    let is_short_icon_ocr = prefix.chars().count() <= 2;
+    (is_pure_symbol || is_short_icon_ocr).then_some(rest)
 }
 
-fn extract_header_segments(cleaned: &str) -> (Vec<String>, Vec<String>) {
+fn is_status_bar_token(tok: &str) -> bool {
+    let trimmed = tok.trim_matches(|c: char| {
+        is_header_chrome_char(c) || matches!(c, '%' | '.' | '+' | '(' | ')' | '[' | ']')
+    });
+    if trimmed.is_empty() || !trimmed.chars().any(char::is_alphabetic) {
+        return true;
+    }
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "am" | "pm"
+            | "5g"
+            | "4g"
+            | "3g"
+            | "2g"
+            | "lte"
+            | "wifi"
+            | "wi-fi"
+            | "wlan"
+            | "vpn"
+            | "sos"
+            | "hd"
+            | "volte"
+            | "e"
+    )
+}
+
+fn is_status_bar_or_noise_line(line: &str) -> bool {
+    if strip_header_chrome(line).is_empty()
+        || normalize_match_key(line).chars().count() < 2
+        || !line.chars().any(char::is_alphabetic)
+    {
+        return true;
+    }
+    line.split_whitespace().all(is_status_bar_token)
+}
+
+fn looks_like_channel_ref_line(line: &str) -> bool {
+    let mut s = line.trim_start();
+    for prefix in ["in ", "In ", "IN ", "在 ", "在", "位于 ", "位于"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let s = s.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '<' | '‹' | '«' | '←' | '＜' | '〈' | '《')
+    });
+    s.starts_with('#')
+}
+
+/// Detect a multi-line Discord Thread header (`<non-noise title line(s)>\n#<parent channel>`).
+/// When detected, callers must restrict matching strictly to active local clones and return
+/// `None` on miss rather than falling back to the `#parent` solo route.
+fn extract_thread_title_lines(cleaned: &str) -> Option<Vec<&str>> {
+    let lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let chan_idx = lines.iter().position(|l| looks_like_channel_ref_line(l))?;
+    if chan_idx == 0 {
+        return None;
+    }
+    let title_lines: Vec<&str> = lines[..chan_idx]
+        .iter()
+        .copied()
+        .filter(|l| !is_status_bar_or_noise_line(l))
+        .collect();
+    (!title_lines.is_empty()).then_some(title_lines)
+}
+
+fn extract_header_segments_from_lines(lines: &[&str]) -> (Vec<String>, Vec<String>) {
     let mut exact_norms = Vec::new();
     let mut truncated_prefixes = Vec::new();
     let mut push_candidate = |frag: &str| {
@@ -331,19 +413,16 @@ fn extract_header_segments(cleaned: &str) -> (Vec<String>, Vec<String>) {
             push_unique(&mut truncated_prefixes, pref);
         }
     };
-    for raw_line in cleaned.lines() {
+    for raw_line in lines {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
         push_candidate(line);
-        for seg in split_tight_channel_segments(strip_header_chrome(line)) {
-            push_candidate(seg);
-        }
         if let Some((_, after_hash)) = line.split_once('#') {
             push_candidate(after_hash);
-            for seg in split_tight_channel_segments(strip_header_chrome(after_hash)) {
-                push_candidate(seg);
+            if let Some(rest) = strip_leading_icon_prefix(after_hash) {
+                push_candidate(rest);
             }
             for seg in split_ui_separator_segments(after_hash) {
                 push_candidate(seg);
@@ -395,7 +474,15 @@ pub fn resolve_screen_header(
     raw_header: &str,
 ) -> Option<ResolvedIngressTarget> {
     let cleaned = sanitize_screen_header(raw_header)?;
-    let (exact_norms, truncated_prefixes) = extract_header_segments(&cleaned);
+    let thread_title_lines = extract_thread_title_lines(&cleaned);
+    let is_thread_header = thread_title_lines.is_some();
+    let all_lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let seg_lines = thread_title_lines.as_deref().unwrap_or(&all_lines);
+    let (exact_norms, truncated_prefixes) = extract_header_segments_from_lines(seg_lines);
     if exact_norms.is_empty() && truncated_prefixes.is_empty() {
         return None;
     }
@@ -455,6 +542,12 @@ pub fn resolve_screen_header(
         if pref_clone_matches.len() >= 2 {
             return None;
         }
+    }
+
+    // Thread headers must never fall back to the parent `#channel` solo route when the clone
+    // is archived or hosted on another node.
+    if is_thread_header {
+        return None;
     }
 
     // Step C: Active unrestricted `PrivateSolo` routes — exact normalized match only.

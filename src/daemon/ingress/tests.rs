@@ -2390,3 +2390,183 @@ fn voice_ingress_strategy_y_waits_for_stt_and_falls_back_to_screen_channel() {
     thread::sleep(Duration::from_millis(80));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn screen_header_thread_isolation_and_leading_icon_only_stripping() {
+    let dir = unique_dir("hdr-thread-iso");
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let doc = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "desktop_socket": dir.join("desktop.sock"),
+        "bots": [
+            {"actor_key": "coordinator", "bot": 10, "display_name": "👑 Alpha", "keychain_service": "s", "keychain_account": "a"},
+            {"actor_key": "builder", "bot": 20, "display_name": "🔧 蓝星工坊", "keychain_service": "s", "keychain_account": "b"}
+        ],
+        "routes": [
+            {
+                "lane_key": "coordinator-solo",
+                "channel": 100,
+                "bot_actor": "coordinator",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-coord"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            },
+            {
+                "lane_key": "builder-solo",
+                "channel": 200,
+                "bot_actor": "builder",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-builder"),
+                    "conversation": "22222222-2222-3333-4444-555555555555"
+                }
+            }
+        ],
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18499",
+            "aliases": {
+                "builder": ["工匠", "蓝星工坊"]
+            },
+            "tokens": [
+                {
+                    "id": "phone-personal",
+                    "token_env": "BATONBIRD_TEST_INGRESS_TOK",
+                    "default_target": "coordinator",
+                    "allowed_trust_domains": ["personal"],
+                    "allow_clones": true
+                }
+            ]
+        }
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+    let aliases = daemon.hot_ingress_aliases();
+    let channel_names = BTreeMap::new();
+    let token = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+
+    // 1. Unmatched / remote-node Thread headers MUST return `None` instead of degrading to parent
+    //    or similarly named solo channels.
+    for thread_hdr in [
+        "工单进度跟踪处理\n#🏢·蓝星工坊-远端机",
+        "工单进度跟踪处理\n#⚛️·工匠",
+    ] {
+        assert_eq!(
+            resolve_screen_header(
+                &daemon,
+                &clones,
+                &aliases,
+                &channel_names,
+                &token,
+                thread_hdr
+            ),
+            None,
+            "unmatched thread header must not fall back to solo route: {thread_hdr:?}"
+        );
+    }
+
+    // 2. Suffixed `#` channel headers MUST NOT be fragmented into the bare base name.
+    for suffixed_hdr in [
+        "#🏢·蓝星工坊-远端机",
+        "#📦·蓝星工坊-旧归档",
+        "#蓝星工坊-远端机",
+    ] {
+        assert_eq!(
+            resolve_screen_header(
+                &daemon,
+                &clones,
+                &aliases,
+                &channel_names,
+                &token,
+                suffixed_hdr
+            ),
+            None,
+            "suffixed channel header must not match base solo route: {suffixed_hdr:?}"
+        );
+    }
+
+    // 3. Leading 1-2 char OCR-misread emoji prefixes still resolve cleanly to the full name.
+    for ocr_hdr in [
+        "＜ #豳-工匠〉",
+        "#率•工匠〉",
+        "＜ #豳-蓝星工坊〉",
+        "#率•蓝星工坊〉",
+    ] {
+        let hit =
+            resolve_screen_header(&daemon, &clones, &aliases, &channel_names, &token, ocr_hdr)
+                .unwrap_or_else(|| panic!("expected OCR hit for {ocr_hdr:?}"));
+        assert_eq!(hit.actor_or_clone_id(), "builder", "hdr={ocr_hdr:?}");
+    }
+
+    // 4. Active local clone matches multi-line Thread headers; once archived, it returns `None`
+    //    instead of falling back to the `#parent` solo route.
+    clones
+        .insert(mk_headless_clone(
+            "clone-cap",
+            "builder",
+            200,
+            9301,
+            "容量与监控保障专项",
+            "personal",
+            dir.clone(),
+        ))
+        .unwrap();
+    for active_thread_hdr in [
+        "容量与监控保障专项\n#⚛️·工匠",
+        "容量与监控保障专项\nin #⚛️·工匠",
+        "17:32\n容量与监控保障专项\n#⚛️·工匠",
+    ] {
+        let hit = resolve_screen_header(
+            &daemon,
+            &clones,
+            &aliases,
+            &channel_names,
+            &token,
+            active_thread_hdr,
+        )
+        .unwrap_or_else(|| panic!("expected active clone hit for {active_thread_hdr:?}"));
+        assert_eq!(hit.actor_or_clone_id(), "clone-cap");
+    }
+    clones.archive("clone-cap").unwrap();
+    assert_eq!(
+        resolve_screen_header(
+            &daemon,
+            &clones,
+            &aliases,
+            &channel_names,
+            &token,
+            "容量与监控保障专项\n#⚛️·工匠",
+        ),
+        None
+    );
+
+    // 5. Status-bar-only lines above a `#channel` line do NOT trigger thread isolation.
+    for status_hdr in ["17:32\n# 🔧·工匠", "7:14 5G 84%\n# 🔧·工匠"] {
+        let hit = resolve_screen_header(
+            &daemon,
+            &clones,
+            &aliases,
+            &channel_names,
+            &token,
+            status_hdr,
+        )
+        .unwrap_or_else(|| panic!("expected solo hit with status bar for {status_hdr:?}"));
+        assert_eq!(hit.actor_or_clone_id(), "builder", "hdr={status_hdr:?}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

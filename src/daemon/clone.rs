@@ -2114,6 +2114,7 @@ fn execute_clone_turn_inner(
     };
     let cid_owned = clone_id.to_owned();
     let mut requested_model_str = String::new();
+    let mut requested_planner_opt: Option<String> = None;
     let mut requested_effort_opt: Option<String> = None;
     let run_result: Result<EngineTurnOutput> = (|| match active_engine {
         ActiveEngine::Agy => {
@@ -2159,8 +2160,6 @@ fn execute_clone_turn_inner(
                         .then_some(rec.effort.as_deref())
                         .flatten()
                 });
-            requested_model_str = model_ov.unwrap_or(crate::neon::MODEL).to_owned();
-            requested_effort_opt = effort_ov.map(str::to_owned);
             let conv_str = existing_sid.as_deref().unwrap_or(PLACEHOLDER_AGY_CONV_ID);
             let spec = AgyTurnSpec {
                 guild: daemon.config.guild,
@@ -2188,6 +2187,19 @@ fn execute_clone_turn_inner(
                 effort_override: effort_ov,
                 dynamic_models: &dynamic_models,
             };
+            let resolved_sel = crate::lane_runtime::resolve_agy_acp_selection(&spec).ok();
+            requested_model_str = resolved_sel
+                .as_ref()
+                .map(|r| r.model.clone())
+                .unwrap_or_else(|| model_ov.unwrap_or(crate::neon::MODEL).to_owned());
+            requested_planner_opt = resolved_sel
+                .as_ref()
+                .and_then(|r| r.planner.clone())
+                .or_else(|| planner_ov.map(str::to_owned));
+            requested_effort_opt = resolved_sel
+                .as_ref()
+                .and_then(|r| r.effort.clone())
+                .or_else(|| effort_ov.map(str::to_owned));
             match agy_transport {
                 crate::daemon_config::TransportMode::Persistent => {
                     let sys_append = if is_fresh {
@@ -2569,13 +2581,15 @@ fn execute_clone_turn_inner(
     let badge_dec = super::model_badge::resolve_headless_executed_badge(
         active_engine,
         &requested_model_str,
+        requested_planner_opt.as_deref(),
         requested_effort_opt.as_deref(),
         out.observed_model.as_deref(),
     )
     .map(|executed| {
-        let baseline = super::model_badge::format_badge_model(
+        let baseline = super::model_badge::format_headless_badge_model(
             active_engine,
             &requested_model_str,
+            requested_planner_opt.as_deref(),
             requested_effort_opt.as_deref(),
         );
         super::model_badge::evaluate_turn(
@@ -4974,7 +4988,12 @@ pub(crate) fn handle_clone_switch_ex(
         let updated = ctx.clones.get(cid).ok_or("clone_not_found")?;
         if prev_engine != new_engine || model_opt.is_some() || effort_opt.is_some() {
             let expected_label = updated.model.as_deref().and_then(|m| {
-                super::model_badge::format_badge_model(updated.engine, m, updated.effort.as_deref())
+                super::model_badge::format_headless_badge_model(
+                    updated.engine,
+                    m,
+                    updated.planner.as_deref(),
+                    updated.effort.as_deref(),
+                )
             });
             super::model_badge::record_intentional_switch(
                 &format!("clone:{cid}"),

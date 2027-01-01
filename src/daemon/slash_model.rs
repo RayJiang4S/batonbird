@@ -1379,9 +1379,13 @@ pub fn apply_engine_switch(
     if overrides.set_for_lanes(&siblings, next).is_err() {
         return "写入 `runtime-overrides.json` 失败。".to_owned();
     }
-    let expected = super::model_badge::format_badge_model(
+    let planner_for_badge = (new_engine == ActiveEngine::Agy)
+        .then(|| default_planner_for_agy_model(&def_model))
+        .flatten();
+    let expected = super::model_badge::format_headless_badge_model(
         new_engine,
         &def_model,
+        planner_for_badge,
         match new_engine {
             ActiveEngine::Agy => None,
             ActiveEngine::Codex | ActiveEngine::Grok => Some(def_effort.as_str()),
@@ -1635,6 +1639,7 @@ pub fn apply_model_command(
                 .map(|o| o.engine_sessions.clone())
                 .unwrap_or_default();
             let preserved_last = current.as_ref().and_then(|o| o.last_active_engine);
+            let resolved_planner = resolved.planner.clone();
             // Store `effort: None` so suffixed normal models and orchestrators never emit `--effort`.
             let next = LaneRuntimeOverride {
                 engine: preserved_engine,
@@ -1654,7 +1659,11 @@ pub fn apply_model_command(
             if overrides.set_for_lanes(&siblings, next).is_err() {
                 return "写入 `runtime-overrides.json` 失败。".to_owned();
             }
-            let expected = super::model_badge::format_agy_badge_model(&resolved.cli_model, None);
+            let expected = super::model_badge::format_headless_agy_badge_model(
+                &resolved.cli_model,
+                resolved_planner.as_deref(),
+                None,
+            );
             record_intentional_switch_for_lanes(daemon, &siblings, expected.as_deref());
             format!(
                 "✅ 已切换：{before_label} → {}（下一条消息生效；恢复默认敲 /model reset）{busy_note}{fast_note}\n-# 同步 {} 条共享会话车道 · 已写入 `runtime-overrides.json`（0600），未改 `daemon.json`",

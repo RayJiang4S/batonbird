@@ -2,8 +2,9 @@
 //!
 //! Strict formatting contract:
 //! - Always displays **only `<Short Name> · <TitleCaseEffort>`** (e.g. `Gemini Neon · High`,
-//!   `Codex 5.4 · Medium`, `Claude Opus · High`), or plain **`Orchestrator (Neon)`** /
-//!   **`Orchestrator (Carbon)`** without any effort suffix.
+//!   `Codex 5.4 · Medium`, `Claude Opus · High`, headless `Orchestrator (Neon) · High`),
+//!   or plain **`Orchestrator (Neon)`** / **`Orchestrator (Carbon)`** for Antigravity Desktop
+//!   sessions where the planner effort is not independently selectable.
 //! - NEVER includes context percentages, token counts, or raw internal worker IDs.
 //! - Anti-sandwich rule:
 //!   - Messages with a leading `-# ` source header (`-# 💻 Desktop reply`, `-# ⏰ ...`) merge the
@@ -78,7 +79,8 @@ fn split_model_effort(model: &str) -> (&str, Option<&str>) {
     (model, None)
 }
 
-/// Format an Antigravity desktop/CLI model ID into the compact badge label.
+/// Format an Antigravity desktop model ID into the compact badge label.
+/// Always keeps desktop orchestrators pure (`Orchestrator (Neon)` / `Orchestrator (Carbon)`).
 /// Never emits context percentages or raw worker IDs.
 pub(crate) fn format_agy_badge_model(model: &str, effort: Option<&str>) -> Option<String> {
     let trimmed = model.trim();
@@ -126,8 +128,56 @@ pub(crate) fn format_agy_badge_model(model: &str, effort: Option<&str>) -> Optio
     })
 }
 
+/// Format a headless Antigravity model ID, appending the resolved planner effort
+/// for orchestrators (`Orchestrator (Neon) · High`, `Orchestrator (Carbon) · Medium`).
+pub(crate) fn format_headless_agy_badge_model(
+    model: &str,
+    planner: Option<&str>,
+    effort: Option<&str>,
+) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let orch = if lower == "neon"
+        || lower == crate::neon::MODEL
+        || crate::desktop_pull::is_orchestrator_worker_model(&lower)
+    {
+        Some(("Orchestrator (Neon)", crate::neon::MODEL))
+    } else if lower == "carbon" || lower == crate::neon::CARBON_ORCHESTRATOR {
+        Some(("Orchestrator (Carbon)", crate::neon::CARBON_ORCHESTRATOR))
+    } else {
+        None
+    };
+    if let Some((orch_label, canon_id)) = orch {
+        let eff_planner = planner
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| crate::neon::default_planner_for_agy_model(canon_id));
+        let eff = eff_planner
+            .and_then(|p| {
+                let p_lower = p.to_ascii_lowercase();
+                split_model_effort(&p_lower).1.map(str::to_owned)
+            })
+            .or_else(|| {
+                effort
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .map(|e| title_case_effort(&e))
+            .filter(|e| !e.is_empty());
+        return Some(match eff {
+            Some(e) => format!("{orch_label} · {e}"),
+            None => orch_label.to_owned(),
+        });
+    }
+    format_agy_badge_model(trimmed, effort)
+}
+
 /// Format any engine's model ID and optional effort into the compact badge label.
-/// Never emits context percentages or effort suffixes on Orchestrators.
+/// Never emits context percentages; desktop AGY orchestrators stay pure without effort suffix.
 pub(crate) fn format_badge_model(
     engine: ActiveEngine,
     model: &str,
@@ -178,27 +228,44 @@ pub(crate) fn format_badge_model(
     }
 }
 
+/// Format any engine's headless model ID, including the resolved planner effort for
+/// headless AGY orchestrators (`Orchestrator (Neon) · High`).
+pub(crate) fn format_headless_badge_model(
+    engine: ActiveEngine,
+    model: &str,
+    planner: Option<&str>,
+    effort: Option<&str>,
+) -> Option<String> {
+    match engine {
+        ActiveEngine::Agy => format_headless_agy_badge_model(model, planner, effort),
+        ActiveEngine::Codex | ActiveEngine::Grok => format_badge_model(engine, model, effort),
+    }
+}
+
 /// Resolve the display label for a completed headless engine turn, ensuring internal
 /// Orchestrator sub-steps (`gemini-4-neon-high`, `gemini-helium-high`, `gemini-flash-worker-*`)
 /// never trigger false drift against an active Orchestrator request.
 pub(crate) fn resolve_headless_executed_badge(
     engine: ActiveEngine,
     requested_model: &str,
+    requested_planner: Option<&str>,
     requested_effort: Option<&str>,
     observed_model: Option<&str>,
 ) -> Option<String> {
     let obs = observed_model.map(str::trim).filter(|s| !s.is_empty());
-    if engine == ActiveEngine::Agy && crate::neon::is_agy_orchestrator(requested_model.trim()) {
+    let req_trimmed = requested_model.trim();
+    let req_canon = crate::neon::resolve_agy_model_alias(req_trimmed).unwrap_or(req_trimmed);
+    if engine == ActiveEngine::Agy && crate::neon::is_agy_orchestrator(req_canon) {
         if let Some(m) = obs {
             if crate::neon::is_agy_orchestrator(m)
                 || crate::desktop_pull::is_orchestrator_exec_submodel(m)
                 || crate::desktop_pull::is_desktop_planner_candidate(m)
             {
-                return format_agy_badge_model(requested_model, None);
+                return format_headless_agy_badge_model(req_canon, requested_planner, None);
             }
             return format_agy_badge_model(m, None);
         }
-        return format_agy_badge_model(requested_model, None);
+        return format_headless_agy_badge_model(req_canon, requested_planner, None);
     }
     if let Some(m) = obs {
         let m_lower = m.to_ascii_lowercase();
@@ -210,7 +277,7 @@ pub(crate) fn resolve_headless_executed_badge(
         };
         return format_badge_model(engine, m, eff);
     }
-    format_badge_model(engine, requested_model, requested_effort)
+    format_headless_badge_model(engine, requested_model, requested_planner, requested_effort)
 }
 
 /// Record an intentional model switch (via `/model`, `clone switch`, or `session rotate --model`)
@@ -512,8 +579,69 @@ mod tests {
             format_badge_model(ActiveEngine::Grok, "grok-4", Some("high")).as_deref(),
             Some("Grok 4 · High")
         );
+        // Headless AGY orchestrators include resolved planner effort (ACP default & one-shot custom).
+        assert_eq!(
+            format_headless_agy_badge_model("gemini-pro-orchestrator-neon", None, None).as_deref(),
+            Some("Orchestrator (Neon) · High")
+        );
+        assert_eq!(
+            format_headless_agy_badge_model(
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-high"),
+                None,
+            )
+            .as_deref(),
+            Some("Orchestrator (Neon) · High")
+        );
+        assert_eq!(
+            format_headless_agy_badge_model("gemini-pro-orchestrator", None, None).as_deref(),
+            Some("Orchestrator (Carbon) · High")
+        );
+        assert_eq!(
+            format_headless_agy_badge_model(
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-low"),
+                None,
+            )
+            .as_deref(),
+            Some("Orchestrator (Neon) · Low")
+        );
+        assert_eq!(
+            format_headless_agy_badge_model(
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-medium"),
+                None,
+            )
+            .as_deref(),
+            Some("Orchestrator (Neon) · Medium")
+        );
+        assert_eq!(
+            format_headless_agy_badge_model(
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-xhigh"),
+                None,
+            )
+            .as_deref(),
+            Some("Orchestrator (Neon) · XHigh")
+        );
+        assert_eq!(
+            format_headless_agy_badge_model(
+                "gemini-pro-orchestrator",
+                Some("gemini-4-carbon-medium"),
+                None,
+            )
+            .as_deref(),
+            Some("Orchestrator (Carbon) · Medium")
+        );
         for sample in [
             format_agy_badge_model("gemini-pro-orchestrator-neon", None).unwrap(),
+            format_headless_agy_badge_model("gemini-pro-orchestrator-neon", None, None).unwrap(),
+            format_headless_agy_badge_model(
+                "gemini-pro-orchestrator-neon",
+                Some("gemini-4-neon-xhigh"),
+                None,
+            )
+            .unwrap(),
             format_agy_badge_model("gemini-4-neon-high", None).unwrap(),
             format_badge_model(ActiveEngine::Codex, "gpt-5.4", Some("medium")).unwrap(),
         ] {
@@ -599,32 +727,84 @@ mod tests {
             )
         );
 
-        // Orchestrator internal sub-steps never trigger false drift.
+        // Orchestrator internal sub-steps never trigger false drift (ACP default High & one-shot XHigh).
         clear_scope_for_test(scope);
-        for internal in [
-            Some("gemini-pro-orchestrator-neon"),
-            Some("gemini-4-neon-high"),
-            Some("gemini-helium-high"),
-            Some("gemini-flash-worker-agy"),
-            None,
+        for (planner, expected_lbl) in [
+            (None, "Orchestrator (Neon) · High"),
+            (Some("gemini-4-neon-xhigh"), "Orchestrator (Neon) · XHigh"),
         ] {
-            let lbl = resolve_headless_executed_badge(
-                ActiveEngine::Agy,
-                crate::neon::MODEL,
+            for internal in [
+                Some("gemini-pro-orchestrator-neon"),
+                Some("gemini-4-neon-high"),
+                Some("gemini-helium-high"),
+                Some("gemini-flash-worker-agy"),
                 None,
-                internal,
-            )
-            .unwrap();
-            assert_eq!(lbl, "Orchestrator (Neon)");
-            let dec = evaluate_turn(
-                scope,
-                ModelBadgeMode::Always,
-                &lbl,
-                Some("Orchestrator (Neon)"),
-                Locale::ZhCn,
-            );
-            assert_eq!(dec.drift_notice, None);
+            ] {
+                let lbl = resolve_headless_executed_badge(
+                    ActiveEngine::Agy,
+                    crate::neon::MODEL,
+                    planner,
+                    None,
+                    internal,
+                )
+                .unwrap();
+                assert_eq!(lbl, expected_lbl);
+                let dec = evaluate_turn(
+                    scope,
+                    ModelBadgeMode::Always,
+                    &lbl,
+                    Some(expected_lbl),
+                    Locale::ZhCn,
+                );
+                assert_eq!(dec.drift_notice, None);
+            }
+            if planner.is_none() {
+                // Intentional switch from High -> XHigh suppresses false drift and emits badge on `on_change`.
+                record_intentional_switch(scope, Some("Orchestrator (Neon) · XHigh"));
+            }
         }
+        // Check `on_change` emits badge on intentional planner effort switch without drift warning.
+        clear_scope_for_test(scope);
+        let _ = evaluate_turn(
+            scope,
+            ModelBadgeMode::Always,
+            "Orchestrator (Neon) · High",
+            Some("Orchestrator (Neon) · High"),
+            Locale::ZhCn,
+        );
+        record_intentional_switch(scope, Some("Orchestrator (Neon) · XHigh"));
+        let dec_sw = evaluate_turn(
+            scope,
+            ModelBadgeMode::OnChange,
+            "Orchestrator (Neon) · XHigh",
+            Some("Orchestrator (Neon) · XHigh"),
+            Locale::ZhCn,
+        );
+        assert_eq!(dec_sw.badge.as_deref(), Some("Orchestrator (Neon) · XHigh"));
+        assert_eq!(dec_sw.drift_notice, None);
+        // Unexpected drift from headless Orchestrator (Neon) · High -> Claude Opus · High still alerts once.
+        let drift_lbl = resolve_headless_executed_badge(
+            ActiveEngine::Agy,
+            crate::neon::MODEL,
+            None,
+            None,
+            Some("claude-opus-5-5-high"),
+        )
+        .unwrap();
+        assert_eq!(drift_lbl, "Claude Opus · High");
+        let dec_drift = evaluate_turn(
+            scope,
+            ModelBadgeMode::OnChange,
+            &drift_lbl,
+            Some("Orchestrator (Neon) · High"),
+            Locale::ZhCn,
+        );
+        assert_eq!(
+            dec_drift.drift_notice.as_deref(),
+            Some(
+                "> ⚠️ 模型已变化：Orchestrator (Neon) · XHigh → Claude Opus · High（可用 /model 切回）"
+            )
+        );
         clear_scope_for_test(scope);
     }
 

@@ -565,6 +565,7 @@ fn resolve_agy_runtime_for_route(
 struct HeadlessTurnModelMeta {
     engine: ActiveEngine,
     requested_model: String,
+    requested_planner: Option<String>,
     requested_effort: Option<String>,
     observed_model: Option<String>,
 }
@@ -579,12 +580,14 @@ impl HeadlessTurnModelMeta {
         let executed = super::model_badge::resolve_headless_executed_badge(
             self.engine,
             &self.requested_model,
+            self.requested_planner.as_deref(),
             self.requested_effort.as_deref(),
             self.observed_model.as_deref(),
         )?;
-        let baseline = super::model_badge::format_badge_model(
+        let baseline = super::model_badge::format_headless_badge_model(
             self.engine,
             &self.requested_model,
+            self.requested_planner.as_deref(),
             self.requested_effort.as_deref(),
         );
         Some(super::model_badge::evaluate_turn(
@@ -689,7 +692,7 @@ fn run_headless_engine_turn(
         },
     )?;
 
-    let (out, requested_model, requested_effort) = match active_engine {
+    let (out, requested_model, requested_planner, requested_effort) = match active_engine {
         ActiveEngine::Agy => {
             let (executable, profile, worker, models, transport) =
                 resolve_agy_runtime_for_route(&ctx.daemon, &ctx.route)?;
@@ -719,11 +722,24 @@ fn run_headless_engine_turn(
                 effort_override: agy_ov.and_then(|o| o.effort.as_deref()),
                 dynamic_models: &dynamic_models,
             };
-            let req_m = agy_ov
-                .and_then(|o| o.model.as_deref())
-                .unwrap_or(crate::neon::MODEL)
-                .to_owned();
-            let req_e = agy_ov.and_then(|o| o.effort.as_deref()).map(str::to_owned);
+            let resolved_sel = crate::lane_runtime::resolve_agy_acp_selection(&spec).ok();
+            let req_m = resolved_sel
+                .as_ref()
+                .map(|r| r.model.clone())
+                .unwrap_or_else(|| {
+                    agy_ov
+                        .and_then(|o| o.model.as_deref())
+                        .unwrap_or(crate::neon::MODEL)
+                        .to_owned()
+                });
+            let req_p = resolved_sel
+                .as_ref()
+                .and_then(|r| r.planner.clone())
+                .or_else(|| agy_ov.and_then(|o| o.planner.as_deref()).map(str::to_owned));
+            let req_e = resolved_sel
+                .as_ref()
+                .and_then(|r| r.effort.clone())
+                .or_else(|| agy_ov.and_then(|o| o.effort.as_deref()).map(str::to_owned));
             let turn_out = match transport {
                 crate::daemon_config::TransportMode::Persistent => {
                     let resume_sid = existing_sid
@@ -757,9 +773,7 @@ fn run_headless_engine_turn(
                         running,
                         on_first_step,
                     )?;
-                    let observed_model = crate::lane_runtime::resolve_agy_acp_selection(&spec)
-                        .ok()
-                        .map(|r| r.model);
+                    let observed_model = resolved_sel.as_ref().map(|r| r.model.clone());
                     EngineTurnOutput {
                         text,
                         session_id: Some(conv_id),
@@ -767,7 +781,7 @@ fn run_headless_engine_turn(
                     }
                 }
             };
-            (turn_out, req_m, req_e)
+            (turn_out, req_m, req_p, req_e)
         }
         ActiveEngine::Codex => {
             let (cfg_exe, cfg_home, def_m, def_e, def_f, cfg_transport) =
@@ -846,7 +860,7 @@ fn run_headless_engine_turn(
                     on_first_step,
                 )?,
             };
-            (turn_out, model.to_owned(), Some(effort.to_owned()))
+            (turn_out, model.to_owned(), None, Some(effort.to_owned()))
         }
         ActiveEngine::Grok => {
             let exe = engines::resolve_grok_executable(None);
@@ -877,7 +891,7 @@ fn run_headless_engine_turn(
                 running,
                 on_first_step,
             )?;
-            (turn_out, model.to_owned(), Some(effort.to_owned()))
+            (turn_out, model.to_owned(), None, Some(effort.to_owned()))
         }
     };
 
@@ -887,6 +901,7 @@ fn run_headless_engine_turn(
     let meta = HeadlessTurnModelMeta {
         engine: active_engine,
         requested_model,
+        requested_planner,
         requested_effort,
         observed_model: out.observed_model.clone(),
     };

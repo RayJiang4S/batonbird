@@ -2,6 +2,19 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.23.5`
+
+- **Hot-reloadable node `display_name` shared across Live Cockpit and `/jobs` (`src/daemon_config.rs`, `src/daemon/cockpit.rs`, `src/daemon/jobs.rs`)**:
+  - Add optional `display_name` to `FederationConfig` and `FederationNodeConfig` (control chars mapped to spaces, Markdown control chars stripped, 40-char cap, leading-Emoji dedupe so custom Emoji names never duplicate the default desktop icon).
+  - Resolve display labels in 3 tiers (Hub `federation.nodes[].display_name` -> Spoke `NodeTopologySnapshot.display_name` -> `node_id`) while keeping `node_id` as the sole protocol, routing, `custom_id`, and log key; `batonbird reload` hot-reloads both fields with `restart_required = []`.
+- **Unified single-channel multi-node Live Cockpit (`src/daemon/cockpit.rs`, `src/daemon/federation/control.rs`, `src/daemon/federation/tests.rs`, `src/discord_interactions.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/slash.rs`)**:
+  - Extend `NodeTopologySnapshot`, `RemoteRouteSummary`, and `RemoteCloneSummary` strictly with `#[serde(default)]` fields (`display_name`, `started_epoch`, `stage_note`, `badge_label`, `pending_asks`, `recent_completions`) for seamless backward compatibility with `v0.23.4` spokes.
+  - Aggregate top-level KPIs (online, running, pending attention, unread completions), merge `Pending Attention` and `Unread Completions` across local and reachable `same_owner` nodes with node labels and Discord jump links, add remote clear watermarks with best-effort `PATH_CONTROL_COCKPIT_CLEAR_RECENT` fanout on `Mark all read`, and render equal per-node hierarchical running trees (including local `🟢`/`⚠️` online indicator parity).
+  - Add owner-only `bb:cockpit_node:<local|node_id>` bottom drill-down buttons (shown only when `same_owner` nodes exist) opening ephemeral Components V2 per-node detail cards within Discord's 40-component / 4000-char caps, and resolve headless route `badge_label` values via `effective_engine_for_route` with `models[0]`/`models[1]` defaults.
+- **Mobile-friendly two-line select options (`src/daemon/cockpit.rs`, `src/daemon/jobs.rs`)**:
+  - Format `bb:cockpit_browse_clones` with pure assistant display names in `label` and node + idle-clone counts in `description` (single-node and multi-node, EN and ZH).
+  - Clean `bb:jobs_dispatch:*` option `label`s by moving friendly node labels out of `[node_id]` prefixes into `description`.
+
 ## `v0.23.4`
 
 - **Headless AGY `Orchestrator` planner effort badge (`src/daemon/model_badge.rs`, `src/daemon/turn.rs`, `src/daemon/clone.rs`, `src/daemon/slash_model.rs`)**:

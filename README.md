@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.4-2563EB?style=flat-square" alt="Version v0.23.4"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.5-2563EB?style=flat-square" alt="Version v0.23.5"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -59,15 +59,15 @@ Your assistant runs `batonbird init --check-env --json`, checks installed CLIs, 
 ```sh
 # 1a. Fast path (Apple Silicon macOS): download prebuilt binaries
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.4-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.5-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.23.4-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.23.4-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.23.4-macos-arm64
+install -m 755 /tmp/batonbird-v0.23.5-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.23.5-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.23.5-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. Windows x64 (PowerShell): download prebuilt archive
-# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.4-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
+# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.5-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
 # Expand-Archive -Path "$env:TEMP\batonbird.zip" -DestinationPath "$env:LOCALAPPDATA\BatonBird\bin" -Force
 # Remove-Item "$env:TEMP\batonbird.zip"
 
@@ -95,7 +95,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## Why BatonBird
 
-| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.23.4`) |
+| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.23.5`) |
 | :--- | :--- | :--- | :--- |
 | **Runtime footprint** | Local terminal session | Node.js / Python + extra deps | **Single ~9.8 MB Rust binary** (7 crates + `libc`) |
 | **Mid-turn `Steer`** | Manual Ctrl-C or wait | Cancels and restarts the turn | **Native `turn/steer`** (`codex app-server`, `agy acp`) |
@@ -156,7 +156,7 @@ Seven owner-only ephemeral slash commands (`flags: 64`) registered on a single c
 - `/quota` — flat Components V2 overview (`v0.13.3`–`v0.22.0`) with 10-block colored progress bars for AGY (Gemini + Claude/GPT), Codex (`app-server`), and Grok (native PTY `/usage`), 5-minute SWR keepalive, `quota.disabled_pools` hot-reloadable pool opt-out, automatic hiding of stray unlogged-in binaries, and cross-node `force: true` refresh.
 - `/model` — zero-parameter card for live model, reasoning effort, fast mode, and engine switching on headless lanes (with two-step cross-engine confirmation), plus bidirectional timestamped LWW desktop model switching on `desktop_pull` lanes (`v0.20.1`).
 - `/stop` — interrupts active headless turns or engages the collaboration brake.
-- `/jobs` — multi-node (`same_owner`) scheduled-jobs dashboard (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with node switcher, cadence/recency/adaptive tier sub-filters (`v0.23.2`), `🟢 T0 / 🔵 T1 / 🟣 T2` tier dots, generic short `engine` tags, sanitized remote entries, one-click local/remote issue dispatch, and pending persistent one-shot wakes (`batonbird wake add|list|cancel`).
+- `/jobs` — multi-node (`same_owner`) scheduled-jobs dashboard (`quota.jobs_dir` or `BATONBIRD_JOBS_DIR`) with shared hot-reloadable node `display_name` labels, node switcher, cadence/recency/adaptive tier sub-filters (`v0.23.2`), `🟢 T0 / 🔵 T1 / 🟣 T2` tier dots, generic short `engine` tags, sanitized remote entries, one-click local/remote issue dispatch, and pending persistent one-shot wakes (`batonbird wake add|list|cancel`).
 - `/compact [focus]` — owner-only native compaction on idle private 1:1 channels and clone threads with before/after context watermarks.
 - `/cmd <command> [prompt]` — dynamic autocomplete filtered per active engine.
 
@@ -182,19 +182,19 @@ Supporting mobile polish:
 - Fast Unix-socket peer bus (`dispatch` / `followup` / `handback` / `escalate` / `notify`) enforces `trust_domain` boundaries (locking `family_restricted` / `shared_room` domains permanently) with Guardrail 2.0 loop breakers (per-chain hop/turn budgets, 60s pairwise rate limit, repeat-output detection, explicit handback deduplication, and owner brake reaction).
 
 ### 5. Multi-Host Operations Built for Uptime (`v0.6.0`–`v0.15.0`)
-- **Live Cockpit (`v0.10.0`–`v0.13.4`)**: optional single-message Components V2 status card edited in place inside a dedicated private channel (`0` unread dots, `0` push noise, `0` `PATCH`es when idle) displaying 4-state semantic color (Red/Amber/Blue/Green), local-only active work grouped as **main channel → subordinate Clone Threads** (`├`/`└` tree indentation, headless and desktop proxies included), pending owner approvals with parent breadcrumbs (persisted in `0600` `asks.json` across restarts), isolated collapsible drawer IDs, a persistent `24h` / max `12` **Unread Completions** inbox with Smart Auto-Read (including owner checkmark reactions `✅`/`☑️`/`✔️` and `batonbird cockpit seen <target|--all>`), 3-state `✅`/`⚠️`/`❌` status icons with automatic `soft_stale` observation-timeout self-healing, and conditional `✓ Mark all read` button (`0` buttons when caught up), compact idle overview with a 1-row String Select (`bb:cockpit_browse_clones`) opening an ephemeral clickable idle-clone directory, a separate collapsed 2-line cross-host federation summary (no internal actor lists), and deduplicated 390px mobile channel lines.
+- **Live Cockpit (`v0.10.0`–`v0.23.5`)**: optional single-message Components V2 status card edited in place inside a dedicated private channel (`0` unread dots, `0` push noise, `0` `PATCH`es when idle) displaying 4-state semantic color (Red/Amber/Blue/Green), unified single-channel multi-node (`same_owner`) KPIs, merged pending owner approvals and `24h` / max `12` **Unread Completions** with node `display_name` labels and Discord jump links (remote `Mark all read` sync via `PATH_CONTROL_COCKPIT_CLEAR_RECENT`, Smart Auto-Read, checkmark reactions `✅`/`☑️`/`✔️`, and `batonbird cockpit seen <target|--all>`), equal per-node **main channel → subordinate Clone Threads** running trees (`├`/`└` indentation, headless and desktop proxies included), owner-only `bb:cockpit_node:<local|node_id>` ephemeral drill-down cards when multi-node, isolated collapsible drawer IDs, 3-state `✅`/`⚠️`/`❌` icons with `soft_stale` self-healing, compact idle overview with a mobile-safe two-line String Select (`bb:cockpit_browse_clones`: pure assistant name in `label`, node + idle count in `description`), and deduplicated 390px mobile channel lines.
 - **Notification hygiene tip**: because Discord's `SUPPRESS_NOTIFICATIONS` (`4096`) flag still shows unread channel dots, **mute individual background/mirror channels (Mute Channel, never Mute Server)** to hide L3 unread dots while keeping 100% of L1 (`replied_user: true`) and L2 (`<@owner>`) numbered red badges intact.
 - **Zero-trust cross-host federation** (optional, disabled by default): connects separate daemons over loopback, RFC1918 LAN, or Tailscale (`100.64/10`) using mutual HMAC-SHA256 signatures, nonce replay protection, directional allowlists, and SHA-256-hashed one-shot `reply_token` reply-only leases ([`docs/federation.md`](docs/federation.md)).
 - **Cold-boot & Tailscale rebind resilience (`v0.8.4`)**: if the configured private/Tailscale `listen_addr` is unavailable at boot or drops temporarily, Discord and local IPC keep running while a background listener retries binding with exponential backoff (`2s → 5s → 15s → 30s`). Both `status --json` and `federation status --json` expose `listener_bound`, `last_bind_error`, `bind_attempts`, and `rebind_count`.
-- **Restart-free reload, kill switch & zero-interruption upgrades (`v0.11.2` / `v0.13.0`)**: apply safe declarative changes (`routes.delivery`, `routes.desktop_reply_mode`, `local_peers`, `lifecycle_hooks`, `reaction_hooks`, `peer_bus`) live via `batonbird reload [--json]` (never writing back to `daemon.json`), flip delivery modes in memory via `batonbird delivery set <actor|all> <pull|push>`, and use two-phase `batonbird drain --wait-idle <secs>` (plus `in_flight_details` in `status --json`) to pause intake cleanly and return HTTP `503` to inbound federation dispatches before restarting.
+- **Restart-free reload, kill switch & zero-interruption upgrades (`v0.11.2` / `v0.13.0` / `v0.23.5`)**: apply safe declarative changes (`routes.delivery`, `routes.desktop_reply_mode`, `federation.display_name`, `federation.nodes[].display_name`, `local_peers`, `lifecycle_hooks`, `reaction_hooks`, `peer_bus`) live via `batonbird reload [--json]` (never writing back to `daemon.json`), flip delivery modes in memory via `batonbird delivery set <actor|all> <pull|push>`, and use two-phase `batonbird drain --wait-idle <secs>` (plus `in_flight_details` in `status --json`) to pause intake cleanly and return HTTP `503` to inbound federation dispatches before restarting.
 - **Runtime resilience & accurate model/quote extraction (`v0.12.3`)**: headless `agy acp` performs `1` pre-prompt idempotent handshake retry (`1.5s` backoff) with sanitized `agy_rpc_error` logs (never retrying post-prompt errors); quoted Components V2/Embed/snapshot cards extract clean text automatically at 0 tokens; desktop `transcript.jsonl` model detection backscans past `768 KiB` in cached `512 KiB` chunks and recognizes native Plan/Execute `Orchestrator` transitions.
 - **Shared-server & centralized alerting**: optional `guild_owner`, opt-in `trusted_admin_bots` (default `[]`, max `2`; pins Discord `managed: true` + `tags.bot_id` coordinator bots while keeping unpinned `ADMIN` roles strictly fail-closed and audited across `status --json` / `/v1/federation/health`), `readonly_slash_viewers`, `slash_description_prefix`, and Pull-based `watchdog` health polling (`notify_discord: false` on edge hosts, centralized alerts on the ops host).
 - **Lightweight observability (`v0.8.5` / `v0.10.5`)**: serve-mode `super::emit` events carry millisecond `ts` timestamps, `status --stats --json` and `/v1/federation/health` expose 12 lock-free `runtime_stats` counters, a safe in-place 16 MiB `stdout.log` rotator preserves open `launchd` file descriptors, read-only Discord scope checks retry transient flakes (`3` backoff retries + explicit owner notice), and long replies stay segmented inline up to `12,000` chars (`delivery.max_inline_chars`) with 0-token section TOCs on overflow.
 - **Clone-to-root peer routing (`v0.10.5`)**: optional `peer_bus.clone_to_root_policy` (`owner_only` default, `allowlist` + `allow_clone_to_roots`, or `same_domain`) lets Clone Threads reach same-domain root bots in 1 hop while keeping cross-owner clone-to-clone links explicit (`clone link`) and `family_restricted` / `shared_room` permanently locked.
 
-### 6. Windows Native PAL, Reverse-WSS & Smooth Upgrades (`v0.16`–`v0.23.2`)
+### 6. Windows Native PAL, Reverse-WSS & Smooth Upgrades (`v0.16`–`v0.23.5`)
 - **Windows native PAL (`v0.17.0`–`v0.20.5`)**: `src/platform/` abstracts Named Pipes, Job Objects, Credential Manager, `statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`, `BATONBIRD_HOME` isolation, and hermetic `sidecar install` `--socket` pinning.
-- **Same-owner multi-node Reverse-WSS (`v0.18.0`–`v0.23.1`)**: modular `src/daemon/federation/` connects outbound-only spoke nodes (zero inbound ports) for exact cross-node `/status`, `/model`, `/quota`, `/stop`, `/compact`, `/cmd`, `/jobs` (with sanitized entries & remote issue dispatch), and Live Cockpit Idle Overview while isolating `cross_owner_peer` nodes and surfacing non-sensitive `source_trust_domain` / `target_trust_domain` diagnostics on `403` denials.
+- **Same-owner multi-node Reverse-WSS (`v0.18.0`–`v0.23.5`)**: modular `src/daemon/federation/` connects outbound-only spoke nodes (zero inbound ports) with hot-reloadable node `display_name` labels shared by Live Cockpit and `/jobs`, exact cross-node `/status`, `/model`, `/quota`, `/stop`, `/compact`, `/cmd`, `/jobs` (with sanitized entries & remote issue dispatch), and unified Live Cockpit visibility while isolating `cross_owner_peer` nodes and surfacing non-sensitive `source_trust_domain` / `target_trust_domain` diagnostics on `403` denials.
 - **Trusted human delegates (`v0.19.0`)**: optional `trusted_delegates` (max `4`, explicit `@Bot`, speaker-attributed headers, JSONL `acting_user` + `resource_owner` audit trail, zero approval/hook bypass).
 - **Inbound voice STT & image metadata (`v0.20.0`–`v0.20.1`)**: optional `media.audio` ordered fallback (`gemini_interactions` / `openai_compatible` / shell-free `cli`) with quiet expandable L3 transcript echoes + always-on zero-token `WxH` / `[heavy_image]` annotations.
 - **Scoped member lookup & multi-user `--mention` (`v0.21.0`)**: `batonbird members` resolves authorized route members without privileged `GUILD_MEMBERS` intent; `--mention <owner|uid[,uid...]>` stays L1 push-enabled and decoupled from silent `--mention-bot`.

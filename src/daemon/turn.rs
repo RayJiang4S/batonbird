@@ -1534,6 +1534,116 @@ pub(crate) fn execute_peer_bus_headless_with_recovery(
     Ok((trimmed.to_owned(), first_sent_id))
 }
 
+/// Direct headless solo-lane turn triggered by authenticated External Voice Ingress.
+/// Skips Gateway owner-author readback (the echoed prompt message is authored by the Bot),
+/// replies referencing `echo_msg_id` with `replied_user: false` + explicit `mention_owner`
+/// so the owner reliably receives a native L1 mobile notification and badge.
+pub(crate) fn execute_ingress_headless_turn(
+    ctx: &LaneContext,
+    telemetry: &super::telemetry::DaemonTelemetry,
+    queued_guard: Option<super::telemetry::LaneQueuedGuard>,
+    synth_msg_id: u64,
+    echo_msg_id: Option<Id>,
+    prompt: &str,
+) -> Result<(String, Option<Id>)> {
+    let (cwd, _, _, _) = extract_headless_common(&ctx.route).ok_or("runtime_unsupported")?;
+    let channel = ctx.route.spec.channel;
+    let owner = ctx.daemon.config.owner;
+    let anchor_id = echo_msg_id
+        .or_else(|| Id::new(synth_msg_id.max(1)))
+        .ok_or("ingress_msg_id")?;
+
+    let (bot_guard, _in_flight_guard, _reset) =
+        acquire_queued_headless_slot(ctx, telemetry, queued_guard)?;
+    let progress = ProgressHandle::start_standalone_with_stop(
+        Arc::clone(&ctx.api),
+        channel,
+        anchor_id,
+        Some(cwd.to_path_buf()),
+        None,
+        Some(ctx.route.spec.lane_key.clone()),
+    );
+    let lane_key = ctx.route.spec.lane_key.clone();
+    let run_result = run_headless_engine_turn(
+        ctx,
+        &bot_guard,
+        anchor_id,
+        channel,
+        prompt,
+        progress.sender(),
+        &|| {
+            ctx.live.load(Ordering::Acquire)
+                && !super::is_hard_stopping()
+                && !ctx.active_cancelled.load(Ordering::Acquire)
+        },
+        || {
+            let _ = super::emit(json!({"ingress_first_step": synth_msg_id, "lane": lane_key}));
+        },
+    );
+    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
+        let t = out.text.trim();
+        t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
+    });
+    let progress_card = progress.finish_with_v2_outcome(run_result.as_ref().err().copied());
+    if let Some((card, ref summary, ref silent_receipt, ref failure_v2)) = progress_card {
+        if run_result.is_ok() {
+            if is_silent_no_reply && let Some(receipt) = silent_receipt.as_deref() {
+                let _ = ctx.api.trace_collapse_v2(channel, anchor_id, card, receipt);
+            } else {
+                let _ = ctx
+                    .api
+                    .trace_delete_or_collapse_v2_by_id(channel, card, summary);
+            }
+        } else if let Some(v2) = failure_v2 {
+            let _ = ctx.api.trace_finalize_v2(channel, anchor_id, card, v2);
+        }
+    }
+    let (out, render_engine) = run_result?;
+    let trimmed = out.text.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NO_REPLY")
+        || trimmed.eq_ignore_ascii_case("SILENT")
+    {
+        super::cockpit::clear_stale_failure_for_channel(channel.get());
+        return Ok((trimmed.to_owned(), None));
+    }
+    let home_dir = crate::platform::paths::user_home_dir();
+    let plan = render_for_discord_delivery_with_options(
+        trimmed,
+        &RenderContext {
+            engine: render_engine,
+            workspace_root: Some(cwd),
+            home_dir: home_dir.as_deref(),
+        },
+        ctx.daemon.default_locale,
+        ctx.daemon.config.delivery.max_inline_chars,
+        ctx.daemon.config.delivery.render_diagrams,
+    );
+    let reply_anchor = echo_msg_id.map(|id| (id, false));
+    let sent_ids = send_standalone_with_options(
+        &ctx.api,
+        channel,
+        &plan,
+        0,
+        None,
+        Some(owner.get()),
+        reply_anchor,
+    )?;
+    let first_sent_id = sent_ids.first().copied();
+    if let Some(last) = sent_ids.last() {
+        bump_watermark(&ctx.watermark, &ctx.state_dir, *last);
+    }
+    sync_headless_outbound_cockpit(
+        &ctx.route.spec.surface,
+        super::cockpit::CockpitCompletionPolicy::InsertOrRefresh,
+        &ctx.route.bot.actor_key,
+        channel.get(),
+        first_sent_id,
+        trimmed,
+    );
+    Ok((trimmed.to_owned(), first_sent_id))
+}
+
 pub(crate) fn execute_lane_turn(ctx: &LaneContext, msg: InboundMessage) -> Result<()> {
     let initiator_bot = match &msg.origin {
         InboundOrigin::CollabPeer { bot_id, .. } => Some(bot_id.get()),
@@ -1881,6 +1991,14 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
             );
         }
     }
+    super::media::retain::retain_batch_async(
+        &media_cfg,
+        &ctx.daemon.config.state_dir,
+        "discord",
+        &ctx.route.bot.actor_key,
+        msg.id.get(),
+        &media_batch,
+    );
     let raw_base_prompt_inner = build_prompt_with_media_in(
         &msg.content,
         quote_block.as_deref(),
@@ -2467,6 +2585,14 @@ fn enqueue_desktop_pull_turn(
                 ctx.daemon.default_locale,
             );
         }
+        super::media::retain::retain_batch_async(
+            &media_cfg,
+            &ctx.daemon.config.state_dir,
+            "discord",
+            &ctx.route.bot.actor_key,
+            msg.id.get(),
+            &media_batch,
+        );
         let is_solo_delegate = matches!(msg.origin, InboundOrigin::SoloDelegate { .. });
         let raw_base_prompt = build_prompt_with_media_in(
             &msg.content,
@@ -2608,6 +2734,7 @@ fn enqueue_desktop_pull_turn(
             trace_channel: trace_channel.get(),
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let delay = offline_notice_delay_secs
             .map(Duration::from_secs)

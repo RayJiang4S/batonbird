@@ -2,6 +2,20 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.24.0`
+
+- **Optional loopback-only External Voice & Text Ingress (`src/daemon/ingress/`, `src/daemon_config.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/watchdog.rs`)**:
+  - Add zero-dependency `POST /v1/ingress/voice` (`multipart/form-data` with UTF-8 fields + raw `audio/*`) and `POST /v1/ingress/text` (`application/json`) behind an optional `ingress` config block defaulting to disabled and strictly constrained to loopback addresses (`127.0.0.1` / `[::1]`).
+  - Implement container magic-byte sniffing (`ftyp`/`OggS`/`RIFF+WAVE`/`FORM+AIFF`/`fLaC`/`WebM`/`ID3`/AAC/MP3), pre-auth body guards (no chunked encoding, 16 KiB header cap, 4 concurrent conns, 15s I/O timeout, 15 MiB default audio cap), constant-time multi-token Bearer auth with per-token `allowed_trust_domains`/`allowed_targets`/`allow_clones`, 10-minute `Idempotency-Key` dedupe, persistent UTC-day budget (`<state_dir>/ingress/budget.json`) with generous high-frequency defaults (`20/min`, `150/hr`, `600 turns/day`, `300 MiB/day`), configurable 50% soft warning and 100% `429` circuit breaker, and consecutive-`401` burst alerts.
+  - Add deterministic 0-token 4-tier routing (`explicit target` > read-only `screen_header` / legacy `screen_hint` > position-0 `voice_prefix` with hot-reloaded `ingress.aliases` and possessive/third-person prose guards > `default_target`), returning `matched_by`, `in_target_channel`, `deep_link`, and `open_url` (`discord://discord.com/channels/<guild>/<channel>`) strictly on authenticated `202 Accepted` responses with optional `wait_route_ms` fast-path fallback.
+  - Deliver accepted messages via L3 silent Discord echoes (attaching original `.m4a` up to `9.5 MiB` with 30s large-upload timeout and graceful text-only fallback, plus 500-char expandable transcript buttons) and direct internal dispatch (desktop `ping_owner_on_reply` + headless `execute_ingress_headless_turn` / `CloneTurnNotifyMode::ExternalIngress` + mid-turn `Steer`) so Bot replies always trigger native L1 mobile notifications without echo loops.
+  - Add 1-hour stale temporary audio cleanup in watchdog maintenance and live `--check` credential verification.
+- **Top-level optional side-channel media retention (`src/platform/fs.rs`, `src/daemon/media/retain.rs`, `src/daemon/turn.rs`, `src/daemon/clone.rs`)**:
+  - Add hot-reloadable `media.retain_media` and `media.retain_dir` (default disabled, preserving 20-turn / 256 MiB rolling attachment cleanup). Asynchronously retains Discord and ingress voice/image files under `<dir>/YYYY-MM-DD/<ts>-<source>-<actor>-<id>.<ext>` (+ `.transcript.json`) via same-filesystem hard links with atomic `0600` copy fallback.
+  - Add `platform::fs::verify_retain_root_mounted` so unmounted macOS `/Volumes/*` roots fail closed without creating shadow directories on the boot volume.
+- **Docs & recipe (`docs/recipes/external-voice-ingress.md`, `src/daemon/init.rs`, `skills/batonbird/SKILL.md`, `README.md`, `README.zh-CN.md`)**:
+  - Add the 8th optional recipe covering Apple Shortcuts Action Button, optional top-bar `screen_header` OCR, Cloudflare Tunnel + Access Service Token, Raycast/`curl`/Tasker examples, and local-only trace retention boundaries.
+
 ## `v0.23.6`
 
 - **Zero-token AGY image pressure sentinel (`src/daemon/image_guard.rs`, `src/daemon_config.rs`, `src/daemon/model_badge.rs`)**:

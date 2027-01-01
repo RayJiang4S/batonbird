@@ -907,6 +907,7 @@ fn deliver_inbound_message(
             trace_channel: 0,
             trace_card_id: None,
             offline_notified: true,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(item)?;
         return Ok("local_peer");
@@ -953,6 +954,7 @@ fn deliver_inbound_message(
                 trace_channel: route.spec.channel.get(),
                 trace_card_id: None,
                 offline_notified: true,
+                ping_owner_on_reply: false,
             };
             let _ = hub.enqueue_local_notify_traced(
                 item,

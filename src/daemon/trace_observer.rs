@@ -5230,6 +5230,7 @@ mod tests {
             trace_channel: 100,
             trace_card_id: Some(9001),
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         q.enqueue(item.clone()).unwrap();
         let _ = q.claim_next_push_with_policy("lead-derived", true).unwrap();

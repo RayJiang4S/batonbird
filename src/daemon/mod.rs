@@ -20,6 +20,7 @@ pub mod gateway_loop;
 pub mod grok_pty;
 pub mod hook;
 pub mod image_guard;
+pub mod ingress;
 pub mod init;
 pub mod ir;
 pub mod jobs;

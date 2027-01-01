@@ -1170,6 +1170,10 @@ pub struct MediaConfig {
     #[serde(default = "default_media_concurrency")]
     pub concurrency: usize,
     #[serde(default)]
+    pub retain_media: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_dir: Option<PathBuf>,
+    #[serde(default)]
     pub audio: MediaAudioConfig,
     #[serde(default)]
     pub image_guard: MediaImageGuardConfig,
@@ -1179,10 +1183,274 @@ impl Default for MediaConfig {
     fn default() -> Self {
         Self {
             concurrency: DEFAULT_MEDIA_CONCURRENCY,
+            retain_media: false,
+            retain_dir: None,
             audio: MediaAudioConfig::default(),
             image_guard: MediaImageGuardConfig::default(),
         }
     }
+}
+
+impl MediaConfig {
+    /// Resolve the optional side-channel media retention root directory.
+    /// Returns `None` when retention is disabled (preserving rolling 20-turn cleanup).
+    pub fn effective_retain_dir(&self, state_dir: &Path) -> Option<PathBuf> {
+        if let Some(ref custom) = self.retain_dir {
+            return Some(custom.clone());
+        }
+        if self.retain_media {
+            return Some(state_dir.join("retained-media"));
+        }
+        None
+    }
+}
+
+pub const DEFAULT_INGRESS_MAX_AUDIO_BYTES: u64 = 15 * 1024 * 1024;
+pub const MAX_INGRESS_AUDIO_BYTES: u64 = 15 * 1024 * 1024;
+pub const DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES: u64 = 9_961_472; // 9.5 MiB
+pub const MAX_INGRESS_DISCORD_ATTACH_MAX_BYTES: u64 = 9_961_472;
+pub const DEFAULT_INGRESS_WAIT_ROUTE_MS: u64 = 4_000;
+pub const MAX_INGRESS_WAIT_ROUTE_MS: u64 = 10_000;
+pub const MAX_INGRESS_TOKENS: usize = 16;
+pub const MAX_INGRESS_ALIASES_PER_ACTOR: usize = 16;
+pub const DEFAULT_INGRESS_REQ_PER_MIN: u32 = 6;
+pub const DEFAULT_INGRESS_REQ_PER_HOUR: u32 = 30;
+pub const DEFAULT_INGRESS_TURNS_PER_DAY: u32 = 100;
+pub const DEFAULT_INGRESS_AUDIO_BYTES_PER_DAY: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_INGRESS_SOFT_WARN_PERCENT: u8 = 50;
+
+fn default_ingress_max_audio_bytes() -> u64 {
+    DEFAULT_INGRESS_MAX_AUDIO_BYTES
+}
+
+fn default_ingress_discord_attach_max_bytes() -> u64 {
+    DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES
+}
+
+fn default_ingress_wait_route_ms() -> u64 {
+    DEFAULT_INGRESS_WAIT_ROUTE_MS
+}
+
+fn default_ingress_req_per_min() -> u32 {
+    DEFAULT_INGRESS_REQ_PER_MIN
+}
+
+fn default_ingress_req_per_hour() -> u32 {
+    DEFAULT_INGRESS_REQ_PER_HOUR
+}
+
+fn default_ingress_turns_per_day() -> u32 {
+    DEFAULT_INGRESS_TURNS_PER_DAY
+}
+
+fn default_ingress_audio_bytes_per_day() -> u64 {
+    DEFAULT_INGRESS_AUDIO_BYTES_PER_DAY
+}
+
+fn default_ingress_soft_warn_percent() -> u8 {
+    DEFAULT_INGRESS_SOFT_WARN_PERCENT
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressRateLimitConfig {
+    #[serde(default = "default_ingress_req_per_min")]
+    pub max_requests_per_minute: u32,
+    #[serde(default = "default_ingress_req_per_hour")]
+    pub max_requests_per_hour: u32,
+    #[serde(default = "default_ingress_turns_per_day")]
+    pub max_turns_per_day: u32,
+    #[serde(default = "default_ingress_audio_bytes_per_day")]
+    pub max_audio_bytes_per_day: u64,
+    #[serde(default = "default_ingress_soft_warn_percent")]
+    pub soft_warn_percent: u8,
+}
+
+impl Default for IngressRateLimitConfig {
+    fn default() -> Self {
+        Self {
+            max_requests_per_minute: DEFAULT_INGRESS_REQ_PER_MIN,
+            max_requests_per_hour: DEFAULT_INGRESS_REQ_PER_HOUR,
+            max_turns_per_day: DEFAULT_INGRESS_TURNS_PER_DAY,
+            max_audio_bytes_per_day: DEFAULT_INGRESS_AUDIO_BYTES_PER_DAY,
+            soft_warn_percent: DEFAULT_INGRESS_SOFT_WARN_PERCENT,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressTokenConfig {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_secret: Option<SecretRefConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+    pub default_target: String,
+    #[serde(default)]
+    pub allowed_trust_domains: Vec<String>,
+    #[serde(default)]
+    pub allowed_targets: Vec<String>,
+    #[serde(default = "default_true")]
+    pub allow_clones: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<IngressRateLimitConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub listen_addr: String,
+    #[serde(default = "default_ingress_max_audio_bytes")]
+    pub max_audio_bytes: u64,
+    #[serde(default = "default_ingress_discord_attach_max_bytes")]
+    pub discord_attach_max_bytes: u64,
+    #[serde(default = "default_ingress_wait_route_ms")]
+    pub default_wait_route_ms: u64,
+    #[serde(default = "default_true")]
+    pub echo_audio_attachment: bool,
+    #[serde(default)]
+    pub limits: IngressRateLimitConfig,
+    #[serde(default)]
+    pub aliases: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub tokens: Vec<IngressTokenConfig>,
+}
+
+impl Default for IngressConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: String::new(),
+            max_audio_bytes: DEFAULT_INGRESS_MAX_AUDIO_BYTES,
+            discord_attach_max_bytes: DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES,
+            default_wait_route_ms: DEFAULT_INGRESS_WAIT_ROUTE_MS,
+            echo_audio_attachment: true,
+            limits: IngressRateLimitConfig::default(),
+            aliases: BTreeMap::new(),
+            tokens: Vec::new(),
+        }
+    }
+}
+
+fn is_valid_ingress_token_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 48
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn validate_ingress_limits(limits: &IngressRateLimitConfig) -> Result<()> {
+    if limits.max_requests_per_minute == 0
+        || limits.max_requests_per_hour == 0
+        || limits.max_turns_per_day == 0
+        || limits.max_audio_bytes_per_day < 1024
+        || limits.soft_warn_percent > 100
+    {
+        return Err("daemon_ingress_config");
+    }
+    Ok(())
+}
+
+fn validate_ingress_config(cfg: &IngressConfig, routes: &[CompiledRoute]) -> Result<()> {
+    if !(1024..=MAX_INGRESS_AUDIO_BYTES).contains(&cfg.max_audio_bytes)
+        || cfg.discord_attach_max_bytes > MAX_INGRESS_DISCORD_ATTACH_MAX_BYTES
+        || cfg.default_wait_route_ms > MAX_INGRESS_WAIT_ROUTE_MS
+        || cfg.tokens.len() > MAX_INGRESS_TOKENS
+    {
+        return Err("daemon_ingress_config");
+    }
+    validate_ingress_limits(&cfg.limits)?;
+    for (actor, list) in &cfg.aliases {
+        if actor.trim().is_empty() || actor.len() > 64 || list.len() > MAX_INGRESS_ALIASES_PER_ACTOR
+        {
+            return Err("daemon_ingress_config");
+        }
+        for alias in list {
+            let trimmed = alias.trim();
+            if trimmed.is_empty()
+                || trimmed.chars().count() > 64
+                || alias.chars().any(char::is_control)
+            {
+                return Err("daemon_ingress_config");
+            }
+        }
+    }
+    if !cfg.enabled {
+        return Ok(());
+    }
+    let addr: std::net::SocketAddr = cfg
+        .listen_addr
+        .trim()
+        .parse()
+        .map_err(|_| "ingress_listen_addr_not_loopback")?;
+    if !addr.ip().is_loopback() || addr.port() == 0 {
+        return Err("ingress_listen_addr_not_loopback");
+    }
+    if cfg.tokens.is_empty() {
+        return Err("daemon_ingress_config");
+    }
+    let mut seen_ids = BTreeSet::new();
+    for tok in &cfg.tokens {
+        if !is_valid_ingress_token_id(&tok.id) || !seen_ids.insert(tok.id.as_str()) {
+            return Err("daemon_ingress_config");
+        }
+        if tok.token_secret.is_some() && tok.token_env.is_some() {
+            return Err("daemon_ingress_config");
+        }
+        let has_secret = tok.token_secret.as_ref().is_some_and(is_valid_secret_ref);
+        let has_env = tok
+            .token_env
+            .as_deref()
+            .is_some_and(is_valid_secret_env_name);
+        if (tok.token_secret.is_some() && !has_secret)
+            || (tok.token_env.is_some() && !has_env)
+            || (!has_secret && !has_env)
+        {
+            return Err("daemon_ingress_config");
+        }
+        if let Some(ref lim) = tok.limits {
+            validate_ingress_limits(lim)?;
+        }
+        if tok.allowed_trust_domains.is_empty() {
+            return Err("daemon_ingress_config");
+        }
+        let mut allowed_domains = BTreeSet::new();
+        for dom in &tok.allowed_trust_domains {
+            let trimmed = dom.trim();
+            if trimmed.is_empty() || is_restricted_shared_domain(trimmed) {
+                return Err("daemon_ingress_config");
+            }
+            allowed_domains.insert(trimmed.to_owned());
+        }
+        let allowed_targets: BTreeSet<&str> = tok
+            .allowed_targets
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let default_actor = tok.default_target.trim();
+        let Some(default_route) = routes.iter().find(|r| {
+            r.spec.mode == LaneMode::Active
+                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                && r.bot.actor_key == default_actor
+        }) else {
+            return Err("ingress_default_target_invalid");
+        };
+        if is_restricted_shared_domain(&default_route.spec.trust_domain)
+            || !allowed_domains.contains(&default_route.spec.trust_domain)
+        {
+            return Err("ingress_default_target_forbidden");
+        }
+        if !allowed_targets.is_empty() && !allowed_targets.contains(default_actor) {
+            return Err("ingress_default_target_forbidden");
+        }
+    }
+    Ok(())
 }
 
 fn is_valid_secret_ref(secret: &SecretRefConfig) -> bool {
@@ -1244,6 +1512,11 @@ fn validate_media_config(cfg: &MediaConfig) -> Result<()> {
         || !(30..=86_400).contains(&ig.idle_debounce_secs)
         || !(10..=ig.idle_debounce_secs).contains(&ig.urgent_idle_secs)
         || !(60..=86_400).contains(&ig.failure_cooldown_secs)
+    {
+        return Err("daemon_media_config");
+    }
+    if let Some(ref retain_dir) = cfg.retain_dir
+        && !valid_abs_no_parent(retain_dir)
     {
         return Err("daemon_media_config");
     }
@@ -1427,6 +1700,8 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub media: MediaConfig,
     #[serde(default)]
+    pub ingress: Option<IngressConfig>,
+    #[serde(default)]
     pub local_peers: Vec<LocalPeerSpec>,
     #[serde(default)]
     pub reaction_hooks: Vec<ReactionHookSpec>,
@@ -1521,6 +1796,11 @@ pub(crate) struct HotDaemonState {
     pub(crate) route_model_badges: BTreeMap<String, Option<ModelBadgeMode>>,
     pub(crate) federation_display_name: Option<String>,
     pub(crate) federation_node_display_names: BTreeMap<String, Option<String>>,
+    pub(crate) ingress_aliases: BTreeMap<String, Vec<String>>,
+    pub(crate) ingress_limits: IngressRateLimitConfig,
+    pub(crate) ingress_token_limits: BTreeMap<String, Option<IngressRateLimitConfig>>,
+    pub(crate) ingress_echo_audio: bool,
+    pub(crate) ingress_wait_route_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2228,6 +2508,39 @@ impl ValidatedDaemon {
         }
 
         validate_media_config(&cfg.media)?;
+        if let Some(ref ingress_cfg) = cfg.ingress {
+            validate_ingress_config(ingress_cfg, &routes)?;
+        }
+        let ingress_aliases = cfg
+            .ingress
+            .as_ref()
+            .map(|c| c.aliases.clone())
+            .unwrap_or_default();
+        let ingress_limits = cfg
+            .ingress
+            .as_ref()
+            .map(|c| c.limits.clone())
+            .unwrap_or_default();
+        let ingress_token_limits: BTreeMap<String, Option<IngressRateLimitConfig>> = cfg
+            .ingress
+            .as_ref()
+            .map(|c| {
+                c.tokens
+                    .iter()
+                    .map(|t| (t.id.clone(), t.limits.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ingress_echo_audio = cfg
+            .ingress
+            .as_ref()
+            .map(|c| c.echo_audio_attachment)
+            .unwrap_or(true);
+        let ingress_wait_route_ms = cfg
+            .ingress
+            .as_ref()
+            .map(|c| c.default_wait_route_ms)
+            .unwrap_or(DEFAULT_INGRESS_WAIT_ROUTE_MS);
 
         let mut route_deliveries = BTreeMap::new();
         let mut route_reply_modes = BTreeMap::new();
@@ -2290,6 +2603,11 @@ impl ValidatedDaemon {
             route_model_badges,
             federation_display_name,
             federation_node_display_names,
+            ingress_aliases,
+            ingress_limits,
+            ingress_token_limits,
+            ingress_echo_audio,
+            ingress_wait_route_ms,
         }));
         let compiled = Self {
             config: cfg,
@@ -2546,6 +2864,106 @@ impl ValidatedDaemon {
             .unwrap_or_else(|_| self.config.media.clone())
     }
 
+    pub(crate) fn hot_ingress_aliases(&self) -> BTreeMap<String, Vec<String>> {
+        self.hot
+            .read()
+            .map(|h| h.ingress_aliases.clone())
+            .unwrap_or_else(|_| {
+                self.config
+                    .ingress
+                    .as_ref()
+                    .map(|c| c.aliases.clone())
+                    .unwrap_or_default()
+            })
+    }
+
+    pub(crate) fn hot_ingress_limits_for_token(&self, token_id: &str) -> IngressRateLimitConfig {
+        if let Ok(hot) = self.hot.read() {
+            if let Some(Some(lim)) = hot.ingress_token_limits.get(token_id) {
+                return lim.clone();
+            }
+            return hot.ingress_limits.clone();
+        }
+        self.config
+            .ingress
+            .as_ref()
+            .and_then(|c| {
+                c.tokens
+                    .iter()
+                    .find(|t| t.id == token_id)
+                    .and_then(|t| t.limits.clone())
+                    .or_else(|| Some(c.limits.clone()))
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn hot_ingress_echo_audio(&self) -> bool {
+        self.hot
+            .read()
+            .map(|h| h.ingress_echo_audio)
+            .unwrap_or_else(|_| {
+                self.config
+                    .ingress
+                    .as_ref()
+                    .map(|c| c.echo_audio_attachment)
+                    .unwrap_or(true)
+            })
+    }
+
+    pub(crate) fn hot_ingress_wait_route_ms(&self) -> u64 {
+        self.hot
+            .read()
+            .map(|h| h.ingress_wait_route_ms)
+            .unwrap_or_else(|_| {
+                self.config
+                    .ingress
+                    .as_ref()
+                    .map(|c| c.default_wait_route_ms)
+                    .unwrap_or(DEFAULT_INGRESS_WAIT_ROUTE_MS)
+            })
+    }
+
+    /// Sanitized audit summary of optional `ingress` configuration (zero secrets or tokens).
+    pub fn ingress_audit_json(&self) -> Value {
+        let Some(ref cfg) = self.config.ingress else {
+            return serde_json::json!({
+                "enabled": false,
+                "token_count": 0,
+            });
+        };
+        let limits = self
+            .hot
+            .read()
+            .map(|h| h.ingress_limits.clone())
+            .unwrap_or_else(|_| cfg.limits.clone());
+        let alias_count: usize = self.hot_ingress_aliases().values().map(Vec::len).sum();
+        let tokens: Vec<Value> = cfg
+            .tokens
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "default_target": t.default_target,
+                    "allowed_trust_domains": t.allowed_trust_domains,
+                    "allow_clones": t.allow_clones,
+                    "auth_source": if t.token_secret.is_some() { "secret" } else { "env" },
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "enabled": cfg.enabled,
+            "listen_addr": if cfg.enabled { Some(cfg.listen_addr.as_str()) } else { None },
+            "max_audio_bytes": cfg.max_audio_bytes,
+            "discord_attach_max_bytes": cfg.discord_attach_max_bytes,
+            "default_wait_route_ms": self.hot_ingress_wait_route_ms(),
+            "echo_audio_attachment": self.hot_ingress_echo_audio(),
+            "alias_count": alias_count,
+            "limits": limits,
+            "token_count": cfg.tokens.len(),
+            "tokens": tokens,
+        })
+    }
+
     /// Sanitized audit summary of the effective `media` configuration (zero secrets or full paths).
     pub fn media_audit_json(&self) -> Value {
         let m = self.hot_media();
@@ -2611,6 +3029,8 @@ impl ValidatedDaemon {
             .collect();
         serde_json::json!({
             "concurrency": m.concurrency,
+            "retain_enabled": m.retain_media || m.retain_dir.is_some(),
+            "retain_custom_dir": m.retain_dir.is_some(),
             "audio": {
                 "enabled": m.audio.enabled,
                 "echo_transcript": m.audio.echo_transcript.as_str(),
@@ -2720,6 +3140,22 @@ impl ValidatedDaemon {
         new_delivery.model_badge = ModelBadgeMode::default();
         if old_delivery != new_delivery {
             restart_required.push("delivery".to_owned());
+        }
+        let norm_ingress = |opt: &Option<IngressConfig>| {
+            opt.as_ref().map(|c| {
+                let mut copy = c.clone();
+                copy.aliases.clear();
+                copy.limits = IngressRateLimitConfig::default();
+                copy.echo_audio_attachment = true;
+                copy.default_wait_route_ms = DEFAULT_INGRESS_WAIT_ROUTE_MS;
+                for tok in &mut copy.tokens {
+                    tok.limits = None;
+                }
+                copy
+            })
+        };
+        if norm_ingress(&self.config.ingress) != norm_ingress(&fresh.config.ingress) {
+            restart_required.push("ingress".to_owned());
         }
 
         let mut fresh_route_deliveries = BTreeMap::new();
@@ -2842,6 +3278,52 @@ impl ValidatedDaemon {
             {
                 reloaded_fields.push("federation.display_name".to_owned());
             }
+            let fresh_ingress_aliases = fresh
+                .config
+                .ingress
+                .as_ref()
+                .map(|c| c.aliases.clone())
+                .unwrap_or_default();
+            let fresh_ingress_limits = fresh
+                .config
+                .ingress
+                .as_ref()
+                .map(|c| c.limits.clone())
+                .unwrap_or_default();
+            let fresh_ingress_token_limits: BTreeMap<String, Option<IngressRateLimitConfig>> =
+                fresh
+                    .config
+                    .ingress
+                    .as_ref()
+                    .map(|c| {
+                        c.tokens
+                            .iter()
+                            .map(|t| (t.id.clone(), t.limits.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            let fresh_ingress_echo_audio = fresh
+                .config
+                .ingress
+                .as_ref()
+                .map(|c| c.echo_audio_attachment)
+                .unwrap_or(true);
+            let fresh_ingress_wait_route_ms = fresh
+                .config
+                .ingress
+                .as_ref()
+                .map(|c| c.default_wait_route_ms)
+                .unwrap_or(DEFAULT_INGRESS_WAIT_ROUTE_MS);
+            if hot.ingress_aliases != fresh_ingress_aliases {
+                reloaded_fields.push("ingress.aliases".to_owned());
+            }
+            if hot.ingress_limits != fresh_ingress_limits
+                || hot.ingress_token_limits != fresh_ingress_token_limits
+                || hot.ingress_echo_audio != fresh_ingress_echo_audio
+                || hot.ingress_wait_route_ms != fresh_ingress_wait_route_ms
+            {
+                reloaded_fields.push("ingress.limits".to_owned());
+            }
             hot.route_deliveries = fresh_route_deliveries;
             hot.route_reply_modes = fresh_route_reply_modes;
             hot.route_desktop_models = fresh_route_desktop_models;
@@ -2857,6 +3339,11 @@ impl ValidatedDaemon {
             hot.route_model_badges = fresh_route_model_badges;
             hot.federation_display_name = fresh_fed_display_name;
             hot.federation_node_display_names = fresh_fed_node_display_names;
+            hot.ingress_aliases = fresh_ingress_aliases;
+            hot.ingress_limits = fresh_ingress_limits;
+            hot.ingress_token_limits = fresh_ingress_token_limits;
+            hot.ingress_echo_audio = fresh_ingress_echo_audio;
+            hot.ingress_wait_route_ms = fresh_ingress_wait_route_ms;
         }
         HotReloadReport {
             reloaded_fields,

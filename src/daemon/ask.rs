@@ -800,6 +800,7 @@ fn wake_actor_with_ask_decision(
                     trace_channel: clone.thread_id,
                     trace_card_id: None,
                     offline_notified: true,
+                    ping_owner_on_reply: false,
                     received_epoch: now_epoch,
                 };
                 let _ = hub.enqueue_local_notify_traced(
@@ -863,6 +864,7 @@ fn wake_actor_with_ask_decision(
             trace_channel: 0,
             trace_card_id: None,
             offline_notified: true,
+            ping_owner_on_reply: false,
             received_epoch: now_epoch,
         };
         let _ = hub.enqueue_local_notify(item);
@@ -905,6 +907,7 @@ fn wake_actor_with_ask_decision(
                     trace_channel: route.spec.channel.get(),
                     trace_card_id: None,
                     offline_notified: true,
+                    ping_owner_on_reply: false,
                     received_epoch: now_epoch,
                 };
                 let _ = hub.enqueue_local_notify_traced(

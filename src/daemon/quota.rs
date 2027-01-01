@@ -2918,6 +2918,11 @@ mod tests {
             route_model_badges: std::collections::BTreeMap::new(),
             federation_display_name: None,
             federation_node_display_names: std::collections::BTreeMap::new(),
+            ingress_aliases: std::collections::BTreeMap::new(),
+            ingress_limits: crate::daemon_config::IngressRateLimitConfig::default(),
+            ingress_token_limits: std::collections::BTreeMap::new(),
+            ingress_echo_audio: true,
+            ingress_wait_route_ms: crate::daemon_config::DEFAULT_INGRESS_WAIT_ROUTE_MS,
         };
         hot_state.disabled_quota_pools.clear();
         let hot = Arc::new(RwLock::new(hot_state));

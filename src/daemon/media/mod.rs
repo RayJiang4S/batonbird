@@ -6,6 +6,7 @@ pub mod cli_hook;
 pub mod gemini;
 pub mod image_meta;
 pub mod openai_compat;
+pub mod retain;
 
 use crate::{
     daemon_config::{EchoTranscriptMode, MediaAudioProviderSpec, MediaConfig, SecretRefConfig},
@@ -596,6 +597,35 @@ where
     AudioPreprocessOutcome::Failed { reason: last_err }
 }
 
+/// Run ordered STT providers on a local audio file (used by External Voice Ingress).
+pub(crate) fn transcribe_audio_file(
+    cfg: &MediaConfig,
+    state_dir: &Path,
+    audio_path: &Path,
+    meta: &AttachmentMeta,
+) -> AudioPreprocessOutcome {
+    let default_timeout = Duration::from_secs(cfg.audio.timeout_secs);
+    transcribe_audio_with_runner(
+        cfg,
+        audio_path,
+        meta,
+        global_media_semaphore(),
+        DEFAULT_SEMAPHORE_WAIT,
+        |provider, bytes| {
+            run_provider_once(
+                provider,
+                audio_path,
+                bytes,
+                meta,
+                default_timeout,
+                cfg.audio.max_transcript_chars,
+                state_dir,
+                &resolve_provider_api_key,
+            )
+        },
+    )
+}
+
 /// Preprocess downloaded turn attachments:
 /// - Always computes zero-token pure-Rust image metadata (`WxH` + `[heavy_image]`).
 /// - Optionally runs ordered audio STT providers when `cfg.audio.enabled` is true.
@@ -905,6 +935,45 @@ pub fn split_transcript_chunks(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+/// Build `(content, components)` for an L3 silent voice transcript echo, reusing the
+/// golden 500-char inline / collapsible button rule backed by `TranscriptEchoStore`.
+pub(crate) fn build_transcript_echo_payload(
+    echo_store: &TranscriptEchoStore,
+    channel_id: u64,
+    res: &AudioTranscriptResult,
+    is_steer: bool,
+    locale: Locale,
+) -> Option<(String, Vec<serde_json::Value>)> {
+    let text = res.text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let total_chars = text.chars().count();
+    if total_chars <= TRANSCRIPT_INLINE_FULL_MAX_CHARS {
+        let header = format_echo_header(res.duration_secs, is_steer, total_chars, false, locale);
+        let inline_candidate = format!("{header}\n{}", format_blockquote(text));
+        if inline_candidate.encode_utf16().count() <= 1950 {
+            return Some((inline_candidate, Vec::new()));
+        }
+    }
+    let token = echo_store.insert(
+        channel_id,
+        text.to_owned(),
+        res.duration_secs,
+        is_steer,
+        locale,
+    );
+    let entry = TranscriptEchoEntry {
+        channel_id,
+        full_text: text.to_owned(),
+        duration_secs: res.duration_secs,
+        is_steer,
+        locale,
+        created_at: Instant::now(),
+    };
+    Some(format_echo_collapsed_message(&entry, &token))
+}
+
 /// Emit an L3 silent voice transcript echo (`flags: 4096`) under the golden
 /// threshold rule (Option C):
 /// - `<= 500` chars: 100% full text inline with zero buttons;
@@ -927,51 +996,10 @@ pub fn emit_transcript_echo_if_needed(
     let Some(res) = audio else {
         return;
     };
-    let text = res.text.trim();
-    if text.is_empty() {
+    let Some((content, components)) =
+        build_transcript_echo_payload(echo_store, channel.get(), res, is_steer, locale)
+    else {
         return;
-    }
-    let total_chars = text.chars().count();
-    let (content, components) = if total_chars <= TRANSCRIPT_INLINE_FULL_MAX_CHARS {
-        let header = format_echo_header(res.duration_secs, is_steer, total_chars, false, locale);
-        let inline_candidate = format!("{header}\n{}", format_blockquote(text));
-        if inline_candidate.encode_utf16().count() <= 1950 {
-            (inline_candidate, Vec::new())
-        } else {
-            let token = echo_store.insert(
-                channel.get(),
-                text.to_owned(),
-                res.duration_secs,
-                is_steer,
-                locale,
-            );
-            let entry = TranscriptEchoEntry {
-                channel_id: channel.get(),
-                full_text: text.to_owned(),
-                duration_secs: res.duration_secs,
-                is_steer,
-                locale,
-                created_at: Instant::now(),
-            };
-            format_echo_collapsed_message(&entry, &token)
-        }
-    } else {
-        let token = echo_store.insert(
-            channel.get(),
-            text.to_owned(),
-            res.duration_secs,
-            is_steer,
-            locale,
-        );
-        let entry = TranscriptEchoEntry {
-            channel_id: channel.get(),
-            full_text: text.to_owned(),
-            duration_secs: res.duration_secs,
-            is_steer,
-            locale,
-            created_at: Instant::now(),
-        };
-        format_echo_collapsed_message(&entry, &token)
     };
     let _ = api.send_reply_with_components(
         channel,
@@ -1034,6 +1062,8 @@ mod tests {
     fn mk_cfg(enabled: bool, providers: Vec<MediaAudioProviderSpec>) -> MediaConfig {
         MediaConfig {
             concurrency: 2,
+            retain_media: false,
+            retain_dir: None,
             audio: MediaAudioConfig {
                 enabled,
                 echo_transcript: EchoTranscriptMode::Trace,

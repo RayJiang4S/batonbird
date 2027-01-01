@@ -1410,6 +1410,7 @@ mod tests {
             trace_channel: 200,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let (title_h, body_h) = format_push_payload(&human, Locale::En);
         assert_eq!(title_h, "BatonBird Discord");
@@ -1748,6 +1749,7 @@ mod tests {
             trace_channel: 2,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let (title_auto, body_auto) = format_push_payload_with_mode(&human, Locale::ZhCn, true);
         assert_eq!(title_auto, "");

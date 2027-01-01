@@ -1938,11 +1938,21 @@ pub(crate) fn handle_desktop_send_with_mentions(
         // L2 `--badge-only [--mention ...]` sets `flags |= 4096`, `replied_user: false`.
         // L3 `--silent` sets `flags |= 4096`, `replied_user: false`, zero human mentions.
         let use_l2_human_reply = badge_only && !item.sender_is_bot;
+        let force_owner_ping =
+            item.ping_owner_on_reply && !item.sender_is_bot && !silent_opt && !badge_only;
         let use_l1_replied_user = ctx.daemon.config.notify_replied_user
             && !item.sender_is_bot
             && !silent_opt
-            && !badge_only;
-        let reply_human_mentions: Vec<u64> = if use_l1_replied_user {
+            && !badge_only
+            && !force_owner_ping;
+        let reply_human_mentions: Vec<u64> = if force_owner_ping {
+            let mut m = effective_human_mentions.clone();
+            let owner_uid = ctx.daemon.config.owner.get();
+            if !m.contains(&owner_uid) {
+                m.insert(0, owner_uid);
+            }
+            m
+        } else if use_l1_replied_user {
             effective_human_mentions
                 .iter()
                 .copied()
@@ -1970,11 +1980,12 @@ pub(crate) fn handle_desktop_send_with_mentions(
         let suffix_utf16 = users_subtext_mention(&reply_human_mentions)
             .map(|s| s.encode_utf16().count() + 1)
             .unwrap_or(0);
-        let prepared_text = if use_l2_human_reply || use_l1_replied_user || has_human_mention {
-            formatted.clone()
-        } else {
-            ensure_mention_prefix(&formatted, allowed_bot_mention)
-        };
+        let prepared_text =
+            if use_l2_human_reply || use_l1_replied_user || has_human_mention || force_owner_ping {
+                formatted.clone()
+            } else {
+                ensure_mention_prefix(&formatted, allowed_bot_mention)
+            };
         let mut overflow_fallback_text: Option<String> = None;
         let (parts, reply_attachments) = if let Some(ref pkg) = overflow_pkg {
             let base_sum = if !reply_human_mentions.is_empty() {
@@ -2201,9 +2212,23 @@ pub(crate) fn handle_desktop_send_with_mentions(
             .map(|i| i.sender_is_bot)
             .unwrap_or(is_collab && !has_human_mention);
         let use_l2_human_reply = badge_only && !sender_is_bot;
-        let use_l1_replied_user =
-            ctx.daemon.config.notify_replied_user && !sender_is_bot && !silent_opt && !badge_only;
-        let reply_human_mentions: Vec<u64> = if use_l1_replied_user {
+        let force_owner_ping = cached_match.is_some_and(|i| i.ping_owner_on_reply)
+            && !sender_is_bot
+            && !silent_opt
+            && !badge_only;
+        let use_l1_replied_user = ctx.daemon.config.notify_replied_user
+            && !sender_is_bot
+            && !silent_opt
+            && !badge_only
+            && !force_owner_ping;
+        let reply_human_mentions: Vec<u64> = if force_owner_ping {
+            let mut m = effective_human_mentions.clone();
+            let owner_uid = ctx.daemon.config.owner.get();
+            if !m.contains(&owner_uid) {
+                m.insert(0, owner_uid);
+            }
+            m
+        } else if use_l1_replied_user {
             let sender_uid = cached_match.map(|i| i.sender_id);
             effective_human_mentions
                 .iter()
@@ -2219,11 +2244,12 @@ pub(crate) fn handle_desktop_send_with_mentions(
         } else {
             allowed_bot_mention
         };
-        let prepared_text = if use_l2_human_reply || use_l1_replied_user || has_human_mention {
-            formatted.clone()
-        } else {
-            ensure_mention_prefix(&formatted, reply_bot_mention)
-        };
+        let prepared_text =
+            if use_l2_human_reply || use_l1_replied_user || has_human_mention || force_owner_ping {
+                formatted.clone()
+            } else {
+                ensure_mention_prefix(&formatted, reply_bot_mention)
+            };
         let reply_plan = crate::presentation::DeliveryPlan {
             overflow: overflow_pkg.map(|mut pkg| {
                 if !use_l2_human_reply && !use_l1_replied_user && !has_human_mention {
@@ -2911,6 +2937,7 @@ pub(crate) fn handle_local_notify_with_header(
                 trace_channel: route.spec.channel.get(),
                 trace_card_id: None,
                 offline_notified: true,
+                ping_owner_on_reply: false,
             };
             let eff_transcript = super::overrides::effective_route_desktop_transcript_path(
                 route,
@@ -4639,6 +4666,7 @@ mod tests {
             trace_channel: 200,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_inbound(
             item,
@@ -4803,6 +4831,7 @@ mod tests {
             trace_channel: 200,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
 
         // Case 1: Human message claimed, then `wait --replace` clears `in_flight`.
@@ -5535,6 +5564,7 @@ mod tests {
             trace_channel: 300,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(bot_item).unwrap();
         let stop = AtomicBool::new(false);
@@ -5602,6 +5632,7 @@ mod tests {
             trace_channel: 301,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(inline_bot_item).unwrap();
         let _ = hub
@@ -5829,6 +5860,7 @@ mod tests {
             trace_channel: 200,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(human_item).unwrap();
         let stop_claim = AtomicBool::new(false);
@@ -6146,6 +6178,7 @@ mod tests {
             trace_channel: 0,
             trace_card_id: None,
             offline_notified: true,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(lp_item).unwrap();
         let poll = handle_desktop_ipc(
@@ -6437,6 +6470,7 @@ mod tests {
             trace_channel: 200,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(item).unwrap();
         let _ = hub.sidecar_poll(
@@ -6600,6 +6634,7 @@ mod tests {
             trace_channel: 200,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(human_item).unwrap();
         let stop_claim = AtomicBool::new(false);
@@ -6804,6 +6839,7 @@ mod tests {
             trace_channel: 200,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(desktop_item).unwrap();
         let watch = collect_sidecar_watch_targets(&ctx);
@@ -7372,6 +7408,7 @@ mod tests {
             trace_channel: 200,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         })
         .unwrap();
         let _ = q.claim_next_push_with_policy("bot-d", true).unwrap();

@@ -623,6 +623,7 @@ impl DaemonTelemetry {
             "trusted_delegate_count": trusted_delegates.len(),
             "trusted_delegates": trusted_delegates,
             "media": daemon.media_audit_json(),
+            "ingress": daemon.ingress_audit_json(),
             "socket": socket_path.to_string_lossy(),
             "bots": bots_json,
             "lanes": lanes_json,

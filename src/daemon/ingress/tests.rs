@@ -1,0 +1,943 @@
+//! Unit and end-to-end mock tests for External Voice & Text Ingress (`v0.24.0`).
+use super::{
+    auth::{
+        AUTH_BURST_THRESHOLD, AuthBurstTracker, IdempotencyCache, IngressLimiter,
+        IngressTokenRegistry, LimitDecision,
+    },
+    dispatch::send_echo_message,
+    router::{
+        RouteResolution, is_target_allowed_for_token, resolve_ingress_route, resolve_voice_prefix,
+    },
+    *,
+};
+use crate::{
+    daemon::{
+        clone::{CloneRecord, CloneRegistry, CloneStatus},
+        media::{AudioTranscriptResult, TranscriptEchoStore},
+    },
+    daemon_config::{DaemonConfig, IngressRateLimitConfig, ValidatedDaemon},
+    i18n::Locale,
+    presentation::{CodeAttachment, RenderContext, render_for_discord_delivery_with_options},
+    preview::{DiscordPreview, PreviewHttp},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    num::NonZeroU64 as Id,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+fn mk_headless_clone(
+    clone_id: &str,
+    owner_bot: &str,
+    parent_channel: u64,
+    thread_id: u64,
+    name: &str,
+    trust_domain: &str,
+    cwd: PathBuf,
+) -> CloneRecord {
+    CloneRecord {
+        clone_id: clone_id.to_owned(),
+        owner_bot: owner_bot.to_owned(),
+        parent_channel,
+        thread_id,
+        name: name.to_owned(),
+        engine: crate::daemon::engines::ActiveEngine::Agy,
+        model: None,
+        planner: None,
+        effort: None,
+        fast: None,
+        trust_domain: trust_domain.to_owned(),
+        status: CloneStatus::Active,
+        engine_sessions: BTreeMap::new(),
+        last_active_engine: None,
+        cwd,
+        add_dirs: Vec::new(),
+        system_prompt_file: None,
+        sandbox: false,
+        linked_clones: BTreeSet::new(),
+        linked_roots: BTreeSet::new(),
+        created_epoch: 1_800_000_000,
+        archived_epoch: None,
+        watermark: 0,
+        desktop_actor: None,
+        desktop_conversation: None,
+        desktop_transcript_path: None,
+        pending_fork: false,
+        transport: None,
+        mirror_desktop_turns: false,
+        mirror_scope: crate::daemon_config::MirrorScope::default(),
+        desktop_delivery: crate::daemon_config::DesktopDeliveryMode::default(),
+        desktop_reply_mode: crate::daemon_config::DesktopReplyMode::default(),
+        initial_brief: None,
+        fencing_epoch: 0,
+        teleport_id: None,
+        pending_ir_hydration: false,
+    }
+}
+
+struct FallbackEchoMw {
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+    fail_first_multipart: Arc<AtomicBool>,
+}
+
+impl ureq::middleware::Middleware for FallbackEchoMw {
+    fn handle(
+        &self,
+        req: ureq::http::Request<ureq::SendBody<'_>>,
+        _next: ureq::middleware::MiddlewareNext<'_>,
+    ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        let ct = req
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let path = req.uri().path().to_owned();
+        if req.method() == "GET" && path == "/api/v10/users/@me" {
+            return Ok(ureq::http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(ureq::Body::builder().data(r#"{"id":"10","bot":true}"#))
+                .unwrap());
+        }
+        self.calls.lock().unwrap().push((path, ct.clone()));
+        if ct.starts_with("multipart/form-data")
+            && self
+                .fail_first_multipart
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Ok(ureq::http::Response::builder()
+                .status(500)
+                .body(ureq::Body::builder().data(r#"{"message":"upload failed"}"#))
+                .unwrap());
+        }
+        Ok(ureq::http::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(ureq::Body::builder().data(r#"{"id":"999999"}"#))
+            .unwrap())
+    }
+}
+
+struct CaptureJsonMw(Arc<Mutex<Vec<Value>>>);
+
+impl ureq::middleware::Middleware for CaptureJsonMw {
+    fn handle(
+        &self,
+        req: ureq::http::Request<ureq::SendBody<'_>>,
+        _next: ureq::middleware::MiddlewareNext<'_>,
+    ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        let method = req.method().as_str().to_owned();
+        let path = req.uri().path().to_owned();
+        if method == "GET" && path == "/api/v10/users/@me" {
+            return Ok(ureq::http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(ureq::Body::builder().data(r#"{"id":"10","bot":true}"#))
+                .unwrap());
+        }
+        let mut buf = Vec::new();
+        let _ = req.into_body().into_reader().read_to_end(&mut buf);
+        if let Ok(v) = serde_json::from_slice::<Value>(&buf) {
+            self.0.lock().unwrap().push(v);
+        }
+        Ok(ureq::http::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body(ureq::Body::builder().data(r#"{"id":"777777"}"#))
+            .unwrap())
+    }
+}
+
+fn unique_dir(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "batonbird-ingress-test-{tag}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ))
+}
+
+fn build_fixture_daemon(dir: &std::path::Path) -> Arc<ValidatedDaemon> {
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let doc = json!({
+        "version": 1,
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "desktop_socket": dir.join("desktop.sock"),
+        "bots": [
+            {"actor_key": "coordinator", "bot": 10, "display_name": "👑 Alpha", "keychain_service": "s", "keychain_account": "a"},
+            {"actor_key": "builder", "bot": 20, "display_name": "🔧 Builder", "keychain_service": "s", "keychain_account": "b"},
+            {"actor_key": "workbot", "bot": 30, "display_name": "💼 WorkBot", "keychain_service": "s", "keychain_account": "c"},
+            {"actor_key": "familybot", "bot": 40, "display_name": "🏠 FamilyBot", "keychain_service": "s", "keychain_account": "d"}
+        ],
+        "routes": [
+            {
+                "lane_key": "coordinator-solo",
+                "channel": 100,
+                "bot_actor": "coordinator",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-coord"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            },
+            {
+                "lane_key": "builder-solo",
+                "channel": 200,
+                "bot_actor": "builder",
+                "trust_domain": "family",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-builder"),
+                    "conversation": "22222222-2222-3333-4444-555555555555"
+                }
+            },
+            {
+                "lane_key": "workbot-solo",
+                "channel": 300,
+                "bot_actor": "workbot",
+                "trust_domain": "work",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-work"),
+                    "conversation": "33333333-2222-3333-4444-555555555555"
+                }
+            },
+            {
+                "lane_key": "familybot-solo",
+                "channel": 400,
+                "bot_actor": "familybot",
+                "trust_domain": "family_restricted",
+                "surface": {"kind": "shared_locked", "allowed_senders": [1]},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q-family"),
+                    "conversation": "44444444-2222-3333-4444-555555555555"
+                }
+            }
+        ],
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18499",
+            "aliases": {
+                "builder": ["工匠", "老工", "工江"],
+                "workbot": ["工助", "小工"]
+            },
+            "tokens": [
+                {
+                    "id": "phone-personal",
+                    "token_env": "BATONBIRD_TEST_INGRESS_TOK",
+                    "default_target": "coordinator",
+                    "allowed_trust_domains": ["personal", "family"],
+                    "allow_clones": true
+                }
+            ]
+        }
+    });
+    Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn loopback_only_validation_and_reload_hot_vs_restart_required() {
+    let dir = unique_dir("cfg");
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let base_doc = |addr: &str| {
+        json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [
+                {"actor_key": "coordinator", "bot": 10, "keychain_service": "s", "keychain_account": "a"}
+            ],
+            "routes": [
+                {
+                    "lane_key": "coordinator-solo",
+                    "channel": 100,
+                    "bot_actor": "coordinator",
+                    "trust_domain": "personal",
+                    "surface": {"kind": "private_solo"},
+                    "runtime": {
+                        "kind": "desktop_pull",
+                        "queue_dir": dir.join("q"),
+                        "conversation": "11111111-2222-3333-4444-555555555555"
+                    }
+                }
+            ],
+            "ingress": {
+                "enabled": true,
+                "listen_addr": addr,
+                "aliases": {"coordinator": ["Alpha"]},
+                "tokens": [{
+                    "id": "tok1",
+                    "token_env": "BATONBIRD_TEST_TOK1",
+                    "default_target": "coordinator",
+                    "allowed_trust_domains": ["personal"]
+                }]
+            }
+        })
+    };
+
+    for bad in [
+        "0.0.0.0:18499",
+        "192.168.1.10:18499",
+        "100.64.0.1:18499",
+        "127.0.0.1:0",
+    ] {
+        let cfg =
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc(bad)).unwrap()).unwrap();
+        assert_eq!(
+            ValidatedDaemon::compile(cfg).unwrap_err(),
+            "ingress_listen_addr_not_loopback",
+            "expected loopback rejection for {bad}"
+        );
+    }
+
+    let ok_v4 = ValidatedDaemon::compile(
+        DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc("127.0.0.1:18499")).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let _ok_v6 = ValidatedDaemon::compile(
+        DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc("[::1]:18499")).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+
+    // Hot-reload aliases, limits, and media.retain_dir without restart_required.
+    let mut reloaded_doc = base_doc("127.0.0.1:18499");
+    reloaded_doc["ingress"]["aliases"] = json!({"coordinator": ["Alpha", "小阿"]});
+    reloaded_doc["ingress"]["limits"] = json!({
+        "max_requests_per_minute": 20,
+        "max_requests_per_hour": 150,
+        "max_turns_per_day": 600,
+        "max_audio_bytes_per_day": 314572800,
+        "soft_warn_percent": 50
+    });
+    reloaded_doc["media"] = json!({"retain_media": true});
+    let fresh = ValidatedDaemon::compile(
+        DaemonConfig::from_json_bytes(&serde_json::to_vec(&reloaded_doc).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let report = ok_v4.apply_hot_reload(&fresh);
+    assert!(
+        report.restart_required.is_empty(),
+        "got {:?}",
+        report.restart_required
+    );
+    assert!(
+        report
+            .reloaded_fields
+            .contains(&"ingress.aliases".to_owned())
+    );
+    assert!(
+        report
+            .reloaded_fields
+            .contains(&"ingress.limits".to_owned())
+    );
+    assert!(report.reloaded_fields.contains(&"media".to_owned()));
+    assert_eq!(
+        ok_v4.hot_ingress_limits_for_token("tok1").max_turns_per_day,
+        600
+    );
+    assert_eq!(
+        ok_v4.hot_ingress_aliases()["coordinator"],
+        vec!["Alpha", "小阿"]
+    );
+    assert!(ok_v4.hot_media().retain_media);
+
+    // Structural change (listen_addr) flags restart_required.
+    let moved = ValidatedDaemon::compile(
+        DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc("127.0.0.1:18500")).unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    let report2 = ok_v4.apply_hot_reload(&moved);
+    assert!(report2.restart_required.contains(&"ingress".to_owned()));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn detects_audio_magic_and_rejects_spoofed_payloads() {
+    assert_eq!(
+        detect_audio_magic(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00"),
+        Some(("audio/m4a", "m4a"))
+    );
+    assert_eq!(
+        detect_audio_magic(b"OggS\x00\x02\x00\x00"),
+        Some(("audio/ogg", "ogg"))
+    );
+    assert_eq!(
+        detect_audio_magic(b"RIFF\x24\x00\x00\x00WAVEfmt "),
+        Some(("audio/wav", "wav"))
+    );
+    assert_eq!(
+        detect_audio_magic(b"ID3\x04\x00\x00\x00"),
+        Some(("audio/mp3", "mp3"))
+    );
+    assert_eq!(
+        detect_audio_magic(b"fLaC\x00\x00\x00\x22"),
+        Some(("audio/flac", "flac"))
+    );
+    assert_eq!(
+        detect_audio_magic(b"\x1a\x45\xdf\xa3\x9f\x42"),
+        Some(("audio/webm", "webm"))
+    );
+    assert_eq!(detect_audio_magic(b"{\"hello\":\"not audio\"}"), None);
+    assert_eq!(detect_audio_magic(b"%PDF-1.7"), None);
+    assert_eq!(detect_audio_magic(b"ab"), None);
+}
+
+#[test]
+fn parses_multipart_form_preserving_utf8_screen_hint() {
+    let ct = "multipart/form-data; boundary=BOUNDARY123";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        b"--BOUNDARY123\r\nContent-Disposition: form-data; name=\"screen_hint\"\r\n\r\n",
+    );
+    body.extend_from_slice("工匠频道".as_bytes());
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(
+        b"--BOUNDARY123\r\nContent-Disposition: form-data; name=\"wait_route_ms\"\r\n\r\n2500\r\n",
+    );
+    body.extend_from_slice(
+        b"--BOUNDARY123\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"note.m4a\"\r\nContent-Type: audio/m4a\r\n\r\n\x00\x00\x00\x18ftypM4A \x01\x02\x03\x04\r\n--BOUNDARY123--\r\n",
+    );
+    let parsed = parse_multipart_form(ct, &body).unwrap();
+    assert_eq!(
+        parsed.fields.get("screen_hint").map(String::as_str),
+        Some("工匠频道")
+    );
+    assert_eq!(
+        parsed.fields.get("wait_route_ms").map(String::as_str),
+        Some("2500")
+    );
+    assert_eq!(parsed.audio_filename.as_deref(), Some("note.m4a"));
+    assert_eq!(
+        detect_audio_magic(parsed.audio_bytes.as_deref().unwrap()),
+        Some(("audio/m4a", "m4a"))
+    );
+}
+
+#[test]
+fn four_tier_routing_aliases_homophones_anti_false_trigger_and_domain_isolation() {
+    let dir = unique_dir("route");
+    let daemon = build_fixture_daemon(&dir);
+    let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+    // Add one active personal clone and one restricted clone.
+    let rec_ok = mk_headless_clone(
+        "clone-personal-1",
+        "coordinator",
+        100,
+        9001,
+        "路由器排障方案",
+        "personal",
+        dir.clone(),
+    );
+    clones.insert(rec_ok).unwrap();
+
+    let rec_work = mk_headless_clone(
+        "clone-work-1",
+        "workbot",
+        300,
+        9002,
+        "生产告警排查",
+        "work",
+        dir.clone(),
+    );
+    clones.insert(rec_work).unwrap();
+
+    let aliases = daemon.hot_ingress_aliases();
+    let token = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+
+    // 1. Bare vocative (no comma), nickname, homophone, and filler+verb all route accurately.
+    match resolve_voice_prefix(&daemon, &aliases, &token, "老工帮我查一下路由器").unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            stripped_text,
+            ..
+        } => {
+            assert_eq!(target.actor_or_clone_id(), "builder");
+            assert_eq!(stripped_text.as_deref(), Some("帮我查一下路由器"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_voice_prefix(&daemon, &aliases, &token, "喂，找工江说关掉公网").unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            stripped_text,
+            ..
+        } => {
+            assert_eq!(target.actor_or_clone_id(), "builder");
+            assert_eq!(stripped_text.as_deref(), Some("关掉公网"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Vocative with comma followed by "昨天..." IS addressing the bot.
+    assert!(matches!(
+        resolve_voice_prefix(&daemon, &aliases, &token, "工匠，昨天那个报告发我"),
+        Some(RouteResolution::Matched { .. })
+    ));
+
+    // 2. Anti-false-trigger: `的`, third-person prose, and mid-sentence mention stay on default.
+    for keep_default in [
+        "工匠的方案还没改完",
+        "老工昨天说今天重启",
+        "老工刚才那边断网了",
+        "你帮我问问工匠怎么配置",
+        "工匠",
+    ] {
+        assert_eq!(
+            resolve_voice_prefix(&daemon, &aliases, &token, keep_default),
+            None,
+            "must NOT misroute: {keep_default}"
+        );
+    }
+
+    // 3. Cross-domain voice prefix returns DomainDenied (never silently misroutes!).
+    assert!(matches!(
+        resolve_voice_prefix(&daemon, &aliases, &token, "小工帮我发版本"),
+        Some(RouteResolution::DomainDenied { target_domain, .. }) if target_domain == "work"
+    ));
+
+    // 4. Explicit target enforces ACL fail-closed.
+    assert_eq!(
+        resolve_ingress_route(
+            &daemon,
+            &clones,
+            &aliases,
+            &token,
+            Some("workbot"),
+            None,
+            Some("hi")
+        ),
+        Some(RouteResolution::ExplicitForbidden)
+    );
+    assert_eq!(
+        resolve_ingress_route(
+            &daemon,
+            &clones,
+            &aliases,
+            &token,
+            Some("familybot"),
+            None,
+            Some("hi")
+        ),
+        Some(RouteResolution::ExplicitForbidden)
+    );
+
+    // 5. `screen_hint` matches active personal clone and ignores forbidden work clone.
+    match resolve_ingress_route(
+        &daemon,
+        &clones,
+        &aliases,
+        &token,
+        None,
+        Some("‹ 路由器排障方案 · 活跃"),
+        Some("补充一点"),
+    )
+    .unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            route_source,
+            ..
+        } => {
+            assert_eq!(route_source, "screen_hint");
+            assert_eq!(target.actor_or_clone_id(), "clone-personal-1");
+            assert_eq!(target.open_url(3), "discord://discord.com/channels/3/9001");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match resolve_ingress_route(
+        &daemon,
+        &clones,
+        &aliases,
+        &token,
+        None,
+        Some("‹ 生产告警排查"),
+        Some("hi"),
+    )
+    .unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            route_source,
+            ..
+        } => {
+            assert_eq!(route_source, "default");
+            assert_eq!(target.actor_or_clone_id(), "coordinator");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Verify restricted domain is always blocked even if somehow matched.
+    let fake_restricted = super::router::ResolvedIngressTarget::SoloRoute {
+        lane_key: "fam".to_owned(),
+        actor_key: "familybot".to_owned(),
+        display_name: "Fam".to_owned(),
+        channel_id: 400,
+        trust_domain: "family_restricted".to_owned(),
+        is_desktop: true,
+    };
+    assert!(!is_target_allowed_for_token(&fake_restricted, &token));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn limiter_persists_daily_budget_emits_50pct_soft_warn_once_and_trips_429() {
+    let dir = unique_dir("limit");
+    let state = dir.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let limits = IngressRateLimitConfig {
+        max_requests_per_minute: 20,
+        max_requests_per_hour: 50,
+        max_turns_per_day: 4,
+        max_audio_bytes_per_day: 10_000,
+        soft_warn_percent: 50,
+    };
+    let now = 1_800_000_000i64;
+    let limiter = IngressLimiter::open(&state).unwrap();
+    assert_eq!(
+        limiter.check_and_record("t1", 1000, &limits, now),
+        LimitDecision::Allowed { soft_warn: None }
+    );
+    // 2/4 = 50% triggers soft warning once.
+    match limiter.check_and_record("t1", 1000, &limits, now + 1) {
+        LimitDecision::Allowed { soft_warn: Some(w) } => {
+            assert_eq!(w.percent, 50);
+            assert_eq!(w.turns_used, 2);
+        }
+        other => panic!("expected soft warn, got {other:?}"),
+    }
+    // 3/4 does NOT re-warn.
+    assert_eq!(
+        limiter.check_and_record("t1", 1000, &limits, now + 2),
+        LimitDecision::Allowed { soft_warn: None }
+    );
+    drop(limiter);
+
+    // Reopen simulates daemon restart: budget persists!
+    let reopened = IngressLimiter::open(&state).unwrap();
+    assert_eq!(
+        reopened.check_and_record("t1", 1000, &limits, now + 3),
+        LimitDecision::Allowed { soft_warn: None }
+    );
+    assert!(matches!(
+        reopened.check_and_record("t1", 1000, &limits, now + 4),
+        LimitDecision::Denied {
+            reason: "daily_turn_limit_exceeded",
+            ..
+        }
+    ));
+
+    // Auth burst fires at 10th consecutive failure and respects cooldown.
+    let burst = AuthBurstTracker::new();
+    let t0 = Instant::now();
+    for _ in 0..(AUTH_BURST_THRESHOLD - 1) {
+        assert_eq!(burst.record_failure(t0), None);
+    }
+    assert_eq!(burst.record_failure(t0), Some(AUTH_BURST_THRESHOLD));
+    assert_eq!(burst.record_failure(t0 + Duration::from_secs(60)), None);
+    burst.record_success();
+    assert_eq!(burst.record_failure(t0 + Duration::from_secs(120)), None);
+
+    // Idempotency cache returns prior response within TTL.
+    let cache = IdempotencyCache::new(Duration::from_secs(600));
+    cache.insert("t1", "k1", json!({"accepted": true, "id": "r1"}), t0);
+    assert_eq!(
+        cache.get("t1", "k1", t0 + Duration::from_secs(10)),
+        Some(json!({"accepted": true, "id": "r1"}))
+    );
+    assert_eq!(cache.get("t1", "k1", t0 + Duration::from_secs(601)), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn echo_uploads_m4a_falls_back_on_failure_and_collapses_over_500_chars() {
+    let calls: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_first_multipart = Arc::new(AtomicBool::new(true));
+
+    let http = PreviewHttp::fixture(FallbackEchoMw {
+        calls: Arc::clone(&calls),
+        fail_first_multipart: Arc::clone(&fail_first_multipart),
+    });
+    let api = DiscordPreview::connect(http, Id::new(10).unwrap(), |_| false).unwrap();
+    let echo_store = TranscriptEchoStore::new();
+    let long_text = "测试语音内容。".repeat(90); // > 500 chars
+    let tr = AudioTranscriptResult {
+        text: long_text,
+        provider_kind: "gemini_interactions".to_owned(),
+        model: "gemini-3.5-transcribe".to_owned(),
+        duration_secs: Some(42),
+        elapsed_ms: 800,
+        cached: false,
+        truncated: false,
+    };
+    let att = CodeAttachment {
+        filename: "voice.m4a".to_owned(),
+        content_type: "audio/m4a",
+        bytes: b"\x00\x00\x00\x18ftypM4A hello".to_vec(),
+    };
+    let mid = send_echo_message(
+        &api,
+        &echo_store,
+        Id::new(100).unwrap(),
+        &tr.text,
+        Some(&tr),
+        true,
+        false,
+        Some(&att),
+        Locale::ZhCn,
+    )
+    .expect("fallback should succeed");
+    assert_eq!(mid.get(), 999999);
+    let recorded = calls.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(recorded[0].1.starts_with("multipart/form-data"));
+    assert_eq!(recorded[1].1, "application/json");
+}
+
+#[test]
+fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url() {
+    let dir = unique_dir("e2e");
+    let daemon = build_fixture_daemon(&dir);
+    let secret = b"super-secret-ingress-token-at-least-32-bytes-long!".to_vec();
+    let tok_cfg = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+    let tokens = IngressTokenRegistry::from_fixtures(vec![(tok_cfg, secret.clone())]);
+
+    let captured_posts = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let api = Arc::new(
+        DiscordPreview::connect(
+            PreviewHttp::fixture(CaptureJsonMw(Arc::clone(&captured_posts))),
+            Id::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let clones = Arc::new(CloneRegistry::open(&dir.join("state")).unwrap());
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: None,
+        telemetry: Arc::new(crate::daemon::telemetry::DaemonTelemetry::new(&daemon)),
+        socket_path: dir.join("d.sock"),
+        clients: BTreeMap::from([
+            ("coordinator".to_owned(), Arc::clone(&api)),
+            ("builder".to_owned(), Arc::clone(&api)),
+        ]),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones,
+        conv_locks: Arc::new(crate::daemon::turn::ConversationLocks::default()),
+        overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+            &dir.join("state"),
+        )),
+        model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        explicit_handbacks: Arc::new(crate::daemon::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(crate::daemon::ask::AskStore::open(&dir.join("state")).unwrap()),
+        session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(crate::daemon::wake::WakeStore::open(&dir.join("state")).unwrap()),
+        federation: None,
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+    let state = Arc::new(
+        IngressServerState::new(
+            Arc::clone(&ctx),
+            Arc::new(TranscriptEchoStore::new()),
+            tokens,
+        )
+        .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let send_raw = |raw: &[u8]| -> (u16, Value) {
+        let st = Arc::clone(&state);
+        let l = listener.try_clone().unwrap();
+        let h = thread::spawn(move || {
+            let (s, _) = l.accept().unwrap();
+            handle_connection(s, st);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(raw).unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).unwrap();
+        h.join().unwrap();
+        let text = String::from_utf8(resp).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, serde_json::from_str(body).unwrap())
+    };
+
+    // 1. Unauthenticated 401 returns zero `open_url` or target info.
+    let (s401, b401) = send_raw(b"POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"text\":\"hi\"}");
+    assert_eq!(s401, 401);
+    assert!(b401.get("open_url").is_none());
+    assert!(b401.get("target").is_none());
+
+    // 2. Spoofed non-audio bytes with `audio/m4a` rejected 415.
+    let auth_hdr = format!("Bearer {}", std::str::from_utf8(&secret).unwrap());
+    let bad_audio = b"not actually audio";
+    let req_415 = format!(
+        "POST /v1/ingress/voice HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: audio/m4a\r\nContent-Length: {}\r\n\r\n",
+        bad_audio.len()
+    );
+    let mut raw_415 = req_415.into_bytes();
+    raw_415.extend_from_slice(bad_audio);
+    let (s415, _) = send_raw(&raw_415);
+    assert_eq!(s415, 415);
+
+    // 3. Authenticated text with bare nickname prefix routes to `builder` and returns `open_url`.
+    let txt_body = r#"{"text":"老工帮我查一下日志","idempotency_key":"idem-1"}"#;
+    let raw_202 = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{txt_body}",
+        txt_body.len()
+    );
+    let (s202, b202) = send_raw(raw_202.as_bytes());
+    assert_eq!(s202, 202);
+    assert_eq!(b202["accepted"], true);
+    assert_eq!(b202["target"], "🔧 Builder");
+    assert_eq!(b202["route_source"], "voice_prefix");
+    assert_eq!(b202["open_url"], "discord://discord.com/channels/3/200");
+
+    // 4. Replaying same `idempotency_key` returns cached `202` response.
+    let (s_dup, b_dup) = send_raw(raw_202.as_bytes());
+    assert_eq!(s_dup, 202);
+    assert_eq!(b_dup["id"], b202["id"]);
+
+    // 5. Cross-domain explicit target returns 403 zero-leak.
+    let forb_body = r#"{"text":"hi","target":"workbot"}"#;
+    let raw_403 = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{forb_body}",
+        forb_body.len()
+    );
+    let (s403, b403) = send_raw(raw_403.as_bytes());
+    assert_eq!(s403, 403);
+    assert!(b403.get("open_url").is_none());
+
+    // 6. Verify > 9.5 MiB attachment skipped and <= 9.5 MiB attached.
+    let small_audio = dispatch::IngressAudioInput {
+        temp_path: dir.join("small.m4a"),
+        filename: "small.m4a".to_owned(),
+        content_type: "audio/m4a",
+        size: 1024,
+        bytes: vec![0u8; 1024],
+    };
+    assert!(dispatch::build_audio_code_attachment(&ctx, &small_audio).is_some());
+    let oversized_audio = dispatch::IngressAudioInput {
+        temp_path: dir.join("big.m4a"),
+        filename: "big.m4a".to_owned(),
+        content_type: "audio/m4a",
+        size: crate::daemon_config::DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES + 1,
+        bytes: vec![0u8; 16],
+    };
+    assert!(dispatch::build_audio_code_attachment(&ctx, &oversized_audio).is_none());
+
+    // 7. Verify ExternalIngress L1 owner-ping sets replied_user=false, flags=0, allowed_mentions=[owner].
+    let notify = crate::daemon::clone::CloneTurnNotifyMode::ExternalIngress {
+        reply_to: Some(Id::new(555).unwrap()),
+        owner_id: 1,
+    };
+    let plan = render_for_discord_delivery_with_options(
+        "已收到",
+        &RenderContext {
+            engine: crate::presentation::RenderEngine::Agy,
+            workspace_root: None,
+            home_dir: None,
+        },
+        Locale::ZhCn,
+        1800,
+        false,
+    );
+    captured_posts.lock().unwrap().clear();
+    let _ = crate::daemon::turn::send_standalone_with_options(
+        &api,
+        Id::new(200).unwrap(),
+        &plan,
+        notify.reply_base_flags(),
+        None,
+        notify.mention_owner(),
+        notify.reply_anchor(true),
+    )
+    .unwrap();
+    let post = captured_posts.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(post["flags"].as_u64().unwrap_or(0), 0);
+    assert_eq!(post["message_reference"]["message_id"], "555");
+    assert_eq!(post["allowed_mentions"]["replied_user"], false);
+    assert_eq!(post["allowed_mentions"]["users"], json!(["1"]));
+
+    // 8. Verify DesktopHub::should_ping_owner_on_reply honors queue item flag.
+    let mut q = crate::desktop_pull::DesktopQueue::open(&dir.join("q-ping")).unwrap();
+    q.enqueue(crate::desktop_pull::DesktopQueueItem {
+        seq: 0,
+        bot: "coordinator".to_owned(),
+        lane_key: "coordinator-solo".to_owned(),
+        guild: 3,
+        channel: 100,
+        channel_alias: Some("solo".to_owned()),
+        msg_id: 888,
+        reference_id: None,
+        sender_id: 1,
+        sender_is_bot: false,
+        sender_actor: None,
+        sender_label: "owner".to_owned(),
+        content: "hi".to_owned(),
+        prompt: "hi".to_owned(),
+        is_collab: false,
+        deliver_to_home: false,
+        one_way_wakeup: false,
+        hop: 0,
+        effective_max_hops: 0,
+        chain_root: 888,
+        trace_channel: 100,
+        trace_card_id: None,
+        offline_notified: false,
+        ping_owner_on_reply: true,
+        received_epoch: 1_800_000_000,
+    })
+    .unwrap();
+    let _ = q.claim_next_push_with_policy("coordinator", true).unwrap();
+    let mut qmap = BTreeMap::new();
+    qmap.insert("coordinator".to_owned(), q);
+    let hub = crate::desktop_pull::DesktopHub::new(qmap);
+    assert!(hub.should_ping_owner_on_reply("coordinator", 888));
+
+    let _ = fs::remove_dir_all(&dir);
+}

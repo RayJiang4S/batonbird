@@ -45,6 +45,8 @@ pub struct DesktopQueueItem {
     pub trace_card_id: Option<u64>,
     #[serde(default)]
     pub offline_notified: bool,
+    #[serde(default)]
+    pub ping_owner_on_reply: bool,
 }
 
 /// Durable crash-safe metadata tying an active `desktop_push` `auto` reply
@@ -60,6 +62,8 @@ pub struct PersistedAutoReplyMeta {
     pub matched_user_step: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_user_id: Option<u64>,
+    #[serde(default)]
+    pub ping_owner_on_reply: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

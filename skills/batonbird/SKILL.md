@@ -19,7 +19,7 @@ When asked to set up or initialize BatonBird:
    - **Edit `daemon.json`**: fill `guild`, `owner`, `bot`, `channel`, and optional `conversation` UUID / `cwd` / `quota.jobs_dir`.
    - **Validate fail-closed**: run `batonbird --offline-check <cfg>` then `batonbird --check <cfg>`.
    - **Start & verify**: run `batonbird --serve <cfg>` (on macOS, wrap LaunchAgent with the frozen `batonbird-shim` so upgrades preserve TCC grants). Test `/status`, `/quota`, `/model`, `/jobs`, `/compact`, and `/cmd`.
-4. **Post-init optional recipes menu** — after first startup succeeds, offer these 7 optional extensions briefly without blocking setup:
+4. **Post-init optional recipes menu** — after first startup succeeds, offer these 8 optional extensions briefly without blocking setup:
    - Emoji reaction hooks (+ `examples/hooks/apple-reminders.py`): `docs/recipes/reaction-hooks.md`
    - Voice STT & `[heavy_image]` metadata: `docs/recipes/voice-transcription.md`
    - Zero-noise Live Cockpit status card: `docs/recipes/live-cockpit.md`
@@ -27,6 +27,7 @@ When asked to set up or initialize BatonBird:
    - Multi-node federation (`same_owner` Reverse-WSS / `cross_owner_peer`): `docs/recipes/multi-node-federation.md`
    - Trusted human delegates (`@Bot` co-operators): `docs/recipes/trusted-delegates.md`
    - Assistant Teleport & Canonical IR (cross-engine/cross-node migration & lossless cold-IR backfill): `docs/recipes/teleport-and-ir.md`
+   - External Voice & Text Ingress (Action Button / Raycast / Tasker loopback webhook + optional local media retention): `docs/recipes/external-voice-ingress.md`
 5. **Tiered macOS permissions**: run `batonbird permissions check` (Tier 1; never overwrite `batonbird-shim`; `--open-fda` copies its path). Only run `batonbird permissions warmup --apps <csv|all>` while at the screen if automations drive Apple apps.
 
 ## 2. Everyday Operations
@@ -69,7 +70,8 @@ When asked to set up or initialize BatonBird:
 - **Interactive approvals & hooks**:
   - `batonbird ask <actor> --title "<title>" (--option "<opt>" ... | --confirm [--danger]) [--body <text|->] [--timeout <secs>]`
   - `reaction_hooks` (owner-only, `extracted_title`/`extracted_text`/`jump_url` JSON stdin, optional `fail_emoji`) and `lifecycle_hooks` (`clone_archive`/`clone_revive`, optional `{"note": "..."}` receipt patch).
-- **Inbound media (`media.audio` & `media.image_guard`)**: optional `media.audio` ordered fallback (`gemini_interactions` / `openai_compatible` / shell-free `cli`), default `echo_transcript: "reply_subtext"` (L3 silent, expandable >500 chars), fail-open to raw `.ogg` path. Always-on `WxH` + `[heavy_image]` image header tags. Hot-reloadable `media.image_guard` (default on) scans AGY `transcript.jsonl` backward in `256 KiB` chunks (up to `8 MiB`): warns once per checkpoint at `100` images, reminds every Desktop turn at `200`, and runs 5-gate idle auto-`/compact` for headless AGY (`15m` idle, or `2m` at `>= 260`) with L3 silent receipt and `60m` failure cooldown. See `docs/recipes/voice-transcription.md`.
+- **Inbound media (`media.audio`, `media.image_guard`, `media.retain_media`)**: optional `media.audio` ordered fallback (`gemini_interactions` / `openai_compatible` / shell-free `cli`), default `echo_transcript: "reply_subtext"` (L3 silent, expandable >500 chars), fail-open to raw `.ogg` path. Always-on `WxH` + `[heavy_image]` image header tags. Hot-reloadable `media.image_guard` (default on) scans AGY `transcript.jsonl` backward in `256 KiB` chunks (up to `8 MiB`): warns once per checkpoint at `100` images, reminds every Desktop turn at `200`, and runs 5-gate idle auto-`/compact` for headless AGY (`15m` idle, or `2m` at `>= 260`) with L3 silent receipt and `60m` failure cooldown. See `docs/recipes/voice-transcription.md`.
+- **Local trace retention (opt-in, never auto-synced to cloud drives)**: `<state_dir>/ir/<actor_id>/` holds private Canonical IR history; setting `media.retain_media: true` (with optional `media.retain_dir`) asynchronously retains Discord and External Ingress media + `.transcript.json` under `<dir>/YYYY-MM-DD/` (unmounted `/Volumes/*` fails closed). Upper-layer AI must follow host compliance rules. See `docs/recipes/external-voice-ingress.md`.
 - **Clone Thread lifecycle**:
   - `batonbird clone spawn --owner <bot> --name "<title>" (--engine <agy|codex|grok> [--effort <e>] | --desktop [--project-id <id>] [--mirror-desktop] [--mirror-scope <all|user_only>]) [--model <m>] [--auto-archive <60|1440|4320|10080>] --brief -`
   - `batonbird clone adopt --owner <bot> --name "<title>" [--thread-id <id>] (--engine <agy|codex|grok> --session-id <sid> [--fork] | --desktop-actor <actor>) [--mirror-desktop]`

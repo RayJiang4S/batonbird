@@ -58,6 +58,7 @@ fn sample_item(bot: &str, msg_id: u64) -> DesktopQueueItem {
         trace_channel: 100,
         trace_card_id: None,
         offline_notified: false,
+        ping_owner_on_reply: false,
     }
 }
 
@@ -430,6 +431,7 @@ fn sidecar_poll_ack_requeue_backoff_and_state_report() {
         trace_channel: 200,
         trace_card_id: None,
         offline_notified: false,
+        ping_owner_on_reply: false,
     };
     let _ = hub.enqueue_local_notify(item).unwrap();
     let stop = AtomicBool::new(false);
@@ -2045,6 +2047,7 @@ fn recent_item_cache_survives_wait_replace_evicts_past_cap_and_skips_one_way() {
         trace_channel: 100,
         trace_card_id: None,
         offline_notified: false,
+        ping_owner_on_reply: false,
     };
 
     // Enqueue 18 normal items + 1 one_way_wakeup item, consuming each via wait_for_next.
@@ -2167,6 +2170,7 @@ fn wait_for_next_deletes_unreplied_active_card_and_marks_silent_fold() {
         trace_channel: 100,
         trace_card_id: None,
         offline_notified: true,
+        ping_owner_on_reply: false,
     };
     let _ = hub
         .enqueue_local_notify_traced(item, Arc::clone(&api), Some(transcript.clone()), None, None)
@@ -2244,6 +2248,7 @@ fn wait_for_next_deletes_unreplied_active_card_and_marks_silent_fold() {
         trace_channel: 100,
         trace_card_id: None,
         offline_notified: true,
+        ping_owner_on_reply: false,
     };
     let _ = hub
         .enqueue_local_notify_traced(
@@ -2324,6 +2329,7 @@ fn wait_for_next_deletes_unreplied_active_card_and_marks_silent_fold() {
         trace_channel: 100,
         trace_card_id: None,
         offline_notified: true,
+        ping_owner_on_reply: false,
     };
     let _ = hub
         .enqueue_local_notify_traced(
@@ -2850,6 +2856,7 @@ fn remove_queue_if_idle_removes_idle_queue_and_protects_busy_or_waiting_queues()
         trace_channel: 0,
         trace_card_id: None,
         offline_notified: true,
+        ping_owner_on_reply: false,
     };
     hub.enqueue_local_notify(item).unwrap();
     assert!(!hub.remove_queue_if_idle("dyn-busy"));
@@ -3387,6 +3394,7 @@ fn sidecar_idle_grace_auto_heals_orphan_in_flight_without_clearing_live_claims()
                 reply_gen_at_push: 0,
                 matched_step: None,
                 reply_user_id: None,
+                ping_owner_on_reply: false,
             });
     }
     let _ = hub.sidecar_report_states(vec![idle_state.clone()]);
@@ -3442,6 +3450,7 @@ fn persisted_auto_reply_meta_roundtrips_and_clears_on_complete_or_requeue() {
         prefix_fingerprint: Some((256, 0x1234)),
         matched_user_step: None,
         reply_user_id: None,
+        ping_owner_on_reply: false,
     };
     assert!(q.set_in_flight_auto_reply("lead", meta.clone()).unwrap());
     assert!(q.set_in_flight_matched_user_step("lead", 5001, 42).unwrap());
@@ -3491,6 +3500,7 @@ fn hub_rehydrates_unmatched_auto_reply_push_and_resumes_in_flight_trace_preservi
             prefix_fingerprint: None,
             matched_user_step: None,
             reply_user_id: None,
+            ping_owner_on_reply: false,
         },
     )
     .unwrap();

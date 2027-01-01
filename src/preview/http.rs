@@ -18,6 +18,8 @@ pub(crate) const DEFAULT_SCOPE_CACHE_TTL: Duration = Duration::from_secs(60);
 pub(crate) const DEFAULT_SCOPE_RETRY_BACKOFF: Duration = Duration::from_millis(300);
 const SCOPE_HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 const POST_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+const LARGE_UPLOAD_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const LARGE_UPLOAD_THRESHOLD_BYTES: usize = 1024 * 1024;
 const MAX_SCOPE_CACHE_ENTRIES: usize = 128;
 pub(crate) const MEMBER_PROFILE_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_MEMBER_PROFILE_CACHE_ENTRIES: usize = 256;
@@ -205,6 +207,7 @@ pub struct PreviewHttp {
     agent: Agent,
     scope_agent: Option<Agent>,
     post_agent: Option<Agent>,
+    upload_agent: Option<Agent>,
     authorization: HeaderValue,
 }
 
@@ -219,6 +222,7 @@ impl PreviewHttp {
                 .into(),
             scope_agent: None,
             post_agent: None,
+            upload_agent: None,
             authorization: HeaderValue::from_static("Bot fixture"),
         }
     }
@@ -258,10 +262,20 @@ impl PreviewHttp {
             .max_response_header_size(16384)
             .build()
             .into();
+        let upload_agent = Agent::config_builder()
+            .https_only(true)
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(LARGE_UPLOAD_HTTP_TIMEOUT))
+            .max_response_header_size(16384)
+            .build()
+            .into();
         Some(Self {
             agent,
             scope_agent: Some(scope_agent),
             post_agent: Some(post_agent),
+            upload_agent: Some(upload_agent),
             authorization,
         })
     }
@@ -473,9 +487,17 @@ impl PreviewHttp {
         payload_json: &[u8],
         files: &[CodeAttachment],
     ) -> Option<Value> {
+        let total_file_bytes: usize = files.iter().map(|f| f.bytes.len()).sum();
         let (boundary, body) = build_multipart_body(payload_json, files)?;
         let content_type = format!("multipart/form-data; boundary={boundary}");
-        let agent = self.post_agent.as_ref().unwrap_or(&self.agent);
+        let agent = if total_file_bytes > LARGE_UPLOAD_THRESHOLD_BYTES {
+            self.upload_agent
+                .as_ref()
+                .or(self.post_agent.as_ref())
+                .unwrap_or(&self.agent)
+        } else {
+            self.post_agent.as_ref().unwrap_or(&self.agent)
+        };
         self.send_with_agent(agent, "POST", path, &content_type, body)
     }
 
@@ -926,6 +948,37 @@ impl DiscordPreview {
             req["body"]["components"] = Value::Array(components.to_vec());
         }
         let raw = self.send_json_or_multipart(&req, &[])?;
+        let ack = crate::turn_stream::decode_json(&raw).ok()?;
+        ack["id"]
+            .as_str()?
+            .parse::<NonZeroU64>()
+            .ok()
+            .filter(|id| *id > channel)
+    }
+
+    /// Send a standalone message carrying optional interactive components and binary/text
+    /// attachments (used by External Voice Ingress L3 echoes with `.m4a` + expand button).
+    pub fn send_standalone_with_components_and_attachments(
+        &self,
+        channel: NonZeroU64,
+        text: &str,
+        flags: u64,
+        components: &[Value],
+        attachments: &[CodeAttachment],
+    ) -> Option<NonZeroU64> {
+        if text.trim().is_empty()
+            || text.encode_utf16().count() > 2000
+            || text.contains('\0')
+            || text.trim() == "NO_REPLY"
+        {
+            return None;
+        }
+        let mut req =
+            crate::discord_projection::post_followup_with_flags(channel.get(), text, flags);
+        if !components.is_empty() {
+            req["body"]["components"] = Value::Array(components.to_vec());
+        }
+        let raw = self.send_json_or_multipart(&req, attachments)?;
         let ack = crate::turn_stream::decode_json(&raw).ok()?;
         ack["id"]
             .as_str()?

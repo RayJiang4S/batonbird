@@ -144,6 +144,7 @@ pub(crate) fn summarize_counts(daemon: &ValidatedDaemon, probes_checked: usize) 
         "trusted_delegate_count": trusted_delegates.len(),
         "trusted_delegates": trusted_delegates,
         "media": daemon.media_audit_json(),
+        "ingress": daemon.ingress_audit_json(),
         "lifecycle_hooks_count": daemon.config.lifecycle_hooks.len(),
         "legacy_guard": true,
         "external_volumes_checked": probes_checked,
@@ -341,6 +342,7 @@ pub(crate) fn live_check(config_path: &Path) -> Result<Value> {
         }
     }
     super::media::verify_media_credentials(&daemon.hot_media())?;
+    super::ingress::auth::verify_ingress_credentials(&daemon)?;
     for route in &daemon.routes {
         if !route.spec.mode.is_live() {
             continue;

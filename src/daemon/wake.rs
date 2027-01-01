@@ -874,6 +874,7 @@ pub(crate) fn dispatch_claimed_wake(
                     trace_channel: target_clone.thread_id,
                     trace_card_id: None,
                     offline_notified: true,
+                    ping_owner_on_reply: false,
                 };
                 match ctx.hub.as_ref() {
                     Some(hub) => {
@@ -961,6 +962,7 @@ pub(crate) fn dispatch_claimed_wake(
                     trace_channel: 0,
                     trace_card_id: None,
                     offline_notified: true,
+                    ping_owner_on_reply: false,
                 };
                 match ctx.hub.as_ref() {
                     Some(hub) => hub.enqueue_local_notify(item).map(|_| ()),

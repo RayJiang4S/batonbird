@@ -583,12 +583,13 @@ where
     }
 }
 
-pub(crate) fn transcribe_audio_with_runner<FRun>(
+fn transcribe_audio_with_runner_opts<FRun>(
     cfg: &MediaConfig,
     audio_path: &Path,
     meta: &AttachmentMeta,
     sem: &MediaSemaphore,
     wait_timeout: Duration,
+    cache_sidecar: bool,
     mut run_provider: FRun,
 ) -> AudioPreprocessOutcome
 where
@@ -602,7 +603,7 @@ where
             reason: "disabled".to_owned(),
         };
     }
-    if let Some(cached) = load_cached_transcript(audio_path) {
+    if cache_sidecar && let Some(cached) = load_cached_transcript(audio_path) {
         return AudioPreprocessOutcome::Transcribed(cached);
     }
     if meta.size > cfg.audio.max_bytes {
@@ -657,7 +658,9 @@ where
                     cached: false,
                     truncated,
                 };
-                save_cached_transcript(audio_path, &res);
+                if cache_sidecar {
+                    save_cached_transcript(audio_path, &res);
+                }
                 return AudioPreprocessOutcome::Transcribed(res);
             }
             Err(err) => {
@@ -668,7 +671,26 @@ where
     AudioPreprocessOutcome::Failed { reason: last_err }
 }
 
+pub(crate) fn transcribe_audio_with_runner<FRun>(
+    cfg: &MediaConfig,
+    audio_path: &Path,
+    meta: &AttachmentMeta,
+    sem: &MediaSemaphore,
+    wait_timeout: Duration,
+    run_provider: FRun,
+) -> AudioPreprocessOutcome
+where
+    FRun: FnMut(
+        &MediaAudioProviderSpec,
+        &[u8],
+    ) -> std::result::Result<(String, &'static str, String), String>,
+{
+    transcribe_audio_with_runner_opts(cfg, audio_path, meta, sem, wait_timeout, true, run_provider)
+}
+
 /// Run ordered STT providers on a local audio file (used by External Voice Ingress).
+/// Skips writing `<audio>.transcript.json` sidecar caches so ephemeral ingress transcripts
+/// (especially remote/company turns) never linger in `ingress/tmp/`.
 pub(crate) fn transcribe_audio_file(
     cfg: &MediaConfig,
     state_dir: &Path,
@@ -676,12 +698,13 @@ pub(crate) fn transcribe_audio_file(
     meta: &AttachmentMeta,
 ) -> AudioPreprocessOutcome {
     let default_timeout = Duration::from_secs(cfg.audio.timeout_secs);
-    transcribe_audio_with_runner(
+    transcribe_audio_with_runner_opts(
         cfg,
         audio_path,
         meta,
         global_media_semaphore(),
         DEFAULT_SEMAPHORE_WAIT,
+        false,
         |provider, bytes| {
             run_provider_once(
                 provider,

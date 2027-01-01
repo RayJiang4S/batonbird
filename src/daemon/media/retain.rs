@@ -170,7 +170,14 @@ pub fn retain_media_async(
         });
 }
 
-/// Retain a temporary ingress audio file in the background and always delete `src_path` afterward.
+/// Remove a temporary media file together with its optional `.transcript.json` sidecar.
+pub(crate) fn remove_temp_media_and_sidecar(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(transcript_sidecar_path(path));
+}
+
+/// Retain a temporary ingress audio file in the background and always delete `src_path`
+/// and any companion `.transcript.json` sidecar afterward.
 pub fn retain_and_cleanup_temp_async(
     cfg: MediaConfig,
     state_dir: PathBuf,
@@ -182,7 +189,7 @@ pub fn retain_and_cleanup_temp_async(
 ) {
     let has_retain = cfg.effective_retain_dir(&state_dir).is_some();
     if !has_retain {
-        let _ = fs::remove_file(&src_path);
+        remove_temp_media_and_sidecar(&src_path);
         return;
     }
     let src_for_thread = src_path.clone();
@@ -192,7 +199,7 @@ pub fn retain_and_cleanup_temp_async(
             struct Cleanup(PathBuf);
             impl Drop for Cleanup {
                 fn drop(&mut self) {
-                    let _ = fs::remove_file(&self.0);
+                    remove_temp_media_and_sidecar(&self.0);
                 }
             }
             let _cleanup = Cleanup(src_for_thread.clone());
@@ -218,7 +225,7 @@ pub fn retain_and_cleanup_temp_async(
             );
         });
     if spawned.is_err() {
-        let _ = fs::remove_file(&src_path);
+        remove_temp_media_and_sidecar(&src_path);
     }
 }
 
@@ -361,20 +368,51 @@ mod tests {
     fn retain_and_cleanup_temp_always_removes_source_file() {
         let dir = unique_dir("cleanup");
         let state = dir.join("state");
-        let src = dir.join("tmp.m4a");
+        let retain = dir.join("archive");
         fs::create_dir_all(&state).unwrap();
-        fs::write(&src, b"audio").unwrap();
 
+        // 1. retain disabled: removes both temp audio and companion `.transcript.json`.
+        let src_off = dir.join("tmp-off.m4a");
+        let sidecar_off = transcript_sidecar_path(&src_off);
+        fs::write(&src_off, b"audio").unwrap();
+        fs::write(&sidecar_off, b"{\"text\":\"secret\"}").unwrap();
         retain_and_cleanup_temp_async(
             MediaConfig::default(),
-            state,
+            state.clone(),
             "ingress",
             "bot-a".to_owned(),
             "tmp1".to_owned(),
-            src.clone(),
+            src_off.clone(),
             None,
         );
-        assert!(!src.exists());
+        assert!(!src_off.exists());
+        assert!(!sidecar_off.exists());
+
+        // 2. retain enabled: archives audio and removes both temp audio and sidecar.
+        let src_on = dir.join("tmp-on.m4a");
+        let sidecar_on = transcript_sidecar_path(&src_on);
+        fs::write(&src_on, b"audio2").unwrap();
+        fs::write(&sidecar_on, b"{\"text\":\"cached\"}").unwrap();
+        retain_and_cleanup_temp_async(
+            MediaConfig {
+                retain_media: true,
+                retain_dir: Some(retain),
+                ..MediaConfig::default()
+            },
+            state,
+            "ingress",
+            "bot-a".to_owned(),
+            "tmp2".to_owned(),
+            src_on.clone(),
+            None,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while (src_on.exists() || sidecar_on.exists()) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!src_on.exists());
+        assert!(!sidecar_on.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

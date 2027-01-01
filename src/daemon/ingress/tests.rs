@@ -3065,6 +3065,28 @@ fn voice_placeholder_fast_skip_slow_patch_redirect_fail_delete_and_403_cooldown(
     );
 
     stt_thread.join().unwrap();
+    let tmp_dir = dir.join("state").join("ingress").join("tmp");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let empty = !tmp_dir.exists()
+            || fs::read_dir(&tmp_dir)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(true);
+        if empty {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let leftover: Vec<String> = fs::read_dir(&tmp_dir)
+        .ok()
+        .into_iter()
+        .flat_map(|rd| rd.flatten())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "ingress/tmp must have zero leftover audio or .transcript.json files: {leftover:?}"
+    );
     thread::sleep(Duration::from_millis(60));
     let _ = fs::remove_dir_all(&dir);
 }
@@ -4064,10 +4086,22 @@ fn federated_ingress_routing_guardrails_dedupe_offline_and_retention_isolation()
     );
 
     // 8. Oversized audio (> 4 MiB) downgrades upfront to text-only (`audio_dropped: true`).
+    //    Also pre-seed a stray `.transcript.json` sidecar to prove defense-in-depth:
+    //    ephemeral ingress STT ignores it AND cleanup deletes both audio and sidecar.
     let mut big_audio = vec![0u8; INGRESS_FORWARD_MAX_AUDIO_BYTES + 128];
     big_audio[..8].copy_from_slice(b"\x00\x00\x00\x18ftyp");
     let big_tmp = safe_temp_audio_path(&dir.join("hub-state"), "ing-fed-big", "m4a").unwrap();
+    let big_sidecar = {
+        let mut os = big_tmp.as_os_str().to_os_string();
+        os.push(".transcript.json");
+        PathBuf::from(os)
+    };
     fs::write(&big_tmp, &big_audio).unwrap();
+    fs::write(
+        &big_sidecar,
+        r#"{"text":"stale-sidecar-should-not-load","provider_kind":"x","model":"m","duration_secs":null,"elapsed_ms":0,"cached":false,"truncated":false}"#,
+    )
+    .unwrap();
     let target_big = router::resolve_explicit_target_with_remotes(
         &hub_daemon,
         &hub_clones,
@@ -4109,7 +4143,19 @@ fn federated_ingress_routing_guardrails_dedupe_offline_and_retention_isolation()
     assert!(big_payload.get("audio").is_none());
     assert_eq!(big_payload["text"], "超大语音文本回退");
     assert!(!big_tmp.exists());
+    assert!(!big_sidecar.exists());
     assert!(fs::read_dir(&hub_retain_dir).unwrap().next().is_none());
+    let hub_tmp_leftover: Vec<String> =
+        fs::read_dir(dir.join("hub-state").join("ingress").join("tmp"))
+            .ok()
+            .into_iter()
+            .flat_map(|rd| rd.flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+    assert!(
+        hub_tmp_leftover.is_empty(),
+        "Hub ingress/tmp must have zero leftover audio or .transcript.json files for remote turns: {hub_tmp_leftover:?}"
+    );
 
     // 9. Offline remote node (no tunnel session, empty `base_url`) -> `remote_offline` + Owner L1 alert.
     let mut offline_nodes = hub_fed.config.nodes.clone();

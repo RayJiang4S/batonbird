@@ -12,6 +12,9 @@ All notable changes to BatonBird are documented here by version tag.
   - Sync `RemoteRouteSummary.channel_name` (discovered asynchronously at startup) and `ingress_routable` (strictly active unrestricted `PrivateSolo` routes) in `TopologySync` snapshots, keeping backward compatibility with older spokes via `#[serde(default)]` and filtering non-routable remote routes out of all ingress resolvers.
   - Support qualified `ingress.aliases["node_id:actor_key"]`, `screen_header` OCR matching for remote solo channels and active remote Clone Threads (preserving multi-line thread isolation and leading-icon-only stripping), Strategy Y cross-node redirects, and explicit `node_id:target` routing while enforcing `allowed_trust_domains`, `allow_clones`, and `SameOwner` tier fail-closed checks.
   - Enforce a strict single-hop loop guard (`forwarded: true && hop == 1`), `10`-minute spoke idempotency deduplication, explicit offline/unreachable owner alerts, upfront pre-send payload-size downgrade to text-only (`audio_dropped: true` so oversized audio never disconnects the tunnel), and strict retention isolation (remote-targeted audio is never archived in the Hub's personal `media.retain_dir`, leaving archival solely to the spoke's local retention policy).
+- **Ephemeral ingress transcript sidecar hygiene (`src/daemon/media/mod.rs`, `src/daemon/media/retain.rs`, `src/daemon/ingress/dispatch.rs`)**:
+  - Skip writing `<audio>.transcript.json` cache sidecars for ephemeral External Voice Ingress STT calls so transient voice transcripts (especially remote/cross-domain turns) never persist under `ingress/tmp/`.
+  - Add `remove_temp_media_and_sidecar`, an RAII `TempAudioCleanupGuard` covering all exit paths (including failures, denials, remote forwards, and panics), and `Drop` cancellation for `VoicePlaceholderHandle`.
 
 ## `v0.24.0`
 

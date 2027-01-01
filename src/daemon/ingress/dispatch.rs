@@ -200,7 +200,7 @@ impl VoicePlaceholderHandle {
         Some(Self { shared })
     }
 
-    fn take_or_cancel(self) -> Option<PostedPlaceholder> {
+    fn finish(&self) -> Option<PostedPlaceholder> {
         let (lock, cvar) = &*self.shared;
         let mut g = lock.lock().ok()?;
         while matches!(*g, PlaceholderPhase::Posting) {
@@ -211,6 +211,18 @@ impl VoicePlaceholderHandle {
         match prev {
             PlaceholderPhase::Posted(posted) => Some(posted),
             _ => None,
+        }
+    }
+
+    fn take_or_cancel(self) -> Option<PostedPlaceholder> {
+        self.finish()
+    }
+}
+
+impl Drop for VoicePlaceholderHandle {
+    fn drop(&mut self) {
+        if let Some(posted) = self.finish() {
+            cleanup_placeholder(posted);
         }
     }
 }
@@ -607,7 +619,23 @@ fn find_client_for_target(
 
 fn cleanup_temp_audio_only(audio: Option<&IngressAudioInput>) {
     if let Some(a) = audio {
-        let _ = std::fs::remove_file(&a.temp_path);
+        media::retain::remove_temp_media_and_sidecar(&a.temp_path);
+    }
+}
+
+struct TempAudioCleanupGuard(Option<PathBuf>);
+
+impl TempAudioCleanupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempAudioCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            media::retain::remove_temp_media_and_sidecar(&path);
+        }
     }
 }
 
@@ -1386,6 +1414,7 @@ pub(crate) fn process_ingress_job(
     let locale = ctx.daemon.default_locale;
     let media_cfg = ctx.daemon.hot_media();
     let state_dir = ctx.daemon.config.state_dir.clone();
+    let mut temp_guard = TempAudioCleanupGuard(job.audio.as_ref().map(|a| a.temp_path.clone()));
 
     if let Some(ref w) = job.soft_warn {
         emit_soft_warn_alert(ctx, &job.token, w);
@@ -1436,6 +1465,7 @@ pub(crate) fn process_ingress_job(
             if target_is_remote {
                 cleanup_temp_audio_only(job.audio.as_ref());
             } else {
+                temp_guard.disarm();
                 media::retain::retain_and_cleanup_temp_async(
                     media_cfg,
                     state_dir,
@@ -1490,6 +1520,7 @@ pub(crate) fn process_ingress_job(
                 if target_is_remote {
                     cleanup_temp_audio_only(job.audio.as_ref());
                 } else {
+                    temp_guard.disarm();
                     media::retain::retain_and_cleanup_temp_async(
                         media_cfg,
                         state_dir,
@@ -1671,6 +1702,7 @@ pub(crate) fn process_ingress_job(
     );
 
     if let Some(ref audio) = job.audio {
+        temp_guard.disarm();
         media::retain::retain_and_cleanup_temp_async(
             media_cfg,
             state_dir,

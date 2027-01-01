@@ -3050,6 +3050,7 @@ pub(crate) fn render_cockpit_v2(
         join_lines_within_char_budget(&idle_lines, idle_char_budget, locale)
     };
 
+    let is_multinode_select = !snap.same_owner_nodes.is_empty();
     let mut idle_select_options: Vec<Value> = snap
         .idle_groups
         .iter()
@@ -3059,16 +3060,31 @@ pub(crate) fn render_cockpit_v2(
         .take(MAX_SELECT_OPTIONS)
         .map(|g| {
             let count = g.idle_clones.len();
-            let raw_label = match locale {
+            let raw_desc = match locale {
                 Locale::En => {
-                    let noun = if count == 1 { "clone" } else { "clones" };
-                    format!("{} ({count} {noun})", g.owner_display)
+                    let noun = if count == 1 {
+                        "idle clone"
+                    } else {
+                        "idle clones"
+                    };
+                    if is_multinode_select {
+                        format!("{local_label} · {count} {noun}")
+                    } else {
+                        format!("{count} {noun}")
+                    }
                 }
-                Locale::ZhCn => format!("{}（{count} 分身）", g.owner_display),
+                Locale::ZhCn => {
+                    if is_multinode_select {
+                        format!("{local_label} · {count} 个空闲分身")
+                    } else {
+                        format!("{count} 个空闲分身")
+                    }
+                }
             };
             json!({
-                "label": clip_chars_with_ellipsis(&raw_label, 100),
+                "label": clip_chars_with_ellipsis(&g.owner_display, 100),
                 "value": g.owner_bot,
+                "description": clip_chars_with_ellipsis(&raw_desc, 100),
             })
         })
         .collect();
@@ -3084,18 +3100,23 @@ pub(crate) fn render_cockpit_v2(
                 }
                 let count = g.idle_clones.len();
                 let sn_label = resolved_same_owner_label(sn);
-                let raw_label = match locale {
+                let raw_desc = match locale {
                     Locale::En => {
-                        let noun = if count == 1 { "clone" } else { "clones" };
-                        format!("[{sn_label}] {} ({count} {noun})", g.owner_display)
+                        let noun = if count == 1 {
+                            "idle clone"
+                        } else {
+                            "idle clones"
+                        };
+                        format!("{sn_label} · {count} {noun}")
                     }
                     Locale::ZhCn => {
-                        format!("[{sn_label}] {}（{count} 分身）", g.owner_display)
+                        format!("{sn_label} · {count} 个空闲分身")
                     }
                 };
                 idle_select_options.push(json!({
-                    "label": clip_chars_with_ellipsis(&raw_label, 100),
+                    "label": clip_chars_with_ellipsis(&g.owner_display, 100),
                     "value": val,
+                    "description": clip_chars_with_ellipsis(&raw_desc, 100),
                 }));
             }
         }
@@ -5606,7 +5627,33 @@ mod tests {
         let select_row = idle_item["components"].as_array().unwrap()[1]["components"][0].clone();
         assert_eq!(select_row["type"], 3);
         assert_eq!(select_row["custom_id"], "bb:cockpit_browse_clones");
-        assert_eq!(select_row["options"].as_array().unwrap().len(), 25);
+        let opts = select_row["options"].as_array().unwrap();
+        assert_eq!(opts.len(), 25);
+        assert_eq!(opts[0]["label"], "Bot0");
+        assert_eq!(opts[0]["description"], "1 个空闲分身");
+        let mut plural_snap = many_snap.clone();
+        plural_snap.idle_groups[0]
+            .idle_clones
+            .push(CockpitIdleClone {
+                clone_id: "c-0b".to_owned(),
+                thread_id: 9500,
+            });
+        let rendered_en = render_cockpit_v2(&plural_snap, Locale::En, None);
+        let coll_en = rendered_en[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == 24)
+            .unwrap();
+        let opts_en = coll_en["items"].as_array().unwrap()[0]["components"]
+            .as_array()
+            .unwrap()[1]["components"][0]["options"]
+            .as_array()
+            .unwrap();
+        assert_eq!(opts_en[0]["label"], "Bot0");
+        assert_eq!(opts_en[0]["description"], "2 idle clones");
+        assert_eq!(opts_en[1]["label"], "Bot1");
+        assert_eq!(opts_en[1]["description"], "1 idle clone");
         assert!(components_v2::count_v2_components(&rendered) <= components_v2::MAX_V2_COMPONENTS);
         assert!(test_total_v2_text_chars(&rendered) < 4000);
 
@@ -6906,7 +6953,10 @@ mod tests {
                 main_channel_id: Some(102),
                 owner_online: true,
                 main_busy: false,
-                idle_clones: Vec::new(),
+                idle_clones: vec![CockpitIdleClone {
+                    clone_id: "local-c1".to_owned(),
+                    thread_id: 103,
+                }],
             }],
             same_owner_nodes: vec![CockpitSameOwnerNode {
                 node_id: "office-win".to_owned(),
@@ -7000,6 +7050,41 @@ mod tests {
         assert!(s.contains("bb:cockpit_node:local"), "{s}");
         assert!(s.contains("bb:cockpit_node:office-win"), "{s}");
         assert!(s.contains("bb:cockpit_clear_recent"), "{s}");
+
+        // Idle clone select uses pure assistant name in `label` and node + count in `description`.
+        let extract_browse_opts = |rendered: &Value| -> Vec<Value> {
+            rendered[0]["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["type"] == 24)
+                .filter_map(|c| c["items"].as_array())
+                .flatten()
+                .filter_map(|item| item["components"].as_array())
+                .flatten()
+                .filter_map(|row| row["components"].as_array())
+                .flatten()
+                .find(|c| c["custom_id"] == "bb:cockpit_browse_clones")
+                .expect("missing bb:cockpit_browse_clones select")["options"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let zh_opts = extract_browse_opts(&card);
+        assert_eq!(zh_opts.len(), 2);
+        assert_eq!(zh_opts[0]["label"], "Local Ops");
+        assert_eq!(zh_opts[0]["value"], "local-ops");
+        assert_eq!(zh_opts[0]["description"], "🏠 Home Hub · 1 个空闲分身");
+        assert_eq!(zh_opts[1]["label"], "Win Main");
+        assert_eq!(zh_opts[1]["value"], "office-win:win-main");
+        assert_eq!(zh_opts[1]["description"], "🏢 Office PC · 1 个空闲分身");
+
+        let card_en = render_cockpit_v2(&multi, Locale::En, Some(t0 + 30));
+        let en_opts = extract_browse_opts(&card_en);
+        assert_eq!(en_opts[0]["label"], "Local Ops");
+        assert_eq!(en_opts[0]["description"], "🏠 Home Hub · 1 idle clone");
+        assert_eq!(en_opts[1]["label"], "Win Main");
+        assert_eq!(en_opts[1]["description"], "🏢 Office PC · 1 idle clone");
 
         // Ephemeral drill-down cards for local, remote, and unknown nodes.
         let local_detail = render_cockpit_node_detail_v2(&multi, "local", Locale::ZhCn);

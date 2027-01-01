@@ -2067,21 +2067,27 @@ pub fn build_jobs_v2_dashboard_in(
                         .owner_label_override
                         .clone()
                         .unwrap_or_else(|| owner_display_label_in(&j.owner, daemon, locale));
-                    let node_prefix = j
-                        .node_id
-                        .as_deref()
-                        .map(|nid| format!("[{nid}] "))
-                        .unwrap_or_default();
-                    let label = truncate_chars(&format!("{icon} {node_prefix}{}", j.title), 100);
+                    let node_desc_prefix = if let Some(nid) = j.node_id.as_deref() {
+                        let node_lbl = remote_node_labels
+                            .get(nid)
+                            .cloned()
+                            .unwrap_or_else(|| resolve_remote_node_label(daemon, nid, None));
+                        format!("{node_lbl} · ")
+                    } else if !remote_nodes.is_empty() && node_scope == "all" {
+                        format!("{} · ", resolve_local_node_label(daemon, locale))
+                    } else {
+                        String::new()
+                    };
+                    let label = truncate_chars(&format!("{icon} {}", j.title), 100);
                     let description = truncate_chars(
                         &match locale {
                             Locale::En => format!(
-                                "Assign to {owner_lbl} · {} · {}",
+                                "{node_desc_prefix}Assign to {owner_lbl} · {} · {}",
                                 j.last_status.as_deref().unwrap_or("ISSUE"),
                                 j.last_time_short.as_deref().unwrap_or("pending")
                             ),
                             Locale::ZhCn => format!(
-                                "派给 {owner_lbl} · {} · {}",
+                                "{node_desc_prefix}派给 {owner_lbl} · {} · {}",
                                 j.last_status.as_deref().unwrap_or("ISSUE"),
                                 j.last_time_short.as_deref().unwrap_or("待触发")
                             ),
@@ -3523,6 +3529,28 @@ mod tests {
         assert!(
             s.contains("work-win:win-1"),
             "dispatch payload must keep raw node_id: {s}"
+        );
+        let dispatch_opt = v2[0]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["components"].as_array())
+            .flatten()
+            .find(|c| {
+                c["custom_id"]
+                    .as_str()
+                    .is_some_and(|cid| cid.starts_with("bb:jobs_dispatch:"))
+            })
+            .expect("missing bb:jobs_dispatch select")["options"][0]
+            .clone();
+        assert_eq!(dispatch_opt["label"], "❌ Build Audit");
+        assert_eq!(dispatch_opt["value"], "work-win:win-1");
+        assert!(
+            dispatch_opt["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("🏢 Work PC · 派给 "),
+            "unexpected dispatch description: {dispatch_opt}"
         );
 
         let appended = append_remote_jobs_sections_to_v2(

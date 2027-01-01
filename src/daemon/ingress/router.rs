@@ -358,11 +358,27 @@ pub fn sanitize_screen_header(raw: &str) -> Option<String> {
     Some(trimmed.chars().take(MAX_SCREEN_HEADER_CHARS).collect())
 }
 
+fn is_hash_char(c: char) -> bool {
+    matches!(c, '#' | '＃')
+}
+
+fn split_once_hash(raw: &str) -> Option<(&str, &str)> {
+    raw.split_once(is_hash_char)
+}
+
+fn is_icon_sep_char(c: char) -> bool {
+    matches!(
+        c,
+        '-' | '·' | '•' | '・' | '_' | '.' | '，' | '。' | ',' | '｜' | '|'
+    )
+}
+
 fn is_header_chrome_char(c: char) -> bool {
     c.is_whitespace()
         || matches!(
             c,
-            '#' | '<'
+            '#' | '＃'
+                | '<'
                 | '‹'
                 | '«'
                 | '←'
@@ -376,6 +392,7 @@ fn is_header_chrome_char(c: char) -> bool {
                 | '〉'
                 | '》'
                 | '|'
+                | '｜'
                 | '·'
                 | '•'
                 | '・'
@@ -386,6 +403,12 @@ fn is_header_chrome_char(c: char) -> bool {
                 | '/'
                 | '—'
                 | '–'
+                | ','
+                | '，'
+                | '.'
+                | '。'
+                | ')'
+                | '）'
         )
 }
 
@@ -393,21 +416,39 @@ fn strip_header_chrome(raw: &str) -> &str {
     raw.trim_matches(is_header_chrome_char)
 }
 
-fn extract_truncated_prefix(raw: &str) -> Option<String> {
+fn extract_truncated_prefix_with_context(raw: &str, allow_single_bullet: bool) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches(|c: char| {
-        c.is_whitespace() || matches!(c, '>' | '›' | '»' | '＞' | '〉' | '》')
+        c.is_whitespace()
+            || matches!(
+                c,
+                '>' | '›' | '»' | '＞' | '〉' | '》' | '，' | '。' | ',' | '）' | ')'
+            )
     });
-    let has_ellipsis = trimmed.ends_with("...")
+    let explicit_ellipsis = trimmed.ends_with("...")
         || trimmed.ends_with('…')
         || trimmed.ends_with('⋯')
-        || trimmed.ends_with("..");
-    if !has_ellipsis {
+        || trimmed.ends_with("..")
+        || trimmed.ends_with(".•")
+        || trimmed.ends_with("•.")
+        || trimmed.ends_with("••")
+        || trimmed.ends_with("·.")
+        || trimmed.ends_with(".·")
+        || trimmed.ends_with("··");
+    let single_bullet = allow_single_bullet
+        && (trimmed.ends_with('•') || trimmed.ends_with('·'))
+        && normalize_match_key(trimmed).chars().count() >= 10;
+    if !explicit_ellipsis && !single_bullet {
         return None;
     }
-    let without_dots = trimmed.trim_end_matches(['.', '…', '⋯']);
+    let without_dots = trimmed.trim_end_matches(['.', '…', '⋯', '•', '·']);
     let core = strip_header_chrome(without_dots);
     let norm = normalize_match_key(core);
     (norm.chars().count() >= MIN_TRUNCATED_CLONE_PREFIX_CHARS).then_some(norm)
+}
+
+#[cfg(test)]
+pub(super) fn extract_truncated_prefix(raw: &str) -> Option<String> {
+    extract_truncated_prefix_with_context(raw, false)
 }
 
 fn push_unique(out: &mut Vec<String>, val: String) {
@@ -418,7 +459,7 @@ fn push_unique(out: &mut Vec<String>, val: String) {
 
 fn split_ui_separator_segments(line: &str) -> Vec<&str> {
     let mut parts = vec![line];
-    for sep in [" · ", " • ", " | ", " — ", "  "] {
+    for sep in [" · ", " • ", " | ", " ｜ ", " — ", "  "] {
         let mut next = Vec::new();
         for p in parts {
             for piece in p.split(sep) {
@@ -434,21 +475,35 @@ fn split_ui_separator_segments(line: &str) -> Vec<&str> {
 }
 
 /// Strip a single leading channel-icon prefix (pure emoji/symbol, or `<= 2` chars such as an
-/// OCR-misread emoji glyph like `豳`/`率`) immediately followed by a tight channel separator
-/// (`-`, `·`, `•`, `・`, `_`), returning the FULL remaining channel name intact so suffixed
-/// channel names (e.g. `#🏢·蓝星工坊-远端机`) are never fragmented into a bare base name.
+/// OCR-misread emoji glyph) immediately followed by one or more tight channel separators
+/// (`-`, `·`, `•`, `・`, `_`, `.`, `,`, `，`, `。`, `|`, `｜`), returning the FULL remaining channel
+/// name intact so suffixed channel names (e.g. `#emoji·name-suffix`) never fragment.
 fn strip_leading_icon_prefix(after_hash: &str) -> Option<&str> {
     let trimmed = strip_header_chrome(after_hash);
-    let sep_idx = trimmed.find(['-', '·', '•', '・', '_'])?;
+    let sep_idx = trimmed.find(is_icon_sep_char)?;
     let prefix = trimmed[..sep_idx].trim();
-    let sep_char = trimmed[sep_idx..].chars().next()?;
-    let rest = trimmed[sep_idx + sep_char.len_utf8()..].trim();
+    let rest = trimmed[sep_idx..]
+        .trim_start_matches(is_icon_sep_char)
+        .trim();
     if rest.is_empty() {
         return None;
     }
     let is_pure_symbol = !prefix.chars().any(char::is_alphanumeric);
     let is_short_icon_ocr = prefix.chars().count() <= 2;
     (is_pure_symbol || is_short_icon_ocr).then_some(rest)
+}
+
+/// Strip an optional `1..=2`-digit leading pipe channel index (e.g. `"00|Ops"` or `"05 ｜Data"`).
+fn strip_leading_pipe_index(raw: &str) -> Option<&str> {
+    let trimmed = strip_header_chrome(raw);
+    let (left, right) = trimmed.split_once(['|', '｜'])?;
+    let idx = left.trim();
+    let rest = right.trim();
+    if !rest.is_empty() && (1..=2).contains(&idx.len()) && idx.bytes().all(|b| b.is_ascii_digit()) {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 fn is_status_bar_token(tok: &str) -> bool {
@@ -526,7 +581,7 @@ fn looks_like_channel_ref_line(line: &str) -> bool {
     let s = s.trim_start_matches(|c: char| {
         c.is_whitespace() || matches!(c, '<' | '‹' | '«' | '←' | '＜' | '〈' | '《')
     });
-    s.starts_with('#')
+    s.starts_with(is_hash_char)
 }
 
 /// Zero-plaintext diagnostic metadata describing how `screen_header` was classified.
@@ -598,13 +653,25 @@ fn extract_solo_line_norms(line: &str) -> Vec<String> {
         return out;
     }
     push(trimmed);
-    if let Some(rest) = strip_leading_icon_prefix(trimmed) {
+    if let Some(rest) = strip_leading_pipe_index(trimmed) {
         push(rest);
     }
-    if let Some((_, after_hash)) = trimmed.split_once('#') {
+    if let Some(rest) = strip_leading_icon_prefix(trimmed) {
+        push(rest);
+        if let Some(tail) = strip_leading_pipe_index(rest) {
+            push(tail);
+        }
+    }
+    if let Some((_, after_hash)) = split_once_hash(trimmed) {
         push(after_hash);
+        if let Some(rest) = strip_leading_pipe_index(after_hash) {
+            push(rest);
+        }
         if let Some(rest) = strip_leading_icon_prefix(after_hash) {
             push(rest);
+            if let Some(tail) = strip_leading_pipe_index(rest) {
+                push(tail);
+            }
         }
         for seg in split_ui_separator_segments(after_hash) {
             push(seg);
@@ -749,9 +816,10 @@ fn detect_thread_header<'a>(
     (false, all_lines.to_vec(), None)
 }
 
-/// Strip a single leading `1..=2`-char whitespace-delimited icon OCR token (e.g. `"彡 Title"`).
+/// Strip a single leading `1..=2`-char whitespace-delimited icon OCR token while keeping
+/// trailing ellipsis/bullet characters intact for truncated prefix detection.
 fn split_leading_short_token(line: &str) -> Option<&str> {
-    let cleaned = strip_header_chrome(line);
+    let cleaned = line.trim_start_matches(is_header_chrome_char).trim_end();
     let mut parts = cleaned.split_whitespace();
     let head = parts.next()?;
     let head_clean = strip_header_chrome(head);
@@ -777,15 +845,19 @@ fn disambiguate_clone_matches(
     (matches.len() == 1).then(|| matches[0].clone())
 }
 
-fn extract_header_segments_from_lines(lines: &[&str]) -> (Vec<String>, Vec<String>) {
+fn extract_header_segments_from_lines(
+    lines: &[&str],
+    allow_single_bullet: bool,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut exact_norms = Vec::new();
     let mut truncated_prefixes = Vec::new();
+    let mut hash_exact_norms = Vec::new();
     let mut push_candidate = |frag: &str| {
         let norm = normalize_match_key(strip_header_chrome(frag));
         if norm.chars().count() >= 2 {
             push_unique(&mut exact_norms, norm);
         }
-        if let Some(pref) = extract_truncated_prefix(frag) {
+        if let Some(pref) = extract_truncated_prefix_with_context(frag, allow_single_bullet) {
             push_unique(&mut truncated_prefixes, pref);
         }
     };
@@ -795,10 +867,23 @@ fn extract_header_segments_from_lines(lines: &[&str]) -> (Vec<String>, Vec<Strin
             continue;
         }
         push_candidate(line);
-        if let Some((_, after_hash)) = line.split_once('#') {
+        if let Some(rest) = strip_leading_pipe_index(line) {
+            push_candidate(rest);
+        }
+        if let Some((_, after_hash)) = split_once_hash(line) {
+            let hnorm = normalize_match_key(strip_header_chrome(after_hash));
+            if hnorm.chars().count() >= 2 {
+                push_unique(&mut hash_exact_norms, hnorm);
+            }
             push_candidate(after_hash);
+            if let Some(rest) = strip_leading_pipe_index(after_hash) {
+                push_candidate(rest);
+            }
             if let Some(rest) = strip_leading_icon_prefix(after_hash) {
                 push_candidate(rest);
+                if let Some(tail) = strip_leading_pipe_index(rest) {
+                    push_candidate(tail);
+                }
             }
             for seg in split_ui_separator_segments(after_hash) {
                 push_candidate(seg);
@@ -808,7 +893,55 @@ fn extract_header_segments_from_lines(lines: &[&str]) -> (Vec<String>, Vec<Strin
             push_candidate(seg);
         }
     }
-    (exact_norms, truncated_prefixes)
+    (exact_norms, truncated_prefixes, hash_exact_norms)
+}
+
+fn solo_target_candidates(
+    t: &ResolvedIngressTarget,
+    local_actors: &BTreeSet<String>,
+    aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
+) -> Vec<String> {
+    let mut candidates = vec![
+        t.display_name().to_owned(),
+        t.actor_or_clone_id().to_owned(),
+    ];
+    match t {
+        ResolvedIngressTarget::SoloRoute { lane_key, .. } => {
+            candidates.push(lane_key.clone());
+            if let Some(ch_name) = channel_names.get(&t.channel_id()) {
+                candidates.push(ch_name.clone());
+            }
+            if let Some(extra) = aliases.get(t.actor_or_clone_id()) {
+                candidates.extend(extra.iter().cloned());
+            }
+        }
+        ResolvedIngressTarget::RemoteSoloRoute {
+            node_id,
+            lane_key,
+            actor_key,
+            channel_name,
+            ..
+        } => {
+            candidates.push(lane_key.clone());
+            if let Some(ch_name) = channel_name {
+                candidates.push(ch_name.clone());
+            } else if let Some(ch_name) = channel_names.get(&t.channel_id()) {
+                candidates.push(ch_name.clone());
+            }
+            let q_key = format!("{node_id}:{actor_key}");
+            if let Some(extra) = aliases.get(&q_key) {
+                candidates.extend(extra.iter().cloned());
+            }
+            if !local_actors.contains(actor_key)
+                && let Some(extra) = aliases.get(actor_key)
+            {
+                candidates.extend(extra.iter().cloned());
+            }
+        }
+        _ => {}
+    }
+    candidates
 }
 
 fn target_dedupe_key(t: &ResolvedIngressTarget) -> String {
@@ -880,7 +1013,8 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         remote_clones_seen,
     };
 
-    let (exact_norms, truncated_prefixes) = extract_header_segments_from_lines(&seg_lines);
+    let (exact_norms, truncated_prefixes, hash_exact_norms) =
+        extract_header_segments_from_lines(&seg_lines, is_thread_header);
     if exact_norms.is_empty() && truncated_prefixes.is_empty() {
         return (None, make_diag("miss"));
     }
@@ -921,8 +1055,10 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         };
     }
 
-    // Step A2: Active-clone-only leading `1..=2`-char OCR icon artifact stripping
-    // (space-separated `"彡 Title"` or glued `"今Title"` on `>= 4`-char clone names).
+    // Step A2: Active-clone-only leading OCR icon artifact stripping
+    // (space-separated glyphs, glued `1..=2`-char prefix on `>= 4`-char clone names,
+    // or `1..=3`-char dual-icon prefix on `>= 8`-char Thread headers).
+    let allow_triple_glued = is_thread_header || parent_channel_hint.is_some();
     let mut icon_stripped_norms = Vec::new();
     for line in &seg_lines {
         if let Some(rest) = split_leading_short_token(line) {
@@ -940,10 +1076,16 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         if tn_len < 2 {
             continue;
         }
+        let max_glued = if allow_triple_glued && tn_len >= 8 {
+            3usize
+        } else {
+            2usize
+        };
         let space_hit = icon_stripped_norms.iter().any(|seg| seg == &tn);
         let glued_hit = tn_len >= MIN_TRUNCATED_CLONE_PREFIX_CHARS
             && exact_norms.iter().any(|seg| {
-                seg.ends_with(&tn) && (1..=2).contains(&seg.chars().count().saturating_sub(tn_len))
+                seg.ends_with(&tn)
+                    && (1..=max_glued).contains(&seg.chars().count().saturating_sub(tn_len))
             });
         if space_hit || glued_hit {
             push_ranked_match(&mut best_icon_len, &mut icon_clone_matches, t, tn_len);
@@ -957,11 +1099,11 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
     }
 
     // Step B: Active clones — unique mobile ellipsis-truncated prefix match (`>= 4` chars),
-    // including optional `1..=2`-char icon stripping.
+    // including optional leading icon stripping (`1..=3` chars for `>= 8`-char Thread prefixes).
     let mut pref_candidates = truncated_prefixes.clone();
     for line in &seg_lines {
         if let Some(rest) = split_leading_short_token(line)
-            && let Some(pref) = extract_truncated_prefix(rest)
+            && let Some(pref) = extract_truncated_prefix_with_context(rest, is_thread_header)
         {
             push_unique(&mut pref_candidates, pref);
         }
@@ -994,8 +1136,16 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
                 }
                 for pref in &truncated_prefixes {
                     let plen = pref.chars().count();
-                    for skip in 1..=2 {
-                        if plen.saturating_sub(skip) >= MIN_TRUNCATED_CLONE_PREFIX_CHARS {
+                    for skip in 1..=3 {
+                        let min_rem = if skip == 3 {
+                            if !allow_triple_glued {
+                                continue;
+                            }
+                            8
+                        } else {
+                            MIN_TRUNCATED_CLONE_PREFIX_CHARS
+                        };
+                        if plen.saturating_sub(skip) >= min_rem {
                             let stripped: String = pref.chars().skip(skip).collect();
                             if tn.starts_with(&stripped) {
                                 push_ranked_match(
@@ -1024,7 +1174,8 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         return (None, make_diag("miss"));
     }
 
-    // Step C: Active unrestricted `PrivateSolo` routes (local + remote) — exact normalized match.
+    // Step C: Active unrestricted `PrivateSolo` routes (local + remote) — exact normalized match,
+    // plus a strictly unique `1..=2`-char glued icon fallback ONLY on explicit `#`/`＃` lines.
     let solo_targets: Vec<ResolvedIngressTarget> = all_solo
         .into_iter()
         .filter(|t| is_target_allowed_for_token(t, token))
@@ -1037,10 +1188,34 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         &exact_norms,
     );
     if solo_matches.len() == 1 {
-        (Some(solo_matches[0].clone()), make_diag("solo"))
-    } else {
-        (None, make_diag("miss"))
+        return (Some(solo_matches[0].clone()), make_diag("solo"));
     }
+    if solo_matches.is_empty() && !hash_exact_norms.is_empty() {
+        let mut best_hash_len = 0usize;
+        let mut hash_icon_matches: Vec<&ResolvedIngressTarget> = Vec::new();
+        for t in &solo_targets {
+            for cand in solo_target_candidates(t, &local_actors, aliases, channel_names) {
+                let cn = normalize_match_key(&cand);
+                let cn_len = cn.chars().count();
+                if cn_len < 3 {
+                    continue;
+                }
+                if hash_exact_norms.iter().any(|hseg| {
+                    hseg.ends_with(&cn)
+                        && (1..=2).contains(&hseg.chars().count().saturating_sub(cn_len))
+                }) {
+                    push_ranked_match(&mut best_hash_len, &mut hash_icon_matches, t, cn_len);
+                }
+            }
+        }
+        if hash_icon_matches.len() == 1 {
+            return (
+                Some(hash_icon_matches[0].clone()),
+                make_diag("solo_icon_strip"),
+            );
+        }
+    }
+    (None, make_diag("miss"))
 }
 
 pub(crate) fn resolve_screen_header_with_remotes(

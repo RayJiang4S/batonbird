@@ -4588,3 +4588,282 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn apple_vision_ocr_fullwidth_hash_separators_glued_solo_dual_icon_and_bullet_ellipsis() {
+    use crate::daemon::federation::control::{
+        NodeTopologySnapshot, RemoteBotSummary, RemoteCloneSummary, RemoteRouteSummary,
+        SameOwnerNodeProjection,
+    };
+
+    let dir = unique_dir("vision-ocr-4");
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let doc = json!({
+        "version": 1,
+        "locale": "zh-CN",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "desktop_socket": dir.join("desktop.sock"),
+        "bots": [
+            {"actor_key": "workshop", "bot": 10, "display_name": "🔧 蓝星工坊", "keychain_service": "s", "keychain_account": "a"},
+            {"actor_key": "artisan", "bot": 20, "display_name": "🩺 工匠台", "keychain_service": "s", "keychain_account": "b"},
+            {"actor_key": "ring", "bot": 30, "display_name": "🪐 星环台", "keychain_service": "s", "keychain_account": "c"},
+            {"actor_key": "architect", "bot": 40, "display_name": "🧭 架构助手", "keychain_service": "s", "keychain_account": "d"},
+            {"actor_key": "ops", "bot": 50, "display_name": "📋 00｜运营中枢", "keychain_service": "s", "keychain_account": "e"},
+            {"actor_key": "data", "bot": 60, "display_name": "📊 05｜数据验证", "keychain_service": "s", "keychain_account": "f"}
+        ],
+        "routes": [
+            {"lane_key": "workshop-solo", "channel": 100, "bot_actor": "workshop", "trust_domain": "personal", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-1"), "conversation": "11111111-2222-3333-4444-555555555551"}},
+            {"lane_key": "artisan-solo", "channel": 200, "bot_actor": "artisan", "trust_domain": "personal", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-2"), "conversation": "11111111-2222-3333-4444-555555555552"}},
+            {"lane_key": "ring-solo", "channel": 300, "bot_actor": "ring", "trust_domain": "personal", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-3"), "conversation": "11111111-2222-3333-4444-555555555553"}},
+            {"lane_key": "architect-solo", "channel": 400, "bot_actor": "architect", "trust_domain": "personal", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-4"), "conversation": "11111111-2222-3333-4444-555555555554"}},
+            {"lane_key": "ops-solo", "channel": 500, "bot_actor": "ops", "trust_domain": "personal", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-5"), "conversation": "11111111-2222-3333-4444-555555555555"}},
+            {"lane_key": "data-solo", "channel": 600, "bot_actor": "data", "trust_domain": "personal", "surface": {"kind": "private_solo"}, "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-6"), "conversation": "11111111-2222-3333-4444-555555555556"}}
+        ],
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18499",
+            "aliases": {
+                "ops": ["运营中枢"],
+                "data": ["数据验证"],
+                "node-work:workdesk": ["远端工位"]
+            },
+            "tokens": [
+                {
+                    "id": "phone-full",
+                    "token_env": "BATONBIRD_TEST_VISION_4",
+                    "default_target": "workshop",
+                    "allowed_trust_domains": ["personal", "company"],
+                    "allow_clones": true
+                }
+            ]
+        }
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+    let aliases = daemon.hot_ingress_aliases();
+    let channel_names = BTreeMap::new();
+    let token = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+
+    let remote_nodes = vec![SameOwnerNodeProjection {
+        node_id: "node-work".to_owned(),
+        connected: true,
+        snapshot: NodeTopologySnapshot {
+            node_id: "node-work".to_owned(),
+            display_name: Some("WorkStation".to_owned()),
+            version: "0.24.2".to_owned(),
+            bots: vec![RemoteBotSummary {
+                actor_key: "workdesk".to_owned(),
+                bot_id: 70,
+                display_name: "🏢 远端工位".to_owned(),
+                online: true,
+            }],
+            routes: vec![RemoteRouteSummary {
+                lane_key: "workdesk-solo".to_owned(),
+                bot_actor: "workdesk".to_owned(),
+                channel_id: 700,
+                trust_domain: "company".to_owned(),
+                is_desktop: true,
+                in_flight: false,
+                queued: 0,
+                model_label: "gemini".to_owned(),
+                display_name: "🏢 远端工位".to_owned(),
+                started_epoch: None,
+                stage_note: None,
+                badge_label: None,
+                channel_name: Some("🏢·远端工位".to_owned()),
+                ingress_routable: true,
+            }],
+            clones: vec![
+                RemoteCloneSummary {
+                    clone_id: "clone-long-1".to_owned(),
+                    name: "🎛️01｜交互与课堂工程".to_owned(),
+                    owner_bot: "workdesk".to_owned(),
+                    thread_id: 9801,
+                    parent_channel: 700,
+                    trust_domain: "company".to_owned(),
+                    engine: "agy".to_owned(),
+                    is_desktop_proxy: false,
+                    in_flight: false,
+                    started_epoch: None,
+                    stage_note: None,
+                    badge_label: None,
+                },
+                RemoteCloneSummary {
+                    clone_id: "clone-story-1".to_owned(),
+                    name: "第8批·06 故事绘本 StyleAL 验收 (3A.7.2)".to_owned(),
+                    owner_bot: "workdesk".to_owned(),
+                    thread_id: 9802,
+                    parent_channel: 700,
+                    trust_domain: "company".to_owned(),
+                    engine: "agy".to_owned(),
+                    is_desktop_proxy: false,
+                    in_flight: false,
+                    started_epoch: None,
+                    stage_note: None,
+                    badge_label: None,
+                },
+                RemoteCloneSummary {
+                    clone_id: "clone-short-1".to_owned(),
+                    name: "技术支持".to_owned(),
+                    owner_bot: "workdesk".to_owned(),
+                    thread_id: 9803,
+                    parent_channel: 700,
+                    trust_domain: "company".to_owned(),
+                    engine: "agy".to_owned(),
+                    is_desktop_proxy: false,
+                    in_flight: false,
+                    started_epoch: None,
+                    stage_note: None,
+                    badge_label: None,
+                },
+            ],
+            active_routes: 1,
+            active_clones: 3,
+            pending_ask_count: 0,
+            pending_asks: Vec::new(),
+            recent_completions: Vec::new(),
+            offline_waiters_count: 0,
+            degraded_lanes_count: 0,
+            updated_epoch: 1_800_000_000,
+        },
+    }];
+
+    // 1. Fullwidth hash (`＃`, U+FF03) headers & suffixed non-fragmentation.
+    for (hdr, expected_id, expected_hit) in [
+        ("个 ＃翻•蓝星工坊>", "workshop", "solo"),
+        ("＃心•工匠台>", "artisan", "solo"),
+        ("＃。。星环台，", "ring", "solo"),
+        ("＃◎架构助手", "architect", "solo"),
+    ] {
+        let (hit, diag) = router::resolve_screen_header_with_remotes_diag(
+            &daemon,
+            &clones,
+            &remote_nodes,
+            &aliases,
+            &channel_names,
+            &token,
+            hdr,
+        );
+        assert_eq!(
+            hit.as_ref().map(|t| t.target_id_for_response()),
+            Some(expected_id.to_owned()),
+            "hdr={hdr:?} diag={diag:?}"
+        );
+        assert_eq!(diag.hdr_hit, expected_hit, "hdr={hdr:?} diag={diag:?}");
+    }
+    let (suffixed_miss, _) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &token,
+        "＃ •蓝星工坊-旧归档>",
+    );
+    assert!(
+        suffixed_miss.is_none(),
+        "suffixed fullwidth hash channel must not match bare base route: {suffixed_miss:?}"
+    );
+
+    // 2. OCR separator variants (`,`, `，`, `.`, `|`) + `#`-only glued solo icon strip.
+    for (hdr, expected_id, expected_hit) in [
+        ("#』，运营中枢，", "ops", "solo"),
+        ("#@.00|运营中枢", "ops", "solo"),
+        ("# m-05 |数据验证，", "data", "solo"),
+        ("#SJ工匠台，", "artisan", "solo_icon_strip"),
+    ] {
+        let (hit, diag) = router::resolve_screen_header_with_remotes_diag(
+            &daemon,
+            &clones,
+            &remote_nodes,
+            &aliases,
+            &channel_names,
+            &token,
+            hdr,
+        );
+        assert_eq!(
+            hit.as_ref().map(|t| t.target_id_for_response()),
+            Some(expected_id.to_owned()),
+            "hdr={hdr:?} diag={diag:?}"
+        );
+        assert_eq!(diag.hdr_hit, expected_hit, "hdr={hdr:?} diag={diag:?}");
+    }
+    let (non_hash_solo_miss, _) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &token,
+        "SJ工匠台",
+    );
+    assert!(
+        non_hash_solo_miss.is_none(),
+        "glued solo icon strip must stay strictly scoped to #/＃ lines"
+    );
+
+    // 3. Dual-icon 3-char glued prefix on long (`>= 8`-char) clone Thread header succeeds;
+    //    short (`4`-char) clone strictly rejects 3-char glued prefixes.
+    let (long_hit, long_diag) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &token,
+        "三留801 | 交互与课堂工程\n•远端工位",
+    );
+    assert_eq!(
+        long_hit.as_ref().map(|t| t.target_id_for_response()),
+        Some("node-work:clone-long-1".to_owned())
+    );
+    assert!(long_diag.hdr_thread);
+    assert_eq!(long_diag.hdr_hit, "clone_icon_strip");
+
+    let (short_triple_miss, short_triple_diag) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &token,
+        "三留8技术支持\n•远端工位",
+    );
+    assert!(short_triple_miss.is_none());
+    assert!(short_triple_diag.hdr_thread);
+    assert_eq!(short_triple_diag.hdr_hit, "miss");
+
+    // 4. Bullet-dot ellipsis truncation (`.•` and single `•` on `>= 10`-char Thread headers);
+    //    short non-thread `•` must NOT trigger truncation.
+    for hdr in [
+        "第8批•06 故事绘本 StyleAL 验收 （3A.7.•\n•远端工位",
+        "第8批•06 故事绘本 StyleAL 验收•\n•远端工位",
+    ] {
+        let (hit, diag) = router::resolve_screen_header_with_remotes_diag(
+            &daemon,
+            &clones,
+            &remote_nodes,
+            &aliases,
+            &channel_names,
+            &token,
+            hdr,
+        );
+        assert_eq!(
+            hit.as_ref().map(|t| t.target_id_for_response()),
+            Some("node-work:clone-story-1".to_owned()),
+            "hdr={hdr:?} diag={diag:?}"
+        );
+        assert!(diag.hdr_thread, "hdr={hdr:?}");
+        assert_eq!(diag.hdr_hit, "clone_prefix", "hdr={hdr:?} diag={diag:?}");
+    }
+    assert_eq!(router::extract_truncated_prefix("短标题•"), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}

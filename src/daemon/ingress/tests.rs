@@ -5339,7 +5339,31 @@ fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_close
         .expect("placeholder PATCH expected on local Fail-Open");
     assert!(patch1.content_type.starts_with("multipart/form-data"));
     assert!(patch1.body.contains("voice-message.m4a"));
-    assert!(patch1.body.contains("语音转写暂不可用（http_429）"));
+    assert!(
+        patch1
+            .body
+            .contains("-# ⚠️ 语音转写暂不可用（http_429），已直传原声给助手处理")
+    );
+    assert!(!patch1.body.contains("> -#"));
+
+    let zh_notice = dispatch::format_stt_fallback_echo_notice("http_429", Locale::ZhCn);
+    let en_notice = dispatch::format_stt_fallback_echo_notice("http_429", Locale::En);
+    assert_eq!(
+        zh_notice,
+        "-# ⚠️ 语音转写暂不可用（http_429），已直传原声给助手处理"
+    );
+    assert_eq!(
+        en_notice,
+        "-# ⚠️ Voice transcription unavailable (http_429); raw audio forwarded to assistant"
+    );
+    let bot_fb_zh =
+        dispatch::format_owner_fallback_echo("Owner", &zh_notice, None, true, false, Locale::ZhCn);
+    let bot_fb_en =
+        dispatch::format_owner_fallback_echo("Owner", &en_notice, None, true, false, Locale::En);
+    assert!(bot_fb_zh.ends_with(&format!("\n{zh_notice}")));
+    assert!(bot_fb_en.ends_with(&format!("\n{en_notice}")));
+    assert!(!bot_fb_zh.contains("> -#"));
+    assert!(!bot_fb_en.contains("> -#"));
 
     let dl = Instant::now() + Duration::from_secs(2);
     let item1 = loop {

@@ -304,7 +304,7 @@ fn clip_blockquote_for_header(header: &str, text: &str) -> String {
     }
 }
 
-fn format_owner_fallback_echo(
+pub(super) fn format_owner_fallback_echo(
     owner_name: &str,
     text: &str,
     audio_transcript: Option<&AudioTranscriptResult>,
@@ -330,6 +330,9 @@ fn format_owner_fallback_echo(
         (false, false, Locale::En) => format!("-# ⌨️ {owner_name} (Quick input)"),
         (false, true, Locale::En) => format!("-# ⌨️ {owner_name} (Quick input · steered)"),
     };
+    if (is_audio && audio_transcript.is_none()) || text.trim_start().starts_with("-# ") {
+        return format!("{header}\n{}", text.trim());
+    }
     clip_blockquote_for_header(&header, text)
 }
 
@@ -827,14 +830,14 @@ pub(crate) fn is_stt_fail_open_eligible(outcome: &AudioPreprocessOutcome) -> boo
         .is_some_and(|code| code == 408 || code == 429 || (500..=599).contains(&code))
 }
 
-fn format_stt_fallback_echo_notice(reason: &str, locale: Locale) -> String {
+pub(super) fn format_stt_fallback_echo_notice(reason: &str, locale: Locale) -> String {
     match locale {
         Locale::ZhCn => {
-            format!("⚠️ 语音转写暂不可用（{reason}），已直传原始音频给助手处理")
+            format!("-# ⚠️ 语音转写暂不可用（{reason}），已直传原声给助手处理")
         }
         Locale::En => {
             format!(
-                "⚠️ Voice transcription unavailable ({reason}); raw audio forwarded directly to the assistant"
+                "-# ⚠️ Voice transcription unavailable ({reason}); raw audio forwarded to assistant"
             )
         }
     }

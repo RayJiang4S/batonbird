@@ -244,6 +244,69 @@ pub(crate) fn build_media_http_agent(base_url: &str, timeout: Duration) -> Agent
         .into()
 }
 
+pub(crate) const STT_RETRY_BACKOFFS: &[Duration] =
+    &[Duration::from_millis(500), Duration::from_millis(1500)];
+
+/// Transient transport/server/rate-limit errors safe to retry for idempotent read-only STT.
+/// Client 4xx errors (`400`, `401`, `403`, `404`, `413`, `415`, etc.) are NEVER retried.
+pub(crate) fn is_retryable_stt_error(err: &str) -> bool {
+    if matches!(err, "network_error" | "read_failed") {
+        return true;
+    }
+    if let Some(code_str) = err.strip_prefix("http_")
+        && let Ok(code) = code_str.parse::<u16>()
+    {
+        return code == 408 || code == 429 || (500..=599).contains(&code);
+    }
+    false
+}
+
+/// Execute an idempotent STT call with bounded retries and strict total `timeout` enforcement.
+/// Never sleeps past `timeout`; callers construct a fresh HTTP `Agent` per attempt so broken
+/// keep-alive/proxy TLS connections are never reused.
+pub(crate) fn retry_stt_with_deadline<F>(
+    provider_label: &str,
+    timeout: Duration,
+    backoffs: &[Duration],
+    mut attempt: F,
+) -> std::result::Result<String, String>
+where
+    F: FnMut(Duration) -> std::result::Result<String, String>,
+{
+    let deadline = Instant::now() + timeout;
+    for idx in 0..=backoffs.len() {
+        let rem = match deadline.checked_duration_since(Instant::now()) {
+            Some(d) if !d.is_zero() => d,
+            _ if idx == 0 => timeout.max(Duration::from_millis(1)),
+            _ => return Err("network_error".to_owned()),
+        };
+        match attempt(rem) {
+            Ok(text) => return Ok(text),
+            Err(err) => {
+                if idx == backoffs.len() || !is_retryable_stt_error(&err) {
+                    return Err(err);
+                }
+                let delay = backoffs[idx];
+                let Some(after_rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(err);
+                };
+                if after_rem <= delay {
+                    return Err(err);
+                }
+                let _ = crate::daemon::emit(json!({
+                    "media_stt_retry": true,
+                    "provider": provider_label,
+                    "attempt": idx + 1,
+                    "reason": err,
+                    "backoff_ms": delay.as_millis() as u64,
+                }));
+                std::thread::sleep(delay);
+            }
+        }
+    }
+    Err("network_error".to_owned())
+}
+
 /// Pure-Rust RFC 4648 standard Base64 encoder (zero extra dependencies).
 pub fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

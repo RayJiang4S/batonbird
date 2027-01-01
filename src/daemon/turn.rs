@@ -141,6 +141,7 @@ pub(crate) struct LaneContext {
     pub(crate) model_catalog: Arc<super::model_catalog::ModelCatalogStore>,
     pub(crate) echo_store: Arc<super::media::TranscriptEchoStore>,
     pub(crate) session_pool: Arc<super::session_pool::EngineSessionPool>,
+    pub(crate) image_guard: Arc<super::image_guard::ImageGuardStore>,
     pub(crate) active_cancelled: Arc<AtomicBool>,
     pub(crate) live: Arc<AtomicBool>,
 }
@@ -1079,11 +1080,32 @@ pub(crate) fn execute_local_notify_agy_with_header(
         super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok(());
     }
-    let badge_dec = model_meta.evaluate_badge(
-        &format!("route:{}", ctx.route.spec.lane_key),
-        ctx.daemon
-            .effective_route_model_badge(&ctx.route.spec.lane_key),
-        ctx.daemon.default_locale,
+    let badge_dec = super::model_badge::BadgeDecoration::with_footer_notice(
+        model_meta.evaluate_badge(
+            &format!("route:{}", ctx.route.spec.lane_key),
+            ctx.daemon
+                .effective_route_model_badge(&ctx.route.spec.lane_key),
+            ctx.daemon.default_locale,
+        ),
+        {
+            let scope_key = format!("route:{}", ctx.route.spec.lane_key);
+            let now = crate::live_trace::now_epoch_secs();
+            ctx.image_guard.record_activity(&scope_key, now);
+            let ov = ctx.overrides.get(&ctx.route.spec.lane_key);
+            super::image_guard::resolve_agy_transcript_for_route(&ctx.route, ov.as_ref()).and_then(
+                |(tp, is_desk)| {
+                    ctx.image_guard.evaluate_reply_footer(
+                        &scope_key,
+                        &tp,
+                        is_desk,
+                        !is_desk && model_meta.engine == ActiveEngine::Agy,
+                        &ctx.daemon.hot_media().image_guard,
+                        ctx.daemon.default_locale,
+                        now,
+                    )
+                },
+            )
+        },
     );
     let home_dir = crate::platform::paths::user_home_dir();
     let plan = render_for_discord_delivery_with_options(
@@ -1435,11 +1457,32 @@ pub(crate) fn execute_peer_bus_headless_with_recovery(
         super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok((trimmed.to_owned(), None));
     }
-    let badge_dec = model_meta.evaluate_badge(
-        &format!("route:{}", ctx.route.spec.lane_key),
-        ctx.daemon
-            .effective_route_model_badge(&ctx.route.spec.lane_key),
-        ctx.daemon.default_locale,
+    let badge_dec = super::model_badge::BadgeDecoration::with_footer_notice(
+        model_meta.evaluate_badge(
+            &format!("route:{}", ctx.route.spec.lane_key),
+            ctx.daemon
+                .effective_route_model_badge(&ctx.route.spec.lane_key),
+            ctx.daemon.default_locale,
+        ),
+        {
+            let scope_key = format!("route:{}", ctx.route.spec.lane_key);
+            let now = crate::live_trace::now_epoch_secs();
+            ctx.image_guard.record_activity(&scope_key, now);
+            let ov = ctx.overrides.get(&ctx.route.spec.lane_key);
+            super::image_guard::resolve_agy_transcript_for_route(&ctx.route, ov.as_ref()).and_then(
+                |(tp, is_desk)| {
+                    ctx.image_guard.evaluate_reply_footer(
+                        &scope_key,
+                        &tp,
+                        is_desk,
+                        !is_desk && model_meta.engine == ActiveEngine::Agy,
+                        &ctx.daemon.hot_media().image_guard,
+                        ctx.daemon.default_locale,
+                        now,
+                    )
+                },
+            )
+        },
     );
     let home_dir = crate::platform::paths::user_home_dir();
     let full_text = format!("{header_note}\n\n{trimmed}");
@@ -3187,12 +3230,30 @@ fn deliver_inline_turn(
         .then_some(model_meta)
         .flatten()
         .and_then(|meta| {
-            meta.evaluate_badge(
-                &format!("route:{}", ctx.route.spec.lane_key),
+            let scope_key = format!("route:{}", ctx.route.spec.lane_key);
+            let now = crate::live_trace::now_epoch_secs();
+            ctx.image_guard.record_activity(&scope_key, now);
+            let base = meta.evaluate_badge(
+                &scope_key,
                 ctx.daemon
                     .effective_route_model_badge(&ctx.route.spec.lane_key),
                 ctx.daemon.default_locale,
-            )
+            );
+            let ov = ctx.overrides.get(&ctx.route.spec.lane_key);
+            let notice =
+                super::image_guard::resolve_agy_transcript_for_route(&ctx.route, ov.as_ref())
+                    .and_then(|(tp, is_desk)| {
+                        ctx.image_guard.evaluate_reply_footer(
+                            &scope_key,
+                            &tp,
+                            is_desk,
+                            !is_desk && meta.engine == ActiveEngine::Agy,
+                            &ctx.daemon.hot_media().image_guard,
+                            ctx.daemon.default_locale,
+                            now,
+                        )
+                    });
+            super::model_badge::BadgeDecoration::with_footer_notice(base, notice)
         });
     // Inline delivery (solo routes or collab routes with deliver_to_home == false).
     let mut collab_directive: Option<(OutboundDirective, bool)> = None;
@@ -3898,6 +3959,7 @@ mod tests {
             )),
             echo_store: Arc::new(super::super::media::TranscriptEchoStore::new()),
             session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+            image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
             active_cancelled: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(true)),
         };
@@ -4478,6 +4540,7 @@ for raw in sys.stdin:
             )),
             echo_store: Arc::new(super::super::media::TranscriptEchoStore::new()),
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+            image_guard: Arc::new(super::super::image_guard::ImageGuardStore::in_memory()),
             active_cancelled: Arc::new(AtomicBool::new(false)),
             live: Arc::new(AtomicBool::new(true)),
         };
@@ -4700,6 +4763,7 @@ for raw in sys.stdin:
             )),
             echo_store: Arc::new(super::super::media::TranscriptEchoStore::new()),
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
+            image_guard: Arc::new(super::super::image_guard::ImageGuardStore::in_memory()),
             active_cancelled: Arc::clone(&active_cancelled),
             live: Arc::clone(&live),
         });

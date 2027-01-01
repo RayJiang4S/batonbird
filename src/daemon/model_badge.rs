@@ -26,11 +26,33 @@ const DISCORD_MAX_UTF16: usize = 2000;
 pub(crate) struct BadgeDecoration {
     pub(crate) badge: Option<String>,
     pub(crate) drift_notice: Option<String>,
+    pub(crate) footer_notice: Option<String>,
 }
 
 impl BadgeDecoration {
     pub(crate) fn is_empty(&self) -> bool {
-        self.badge.is_none() && self.drift_notice.is_none()
+        self.badge.is_none() && self.drift_notice.is_none() && self.footer_notice.is_none()
+    }
+
+    pub(crate) fn with_footer_notice(
+        existing: Option<Self>,
+        notice: Option<String>,
+    ) -> Option<Self> {
+        let notice = notice
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        match (existing, notice) {
+            (Some(mut dec), Some(n)) => {
+                dec.footer_notice = Some(n);
+                Some(dec)
+            }
+            (None, Some(n)) => Some(Self {
+                badge: None,
+                drift_notice: None,
+                footer_notice: Some(n),
+            }),
+            (other, None) => other,
+        }
     }
 }
 
@@ -378,6 +400,7 @@ pub(crate) fn evaluate_turn(
     BadgeDecoration {
         badge,
         drift_notice,
+        footer_notice: None,
     }
 }
 
@@ -443,6 +466,10 @@ pub(crate) fn apply_decoration_to_top_header_text(
         out.push_str("\n\n");
         out.push_str(drift);
     }
+    if let Some(ref footer) = dec.footer_notice {
+        out.push('\n');
+        out.push_str(footer);
+    }
     out
 }
 
@@ -475,6 +502,10 @@ pub(crate) fn try_apply_decoration_to_summary(
             out.push_str("\n-# ");
             out.push_str(b);
         }
+    }
+    if let Some(ref footer) = dec.footer_notice {
+        out.push('\n');
+        out.push_str(footer);
     }
     (utf16_len(&out) <= DISCORD_MAX_UTF16).then_some(out)
 }
@@ -525,6 +556,15 @@ pub(crate) fn append_decoration_to_segments(
             } else {
                 parts.push(footer);
             }
+        }
+    }
+    if let Some(ref notice) = dec.footer_notice {
+        let last = parts.last_mut().expect("non-empty");
+        let candidate = format!("{last}\n{notice}");
+        if utf16_len(&candidate) <= DISCORD_MAX_UTF16 {
+            *last = candidate;
+        } else {
+            parts.push(notice.clone());
         }
     }
     parts
@@ -813,6 +853,7 @@ mod tests {
         let dec = BadgeDecoration {
             badge: Some("Orchestrator (Neon)".to_owned()),
             drift_notice: None,
+            footer_notice: None,
         };
         // Top header merges inline with zero bottom `-#` line.
         let mirrored = apply_decoration_to_top_header_text("-# 💻 桌面端回复\n正文内容", &dec);
@@ -835,5 +876,36 @@ mod tests {
         assert_eq!(overflowed.len(), 2);
         assert_eq!(overflowed[0], full);
         assert_eq!(overflowed[1], "-# Orchestrator (Neon)");
+
+        // Footer notice coexists cleanly with badge, top headers, mentions, and UTF-16 cap.
+        let dec_with_footer = BadgeDecoration::with_footer_notice(
+            Some(dec),
+            Some("-# 🖼️ 已累计 208 张图片 · 空闲 15 分钟后将自动轻装".to_owned()),
+        )
+        .unwrap();
+        let top_with_footer =
+            apply_decoration_to_top_header_text("-# 💻 桌面端回复\n正文", &dec_with_footer);
+        assert_eq!(
+            top_with_footer,
+            "-# 💻 桌面端回复 · Orchestrator (Neon)\n正文\n-# 🖼️ 已累计 208 张图片 · 空闲 15 分钟后将自动轻装"
+        );
+        let mention_with_footer =
+            append_decoration_to_segments(vec!["正文\n-# <@12345>".to_owned()], &dec_with_footer);
+        assert_eq!(
+            mention_with_footer,
+            vec![
+                "正文\n-# <@12345> · Orchestrator (Neon)\n-# 🖼️ 已累计 208 张图片 · 空闲 15 分钟后将自动轻装"
+            ]
+        );
+        let near_cap = "a".repeat(1975);
+        let footer_only = BadgeDecoration::with_footer_notice(
+            None,
+            Some("-# 🖼️ 自上次压缩已累计 102 张图片，方便时可 /compact 轻装一下".to_owned()),
+        )
+        .unwrap();
+        let split_out = append_decoration_to_segments(vec![near_cap.clone()], &footer_only);
+        assert_eq!(split_out.len(), 2);
+        assert_eq!(split_out[0], near_cap);
+        assert!(split_out[1].contains("102 张图片"));
     }
 }

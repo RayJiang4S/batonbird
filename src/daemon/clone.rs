@@ -2578,28 +2578,53 @@ fn execute_clone_turn_inner(
         }
         return Ok((trimmed.to_owned(), None));
     }
-    let badge_dec = super::model_badge::resolve_headless_executed_badge(
-        active_engine,
-        &requested_model_str,
-        requested_planner_opt.as_deref(),
-        requested_effort_opt.as_deref(),
-        out.observed_model.as_deref(),
-    )
-    .map(|executed| {
-        let baseline = super::model_badge::format_headless_badge_model(
+    let badge_dec = {
+        let scope_key = format!("clone:{clone_id}");
+        let now = crate::live_trace::now_epoch_secs();
+        let ig = super::image_guard::global_store();
+        if let Some(ref store) = ig {
+            store.record_activity(&scope_key, now);
+        }
+        let base = super::model_badge::resolve_headless_executed_badge(
             active_engine,
             &requested_model_str,
             requested_planner_opt.as_deref(),
             requested_effort_opt.as_deref(),
-        );
-        super::model_badge::evaluate_turn(
-            &format!("clone:{clone_id}"),
-            daemon.effective_clone_model_badge(&rec.owner_bot),
-            &executed,
-            baseline.as_deref(),
-            daemon.default_locale,
+            out.observed_model.as_deref(),
         )
-    });
+        .map(|executed| {
+            let baseline = super::model_badge::format_headless_badge_model(
+                active_engine,
+                &requested_model_str,
+                requested_planner_opt.as_deref(),
+                requested_effort_opt.as_deref(),
+            );
+            super::model_badge::evaluate_turn(
+                &scope_key,
+                daemon.effective_clone_model_badge(&rec.owner_bot),
+                &executed,
+                baseline.as_deref(),
+                daemon.default_locale,
+            )
+        });
+        let ov_now = overrides.get(clone_id);
+        let notice = ig.and_then(|store| {
+            super::image_guard::resolve_agy_transcript_for_clone(&rec, ov_now.as_ref()).and_then(
+                |tp| {
+                    store.evaluate_reply_footer(
+                        &scope_key,
+                        &tp,
+                        false,
+                        active_engine == ActiveEngine::Agy,
+                        &daemon.hot_media().image_guard,
+                        daemon.default_locale,
+                        now,
+                    )
+                },
+            )
+        });
+        super::model_badge::BadgeDecoration::with_footer_notice(base, notice)
+    };
     let home_dir = crate::platform::paths::user_home_dir();
     let full_text = match header_note {
         Some(ref hdr) if !hdr.trim().is_empty() => format!("{hdr}\n\n{trimmed}"),
@@ -5622,6 +5647,7 @@ mod tests {
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -6086,6 +6112,7 @@ mod tests {
             session_pool: Arc::clone(&ctx.session_pool),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
             federation: None,
             live: Arc::clone(&ctx.live),
             stopping: Arc::clone(&ctx.stopping),
@@ -6697,6 +6724,7 @@ mod tests {
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -6899,6 +6927,7 @@ mod tests {
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -7470,6 +7499,7 @@ mod tests {
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::clone(&wakes),
+            image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -7809,6 +7839,7 @@ mod tests {
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::open(&daemon.config.state_dir).unwrap()),
+            image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -7947,6 +7978,7 @@ mod tests {
             session_pool: Arc::new(super::super::session_pool::EngineSessionPool::new()),
             lifecycle_runner: Arc::new(super::super::lifecycle_hooks::LifecycleHookRunner::new()),
             wakes: Arc::new(super::super::wake::WakeStore::new_in_memory()),
+            image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
             federation: None,
             live: Arc::new(AtomicBool::new(true)),
             stopping: Arc::new(AtomicBool::new(false)),

@@ -1043,6 +1043,7 @@ mod tests {
                 max_transcript_chars: 12,
                 providers,
             },
+            image_guard: crate::daemon_config::MediaImageGuardConfig::default(),
         }
     }
 

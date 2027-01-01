@@ -1877,7 +1877,12 @@ pub(crate) fn spawn_passive_observers(
             .with_auto_reply_context(Some(bot_key.clone()), None, owner_id)
             .with_mirror_enabled(enable_mirror)
             .with_auto_reply_enabled(init_auto_reply)
-            .with_badge_scope_key(format!("route:{lane_key}"));
+            .with_badge_scope_key(format!("route:{lane_key}"))
+            .with_image_guard(
+                super::image_guard::global_store()
+                    .unwrap_or_else(|| Arc::new(super::image_guard::ImageGuardStore::in_memory())),
+                daemon_bg.hot_media().image_guard,
+            );
             m.set_model_badge_config(init_route_mode, init_route_expected_lbl);
             m
         });
@@ -2106,6 +2111,10 @@ pub(crate) fn spawn_passive_observers(
                                 daemon_bg.effective_route_model_badge(&lane_key),
                                 exp_lbl,
                             );
+                            if let Some(ig) = super::image_guard::global_store() {
+                                new_m =
+                                    new_m.with_image_guard(ig, daemon_bg.hot_media().image_guard);
+                            }
                             mirror = Some(new_m);
                         }
                         let new_offset = state
@@ -2173,6 +2182,7 @@ pub(crate) fn spawn_passive_observers(
                             daemon_bg.effective_route_model_badge(&lane_key),
                             exp_lbl,
                         );
+                        m.set_image_guard_config(daemon_bg.hot_media().image_guard);
                         m.set_mirror_enabled(enable_mirror);
                         m.set_auto_reply_enabled(auto_reply_now);
                         if let Some(batch) = shared_batch.as_ref() {
@@ -2284,6 +2294,9 @@ pub(crate) fn spawn_passive_observers(
                 daemon.effective_clone_model_badge(&rec.owner_bot),
                 clone_exp_lbl,
             );
+            if let Some(ig) = super::image_guard::global_store() {
+                m = m.with_image_guard(ig, daemon.hot_media().image_guard);
+            }
             if eff_auto_reply && let Some(h) = hub.as_deref() {
                 match m.recover_in_flight_auto_reply_on_startup(
                     api,
@@ -2467,7 +2480,13 @@ pub(crate) fn spawn_passive_observers(
                         )
                         .with_mirror_enabled(rec.mirror_desktop_turns)
                         .with_auto_reply_enabled(eff_auto_reply)
-                        .with_badge_scope_key(format!("clone:{}", rec.clone_id));
+                        .with_badge_scope_key(format!("clone:{}", rec.clone_id))
+                        .with_image_guard(
+                            super::image_guard::global_store().unwrap_or_else(|| {
+                                Arc::new(super::image_guard::ImageGuardStore::in_memory())
+                            }),
+                            daemon_sup.hot_media().image_guard,
+                        );
                     } else {
                         if entry.scope() != rec.mirror_scope {
                             entry.set_scope(rec.mirror_scope);
@@ -2476,6 +2495,7 @@ pub(crate) fn spawn_passive_observers(
                         entry.set_auto_reply_enabled(eff_auto_reply);
                     }
                     entry.set_model_badge_config(clone_badge_mode, clone_exp_lbl);
+                    entry.set_image_guard_config(daemon_sup.hot_media().image_guard);
                     entry.tick_with_context(
                         api,
                         &cursors_sup,

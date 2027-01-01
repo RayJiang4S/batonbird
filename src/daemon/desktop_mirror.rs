@@ -1288,6 +1288,8 @@ pub struct DesktopMirrorState {
     model_badge_mode: crate::daemon_config::ModelBadgeMode,
     expected_model_label: Option<String>,
     turn_observed_model: Option<String>,
+    image_guard: Option<std::sync::Arc<super::image_guard::ImageGuardStore>>,
+    image_guard_cfg: crate::daemon_config::MediaImageGuardConfig,
 }
 
 fn extract_planner_error_summary(val: &Value, workspace_root: Option<&Path>) -> Option<String> {
@@ -1381,6 +1383,8 @@ impl DesktopMirrorState {
             model_badge_mode: crate::daemon_config::ModelBadgeMode::default(),
             expected_model_label: None,
             turn_observed_model: None,
+            image_guard: None,
+            image_guard_cfg: crate::daemon_config::MediaImageGuardConfig::default(),
         }
     }
 
@@ -1435,6 +1439,20 @@ impl DesktopMirrorState {
         self.expected_model_label = expected_label;
     }
 
+    pub fn with_image_guard(
+        mut self,
+        store: std::sync::Arc<super::image_guard::ImageGuardStore>,
+        cfg: crate::daemon_config::MediaImageGuardConfig,
+    ) -> Self {
+        self.image_guard = Some(store);
+        self.image_guard_cfg = cfg;
+        self
+    }
+
+    pub fn set_image_guard_config(&mut self, cfg: crate::daemon_config::MediaImageGuardConfig) {
+        self.image_guard_cfg = cfg;
+    }
+
     fn resolve_turn_badge_decoration(
         &self,
         locale: Locale,
@@ -1449,14 +1467,28 @@ impl DesktopMirrorState {
                 self.turn_observed_model
                     .as_deref()
                     .and_then(|m| super::model_badge::format_agy_badge_model(m, None))
-            })?;
-        Some(super::model_badge::evaluate_turn(
-            &self.badge_scope_key,
-            self.model_badge_mode,
-            &label,
-            self.expected_model_label.as_deref(),
-            locale,
-        ))
+            });
+        let base_dec = label.map(|l| {
+            super::model_badge::evaluate_turn(
+                &self.badge_scope_key,
+                self.model_badge_mode,
+                &l,
+                self.expected_model_label.as_deref(),
+                locale,
+            )
+        });
+        let img_notice = self.image_guard.as_ref().and_then(|ig| {
+            ig.evaluate_reply_footer(
+                &self.badge_scope_key,
+                self.reader.path(),
+                true,
+                false,
+                &self.image_guard_cfg,
+                locale,
+                crate::live_trace::now_epoch_secs(),
+            )
+        });
+        super::model_badge::BadgeDecoration::with_footer_notice(base_dec, img_notice)
     }
 
     pub fn set_mirror_enabled(&mut self, enabled: bool) {

@@ -54,7 +54,7 @@ pub(crate) enum ExactSlashTarget {
 }
 
 impl ExactSlashTarget {
-    fn channel_id(&self) -> u64 {
+    pub(crate) fn channel_id(&self) -> u64 {
         match self {
             Self::Route(r) => r.spec.channel.get(),
             Self::Clone(c) => c.thread_id,
@@ -68,7 +68,7 @@ impl ExactSlashTarget {
         }
     }
 
-    fn bot_actor(&self) -> &str {
+    pub(crate) fn bot_actor(&self) -> &str {
         match self {
             Self::Route(r) => &r.bot.actor_key,
             Self::Clone(c) => &c.owner_bot,
@@ -578,7 +578,7 @@ fn build_target_route_for_tokens(
     }
 }
 
-fn resolve_target_context(
+pub(crate) fn resolve_target_context(
     daemon: &ValidatedDaemon,
     target: &ExactSlashTarget,
     overrides: &RuntimeOverridesStore,
@@ -638,7 +638,7 @@ fn resolve_target_exec_env(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_agy_for_slash(
+pub(crate) fn run_agy_for_slash(
     daemon: &ValidatedDaemon,
     target: &ExactSlashTarget,
     overrides: &RuntimeOverridesStore,

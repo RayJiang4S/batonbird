@@ -224,6 +224,10 @@ impl LaneTelemetry {
     pub(crate) fn consecutive_errors(&self) -> u64 {
         self.consecutive_err.load(Ordering::Acquire)
     }
+
+    pub(crate) fn queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
+    }
 }
 
 pub(crate) struct DaemonTelemetry {

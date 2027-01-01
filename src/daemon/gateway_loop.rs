@@ -382,6 +382,10 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             warmup_catalog.refresh_all_if_stale();
             let _ = warmup_quota.get_or_refresh();
         });
+    let image_guard = Arc::new(super::image_guard::ImageGuardStore::open(
+        &daemon.config.state_dir,
+    ));
+    super::image_guard::install_global_store(Arc::clone(&image_guard));
     let mut lane_contexts: BTreeMap<String, Arc<super::turn::LaneContext>> = BTreeMap::new();
     for route in &daemon.routes {
         if route.spec.mode != LaneMode::Active {
@@ -413,6 +417,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
             model_catalog: Arc::clone(&model_catalog),
             echo_store: Arc::clone(&echo_store),
             session_pool: Arc::clone(&session_pool),
+            image_guard: Arc::clone(&image_guard),
             active_cancelled: Arc::clone(&lane_cancels[&route.spec.lane_key]),
             live: Arc::clone(&live),
         });
@@ -476,6 +481,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         session_pool: Arc::clone(&session_pool),
         lifecycle_runner: Arc::new(super::lifecycle_hooks::LifecycleHookRunner::new()),
         wakes,
+        image_guard,
         federation,
         live: Arc::clone(&live),
         stopping: Arc::clone(&ipc_stopping),
@@ -506,6 +512,10 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     });
     let wake_handle =
         super::wake::spawn_wake_scanner(Arc::clone(&ipc_ctx), Arc::clone(&ipc_stopping));
+    let image_guard_handle = super::image_guard::spawn_image_guard_scanner(
+        Arc::clone(&ipc_ctx),
+        Arc::clone(&ipc_stopping),
+    );
     let cockpit_spawned = super::cockpit::spawn_cockpit(
         Arc::clone(&daemon),
         desktop_hub.clone(),
@@ -660,6 +670,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         let _ = wh.join();
     }
     let _ = wake_handle.join();
+    let _ = image_guard_handle.join();
     if let Some(ch) = cockpit_handle {
         let _ = ch.join();
     }

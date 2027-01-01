@@ -1109,6 +1109,61 @@ impl Default for MediaAudioConfig {
     }
 }
 
+fn default_image_guard_warn() -> usize {
+    100
+}
+fn default_image_guard_high() -> usize {
+    200
+}
+fn default_image_guard_urgent() -> usize {
+    260
+}
+fn default_image_guard_idle_debounce_secs() -> u64 {
+    900
+}
+fn default_image_guard_urgent_idle_secs() -> u64 {
+    120
+}
+fn default_image_guard_failure_cooldown_secs() -> u64 {
+    3600
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaImageGuardConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_image_guard_warn")]
+    pub warn_images: usize,
+    #[serde(default = "default_image_guard_high")]
+    pub high_images: usize,
+    #[serde(default = "default_image_guard_urgent")]
+    pub urgent_images: usize,
+    #[serde(default = "default_image_guard_idle_debounce_secs")]
+    pub idle_debounce_secs: u64,
+    #[serde(default = "default_image_guard_urgent_idle_secs")]
+    pub urgent_idle_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_compact_headless: bool,
+    #[serde(default = "default_image_guard_failure_cooldown_secs")]
+    pub failure_cooldown_secs: u64,
+}
+
+impl Default for MediaImageGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            warn_images: default_image_guard_warn(),
+            high_images: default_image_guard_high(),
+            urgent_images: default_image_guard_urgent(),
+            idle_debounce_secs: default_image_guard_idle_debounce_secs(),
+            urgent_idle_secs: default_image_guard_urgent_idle_secs(),
+            auto_compact_headless: true,
+            failure_cooldown_secs: default_image_guard_failure_cooldown_secs(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaConfig {
@@ -1116,6 +1171,8 @@ pub struct MediaConfig {
     pub concurrency: usize,
     #[serde(default)]
     pub audio: MediaAudioConfig,
+    #[serde(default)]
+    pub image_guard: MediaImageGuardConfig,
 }
 
 impl Default for MediaConfig {
@@ -1123,6 +1180,7 @@ impl Default for MediaConfig {
         Self {
             concurrency: DEFAULT_MEDIA_CONCURRENCY,
             audio: MediaAudioConfig::default(),
+            image_guard: MediaImageGuardConfig::default(),
         }
     }
 }
@@ -1177,6 +1235,16 @@ fn is_valid_cli_arg_templates(arg: &str) -> bool {
 
 fn validate_media_config(cfg: &MediaConfig) -> Result<()> {
     if !(1..=MAX_MEDIA_CONCURRENCY).contains(&cfg.concurrency) {
+        return Err("daemon_media_config");
+    }
+    let ig = &cfg.image_guard;
+    if !(1..=10_000).contains(&ig.warn_images)
+        || !(ig.warn_images.saturating_add(1)..=10_000).contains(&ig.high_images)
+        || !(ig.high_images..=10_000).contains(&ig.urgent_images)
+        || !(30..=86_400).contains(&ig.idle_debounce_secs)
+        || !(10..=ig.idle_debounce_secs).contains(&ig.urgent_idle_secs)
+        || !(60..=86_400).contains(&ig.failure_cooldown_secs)
+    {
         return Err("daemon_media_config");
     }
     let audio = &cfg.audio;
@@ -2551,6 +2619,16 @@ impl ValidatedDaemon {
                 "timeout_secs": m.audio.timeout_secs,
                 "max_transcript_chars": m.audio.max_transcript_chars,
                 "providers": providers,
+            },
+            "image_guard": {
+                "enabled": m.image_guard.enabled,
+                "warn_images": m.image_guard.warn_images,
+                "high_images": m.image_guard.high_images,
+                "urgent_images": m.image_guard.urgent_images,
+                "idle_debounce_secs": m.image_guard.idle_debounce_secs,
+                "urgent_idle_secs": m.image_guard.urgent_idle_secs,
+                "auto_compact_headless": m.image_guard.auto_compact_headless,
+                "failure_cooldown_secs": m.image_guard.failure_cooldown_secs,
             }
         })
     }
@@ -5493,6 +5571,71 @@ mod tests {
         assert!(!audit_str.contains("svc-gem"));
         assert!(!audit_str.contains("acct-gem"));
         assert!(!audit_str.contains("/local/bin/"));
+    }
+
+    #[test]
+    fn media_image_guard_defaults_validation_hot_reload_and_audit() {
+        let base_doc = synthetic_multi_bot_json();
+        let d = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let ig = d.hot_media().image_guard;
+        assert!(ig.enabled);
+        assert_eq!(ig.warn_images, 100);
+        assert_eq!(ig.high_images, 200);
+        assert_eq!(ig.urgent_images, 260);
+        assert_eq!(ig.idle_debounce_secs, 900);
+        assert_eq!(ig.urgent_idle_secs, 120);
+        assert!(ig.auto_compact_headless);
+        assert_eq!(ig.failure_cooldown_secs, 3600);
+
+        let bad_cases = [
+            json!({"image_guard": {"warn_images": 0}}),
+            json!({"image_guard": {"warn_images": 200, "high_images": 200}}),
+            json!({"image_guard": {"high_images": 200, "urgent_images": 150}}),
+            json!({"image_guard": {"idle_debounce_secs": 10}}),
+            json!({"image_guard": {"idle_debounce_secs": 120, "urgent_idle_secs": 180}}),
+            json!({"image_guard": {"failure_cooldown_secs": 10}}),
+            json!({"image_guard": {"unknown_field": true}}),
+        ];
+        for bad in bad_cases {
+            let mut doc = base_doc.clone();
+            doc["media"] = bad.clone();
+            let parsed = DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap());
+            if let Ok(cfg) = parsed {
+                assert_eq!(
+                    ValidatedDaemon::compile(cfg).unwrap_err(),
+                    "daemon_media_config",
+                    "expected validation error for {bad}"
+                );
+            }
+        }
+
+        let mut custom = base_doc;
+        custom["media"] = json!({
+            "image_guard": {
+                "enabled": true,
+                "warn_images": 80,
+                "high_images": 160,
+                "urgent_images": 220,
+                "idle_debounce_secs": 600,
+                "urgent_idle_secs": 90,
+                "auto_compact_headless": false,
+                "failure_cooldown_secs": 1800
+            }
+        });
+        let fresh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&custom).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = d.apply_hot_reload(&fresh);
+        assert_eq!(report.reloaded_fields, vec!["media"]);
+        assert!(report.restart_required.is_empty());
+        let audit = d.media_audit_json();
+        assert_eq!(audit["image_guard"]["warn_images"], 80);
+        assert_eq!(audit["image_guard"]["high_images"], 160);
+        assert_eq!(audit["image_guard"]["auto_compact_headless"], false);
     }
 
     #[test]

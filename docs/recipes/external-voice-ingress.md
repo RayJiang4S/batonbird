@@ -70,7 +70,7 @@ Notes:
 ## 2. Routing Order (Zero Extra LLM Calls)
 
 1. **Explicit `target`** — actor key or active clone ID (`403` if unknown or forbidden).
-2. **`screen_header`** *(legacy alias: `screen_hint`)* — optional read-only Discord top-bar OCR text (`<= 256` chars; never injected into prompts). Strips leading `#`, emojis, and UI chrome separators (`·`, `•`, `|`, `‹`), then checks:
+2. **`screen_header`** *(legacy alias: `screen_hint`)* — optional read-only Discord top-bar OCR text (`<= 256` chars; never injected into prompts). Strips leading/trailing `#`, emojis, ASCII/fullwidth brackets (`‹`, `›`, `＜`, `＞`, `〈`, `〉`, `《`, `》`), and UI chrome separators (including tight no-space `-`/`·`/`•`/`・`/`_` channel dividers), then checks:
    - Active unrestricted Clone Threads: exact normalized title match first, then unique mobile ellipsis-truncated prefix match (`...` / `…`, minimum effective prefix length `>= 4` chars);
    - Active unrestricted `private_solo` routes: exact normalized match against `display_name`, `actor_key`, `lane_key`, cached Discord channel display name, and hot-reloaded `aliases` (no loose substring matching, so server names on the channel list fall through safely).
    - A unique hit locks routing directly to that current session (not stolen by transcript nicknames) and returns `in_target_channel: true` so clients skip `discord://` redirect flicker. Misses or ambiguities fall through safely to steps 3–4 with `in_target_channel: false`.
@@ -95,10 +95,12 @@ Authenticated `202 Accepted` responses return:
 
 Unauthenticated (`401`) and forbidden (`403`) responses never include `deep_link`, `open_url`, `matched_by`, `in_target_channel`, or target metadata.
 
-## 3. Echo, Original `.m4a` Playback & L1 Mobile Push
+## 3. Echo, Original `.m4a`/`.caf` Playback & L1 Mobile Push
 
-- Accepted voice notes post an L3 silent echo (`flags: 4096`) with transcript (`> 500` chars use the expandable button) and attach the original `.m4a` when `<= 9.5 MiB` (falling back gracefully to text-only if larger or if upload fails).
+- Accepted voice notes post an L3 silent echo (`flags: 4096`, `allowed_mentions: {"parse":[]}`) via a cached per-channel **`BatonBird Voice Echo`** Channel Webhook displaying the owner's avatar and display name (`<OwnerName> · 快捷语音` / `<OwnerName> · Voice`; uses `?thread_id=` for Clone Threads). If `Manage Webhooks` is missing (`403`) or webhook execution fails, BatonBird caches a short cooldown and degrades seamlessly to a bot message explicitly attributed as `-# 🎙️ <OwnerName>（快捷语音）`.
+- Both webhook and bot echo paths keep transcripts (`> 500` chars use the expandable button on webhook echoes), normalize uploaded filenames to strictly ASCII (`voice-<req_id>.<ext>`) so localized iOS names never break multipart uploads, and attach audio up to `<= 9.5 MiB` (falling back gracefully to text-only if larger or if upload fails).
 - Bot replies keep `message_reference` pointing at the echo with `replied_user: false` and explicit `allowed_mentions.users: [owner]` (`flags: 0`) so mobile clients still trigger native L1 notifications and badges.
+- Accepts both `Content-Length` and strictly bounded HTTP/1.1 `Transfer-Encoding: chunked` requests (enforcing `max_body` before buffering) and emits sanitized `ingress_rejected` JSONL entries on any `>= 400` response (never logging tokens, headers, or bodies).
 
 ## 4. Public Exposure via Cloudflare Tunnel + Access Service Token
 

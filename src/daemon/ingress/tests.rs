@@ -106,6 +106,22 @@ impl ureq::middleware::Middleware for FallbackEchoMw {
                 .body(ureq::Body::builder().data(r#"{"id":"10","bot":true}"#))
                 .unwrap());
         }
+        if req.method() == "GET" && path.starts_with("/api/v10/users/") {
+            return Ok(ureq::http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(ureq::Body::builder().data(r#"{"id":"1","username":"owner","global_name":"OwnerDisplay","avatar":"abc123"}"#))
+                .unwrap());
+        }
+        if path.ends_with("/webhooks") {
+            return Ok(ureq::http::Response::builder()
+                .status(403)
+                .header("content-type", "application/json")
+                .body(
+                    ureq::Body::builder().data(r#"{"code":50013,"message":"Missing Permissions"}"#),
+                )
+                .unwrap());
+        }
         self.calls.lock().unwrap().push((path, ct.clone()));
         if ct.starts_with("multipart/form-data")
             && self
@@ -704,6 +720,7 @@ fn echo_uploads_m4a_falls_back_on_failure_and_collapses_over_500_chars() {
     });
     let api = DiscordPreview::connect(http, Id::new(10).unwrap(), |_| false).unwrap();
     let echo_store = TranscriptEchoStore::new();
+    let echo_cache = dispatch::IngressEchoCache::new();
     let long_text = "测试语音内容。".repeat(90); // > 500 chars
     let tr = AudioTranscriptResult {
         text: long_text,
@@ -722,6 +739,11 @@ fn echo_uploads_m4a_falls_back_on_failure_and_collapses_over_500_chars() {
     let mid = send_echo_message(
         &api,
         &echo_store,
+        &echo_cache,
+        "coordinator",
+        Id::new(1).unwrap(),
+        Id::new(100).unwrap(),
+        None,
         Id::new(100).unwrap(),
         &tr.text,
         Some(&tr),
@@ -943,23 +965,30 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
     assert!(b403.get("matched_by").is_none());
     assert!(b403.get("in_target_channel").is_none());
 
-    // 6. Verify > 9.5 MiB attachment skipped and <= 9.5 MiB attached.
+    // 6. Verify > 9.5 MiB attachment skipped, <= 9.5 MiB attached, and Chinese iOS filename normalized to ASCII.
     let small_audio = dispatch::IngressAudioInput {
         temp_path: dir.join("small.m4a"),
-        filename: "small.m4a".to_owned(),
+        filename: "新录音 2027-01-01 19.09.m4a".to_owned(),
         content_type: "audio/m4a",
+        ext: "m4a",
         size: 1024,
         bytes: vec![0u8; 1024],
     };
-    assert!(dispatch::build_audio_code_attachment(&ctx, &small_audio).is_some());
+    let built = dispatch::build_audio_code_attachment(&ctx, "ing-1800000000-1", &small_audio)
+        .expect("should build attachment");
+    assert_eq!(built.filename, "voice-ing-1800000000-1.m4a");
+    assert!(built.filename.is_ascii());
     let oversized_audio = dispatch::IngressAudioInput {
         temp_path: dir.join("big.m4a"),
         filename: "big.m4a".to_owned(),
         content_type: "audio/m4a",
+        ext: "m4a",
         size: crate::daemon_config::DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES + 1,
         bytes: vec![0u8; 16],
     };
-    assert!(dispatch::build_audio_code_attachment(&ctx, &oversized_audio).is_none());
+    assert!(
+        dispatch::build_audio_code_attachment(&ctx, "ing-1800000000-2", &oversized_audio).is_none()
+    );
 
     // 7. Verify ExternalIngress L1 owner-ping sets replied_user=false, flags=0, allowed_mentions=[owner].
     let notify = crate::daemon::clone::CloneTurnNotifyMode::ExternalIngress {
@@ -1268,5 +1297,629 @@ fn screen_header_exact_emoji_clone_truncation_ambiguity_and_domain_guards() {
     assert!(!sanitized.contains('\x07'));
     assert!(!sanitized.contains('\r'));
 
+    // 10. Real-device Apple Vision OCR artifacts: emoji misread as CJK + tight `-`/`•` + fullwidth brackets.
+    let mut ocr_aliases = aliases.clone();
+    ocr_aliases
+        .entry("builder".to_owned())
+        .or_default()
+        .push("测试星".to_owned());
+    for noisy_hdr in [
+        "＜ #豳-工匠〉",
+        "#率•工匠〉",
+        "＜ #豳-测试星〉",
+        "《#豳_工匠》",
+    ] {
+        let hit = resolve_screen_header(
+            &daemon,
+            &clones,
+            &ocr_aliases,
+            &channel_names,
+            &token,
+            noisy_hdr,
+        )
+        .unwrap_or_else(|| panic!("expected OCR hit for {noisy_hdr:?}"));
+        assert_eq!(hit.actor_or_clone_id(), "builder", "hdr={noisy_hdr:?}");
+    }
+    let clone_ocr = resolve_screen_header(
+        &daemon,
+        &clones,
+        &ocr_aliases,
+        &channel_names,
+        &token,
+        "＜ #豳-路由器排障...〉",
+    )
+    .expect("expected clone OCR truncated hit");
+    assert_eq!(clone_ocr.actor_or_clone_id(), "clone-router");
+    // Channel list server names MUST still miss even with fullwidth brackets.
+    for server_hdr in ["＜ Alpha Server〉", "我的AI总控服务器"] {
+        assert_eq!(
+            resolve_screen_header(
+                &daemon,
+                &clones,
+                &ocr_aliases,
+                &channel_names,
+                &token,
+                server_hdr
+            ),
+            None
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn detects_caf_magic_and_decodes_bounded_chunked_bodies() {
+    use std::io::Cursor;
+    assert_eq!(
+        detect_audio_magic(b"caff\x00\x01\x00\x00desc"),
+        Some(("audio/x-caf", "caf"))
+    );
+
+    let valid = b"5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Ignored: 1\r\n\r\n";
+    let mut cur = Cursor::new(&valid[..]);
+    let out = read_chunked_body(&mut cur, Vec::new(), 64).unwrap();
+    assert_eq!(out, b"hello world");
+
+    let leftover_test = b" world\r\n0\r\n\r\n";
+    let mut cur2 = Cursor::new(&leftover_test[..]);
+    let out2 = read_chunked_body(&mut cur2, b"5\r\nhello\r\n6\r\n".to_vec(), 64).unwrap();
+    assert_eq!(out2, b"hello world");
+
+    let too_big = b"a\r\n0123456789\r\n0\r\n\r\n";
+    let mut cur3 = Cursor::new(&too_big[..]);
+    assert_eq!(
+        read_chunked_body(&mut cur3, Vec::new(), 9).unwrap_err(),
+        (413, "payload_too_large")
+    );
+
+    let bad_hex = b"zz\r\nhi\r\n0\r\n\r\n";
+    let mut cur4 = Cursor::new(&bad_hex[..]);
+    assert_eq!(
+        read_chunked_body(&mut cur4, Vec::new(), 64).unwrap_err(),
+        (400, "bad_chunk_size")
+    );
+
+    let bad_term = b"2\r\nhixx0\r\n\r\n";
+    let mut cur5 = Cursor::new(&bad_term[..]);
+    assert_eq!(
+        read_chunked_body(&mut cur5, Vec::new(), 64).unwrap_err(),
+        (400, "bad_chunk_terminator")
+    );
+
+    let empty = b"0\r\n\r\n";
+    let mut cur6 = Cursor::new(&empty[..]);
+    assert_eq!(
+        read_chunked_body(&mut cur6, Vec::new(), 64).unwrap_err(),
+        (400, "empty_body")
+    );
+}
+
+#[test]
+fn chunked_http_endpoints_and_conflict_rejection_work_end_to_end() {
+    let dir = unique_dir("chunked-e2e");
+    let daemon = build_fixture_daemon(&dir);
+    let secret = b"super-secret-chunked-token-at-least-32-bytes-long!".to_vec();
+    let tok_cfg = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+    let tokens = IngressTokenRegistry::from_fixtures(vec![(tok_cfg, secret.clone())]);
+    let api = Arc::new(
+        DiscordPreview::connect(
+            PreviewHttp::fixture(CaptureJsonMw(Arc::new(Mutex::new(Vec::new())))),
+            Id::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: None,
+        telemetry: Arc::new(crate::daemon::telemetry::DaemonTelemetry::new(&daemon)),
+        socket_path: dir.join("d.sock"),
+        clients: BTreeMap::from([
+            ("coordinator".to_owned(), Arc::clone(&api)),
+            ("builder".to_owned(), Arc::clone(&api)),
+        ]),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::new(CloneRegistry::open(&dir.join("state")).unwrap()),
+        conv_locks: Arc::new(crate::daemon::turn::ConversationLocks::default()),
+        overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+            &dir.join("state"),
+        )),
+        model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        explicit_handbacks: Arc::new(crate::daemon::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(crate::daemon::ask::AskStore::open(&dir.join("state")).unwrap()),
+        session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(crate::daemon::wake::WakeStore::open(&dir.join("state")).unwrap()),
+        image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
+        federation: None,
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+    let state = Arc::new(
+        IngressServerState::new(ctx, Arc::new(TranscriptEchoStore::new()), tokens).unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth_hdr = format!("Bearer {}", String::from_utf8_lossy(&secret));
+    let send_raw = |raw: &[u8]| -> (u16, Value) {
+        let st = Arc::clone(&state);
+        let l = listener.try_clone().unwrap();
+        let h = std::thread::spawn(move || {
+            let (sock, _) = l.accept().unwrap();
+            handle_connection(sock, st);
+        });
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.write_all(raw).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        h.join().unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, serde_json::from_str(body).unwrap())
+    };
+
+    // 1. Valid chunked JSON text request succeeds.
+    let json_bytes = br#"{"text":"hi chunked"}"#;
+    let raw_ok = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        json_bytes.len()
+    );
+    let mut req_ok = raw_ok.into_bytes();
+    req_ok.extend_from_slice(json_bytes);
+    req_ok.extend_from_slice(b"\r\n0\r\n\r\n");
+    let (s_ok, b_ok) = send_raw(&req_ok);
+    assert_eq!(s_ok, 202);
+    assert_eq!(b_ok["accepted"], true);
+
+    // 2. Conflicting Content-Length + Transfer-Encoding rejected with 400.
+    let raw_conflict = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    );
+    let (s_conf, b_conf) = send_raw(raw_conflict.as_bytes());
+    assert_eq!(s_conf, 400);
+    assert_eq!(b_conf["error"], "conflicting_length_headers");
+
+    // 3. Valid chunked raw audio/x-caf request passes magic check.
+    let caf = b"caff\x00\x01\x00\x00desc01234567";
+    let mut req_caf = format!(
+        "POST /v1/ingress/voice HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: audio/x-caf\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        caf.len()
+    )
+    .into_bytes();
+    req_caf.extend_from_slice(caf);
+    req_caf.extend_from_slice(b"\r\n0\r\n\r\n");
+    let (s_caf, b_caf) = send_raw(&req_caf);
+    assert_eq!(s_caf, 202);
+    assert_eq!(b_caf["accepted"], true);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway_loops() {
+    #[derive(Default)]
+    struct WhRecord {
+        method: String,
+        path: String,
+        has_auth: bool,
+        content_type: String,
+        body: Vec<u8>,
+    }
+    struct WebhookMockMw {
+        calls: Arc<Mutex<Vec<WhRecord>>>,
+        list_status: Arc<Mutex<u16>>,
+        exec_status: Arc<Mutex<u16>>,
+        fail_multipart_once: Arc<AtomicBool>,
+    }
+    impl ureq::middleware::Middleware for WebhookMockMw {
+        fn handle(
+            &self,
+            req: ureq::http::Request<ureq::SendBody<'_>>,
+            _next: ureq::middleware::MiddlewareNext<'_>,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let method = req.method().as_str().to_owned();
+            let path_q = req
+                .uri()
+                .path_and_query()
+                .map(|p| p.as_str().to_owned())
+                .unwrap_or_else(|| req.uri().path().to_owned());
+            let has_auth = req.headers().contains_key("authorization");
+            let ct = req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let mut body = Vec::new();
+            let _ = req.into_body().into_reader().read_to_end(&mut body);
+            self.calls.lock().unwrap().push(WhRecord {
+                method: method.clone(),
+                path: path_q.clone(),
+                has_auth,
+                content_type: ct.clone(),
+                body,
+            });
+            if path_q == "/api/v10/users/@me" {
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(r#"{"id":"10","bot":true}"#))
+                    .unwrap());
+            }
+            if method == "GET" && path_q == "/api/v10/users/1" {
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(
+                        r#"{"id":"1","username":"owner","global_name":"OwnerDisplay","avatar":"avhash123"}"#,
+                    ))
+                    .unwrap());
+            }
+            if path_q.ends_with("/webhooks") {
+                let st = *self.list_status.lock().unwrap();
+                if st == 403 {
+                    return Ok(ureq::http::Response::builder()
+                        .status(403)
+                        .body(ureq::Body::builder().data(r#"{"code":50013}"#))
+                        .unwrap());
+                }
+                if method == "GET" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data("[]"))
+                        .unwrap());
+                }
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(
+                        ureq::Body::builder().data(r#"{"id":"7001","token":"wh-secret-token-1"}"#),
+                    )
+                    .unwrap());
+            }
+            if path_q.starts_with("/api/v10/webhooks/7001/") {
+                if ct.starts_with("multipart/form-data")
+                    && self
+                        .fail_multipart_once
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    return Ok(ureq::http::Response::builder()
+                        .status(500)
+                        .body(ureq::Body::builder().data("{}"))
+                        .unwrap());
+                }
+                let st = *self.exec_status.lock().unwrap();
+                if st != 200 {
+                    return Ok(ureq::http::Response::builder()
+                        .status(st)
+                        .body(ureq::Body::builder().data("{}"))
+                        .unwrap());
+                }
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(r#"{"id":"888888"}"#))
+                    .unwrap());
+            }
+            Ok(ureq::http::Response::builder()
+                .status(200)
+                .body(ureq::Body::builder().data(r#"{"id":"777777"}"#))
+                .unwrap())
+        }
+    }
+
+    let calls = Arc::new(Mutex::new(Vec::<WhRecord>::new()));
+    let list_status = Arc::new(Mutex::new(200u16));
+    let exec_status = Arc::new(Mutex::new(200u16));
+    let fail_mp = Arc::new(AtomicBool::new(false));
+    let api = DiscordPreview::connect(
+        PreviewHttp::fixture(WebhookMockMw {
+            calls: Arc::clone(&calls),
+            list_status: Arc::clone(&list_status),
+            exec_status: Arc::clone(&exec_status),
+            fail_multipart_once: Arc::clone(&fail_mp),
+        }),
+        Id::new(10).unwrap(),
+        |_| false,
+    )
+    .unwrap();
+    let echo_store = TranscriptEchoStore::new();
+    let echo_cache = dispatch::IngressEchoCache::new();
+    let att = CodeAttachment {
+        filename: dispatch::safe_ascii_audio_filename("ing-1800000000-1", "m4a"),
+        content_type: "audio/m4a",
+        bytes: b"\x00\x00\x00\x18ftypM4A ok".to_vec(),
+    };
+    let tr = AudioTranscriptResult {
+        text: "测试语音".to_owned(),
+        provider_kind: "gemini_interactions".to_owned(),
+        model: "gemini-3.5-transcribe".to_owned(),
+        duration_secs: Some(12),
+        elapsed_ms: 200,
+        cached: false,
+        truncated: false,
+    };
+
+    // 1. Solo channel creates & executes webhook (no Authorization header, L3, zero mentions, ASCII .m4a).
+    let id1 = send_echo_message(
+        &api,
+        &echo_store,
+        &echo_cache,
+        "builder",
+        Id::new(1).unwrap(),
+        Id::new(200).unwrap(),
+        None,
+        Id::new(200).unwrap(),
+        &tr.text,
+        Some(&tr),
+        true,
+        false,
+        Some(&att),
+        Locale::ZhCn,
+    )
+    .unwrap();
+    assert_eq!(id1.get(), 888888);
+    {
+        let rec = calls.lock().unwrap();
+        let exec = rec
+            .iter()
+            .find(|r| r.path.starts_with("/api/v10/webhooks/7001/"))
+            .expect("webhook executed");
+        assert!(
+            !exec.has_auth,
+            "webhook execute must not send Bot Authorization"
+        );
+        assert!(exec.content_type.starts_with("multipart/form-data"));
+        let raw = String::from_utf8_lossy(&exec.body);
+        assert!(raw.contains("OwnerDisplay · 快捷语音"));
+        assert!(raw.contains("https://cdn.discordapp.com/avatars/1/avhash123.png"));
+        assert!(raw.contains("\"flags\":4096"));
+        assert!(raw.contains("\"parse\":[]"));
+        assert!(raw.contains("voice-ing-1800000000-1.m4a"));
+    }
+
+    // 2. Second solo call reuses cached owner profile AND cached webhook without GET/POST /webhooks.
+    calls.lock().unwrap().clear();
+    let _ = send_echo_message(
+        &api,
+        &echo_store,
+        &echo_cache,
+        "builder",
+        Id::new(1).unwrap(),
+        Id::new(200).unwrap(),
+        None,
+        Id::new(200).unwrap(),
+        &tr.text,
+        Some(&tr),
+        true,
+        false,
+        None,
+        Locale::ZhCn,
+    )
+    .unwrap();
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/api/v10/users/1" || r.path.ends_with("/webhooks"))
+    );
+
+    // 3. Clone thread uses parent channel webhook + `?thread_id=9103`.
+    calls.lock().unwrap().clear();
+    let _ = send_echo_message(
+        &api,
+        &echo_store,
+        &echo_cache,
+        "coordinator",
+        Id::new(1).unwrap(),
+        Id::new(100).unwrap(),
+        Some(Id::new(9103).unwrap()),
+        Id::new(9103).unwrap(),
+        "thread voice",
+        Some(&tr),
+        true,
+        false,
+        None,
+        Locale::ZhCn,
+    )
+    .unwrap();
+    {
+        let rec = calls.lock().unwrap();
+        assert!(
+            rec.iter()
+                .any(|r| r.method == "GET" && r.path == "/api/v10/channels/100/webhooks")
+        );
+        assert!(
+            rec.iter()
+                .any(|r| r.method == "POST" && r.path == "/api/v10/channels/100/webhooks")
+        );
+        assert!(
+            rec.iter()
+                .any(|r| r.path.contains("/webhooks/7001/") && r.path.contains("thread_id=9103"))
+        );
+    }
+
+    // 4. Attachment upload failure retries text-only webhook before degrading to Bot.
+    calls.lock().unwrap().clear();
+    fail_mp.store(true, std::sync::atomic::Ordering::Release);
+    let id_retry = send_echo_message(
+        &api,
+        &echo_store,
+        &echo_cache,
+        "builder",
+        Id::new(1).unwrap(),
+        Id::new(200).unwrap(),
+        None,
+        Id::new(200).unwrap(),
+        &tr.text,
+        Some(&tr),
+        true,
+        false,
+        Some(&att),
+        Locale::ZhCn,
+    )
+    .unwrap();
+    assert_eq!(id_retry.get(), 888888);
+    {
+        let rec = calls.lock().unwrap();
+        let wh_calls: Vec<_> = rec
+            .iter()
+            .filter(|r| r.path.starts_with("/api/v10/webhooks/7001/"))
+            .collect();
+        assert_eq!(wh_calls.len(), 2);
+        assert!(wh_calls[0].content_type.starts_with("multipart/form-data"));
+        assert_eq!(wh_calls[1].content_type, "application/json");
+    }
+
+    // 5. 404 invalidates cached webhook and falls back to owner-attributed Bot echo.
+    calls.lock().unwrap().clear();
+    *exec_status.lock().unwrap() = 404;
+    let id_404 = send_echo_message(
+        &api,
+        &echo_store,
+        &echo_cache,
+        "builder",
+        Id::new(1).unwrap(),
+        Id::new(200).unwrap(),
+        None,
+        Id::new(200).unwrap(),
+        &tr.text,
+        Some(&tr),
+        true,
+        false,
+        Some(&att),
+        Locale::ZhCn,
+    )
+    .unwrap();
+    assert_eq!(id_404.get(), 777777);
+    {
+        let rec = calls.lock().unwrap();
+        let bot_post = rec
+            .iter()
+            .find(|r| r.path == "/api/v10/channels/200/messages")
+            .expect("bot fallback sent");
+        let raw = String::from_utf8_lossy(&bot_post.body);
+        assert!(raw.contains("OwnerDisplay（快捷语音 · 12s）"));
+    }
+
+    // 6. 403 Missing Manage Webhooks caches cooldown and skips `/webhooks` on subsequent call.
+    calls.lock().unwrap().clear();
+    *list_status.lock().unwrap() = 403;
+    let id_403a = send_echo_message(
+        &api,
+        &echo_store,
+        &echo_cache,
+        "builder",
+        Id::new(1).unwrap(),
+        Id::new(300).unwrap(),
+        None,
+        Id::new(300).unwrap(),
+        &tr.text,
+        Some(&tr),
+        true,
+        false,
+        None,
+        Locale::ZhCn,
+    )
+    .unwrap();
+    assert_eq!(id_403a.get(), 777777);
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path == "/api/v10/channels/300/webhooks")
+    );
+
+    calls.lock().unwrap().clear();
+    let id_403b = send_echo_message(
+        &api,
+        &echo_store,
+        &echo_cache,
+        "builder",
+        Id::new(1).unwrap(),
+        Id::new(300).unwrap(),
+        None,
+        Id::new(300).unwrap(),
+        &tr.text,
+        Some(&tr),
+        true,
+        false,
+        None,
+        Locale::ZhCn,
+    )
+    .unwrap();
+    assert_eq!(id_403b.get(), 777777);
+    assert!(
+        !calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.path.ends_with("/webhooks"))
+    );
+
+    // 7. Loop prevention: gateway filters reject webhook MESSAGE_CREATE frames on solo & clone routes.
+    let wh_frame = json!({
+        "t": "MESSAGE_CREATE",
+        "d": {
+            "id": "9999999999",
+            "guild_id": "3",
+            "channel_id": "200",
+            "webhook_id": "7001",
+            "author": {"id": "7001", "bot": true, "username": "OwnerDisplay · 快捷语音"},
+            "content": "> hello",
+            "attachments": [],
+            "mentions": [],
+            "edited_timestamp": null
+        }
+    });
+    assert!(
+        crate::lane_runtime::select_solo_or_delegate_inbound(
+            &wh_frame,
+            Id::new(3).unwrap(),
+            Id::new(200).unwrap(),
+            Id::new(1).unwrap(),
+            Id::new(20).unwrap(),
+            &BTreeSet::new(),
+            0,
+        )
+        .is_none()
+    );
+    let dir = unique_dir("wh-loop");
+    let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+    clones
+        .insert(mk_headless_clone(
+            "clone-wh-1",
+            "coordinator",
+            100,
+            9200,
+            "Webhook Test",
+            "personal",
+            dir.clone(),
+        ))
+        .unwrap();
+    let mut wh_clone_frame = wh_frame;
+    wh_clone_frame["d"]["channel_id"] = json!("9200");
+    assert!(
+        crate::daemon::clone::select_clone_thread_inbound(
+            &wh_clone_frame,
+            &clones,
+            Id::new(3).unwrap(),
+            Id::new(1).unwrap(),
+            "coordinator",
+        )
+        .is_none()
+    );
     let _ = fs::remove_dir_all(&dir);
 }

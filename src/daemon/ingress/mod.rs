@@ -20,7 +20,7 @@ use auth::{
     AuthBurstTracker, IdempotencyCache, IngressLimiter, IngressTokenRegistry, LimitDecision,
     extract_bearer_token,
 };
-use dispatch::{IngressAudioInput, IngressDispatchJob, process_ingress_job};
+use dispatch::{IngressAudioInput, IngressDispatchJob, IngressEchoCache, process_ingress_job};
 use router::{RouteResolution, resolve_default_target, resolve_ingress_route};
 use serde_json::{Value, json};
 use std::{
@@ -64,6 +64,9 @@ pub fn detect_audio_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> 
     }
     if bytes.starts_with(b"fLaC") {
         return Some(("audio/flac", "flac"));
+    }
+    if bytes.starts_with(b"caff") {
+        return Some(("audio/x-caf", "caf"));
     }
     if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
         return Some(("audio/webm", "webm"));
@@ -191,6 +194,7 @@ pub(crate) fn parse_multipart_form(content_type: &str, body: &[u8]) -> Result<Pa
 pub(crate) struct IngressServerState {
     pub(crate) ctx: Arc<DesktopIpcContext>,
     pub(crate) echo_store: Arc<TranscriptEchoStore>,
+    pub(crate) echo_cache: Arc<IngressEchoCache>,
     pub(crate) tokens: IngressTokenRegistry,
     pub(crate) limiter: IngressLimiter,
     pub(crate) idempotency: IdempotencyCache,
@@ -210,6 +214,7 @@ impl IngressServerState {
         Ok(Self {
             ctx,
             echo_store,
+            echo_cache: Arc::new(IngressEchoCache::new()),
             tokens,
             limiter,
             idempotency: IdempotencyCache::default(),
@@ -294,7 +299,54 @@ fn write_json_response(
     let _ = stream.shutdown(Shutdown::Write);
 }
 
-type ParsedHttpHead = (String, String, BTreeMap<String, String>, Vec<u8>);
+fn sanitize_log_ascii(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii() && !c.is_ascii_control())
+        .take(max_len)
+        .collect()
+}
+
+fn sanitize_content_type_for_log(raw: &str) -> String {
+    let base = raw.split(';').next().unwrap_or("").trim();
+    sanitize_log_ascii(base, 64)
+}
+
+fn emit_ingress_rejected(
+    status: u16,
+    error: &str,
+    path: Option<&str>,
+    content_type: Option<&str>,
+    content_length: Option<u64>,
+) {
+    let _ = crate::daemon::emit(json!({
+        "ingress_rejected": true,
+        "status": status,
+        "error": error,
+        "path": path.map(|p| sanitize_log_ascii(p, 128)),
+        "content_type": content_type.map(sanitize_content_type_for_log),
+        "content_length": content_length,
+    }));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reject_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    extra_header: Option<(&str, &str)>,
+    error: &str,
+    path: Option<&str>,
+    content_type: Option<&str>,
+    content_length: Option<u64>,
+) {
+    emit_ingress_rejected(status, error, path, content_type, content_length);
+    write_json_response(stream, status, extra_header, &json!({"error": error}));
+}
+
+type ParsedHttpHead = (String, String, BTreeMap<String, String>, Vec<u8>, bool);
+
+const MAX_CHUNK_LINE_BYTES: usize = 128;
+const MAX_CHUNKS: usize = 8192;
+const MAX_TRAILER_BYTES: usize = 4096;
 
 fn read_headers(
     stream: &mut TcpStream,
@@ -335,14 +387,162 @@ fn read_headers(
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
-    if headers
-        .get("transfer-encoding")
-        .is_some_and(|v| !v.is_empty())
-    {
-        return Err((400, "chunked_forbidden"));
-    }
+    let is_chunked = match headers.get("transfer-encoding").map(|s| s.trim()) {
+        None | Some("") => false,
+        Some(v) if v.eq_ignore_ascii_case("chunked") => {
+            if headers.contains_key("content-length") {
+                return Err((400, "conflicting_length_headers"));
+            }
+            true
+        }
+        Some(_) => return Err((400, "unsupported_transfer_encoding")),
+    };
     let leftover = buf[header_end + 4..].to_vec();
-    Ok((method.to_owned(), path, headers, leftover))
+    Ok((method.to_owned(), path, headers, leftover, is_chunked))
+}
+
+struct PrefetchReader<'a, R: Read> {
+    reader: &'a mut R,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a, R: Read> PrefetchReader<'a, R> {
+    fn new(reader: &'a mut R, leftover: Vec<u8>) -> Self {
+        Self {
+            reader,
+            buf: leftover,
+            pos: 0,
+        }
+    }
+
+    fn fill(&mut self) -> std::result::Result<usize, (u16, &'static str)> {
+        if self.pos < self.buf.len() {
+            return Ok(self.buf.len() - self.pos);
+        }
+        self.buf.clear();
+        self.pos = 0;
+        let mut tmp = [0u8; 8192];
+        let n = self
+            .reader
+            .read(&mut tmp)
+            .map_err(|_| (400, "body_read_error"))?;
+        if n > 0 {
+            self.buf.extend_from_slice(&tmp[..n]);
+        }
+        Ok(n)
+    }
+
+    fn read_crlf_line(
+        &mut self,
+        max_len: usize,
+    ) -> std::result::Result<Vec<u8>, (u16, &'static str)> {
+        let mut line = Vec::new();
+        loop {
+            if self.pos >= self.buf.len() && self.fill()? == 0 {
+                return Err((400, "truncated_chunk"));
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            line.push(b);
+            if line.len() > max_len {
+                return Err((400, "chunk_line_too_long"));
+            }
+            if line.ends_with(b"\r\n") {
+                line.truncate(line.len() - 2);
+                return Ok(line);
+            }
+        }
+    }
+
+    fn read_exact_vec(
+        &mut self,
+        len: usize,
+        out: &mut Vec<u8>,
+    ) -> std::result::Result<(), (u16, &'static str)> {
+        let mut rem = len;
+        while rem > 0 {
+            if self.pos >= self.buf.len() && self.fill()? == 0 {
+                return Err((400, "truncated_chunk"));
+            }
+            let avail = self.buf.len() - self.pos;
+            let take = avail.min(rem);
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            rem -= take;
+        }
+        Ok(())
+    }
+
+    fn expect_crlf(&mut self) -> std::result::Result<(), (u16, &'static str)> {
+        let mut term = [0u8; 2];
+        let mut got = 0usize;
+        while got < 2 {
+            if self.pos >= self.buf.len() && self.fill()? == 0 {
+                return Err((400, "truncated_chunk"));
+            }
+            term[got] = self.buf[self.pos];
+            self.pos += 1;
+            got += 1;
+        }
+        if term != *b"\r\n" {
+            return Err((400, "bad_chunk_terminator"));
+        }
+        Ok(())
+    }
+}
+
+/// Strictly bounded HTTP/1.1 `Transfer-Encoding: chunked` decoder enforcing `max_body`
+/// before buffering oversized chunks.
+pub(crate) fn read_chunked_body<R: Read>(
+    reader: &mut R,
+    leftover: Vec<u8>,
+    max_body: usize,
+) -> std::result::Result<Vec<u8>, (u16, &'static str)> {
+    let mut pr = PrefetchReader::new(reader, leftover);
+    let mut out = Vec::new();
+    let mut chunks = 0usize;
+    loop {
+        chunks += 1;
+        if chunks > MAX_CHUNKS {
+            return Err((400, "too_many_chunks"));
+        }
+        let line = pr.read_crlf_line(MAX_CHUNK_LINE_BYTES)?;
+        let size_part = line
+            .split(|&b| b == b';')
+            .next()
+            .unwrap_or(&[])
+            .trim_ascii();
+        if size_part.is_empty() || !size_part.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err((400, "bad_chunk_size"));
+        }
+        let size_str = std::str::from_utf8(size_part).map_err(|_| (400, "bad_chunk_size"))?;
+        let chunk_size =
+            usize::from_str_radix(size_str, 16).map_err(|_| (413, "payload_too_large"))?;
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let tline = pr.read_crlf_line(MAX_TRAILER_BYTES)?;
+                if tline.is_empty() {
+                    break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(tline.len() + 2);
+                if trailer_bytes > MAX_TRAILER_BYTES {
+                    return Err((413, "trailers_too_large"));
+                }
+            }
+            break;
+        }
+        if chunk_size > max_body || out.len().saturating_add(chunk_size) > max_body {
+            return Err((413, "payload_too_large"));
+        }
+        pr.read_exact_vec(chunk_size, &mut out)?;
+        pr.expect_crlf()?;
+    }
+    if out.is_empty() {
+        return Err((400, "empty_body"));
+    }
+    Ok(out)
 }
 
 fn read_body(
@@ -426,10 +626,11 @@ fn dispatch_with_optional_wait(
         let resp = build_accepted_response(&req_id, &target, route_source, guild_id);
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
+        let cache_bg = Arc::clone(&state.echo_cache);
         let _ = thread::Builder::new()
             .name(format!("ingress-worker-{req_id}"))
             .spawn(move || {
-                process_ingress_job(&ctx_bg, &echo_bg, job, |_, _| {});
+                process_ingress_job(&ctx_bg, &echo_bg, &cache_bg, job, |_, _| {});
             });
         return resp;
     }
@@ -438,10 +639,11 @@ fn dispatch_with_optional_wait(
         let resp = build_accepted_response(&req_id, &fallback_target, "deferred", guild_id);
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
+        let cache_bg = Arc::clone(&state.echo_cache);
         let _ = thread::Builder::new()
             .name(format!("ingress-worker-{req_id}"))
             .spawn(move || {
-                process_ingress_job(&ctx_bg, &echo_bg, job, |_, _| {});
+                process_ingress_job(&ctx_bg, &echo_bg, &cache_bg, job, |_, _| {});
             });
         return resp;
     }
@@ -453,10 +655,11 @@ fn dispatch_with_optional_wait(
     let pair_bg = Arc::clone(&pair);
     let ctx_bg = Arc::clone(&state.ctx);
     let echo_bg = Arc::clone(&state.echo_store);
+    let cache_bg = Arc::clone(&state.echo_cache);
     let _ = thread::Builder::new()
         .name(format!("ingress-worker-{req_id}"))
         .spawn(move || {
-            process_ingress_job(&ctx_bg, &echo_bg, job, move |resolved, src| {
+            process_ingress_job(&ctx_bg, &echo_bg, &cache_bg, job, move |resolved, src| {
                 let (lock, cvar) = &*pair_bg;
                 if let Ok(mut g) = lock.lock() {
                     *g = Some((resolved, src));
@@ -498,23 +701,38 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
     let started = Instant::now();
     let _ = stream.set_read_timeout(Some(SERVER_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(SERVER_IO_TIMEOUT));
-    let (method, path, headers, leftover) = match read_headers(&mut stream) {
+    let (method, path, headers, leftover, is_chunked) = match read_headers(&mut stream) {
         Ok(v) => v,
         Err((status, code)) => {
-            write_json_response(&mut stream, status, None, &json!({"error": code}));
+            reject_json_response(&mut stream, status, None, code, None, None, None);
             return;
         }
     };
+    let req_ct = headers.get("content-type").map(String::as_str);
+    let req_cl = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<u64>().ok());
     if !matches!(path.as_str(), PATH_INGRESS_VOICE | PATH_INGRESS_TEXT) {
-        write_json_response(&mut stream, 404, None, &json!({"error": "not_found"}));
+        reject_json_response(
+            &mut stream,
+            404,
+            None,
+            "not_found",
+            Some(&path),
+            req_ct,
+            req_cl,
+        );
         return;
     }
     if method != "POST" {
-        write_json_response(
+        reject_json_response(
             &mut stream,
             405,
             None,
-            &json!({"error": "method_not_allowed"}),
+            "method_not_allowed",
+            Some(&path),
+            req_ct,
+            req_cl,
         );
         return;
     }
@@ -525,7 +743,15 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             let ctx_bg = Arc::clone(&state.ctx);
             let _ = thread::spawn(move || dispatch::emit_auth_burst_alert(&ctx_bg, count));
         }
-        write_json_response(&mut stream, 401, None, &json!({"error": "unauthorized"}));
+        reject_json_response(
+            &mut stream,
+            401,
+            None,
+            "unauthorized",
+            Some(&path),
+            req_ct,
+            req_cl,
+        );
         return;
     };
     let Some(token) = state.tokens.authenticate(presented) else {
@@ -533,34 +759,19 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             let ctx_bg = Arc::clone(&state.ctx);
             let _ = thread::spawn(move || dispatch::emit_auth_burst_alert(&ctx_bg, count));
         }
-        write_json_response(&mut stream, 401, None, &json!({"error": "unauthorized"}));
+        reject_json_response(
+            &mut stream,
+            401,
+            None,
+            "unauthorized",
+            Some(&path),
+            req_ct,
+            req_cl,
+        );
         return;
     };
     state.auth_burst.record_success();
 
-    let content_len = match headers.get("content-length") {
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) => n,
-            Err(_) => {
-                write_json_response(
-                    &mut stream,
-                    400,
-                    None,
-                    &json!({"error": "bad_content_length"}),
-                );
-                return;
-            }
-        },
-        None => {
-            write_json_response(
-                &mut stream,
-                400,
-                None,
-                &json!({"error": "missing_content_length"}),
-            );
-            return;
-        }
-    };
     let max_audio = state
         .ctx
         .daemon
@@ -574,23 +785,73 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
     } else {
         (max_audio as usize).saturating_add(64 * 1024)
     };
-    if content_len == 0 || content_len > max_body {
-        write_json_response(
-            &mut stream,
-            413,
-            None,
-            &json!({"error": "payload_too_large"}),
-        );
-        return;
-    }
-
-    let body = match read_body(&mut stream, leftover, content_len) {
-        Ok(b) => b,
-        Err((status, code)) => {
-            write_json_response(&mut stream, status, None, &json!({"error": code}));
+    let body = if is_chunked {
+        match read_chunked_body(&mut stream, leftover, max_body) {
+            Ok(b) => b,
+            Err((status, code)) => {
+                reject_json_response(&mut stream, status, None, code, Some(&path), req_ct, None);
+                return;
+            }
+        }
+    } else {
+        let content_len = match headers.get("content-length") {
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => {
+                    reject_json_response(
+                        &mut stream,
+                        400,
+                        None,
+                        "bad_content_length",
+                        Some(&path),
+                        req_ct,
+                        None,
+                    );
+                    return;
+                }
+            },
+            None => {
+                reject_json_response(
+                    &mut stream,
+                    400,
+                    None,
+                    "missing_content_length",
+                    Some(&path),
+                    req_ct,
+                    None,
+                );
+                return;
+            }
+        };
+        if content_len == 0 || content_len > max_body {
+            reject_json_response(
+                &mut stream,
+                413,
+                None,
+                "payload_too_large",
+                Some(&path),
+                req_ct,
+                Some(content_len as u64),
+            );
             return;
         }
+        match read_body(&mut stream, leftover, content_len) {
+            Ok(b) => b,
+            Err((status, code)) => {
+                reject_json_response(
+                    &mut stream,
+                    status,
+                    None,
+                    code,
+                    Some(&path),
+                    req_ct,
+                    Some(content_len as u64),
+                );
+                return;
+            }
+        }
     };
+    let body_len = Some(body.len() as u64);
 
     let content_type = headers
         .get("content-type")
@@ -598,7 +859,15 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         .unwrap_or("");
     let default_wait = state.ctx.daemon.hot_ingress_wait_route_ms();
     let Some(fallback_target) = resolve_default_target(&state.ctx.daemon, &token) else {
-        write_json_response(&mut stream, 403, None, &json!({"error": "forbidden"}));
+        reject_json_response(
+            &mut stream,
+            403,
+            None,
+            "forbidden",
+            Some(&path),
+            req_ct,
+            body_len,
+        );
         return;
     };
     let aliases = state.ctx.daemon.hot_ingress_aliases();
@@ -617,16 +886,27 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             .trim()
             .to_ascii_lowercase();
         if base_ct != "application/json" {
-            write_json_response(
+            reject_json_response(
                 &mut stream,
                 415,
                 None,
-                &json!({"error": "unsupported_media_type"}),
+                "unsupported_media_type",
+                Some(&path),
+                req_ct,
+                body_len,
             );
             return;
         }
         let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
-            write_json_response(&mut stream, 400, None, &json!({"error": "bad_json"}));
+            reject_json_response(
+                &mut stream,
+                400,
+                None,
+                "bad_json",
+                Some(&path),
+                req_ct,
+                body_len,
+            );
             return;
         };
         let Some(text) = payload["text"]
@@ -634,7 +914,15 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
-            write_json_response(&mut stream, 400, None, &json!({"error": "empty_text"}));
+            reject_json_response(
+                &mut stream,
+                400,
+                None,
+                "empty_text",
+                Some(&path),
+                req_ct,
+                body_len,
+            );
             return;
         };
         let idem_key = payload["idempotency_key"]
@@ -681,11 +969,27 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         );
         let (pre_resolved, route_source, eff_text) = match resolution {
             Some(RouteResolution::ExplicitForbidden) => {
-                write_json_response(&mut stream, 403, None, &json!({"error": "forbidden"}));
+                reject_json_response(
+                    &mut stream,
+                    403,
+                    None,
+                    "forbidden",
+                    Some(&path),
+                    req_ct,
+                    body_len,
+                );
                 return;
             }
             Some(RouteResolution::DomainDenied { .. }) => {
-                write_json_response(&mut stream, 403, None, &json!({"error": "forbidden"}));
+                reject_json_response(
+                    &mut stream,
+                    403,
+                    None,
+                    "forbidden",
+                    Some(&path),
+                    req_ct,
+                    body_len,
+                );
                 return;
             }
             Some(RouteResolution::Matched {
@@ -711,11 +1015,14 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                     retry_after_secs,
                 } => {
                     let ra = retry_after_secs.to_string();
-                    write_json_response(
+                    reject_json_response(
                         &mut stream,
                         429,
                         Some(("Retry-After", &ra)),
-                        &json!({"error": reason}),
+                        reason,
+                        Some(&path),
+                        req_ct,
+                        body_len,
                     );
                     return;
                 }
@@ -748,11 +1055,27 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
     let (audio_bytes, raw_filename, explicit_target, screen_header, idem_key, wait_ms) =
         if lower_ct.trim_start().starts_with("multipart/form-data") {
             let Ok(form) = parse_multipart_form(content_type, &body) else {
-                write_json_response(&mut stream, 400, None, &json!({"error": "bad_multipart"}));
+                reject_json_response(
+                    &mut stream,
+                    400,
+                    None,
+                    "bad_multipart",
+                    Some(&path),
+                    req_ct,
+                    body_len,
+                );
                 return;
             };
             let Some(ab) = form.audio_bytes.filter(|b| !b.is_empty()) else {
-                write_json_response(&mut stream, 400, None, &json!({"error": "missing_audio"}));
+                reject_json_response(
+                    &mut stream,
+                    400,
+                    None,
+                    "missing_audio",
+                    Some(&path),
+                    req_ct,
+                    body_len,
+                );
                 return;
             };
             let tgt = form
@@ -790,30 +1113,39 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                 .min(crate::daemon_config::MAX_INGRESS_WAIT_ROUTE_MS);
             (body, None, hdr_target, None, hdr_idem, wait)
         } else {
-            write_json_response(
+            reject_json_response(
                 &mut stream,
                 415,
                 None,
-                &json!({"error": "unsupported_media_type"}),
+                "unsupported_media_type",
+                Some(&path),
+                req_ct,
+                body_len,
             );
             return;
         };
 
     if audio_bytes.len() as u64 > max_audio {
-        write_json_response(
+        reject_json_response(
             &mut stream,
             413,
             None,
-            &json!({"error": "payload_too_large"}),
+            "payload_too_large",
+            Some(&path),
+            req_ct,
+            Some(audio_bytes.len() as u64),
         );
         return;
     }
     let Some((mime, ext)) = detect_audio_magic(&audio_bytes) else {
-        write_json_response(
+        reject_json_response(
             &mut stream,
             415,
             None,
-            &json!({"error": "unsupported_media_type"}),
+            "unsupported_media_type",
+            Some(&path),
+            req_ct,
+            Some(audio_bytes.len() as u64),
         );
         return;
     };
@@ -842,7 +1174,15 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                 ..
             }) => Some((target, route_source)),
             _ => {
-                write_json_response(&mut stream, 403, None, &json!({"error": "forbidden"}));
+                reject_json_response(
+                    &mut stream,
+                    403,
+                    None,
+                    "forbidden",
+                    Some(&path),
+                    req_ct,
+                    Some(audio_bytes.len() as u64),
+                );
                 return;
             }
         }
@@ -872,11 +1212,14 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             retry_after_secs,
         } => {
             let ra = retry_after_secs.to_string();
-            write_json_response(
+            reject_json_response(
                 &mut stream,
                 429,
                 Some(("Retry-After", &ra)),
-                &json!({"error": reason}),
+                reason,
+                Some(&path),
+                req_ct,
+                Some(audio_bytes.len() as u64),
             );
             return;
         }
@@ -886,21 +1229,27 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
     let temp_path = match safe_temp_audio_path(&state.ctx.daemon.config.state_dir, &req_id, ext) {
         Ok(p) => p,
         Err(_) => {
-            write_json_response(
+            reject_json_response(
                 &mut stream,
                 503,
                 None,
-                &json!({"error": "storage_unavailable"}),
+                "storage_unavailable",
+                Some(&path),
+                req_ct,
+                Some(audio_bytes.len() as u64),
             );
             return;
         }
     };
     if write_temp_audio(&temp_path, &audio_bytes).is_err() {
-        write_json_response(
+        reject_json_response(
             &mut stream,
             503,
             None,
-            &json!({"error": "storage_unavailable"}),
+            "storage_unavailable",
+            Some(&path),
+            req_ct,
+            Some(audio_bytes.len() as u64),
         );
         return;
     }
@@ -920,6 +1269,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             temp_path,
             filename,
             content_type: mime,
+            ext,
             size,
             bytes: audio_bytes,
         }),
@@ -1003,7 +1353,7 @@ pub(crate) fn spawn_ingress_server(
                     continue;
                 };
                 if state.active_conns.load(Ordering::Acquire) >= MAX_CONCURRENT_CONNS {
-                    write_json_response(&mut stream, 503, None, &json!({"error": "server_busy"}));
+                    reject_json_response(&mut stream, 503, None, "server_busy", None, None, None);
                     continue;
                 }
                 state.active_conns.fetch_add(1, Ordering::AcqRel);

@@ -563,6 +563,132 @@ impl PreviewHttp {
         result["body"] = json!(String::from_utf8(data).ok()?);
         Some(result)
     }
+
+    /// Single non-retried webhook execute POST without bot `Authorization` header
+    /// (Discord authenticates webhook executions using the secret token in the URL path).
+    fn send_webhook_post(
+        &self,
+        path: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        large_upload: bool,
+    ) -> Option<Value> {
+        let agent = if large_upload {
+            self.upload_agent
+                .as_ref()
+                .or(self.post_agent.as_ref())
+                .unwrap_or(&self.agent)
+        } else {
+            self.post_agent.as_ref().unwrap_or(&self.agent)
+        };
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("https://discord.com/api/v10{path}"))
+            .header("Content-Type", content_type)
+            .body(body)
+            .ok()?;
+        let mut reply = agent.run(request).ok()?;
+        let status = reply.status().as_u16();
+        let mut result = json!({"status": status});
+        if status == 204 {
+            return Some(result);
+        }
+        if (400..=599).contains(&status) {
+            if let Ok(data) = reply.body_mut().with_config().limit(4096).read_to_vec()
+                && let Some(code) = extract_discord_code_from_bytes(&data)
+            {
+                result["discord_code"] = json!(code);
+            }
+            return Some(result);
+        }
+        if !matches!(status, 200 | 201) {
+            return None;
+        }
+        let data = reply
+            .body_mut()
+            .with_config()
+            .limit(65536)
+            .read_to_vec()
+            .ok()?;
+        result["body"] = json!(String::from_utf8(data).ok()?);
+        Some(result)
+    }
+}
+
+pub(crate) const VOICE_ECHO_WEBHOOK_NAME: &str = "BatonBird Voice Echo";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiscordUserProfile {
+    pub(crate) display_name: String,
+    pub(crate) avatar_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChannelWebhookCreds {
+    pub(crate) id: String,
+    pub(crate) token: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WebhookResolveOutcome {
+    Ready(ChannelWebhookCreds),
+    Forbidden,
+    Transient,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum WebhookSendOutcome {
+    Sent(NonZeroU64),
+    NotFoundOrInvalid,
+    Failed,
+}
+
+fn sanitize_discord_webhook_username(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    let mut out = String::new();
+    for ch in trimmed.chars() {
+        if out.chars().count() >= 80 {
+            break;
+        }
+        out.push(ch);
+    }
+    // Avoid Discord-reserved webhook username substrings ("clyde", "discord").
+    let lower = out.to_ascii_lowercase();
+    if lower.contains("discord") || lower.contains("clyde") {
+        let mut safe = out;
+        for banned in ["discord", "Discord", "DISCORD", "clyde", "Clyde", "CLYDE"] {
+            safe = safe.replace(banned, "User");
+        }
+        safe = safe.chars().take(80).collect();
+        let t = safe.trim();
+        return if t.is_empty() {
+            "Voice Echo".to_owned()
+        } else {
+            t.to_owned()
+        };
+    }
+    let t = out.trim();
+    if t.is_empty() {
+        "Voice Echo".to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+fn valid_webhook_id(raw: &str) -> bool {
+    !raw.is_empty() && raw.len() <= 32 && raw.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn valid_webhook_token(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 256
+        && !raw
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '?' | '#'))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2515,6 +2641,201 @@ impl DiscordPreview {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
+    }
+
+    /// Best-effort single non-retried read of a Discord user's display name and avatar URL
+    /// (`GET /users/{user_id}`).
+    pub(crate) fn fetch_user_profile(&self, user_id: NonZeroU64) -> Option<DiscordUserProfile> {
+        let path = format!("/users/{user_id}");
+        let resp = self.http.send_list_get(&path)?;
+        if resp["status"].as_u64() != Some(200) {
+            return None;
+        }
+        let body = resp["body"].as_str()?;
+        let parsed = crate::turn_stream::decode_json(body.as_bytes()).ok()?;
+        let display_name = parsed["global_name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                parsed["username"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })?
+            .to_owned();
+        let avatar_url = parsed["avatar"]
+            .as_str()
+            .map(str::trim)
+            .filter(|h| {
+                !h.is_empty()
+                    && h.len() <= 128
+                    && h.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            })
+            .map(|h| format!("https://cdn.discordapp.com/avatars/{user_id}/{h}.png"));
+        Some(DiscordUserProfile {
+            display_name,
+            avatar_url,
+        })
+    }
+
+    /// Find an existing named channel webhook or create one (`GET/POST /channels/{ch}/webhooks`).
+    /// Never logs webhook tokens.
+    pub(crate) fn resolve_or_create_channel_webhook(
+        &self,
+        channel: NonZeroU64,
+        name: &str,
+    ) -> WebhookResolveOutcome {
+        let path = format!("/channels/{channel}/webhooks");
+        let Some(resp) = self.http.send_list_get(&path) else {
+            return WebhookResolveOutcome::Transient;
+        };
+        let status = resp["status"].as_u64().unwrap_or(0);
+        if matches!(status, 401 | 403) {
+            return WebhookResolveOutcome::Forbidden;
+        }
+        if status != 200 {
+            return WebhookResolveOutcome::Transient;
+        }
+        let Some(body) = resp["body"].as_str() else {
+            return WebhookResolveOutcome::Transient;
+        };
+        let Ok(list) = crate::turn_stream::decode_json(body.as_bytes()) else {
+            return WebhookResolveOutcome::Transient;
+        };
+        if let Some(arr) = list.as_array() {
+            for item in arr {
+                if item["name"].as_str() == Some(name)
+                    && let (Some(id), Some(token)) = (
+                        item["id"].as_str().filter(|s| valid_webhook_id(s)),
+                        item["token"].as_str().filter(|s| valid_webhook_token(s)),
+                    )
+                {
+                    return WebhookResolveOutcome::Ready(ChannelWebhookCreds {
+                        id: id.to_owned(),
+                        token: token.to_owned(),
+                    });
+                }
+            }
+        }
+        let Ok(create_body) = serde_json::to_vec(&json!({"name": name})) else {
+            return WebhookResolveOutcome::Transient;
+        };
+        let Some(created) = self.http.send_post(&path, create_body) else {
+            return WebhookResolveOutcome::Transient;
+        };
+        let create_status = created["status"].as_u64().unwrap_or(0);
+        if matches!(create_status, 401 | 403) {
+            return WebhookResolveOutcome::Forbidden;
+        }
+        if !matches!(create_status, 200 | 201) {
+            return WebhookResolveOutcome::Transient;
+        }
+        let Some(cbody) = created["body"].as_str() else {
+            return WebhookResolveOutcome::Transient;
+        };
+        let Ok(obj) = crate::turn_stream::decode_json(cbody.as_bytes()) else {
+            return WebhookResolveOutcome::Transient;
+        };
+        match (
+            obj["id"].as_str().filter(|s| valid_webhook_id(s)),
+            obj["token"].as_str().filter(|s| valid_webhook_token(s)),
+        ) {
+            (Some(id), Some(token)) => WebhookResolveOutcome::Ready(ChannelWebhookCreds {
+                id: id.to_owned(),
+                token: token.to_owned(),
+            }),
+            _ => WebhookResolveOutcome::Transient,
+        }
+    }
+
+    /// Execute a Discord channel webhook message (`POST /webhooks/{id}/{token}?wait=true`)
+    /// with L3 flags, disabled mentions, optional thread target, components, and attachments.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_webhook_message(
+        &self,
+        creds: &ChannelWebhookCreds,
+        target_channel: NonZeroU64,
+        thread_id: Option<NonZeroU64>,
+        username: &str,
+        avatar_url: Option<&str>,
+        text: &str,
+        flags: u64,
+        components: &[Value],
+        attachments: &[CodeAttachment],
+    ) -> WebhookSendOutcome {
+        if !valid_webhook_id(&creds.id)
+            || !valid_webhook_token(&creds.token)
+            || text.trim().is_empty()
+            || text.encode_utf16().count() > 2000
+            || text.contains('\0')
+            || text.trim() == "NO_REPLY"
+        {
+            return WebhookSendOutcome::Failed;
+        }
+        let mut path = format!("/webhooks/{}/{}?wait=true", creds.id, creds.token);
+        if let Some(tid) = thread_id {
+            path.push_str(&format!("&thread_id={tid}"));
+        }
+        if !components.is_empty() {
+            path.push_str("&with_components=true");
+        }
+        let mut payload = json!({
+            "content": text,
+            "username": sanitize_discord_webhook_username(username),
+            "flags": flags,
+            "allowed_mentions": { "parse": [] },
+        });
+        if let Some(url) = avatar_url.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["avatar_url"] = json!(url);
+        }
+        if !components.is_empty() {
+            payload["components"] = Value::Array(components.to_vec());
+        }
+        let Ok(payload_bytes) = serde_json::to_vec(&payload) else {
+            return WebhookSendOutcome::Failed;
+        };
+        let resp = if attachments.is_empty() {
+            self.http
+                .send_webhook_post(&path, "application/json", payload_bytes, false)
+        } else {
+            let total_file_bytes: usize = attachments.iter().map(|f| f.bytes.len()).sum();
+            let Some((boundary, body)) = build_multipart_body(&payload_bytes, attachments) else {
+                return WebhookSendOutcome::Failed;
+            };
+            let ct = format!("multipart/form-data; boundary={boundary}");
+            self.http.send_webhook_post(
+                &path,
+                &ct,
+                body,
+                total_file_bytes > LARGE_UPLOAD_THRESHOLD_BYTES,
+            )
+        };
+        let Some(resp) = resp else {
+            return WebhookSendOutcome::Failed;
+        };
+        let status = resp["status"].as_u64().unwrap_or(0);
+        if matches!(status, 401 | 404) {
+            return WebhookSendOutcome::NotFoundOrInvalid;
+        }
+        if !matches!(status, 200 | 201) {
+            return WebhookSendOutcome::Failed;
+        }
+        let Some(raw) = resp["body"].as_str() else {
+            return WebhookSendOutcome::Failed;
+        };
+        let Ok(ack) = crate::turn_stream::decode_json(raw.as_bytes()) else {
+            return WebhookSendOutcome::Failed;
+        };
+        match ack["id"]
+            .as_str()
+            .and_then(|s| s.parse::<NonZeroU64>().ok())
+            .filter(|id| *id > target_channel)
+        {
+            Some(id) => WebhookSendOutcome::Sent(id),
+            None => WebhookSendOutcome::Failed,
+        }
     }
 
     /// Fetch an owner message authoritatively with structured error reporting

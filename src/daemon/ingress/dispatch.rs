@@ -1,7 +1,8 @@
 //! End-to-end execution for accepted External Voice Ingress requests:
-//! STT -> 4-tier routing -> L3 silent Discord echo (optional `.m4a` <= 9.5 MiB with
-//! graceful text-only fallback) -> direct internal dispatch (desktop auto-reply or
-//! headless turn / mid-turn Steer) -> async side-channel retention & temp cleanup.
+//! STT -> 4-tier routing -> L3 silent Discord echo (Owner-branded Channel Webhook with
+//! graceful Owner-attributed Bot fallback; optional ASCII-named `.m4a` <= 9.5 MiB with
+//! text-only fallback) -> direct internal dispatch (desktop auto-reply or headless turn /
+//! mid-turn Steer) -> async side-channel retention & temp cleanup.
 use super::{
     auth::SoftWarnInfo,
     router::{
@@ -24,20 +25,156 @@ use crate::{
     lane_runtime::AttachmentMeta,
     live_trace::now_epoch_secs,
     presentation::CodeAttachment,
-    preview::DiscordPreview,
+    preview::{
+        ChannelWebhookCreds, DiscordPreview, DiscordUserProfile, VOICE_ECHO_WEBHOOK_NAME,
+        WebhookResolveOutcome, WebhookSendOutcome,
+    },
 };
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     num::NonZeroU64 as Id,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+const OWNER_PROFILE_HIT_TTL: Duration = Duration::from_secs(3600);
+const OWNER_PROFILE_MISS_TTL: Duration = Duration::from_secs(300);
+const WEBHOOK_FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const WEBHOOK_TRANSIENT_COOLDOWN: Duration = Duration::from_secs(30);
+
+enum CachedWebhookEntry {
+    Ready(ChannelWebhookCreds),
+    DeniedUntil(Instant),
+}
+
+/// In-memory cache for the owner's Discord profile and per-channel echo webhook credentials.
+#[derive(Default)]
+pub(crate) struct IngressEchoCache {
+    owner_profile: Mutex<Option<(Instant, Option<DiscordUserProfile>)>>,
+    webhooks: Mutex<BTreeMap<(String, u64), CachedWebhookEntry>>,
+}
+
+impl IngressEchoCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get_or_fetch_owner_profile(
+        &self,
+        api: &DiscordPreview,
+        owner_id: Id,
+    ) -> Option<DiscordUserProfile> {
+        let now = Instant::now();
+        if let Ok(g) = self.owner_profile.lock()
+            && let Some((expires_at, ref prof)) = *g
+            && expires_at > now
+        {
+            return prof.clone();
+        }
+        let fetched = api.fetch_user_profile(owner_id);
+        let ttl = if fetched.is_some() {
+            OWNER_PROFILE_HIT_TTL
+        } else {
+            OWNER_PROFILE_MISS_TTL
+        };
+        if let Ok(mut g) = self.owner_profile.lock() {
+            *g = Some((now + ttl, fetched.clone()));
+        }
+        fetched
+    }
+
+    pub(crate) fn resolve_webhook(
+        &self,
+        api: &DiscordPreview,
+        actor_key: &str,
+        parent_channel: Id,
+    ) -> Option<ChannelWebhookCreds> {
+        let key = (actor_key.to_owned(), parent_channel.get());
+        let now = Instant::now();
+        if let Ok(mut g) = self.webhooks.lock()
+            && let Some(entry) = g.get(&key)
+        {
+            match entry {
+                CachedWebhookEntry::Ready(creds) => return Some(creds.clone()),
+                CachedWebhookEntry::DeniedUntil(until) if *until > now => return None,
+                CachedWebhookEntry::DeniedUntil(_) => {
+                    g.remove(&key);
+                }
+            }
+        }
+        match api.resolve_or_create_channel_webhook(parent_channel, VOICE_ECHO_WEBHOOK_NAME) {
+            WebhookResolveOutcome::Ready(creds) => {
+                if let Ok(mut g) = self.webhooks.lock() {
+                    g.insert(key, CachedWebhookEntry::Ready(creds.clone()));
+                }
+                Some(creds)
+            }
+            WebhookResolveOutcome::Forbidden => {
+                if let Ok(mut g) = self.webhooks.lock() {
+                    g.insert(
+                        key,
+                        CachedWebhookEntry::DeniedUntil(now + WEBHOOK_FORBIDDEN_COOLDOWN),
+                    );
+                }
+                let _ = crate::daemon::emit(json!({
+                    "ingress_webhook_forbidden": true,
+                    "channel": parent_channel.get(),
+                }));
+                None
+            }
+            WebhookResolveOutcome::Transient => {
+                if let Ok(mut g) = self.webhooks.lock() {
+                    g.insert(
+                        key,
+                        CachedWebhookEntry::DeniedUntil(now + WEBHOOK_TRANSIENT_COOLDOWN),
+                    );
+                }
+                None
+            }
+        }
+    }
+
+    pub(crate) fn invalidate_webhook(&self, actor_key: &str, parent_channel: u64) {
+        if let Ok(mut g) = self.webhooks.lock() {
+            g.remove(&(actor_key.to_owned(), parent_channel));
+        }
+    }
+}
+
+/// Produce a strictly ASCII-safe multipart filename so non-ASCII mobile filenames
+/// (e.g. localized iOS recordings with spaces) never trip `build_multipart_body`.
+pub(crate) fn safe_ascii_audio_filename(request_id: &str, ext: &str) -> String {
+    let safe_id: String = request_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(48)
+        .collect();
+    let id_part = if safe_id.is_empty() {
+        "audio"
+    } else {
+        safe_id.as_str()
+    };
+    let safe_ext: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .take(10)
+        .collect();
+    let ext_part = if safe_ext.is_empty() {
+        "m4a"
+    } else {
+        safe_ext.as_str()
+    };
+    format!("voice-{id_part}.{ext_part}")
+}
 
 pub(crate) struct IngressAudioInput {
     pub(crate) temp_path: PathBuf,
     pub(crate) filename: String,
     pub(crate) content_type: &'static str,
+    pub(crate) ext: &'static str,
     pub(crate) size: u64,
     pub(crate) bytes: Vec<u8>,
 }
@@ -55,10 +192,82 @@ pub(crate) struct IngressDispatchJob {
     pub(crate) started: Instant,
 }
 
+fn clip_blockquote_for_header(header: &str, text: &str) -> String {
+    let max_body_utf16 = 1950usize.saturating_sub(header.encode_utf16().count() + 1);
+    let trimmed = text.trim();
+    let mut body = String::new();
+    let mut used = 0usize;
+    for line in trimmed.lines() {
+        let prefix = if body.is_empty() { "> " } else { "\n> " };
+        let pu = prefix.encode_utf16().count();
+        if used + pu >= max_body_utf16 {
+            break;
+        }
+        body.push_str(prefix);
+        used += pu;
+        for ch in line.chars() {
+            let cu = ch.len_utf16();
+            if used + cu > max_body_utf16 {
+                return format!("{header}\n{body}");
+            }
+            body.push(ch);
+            used += cu;
+        }
+    }
+    if body.is_empty() {
+        format!("{header}\n> ...")
+    } else {
+        format!("{header}\n{body}")
+    }
+}
+
+fn format_owner_fallback_echo(
+    owner_name: &str,
+    text: &str,
+    audio_transcript: Option<&AudioTranscriptResult>,
+    is_audio: bool,
+    is_steer: bool,
+    locale: Locale,
+) -> String {
+    let dur_suffix = audio_transcript
+        .and_then(|t| t.duration_secs)
+        .map(|s| format!(" · {s}s"))
+        .unwrap_or_default();
+    let header = match (is_audio, is_steer, locale) {
+        (true, false, Locale::ZhCn) => format!("-# 🎙️ {owner_name}（快捷语音{dur_suffix}）"),
+        (true, true, Locale::ZhCn) => {
+            format!("-# 🎙️ {owner_name}（快捷语音{dur_suffix} · 已融入当前回合）")
+        }
+        (true, false, Locale::En) => format!("-# 🎙️ {owner_name} (Voice ingress{dur_suffix})"),
+        (true, true, Locale::En) => {
+            format!("-# 🎙️ {owner_name} (Voice ingress{dur_suffix} · steered)")
+        }
+        (false, false, Locale::ZhCn) => format!("-# ⌨️ {owner_name}（快捷输入）"),
+        (false, true, Locale::ZhCn) => format!("-# ⌨️ {owner_name}（快捷输入 · 已融入当前回合）"),
+        (false, false, Locale::En) => format!("-# ⌨️ {owner_name} (Quick input)"),
+        (false, true, Locale::En) => format!("-# ⌨️ {owner_name} (Quick input · steered)"),
+    };
+    clip_blockquote_for_header(&header, text)
+}
+
+fn format_webhook_echo_username(owner_name: &str, is_audio: bool, locale: Locale) -> String {
+    match (is_audio, locale) {
+        (true, Locale::ZhCn) => format!("{owner_name} · 快捷语音"),
+        (true, Locale::En) => format!("{owner_name} · Voice"),
+        (false, Locale::ZhCn) => format!("{owner_name} · 快捷输入"),
+        (false, Locale::En) => format!("{owner_name} · Quick Input"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_echo_message(
     api: &DiscordPreview,
     echo_store: &TranscriptEchoStore,
+    echo_cache: &IngressEchoCache,
+    actor_key: &str,
+    owner_id: Id,
+    parent_channel: Id,
+    thread_id: Option<Id>,
     channel: Id,
     text: &str,
     audio_transcript: Option<&AudioTranscriptResult>,
@@ -67,37 +276,125 @@ pub(crate) fn send_echo_message(
     attachment: Option<&CodeAttachment>,
     locale: Locale,
 ) -> Option<Id> {
-    let (content, components) = if is_audio
-        && let Some(tr) = audio_transcript
-        && let Some(pair) =
-            media::build_transcript_echo_payload(echo_store, channel.get(), tr, is_steer, locale)
-    {
-        pair
-    } else {
-        let header = match (is_audio, is_steer, locale) {
-            (true, true, Locale::ZhCn) => "-# 🎙️ 快捷语音（已融入当前回合）",
-            (true, true, Locale::En) => "-# 🎙️ Voice ingress (steered into active turn)",
-            (true, false, Locale::ZhCn) => "-# 🎙️ 快捷语音",
-            (true, false, Locale::En) => "-# 🎙️ Voice ingress",
-            (false, true, Locale::ZhCn) => "-# ⌨️ 快捷输入（已融入当前回合）",
-            (false, true, Locale::En) => "-# ⌨️ Quick input (steered into active turn)",
-            (false, false, Locale::ZhCn) => "-# ⌨️ 快捷输入",
-            (false, false, Locale::En) => "-# ⌨️ Quick input",
+    let profile = echo_cache.get_or_fetch_owner_profile(api, owner_id);
+    let owner_name = profile
+        .as_ref()
+        .map(|p| p.display_name.as_str())
+        .unwrap_or_else(|| locale.pick("Owner", "主人"));
+    let avatar_url = profile.as_ref().and_then(|p| p.avatar_url.as_deref());
+    let att_slice = attachment.map(std::slice::from_ref).unwrap_or(&[]);
+
+    // Plan A: Owner-branded Channel Webhook (`BatonBird Voice Echo`, L3 silent, zero mentions).
+    if let Some(creds) = echo_cache.resolve_webhook(api, actor_key, parent_channel) {
+        let username = format_webhook_echo_username(owner_name, is_audio, locale);
+        let (wh_content, wh_components) = if is_audio
+            && let Some(tr) = audio_transcript
+            && let Some(pair) = media::build_transcript_echo_payload(
+                echo_store,
+                channel.get(),
+                tr,
+                is_steer,
+                locale,
+            ) {
+            pair
+        } else if is_steer {
+            let hdr = match (is_audio, locale) {
+                (true, Locale::ZhCn) => "-# 🎙️ 已融入当前回合",
+                (true, Locale::En) => "-# 🎙️ Steered into active turn",
+                (false, Locale::ZhCn) => "-# ⌨️ 已融入当前回合",
+                (false, Locale::En) => "-# ⌨️ Steered into active turn",
+            };
+            (clip_blockquote_for_header(hdr, text), Vec::new())
+        } else {
+            let body: String = text.trim().chars().take(1800).collect();
+            let quoted: String = body
+                .lines()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            (quoted, Vec::new())
         };
-        let body: String = text.trim().chars().take(1800).collect();
-        let quoted: String = body
-            .lines()
-            .map(|l| format!("> {l}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        (format!("{header}\n{quoted}"), Vec::new())
-    };
+        match api.send_webhook_message(
+            &creds,
+            channel,
+            thread_id,
+            &username,
+            avatar_url,
+            &wh_content,
+            FLAG_SUPPRESS_NOTIFICATIONS,
+            &wh_components,
+            att_slice,
+        ) {
+            WebhookSendOutcome::Sent(mid) => return Some(mid),
+            WebhookSendOutcome::NotFoundOrInvalid => {
+                echo_cache.invalidate_webhook(actor_key, parent_channel.get());
+                let _ = crate::daemon::emit(json!({
+                    "ingress_webhook_fallback": true,
+                    "channel": channel.get(),
+                    "reason": "webhook_invalid",
+                }));
+            }
+            WebhookSendOutcome::Failed => {
+                if let Some(att) = attachment {
+                    let _ = crate::daemon::emit(json!({
+                        "ingress_audio_echo_fallback": true,
+                        "channel": channel.get(),
+                        "bytes": att.bytes.len(),
+                    }));
+                    match api.send_webhook_message(
+                        &creds,
+                        channel,
+                        thread_id,
+                        &username,
+                        avatar_url,
+                        &wh_content,
+                        FLAG_SUPPRESS_NOTIFICATIONS,
+                        &wh_components,
+                        &[],
+                    ) {
+                        WebhookSendOutcome::Sent(mid) => return Some(mid),
+                        WebhookSendOutcome::NotFoundOrInvalid => {
+                            echo_cache.invalidate_webhook(actor_key, parent_channel.get());
+                            let _ = crate::daemon::emit(json!({
+                                "ingress_webhook_fallback": true,
+                                "channel": channel.get(),
+                                "reason": "webhook_invalid",
+                            }));
+                        }
+                        WebhookSendOutcome::Failed => {
+                            let _ = crate::daemon::emit(json!({
+                                "ingress_webhook_fallback": true,
+                                "channel": channel.get(),
+                                "reason": "webhook_send_failed",
+                            }));
+                        }
+                    }
+                } else {
+                    let _ = crate::daemon::emit(json!({
+                        "ingress_webhook_fallback": true,
+                        "channel": channel.get(),
+                        "reason": "webhook_send_failed",
+                    }));
+                }
+            }
+        }
+    }
+
+    // Plan B: Graceful Bot fallback with explicit Owner-attributed header.
+    let fallback_content = format_owner_fallback_echo(
+        owner_name,
+        text,
+        audio_transcript,
+        is_audio,
+        is_steer,
+        locale,
+    );
     if let Some(att) = attachment {
         if let Some(mid) = api.send_standalone_with_components_and_attachments(
             channel,
-            &content,
+            &fallback_content,
             FLAG_SUPPRESS_NOTIFICATIONS,
-            &components,
+            &[],
             std::slice::from_ref(att),
         ) {
             return Some(mid);
@@ -110,9 +407,9 @@ pub(crate) fn send_echo_message(
     }
     api.send_standalone_with_components_and_attachments(
         channel,
-        &content,
+        &fallback_content,
         FLAG_SUPPRESS_NOTIFICATIONS,
-        &components,
+        &[],
         &[],
     )
 }
@@ -304,6 +601,7 @@ fn enqueue_desktop_ingress(
 
 pub(crate) fn build_audio_code_attachment(
     ctx: &DesktopIpcContext,
+    request_id: &str,
     audio: &IngressAudioInput,
 ) -> Option<CodeAttachment> {
     if !ctx.daemon.hot_ingress_echo_audio() {
@@ -320,7 +618,7 @@ pub(crate) fn build_audio_code_attachment(
         return None;
     }
     Some(CodeAttachment {
-        filename: audio.filename.clone(),
+        filename: safe_ascii_audio_filename(request_id, audio.ext),
         content_type: audio.content_type,
         bytes: audio.bytes.clone(),
     })
@@ -331,6 +629,7 @@ pub(crate) fn build_audio_code_attachment(
 pub(crate) fn process_ingress_job(
     ctx: &Arc<DesktopIpcContext>,
     echo_store: &Arc<TranscriptEchoStore>,
+    echo_cache: &Arc<IngressEchoCache>,
     job: IngressDispatchJob,
     on_route_resolved: impl FnOnce(Option<ResolvedIngressTarget>, &'static str),
 ) {
@@ -531,7 +830,14 @@ pub(crate) fn process_ingress_job(
     let audio_att = job
         .audio
         .as_ref()
-        .and_then(|a| build_audio_code_attachment(ctx, a));
+        .and_then(|a| build_audio_code_attachment(ctx, &job.request_id, a));
+    let owner_id = ctx.daemon.config.owner;
+    let parent_channel_id = Id::new(target.webhook_parent_channel_id()).unwrap_or(channel_id);
+    let thread_id = target.webhook_thread_id().and_then(Id::new);
+    let webhook_actor_key = match &target {
+        ResolvedIngressTarget::SoloRoute { actor_key, .. } => actor_key.as_str(),
+        ResolvedIngressTarget::ActiveClone { owner_bot, .. } => owner_bot.as_str(),
+    };
 
     match &target {
         ResolvedIngressTarget::SoloRoute {
@@ -552,6 +858,11 @@ pub(crate) fn process_ingress_job(
             let echo_msg_id = send_echo_message(
                 &api,
                 echo_store,
+                echo_cache,
+                webhook_actor_key,
+                owner_id,
+                parent_channel_id,
+                thread_id,
                 channel_id,
                 &final_prompt,
                 audio_transcript.as_ref(),
@@ -603,6 +914,11 @@ pub(crate) fn process_ingress_job(
             let echo_msg_id = send_echo_message(
                 &api,
                 echo_store,
+                echo_cache,
+                webhook_actor_key,
+                owner_id,
+                parent_channel_id,
+                thread_id,
                 channel_id,
                 &final_prompt,
                 audio_transcript.as_ref(),

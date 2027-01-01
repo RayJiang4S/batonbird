@@ -47,6 +47,7 @@ pub enum ResolvedIngressTarget {
         clone_id: String,
         owner_bot: String,
         display_name: String,
+        parent_channel: u64,
         thread_id: u64,
         trust_domain: String,
         is_desktop_proxy: bool,
@@ -73,6 +74,20 @@ impl ResolvedIngressTarget {
         match self {
             Self::SoloRoute { channel_id, .. } => *channel_id,
             Self::ActiveClone { thread_id, .. } => *thread_id,
+        }
+    }
+
+    pub fn webhook_parent_channel_id(&self) -> u64 {
+        match self {
+            Self::SoloRoute { channel_id, .. } => *channel_id,
+            Self::ActiveClone { parent_channel, .. } => *parent_channel,
+        }
+    }
+
+    pub fn webhook_thread_id(&self) -> Option<u64> {
+        match self {
+            Self::SoloRoute { .. } => None,
+            Self::ActiveClone { thread_id, .. } => Some(*thread_id),
         }
     }
 
@@ -136,6 +151,7 @@ fn clone_to_target(rec: &CloneRecord) -> ResolvedIngressTarget {
         clone_id: rec.clone_id.clone(),
         owner_bot: rec.owner_bot.clone(),
         display_name: rec.name.clone(),
+        parent_channel: rec.parent_channel,
         thread_id: rec.thread_id,
         trust_domain: rec.trust_domain.clone(),
         is_desktop_proxy: rec.desktop_actor.is_some(),
@@ -221,9 +237,15 @@ fn is_header_chrome_char(c: char) -> bool {
                 | '‹'
                 | '«'
                 | '←'
+                | '＜'
+                | '〈'
+                | '《'
                 | '>'
                 | '›'
                 | '»'
+                | '＞'
+                | '〉'
+                | '》'
                 | '|'
                 | '·'
                 | '•'
@@ -243,9 +265,9 @@ fn strip_header_chrome(raw: &str) -> &str {
 }
 
 fn extract_truncated_prefix(raw: &str) -> Option<String> {
-    let trimmed = raw
-        .trim()
-        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '>' | '›' | '»'));
+    let trimmed = raw.trim().trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '>' | '›' | '»' | '＞' | '〉' | '》')
+    });
     let has_ellipsis = trimmed.ends_with("...")
         || trimmed.ends_with('…')
         || trimmed.ends_with('⋯')
@@ -282,6 +304,13 @@ fn split_ui_separator_segments(line: &str) -> Vec<&str> {
     parts
 }
 
+fn split_tight_channel_segments(frag: &str) -> Vec<&str> {
+    frag.split(['-', '·', '•', '・', '_'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn extract_header_segments(cleaned: &str) -> (Vec<String>, Vec<String>) {
     let mut exact_norms = Vec::new();
     let mut truncated_prefixes = Vec::new();
@@ -300,8 +329,14 @@ fn extract_header_segments(cleaned: &str) -> (Vec<String>, Vec<String>) {
             continue;
         }
         push_candidate(line);
+        for seg in split_tight_channel_segments(strip_header_chrome(line)) {
+            push_candidate(seg);
+        }
         if let Some((_, after_hash)) = line.split_once('#') {
             push_candidate(after_hash);
+            for seg in split_tight_channel_segments(strip_header_chrome(after_hash)) {
+                push_candidate(seg);
+            }
             for seg in split_ui_separator_segments(after_hash) {
                 push_candidate(seg);
             }

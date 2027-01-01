@@ -4351,7 +4351,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
             clones: vec![
                 RemoteCloneSummary {
                     clone_id: "clone-work-tech".to_owned(),
-                    name: "技术支持".to_owned(),
+                    name: "工单协助".to_owned(),
                     owner_bot: "workdesk".to_owned(),
                     thread_id: 9601,
                     parent_channel: 500,
@@ -4365,7 +4365,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
                 },
                 RemoteCloneSummary {
                     clone_id: "clone-work-oncall".to_owned(),
-                    name: "日常 Oncall".to_owned(),
+                    name: "值班 Patrol".to_owned(),
                     owner_bot: "workdesk".to_owned(),
                     thread_id: 9602,
                     parent_channel: 500,
@@ -4403,20 +4403,20 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
         },
     }];
 
-    // 1. Glued and space-separated leading icon OCR noise on 4-char `技术支持` and `日常 Oncall`
+    // 1. Glued and space-separated leading icon OCR noise on 4-char `工单协助` and `值班 Patrol`
     //    with no-`#` Discord iOS subtitle `•远端工位` / `💼·远端工位`.
     for (hdr, expected_id) in [
         (
-            "11:33 巴\n今技术支持〉\n•远端工位",
+            "11:33 巴\n今工单协助〉\n•远端工位",
             "node-work:clone-work-tech",
         ),
         (
-            "11:33 巴\n彡 技术支持 >\n•远端工位",
+            "11:33 巴\n彡 工单协助 >\n•远端工位",
             "node-work:clone-work-tech",
         ),
-        ("乡 技术支持 >\n💼·远端工位", "node-work:clone-work-tech"),
+        ("乡 工单协助 >\n💼·远端工位", "node-work:clone-work-tech"),
         (
-            "11:33 巴\n今日常 Oncall〉\n•远端工位",
+            "11:33 巴\n今值班 Patrol〉\n•远端工位",
             "node-work:clone-work-oncall",
         ),
     ] {
@@ -4443,7 +4443,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
         assert_eq!(diag.remote_clones_seen, 3);
     }
 
-    // 2. 10% tight crop where subtitle is cut off still hits unique `技术支持` clone.
+    // 2. 10% tight crop where subtitle is cut off still hits unique `工单协助` clone.
     let (tight_hit, tight_diag) = router::resolve_screen_header_with_remotes_diag(
         &daemon,
         &clones,
@@ -4451,7 +4451,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
         &aliases,
         &channel_names,
         &full_tok,
-        "11:33 巴\n今技术支持〉",
+        "11:33 巴\n今工单协助〉",
     );
     assert_eq!(
         tight_hit.as_ref().map(|t| t.target_id_for_response()),
@@ -4500,7 +4500,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
     assert!(pref_diag.hdr_thread);
     assert_eq!(pref_diag.hdr_hit, "clone_prefix");
 
-    // 5. Same-name `技术支持` clones across different parent channels disambiguate via
+    // 5. Same-name `工单协助` clones across different parent channels disambiguate via
     //    `parent_channel_hint`, and fail closed (`None`) when the subtitle is absent.
     clones
         .insert(mk_headless_clone(
@@ -4508,7 +4508,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
             "builder",
             200,
             9701,
-            "技术支持",
+            "工单协助",
             "personal",
             dir.join("local-tech"),
         ))
@@ -4520,7 +4520,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
         &aliases,
         &channel_names,
         &full_tok,
-        "今技术支持〉\n•远端工位",
+        "今工单协助〉\n•远端工位",
     );
     assert_eq!(
         rem_disamb.as_ref().map(|t| t.target_id_for_response()),
@@ -4533,7 +4533,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
         &aliases,
         &channel_names,
         &full_tok,
-        "今技术支持〉\n•蓝星工坊",
+        "今工单协助〉\n•蓝星工坊",
     );
     assert_eq!(
         loc_disamb.as_ref().map(|t| t.target_id_for_response()),
@@ -4546,7 +4546,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
         &aliases,
         &channel_names,
         &full_tok,
-        "今技术支持〉",
+        "今工单协助〉",
     );
     assert!(
         ambig_hit.is_none(),
@@ -4579,7 +4579,7 @@ fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
         &aliases,
         &channel_names,
         &personal_tok,
-        "11:33 巴\n技术支持 >\n•远端工位",
+        "11:33 巴\n工单协助 >\n•远端工位",
     );
     assert!(denied_hit.is_none());
     assert!(denied_diag.hdr_thread);
@@ -4711,7 +4711,7 @@ fn apple_vision_ocr_fullwidth_hash_separators_glued_solo_dual_icon_and_bullet_el
                 },
                 RemoteCloneSummary {
                     clone_id: "clone-short-1".to_owned(),
-                    name: "技术支持".to_owned(),
+                    name: "工单协助".to_owned(),
                     owner_bot: "workdesk".to_owned(),
                     thread_id: 9803,
                     parent_channel: 700,
@@ -4834,7 +4834,7 @@ fn apple_vision_ocr_fullwidth_hash_separators_glued_solo_dual_icon_and_bullet_el
         &aliases,
         &channel_names,
         &token,
-        "三留8技术支持\n•远端工位",
+        "三留8工单协助\n•远端工位",
     );
     assert!(short_triple_miss.is_none());
     assert!(short_triple_diag.hdr_thread);

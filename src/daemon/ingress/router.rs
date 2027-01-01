@@ -477,6 +477,25 @@ fn is_status_bar_token(tok: &str) -> bool {
     )
 }
 
+fn looks_like_clock_token(tok: &str) -> bool {
+    let trimmed = tok.trim_matches(|c: char| {
+        is_header_chrome_char(c) || matches!(c, '%' | '.' | '+' | '(' | ')' | '[' | ']')
+    });
+    let Some((hh, mm)) = trimmed.split_once(':').or_else(|| trimmed.split_once('：')) else {
+        return false;
+    };
+    if !(1..=2).contains(&hh.len()) || mm.len() != 2 {
+        return false;
+    }
+    if !hh.bytes().all(|b| b.is_ascii_digit()) || !mm.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(
+        (hh.parse::<u8>(), mm.parse::<u8>()),
+        (Ok(h), Ok(m)) if h <= 23 && m <= 59
+    )
+}
+
 fn is_status_bar_or_noise_line(line: &str) -> bool {
     if strip_header_chrome(line).is_empty()
         || normalize_match_key(line).chars().count() < 2
@@ -484,7 +503,16 @@ fn is_status_bar_or_noise_line(line: &str) -> bool {
     {
         return true;
     }
-    line.split_whitespace().all(is_status_bar_token)
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if let Some((first, rest)) = tokens.split_first()
+        && looks_like_clock_token(first)
+        && rest
+            .iter()
+            .all(|tok| is_status_bar_token(tok) || strip_header_chrome(tok).chars().count() <= 1)
+    {
+        return true;
+    }
+    tokens.into_iter().all(is_status_bar_token)
 }
 
 fn looks_like_channel_ref_line(line: &str) -> bool {
@@ -501,25 +529,252 @@ fn looks_like_channel_ref_line(line: &str) -> bool {
     s.starts_with('#')
 }
 
-/// Detect a multi-line Discord Thread header (`<non-noise title line(s)>\n#<parent channel>`).
-/// When detected, callers must restrict matching strictly to active local clones and return
-/// `None` on miss rather than falling back to the `#parent` solo route.
-fn extract_thread_title_lines(cleaned: &str) -> Option<Vec<&str>> {
-    let lines: Vec<&str> = cleaned
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let chan_idx = lines.iter().position(|l| looks_like_channel_ref_line(l))?;
-    if chan_idx == 0 {
-        return None;
+/// Zero-plaintext diagnostic metadata describing how `screen_header` was classified.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenHeaderDiag {
+    pub(crate) hdr_present: bool,
+    pub(crate) hdr_lines: usize,
+    pub(crate) hdr_thread: bool,
+    pub(crate) hdr_hit: &'static str,
+    pub(crate) remote_clones_seen: usize,
+}
+
+impl ScreenHeaderDiag {
+    pub(crate) fn absent(remote_clones_seen: usize) -> Self {
+        Self {
+            hdr_present: false,
+            hdr_lines: 0,
+            hdr_thread: false,
+            hdr_hit: "none",
+            remote_clones_seen,
+        }
     }
-    let title_lines: Vec<&str> = lines[..chan_idx]
+}
+
+pub(crate) fn count_allowed_remote_clones(
+    remote_nodes: &[SameOwnerNodeProjection],
+    token: &IngressTokenConfig,
+) -> usize {
+    let mut count = 0usize;
+    for proj in remote_nodes {
+        for c in &proj.snapshot.clones {
+            let target = remote_clone_to_target(&proj.node_id, proj.connected, c);
+            if is_target_allowed_for_token(&target, token) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+fn collect_all_routable_solo_targets(
+    daemon: &ValidatedDaemon,
+    remote_nodes: &[SameOwnerNodeProjection],
+) -> (Vec<ResolvedIngressTarget>, BTreeSet<String>) {
+    let local_solo = collect_active_solo_targets(daemon);
+    let local_actors: BTreeSet<String> = local_solo
+        .iter()
+        .map(|t| t.actor_or_clone_id().to_owned())
+        .collect();
+    let mut all_solo = local_solo;
+    for proj in remote_nodes {
+        for r in proj.snapshot.routes.iter().filter(|r| r.ingress_routable) {
+            all_solo.push(remote_route_to_target(&proj.node_id, proj.connected, r));
+        }
+    }
+    (all_solo, local_actors)
+}
+
+fn extract_solo_line_norms(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |frag: &str| {
+        let norm = normalize_match_key(strip_header_chrome(frag));
+        if norm.chars().count() >= 2 {
+            push_unique(&mut out, norm);
+        }
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+    push(trimmed);
+    if let Some(rest) = strip_leading_icon_prefix(trimmed) {
+        push(rest);
+    }
+    if let Some((_, after_hash)) = trimmed.split_once('#') {
+        push(after_hash);
+        if let Some(rest) = strip_leading_icon_prefix(after_hash) {
+            push(rest);
+        }
+        for seg in split_ui_separator_segments(after_hash) {
+            push(seg);
+        }
+    }
+    for seg in split_ui_separator_segments(trimmed) {
+        push(seg);
+    }
+    out
+}
+
+fn match_solo_targets_for_norms<'a>(
+    solo_targets: &'a [ResolvedIngressTarget],
+    local_actors: &BTreeSet<String>,
+    aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
+    norms: &[String],
+) -> Vec<&'a ResolvedIngressTarget> {
+    let mut best_solo_len = 0usize;
+    let mut solo_matches: Vec<&'a ResolvedIngressTarget> = Vec::new();
+    for t in solo_targets {
+        let mut candidates = vec![
+            t.display_name().to_owned(),
+            t.actor_or_clone_id().to_owned(),
+        ];
+        match t {
+            ResolvedIngressTarget::SoloRoute { lane_key, .. } => {
+                candidates.push(lane_key.clone());
+                if let Some(ch_name) = channel_names.get(&t.channel_id()) {
+                    candidates.push(ch_name.clone());
+                }
+                if let Some(extra) = aliases.get(t.actor_or_clone_id()) {
+                    candidates.extend(extra.iter().cloned());
+                }
+            }
+            ResolvedIngressTarget::RemoteSoloRoute {
+                node_id,
+                lane_key,
+                actor_key,
+                channel_name,
+                ..
+            } => {
+                candidates.push(lane_key.clone());
+                if let Some(ch_name) = channel_name {
+                    candidates.push(ch_name.clone());
+                } else if let Some(ch_name) = channel_names.get(&t.channel_id()) {
+                    candidates.push(ch_name.clone());
+                }
+                let q_key = format!("{node_id}:{actor_key}");
+                if let Some(extra) = aliases.get(&q_key) {
+                    candidates.extend(extra.iter().cloned());
+                }
+                if !local_actors.contains(actor_key)
+                    && let Some(extra) = aliases.get(actor_key)
+                {
+                    candidates.extend(extra.iter().cloned());
+                }
+            }
+            _ => {}
+        }
+        for cand in candidates {
+            let cn = normalize_match_key(&cand);
+            if cn.chars().count() < 2 {
+                continue;
+            }
+            if norms.iter().any(|seg| seg == &cn) {
+                push_ranked_match(&mut best_solo_len, &mut solo_matches, t, cn.chars().count());
+            }
+        }
+    }
+    solo_matches
+}
+
+/// Detect either an explicit `#channel` Thread header or an implicit Discord iOS no-`#`
+/// two-line Thread header (`<title>\n<parent channel subtitle>`).
+/// Returns `(is_thread_header, candidate_title_lines, optional_parent_channel_hint)`.
+fn detect_thread_header<'a>(
+    all_lines: &[&'a str],
+    all_solo: &[ResolvedIngressTarget],
+    local_actors: &BTreeSet<String>,
+    aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
+) -> (bool, Vec<&'a str>, Option<u64>) {
+    // Layer 1: explicit `#` / `in #` / `在 #` parent channel line.
+    if let Some(chan_idx) = all_lines
+        .iter()
+        .position(|l| looks_like_channel_ref_line(l))
+        && chan_idx > 0
+    {
+        let title_lines: Vec<&str> = all_lines[..chan_idx]
+            .iter()
+            .copied()
+            .filter(|l| !is_status_bar_or_noise_line(l))
+            .collect();
+        if !title_lines.is_empty() {
+            let sub_norms = extract_solo_line_norms(all_lines[chan_idx]);
+            let hits = match_solo_targets_for_norms(
+                all_solo,
+                local_actors,
+                aliases,
+                channel_names,
+                &sub_norms,
+            );
+            let parent_hint = (hits.len() == 1).then(|| hits[0].channel_id());
+            return (true, title_lines, parent_hint);
+        }
+    }
+
+    // Layer 2: implicit Discord iOS Thread subtitle without `#` (e.g. `💼·Channel`).
+    let meaningful: Vec<&str> = all_lines
         .iter()
         .copied()
         .filter(|l| !is_status_bar_or_noise_line(l))
         .collect();
-    (!title_lines.is_empty()).then_some(title_lines)
+    if meaningful.len() >= 2 && !looks_like_channel_ref_line(meaningful[0]) {
+        let first_norms = extract_solo_line_norms(meaningful[0]);
+        let first_hits = match_solo_targets_for_norms(
+            all_solo,
+            local_actors,
+            aliases,
+            channel_names,
+            &first_norms,
+        );
+        if first_hits.is_empty() {
+            for (sub_idx, sub_line) in meaningful.iter().enumerate().take(3).skip(1) {
+                let sub_norms = extract_solo_line_norms(sub_line);
+                let hits = match_solo_targets_for_norms(
+                    all_solo,
+                    local_actors,
+                    aliases,
+                    channel_names,
+                    &sub_norms,
+                );
+                if !hits.is_empty() {
+                    let parent_hint = (hits.len() == 1).then(|| hits[0].channel_id());
+                    return (true, meaningful[..sub_idx].to_vec(), parent_hint);
+                }
+            }
+        }
+    }
+
+    (false, all_lines.to_vec(), None)
+}
+
+/// Strip a single leading `1..=2`-char whitespace-delimited icon OCR token (e.g. `"彡 Title"`).
+fn split_leading_short_token(line: &str) -> Option<&str> {
+    let cleaned = strip_header_chrome(line);
+    let mut parts = cleaned.split_whitespace();
+    let head = parts.next()?;
+    let head_clean = strip_header_chrome(head);
+    if head_clean.is_empty() || head_clean.chars().count() > 2 {
+        return None;
+    }
+    let rest_idx = cleaned.find(char::is_whitespace)?;
+    let rest = cleaned[rest_idx..].trim();
+    (!rest.is_empty()).then_some(rest)
+}
+
+fn disambiguate_clone_matches(
+    matches: &[&ResolvedIngressTarget],
+    parent_channel_hint: Option<u64>,
+) -> Option<ResolvedIngressTarget> {
+    if let Some(parent_ch) = parent_channel_hint {
+        let narrowed: Vec<&&ResolvedIngressTarget> = matches
+            .iter()
+            .filter(|t| t.webhook_parent_channel_id() == parent_ch)
+            .collect();
+        return (narrowed.len() == 1).then(|| (*narrowed[0]).clone());
+    }
+    (matches.len() == 1).then(|| matches[0].clone())
 }
 
 fn extract_header_segments_from_lines(lines: &[&str]) -> (Vec<String>, Vec<String>) {
@@ -585,17 +840,17 @@ fn push_ranked_match<'a>(
     }
 }
 
-/// Resolve a sanitized read-only Discord top-bar OCR `screen_header` against:
-/// 1. Active unrestricted Clone Threads (local + synced `same_owner` remote clones: exact title
-///    match, then unique `>= 4`-char truncated prefix). Multi-line Thread headers never degrade to
-///    parent solo channels on miss.
-/// 2. Active unrestricted `PrivateSolo` routes (local + synced `same_owner` remote routes: exact
-///    normalized match on `display_name`, `actor_key`, `lane_key`, cached/synced channel display
-///    name, and hot-reloaded `aliases` including `"node_id:actor_key"`).
-///
-/// Strictly avoids loose substring matching on solo routes so server names on Discord's channel
-/// list screen never falsely match. Returns `None` on zero matches or ambiguity.
-pub(crate) fn resolve_screen_header_with_remotes(
+/// Resolve a sanitized read-only Discord top-bar OCR `screen_header` while returning
+/// zero-plaintext diagnostic metadata (`ScreenHeaderDiag`) for JSONL triage:
+/// 1. Detect explicit `#` or implicit no-`#` Discord iOS Thread headers (never falling back to
+///    parent solo channels on miss).
+/// 2. Step A1 (`clone_exact`): exact normalized active-clone title match.
+/// 3. Step A2 (`clone_icon_strip`): active-clone-only leading `1..=2`-char OCR icon strip
+///    (space-separated or glued on `>= 4`-char clone names), disambiguated by `parent_channel_hint`.
+/// 4. Step B (`clone_prefix`): unique mobile ellipsis-truncated prefix match (`>= 4` chars),
+///    including optional `1..=2`-char icon stripping.
+/// 5. Step C (`solo`): strict exact normalized `PrivateSolo` match (no fuzzy icon stripping).
+pub(crate) fn resolve_screen_header_with_remotes_diag(
     daemon: &ValidatedDaemon,
     clones: &CloneRegistry,
     remote_nodes: &[SameOwnerNodeProjection],
@@ -603,22 +858,34 @@ pub(crate) fn resolve_screen_header_with_remotes(
     channel_names: &BTreeMap<u64, String>,
     token: &IngressTokenConfig,
     raw_header: &str,
-) -> Option<ResolvedIngressTarget> {
-    let cleaned = sanitize_screen_header(raw_header)?;
-    let thread_title_lines = extract_thread_title_lines(&cleaned);
-    let is_thread_header = thread_title_lines.is_some();
+) -> (Option<ResolvedIngressTarget>, ScreenHeaderDiag) {
+    let remote_clones_seen = count_allowed_remote_clones(remote_nodes, token);
+    let Some(cleaned) = sanitize_screen_header(raw_header) else {
+        return (None, ScreenHeaderDiag::absent(remote_clones_seen));
+    };
     let all_lines: Vec<&str> = cleaned
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let seg_lines = thread_title_lines.as_deref().unwrap_or(&all_lines);
-    let (exact_norms, truncated_prefixes) = extract_header_segments_from_lines(seg_lines);
+    let hdr_lines = all_lines.len();
+    let (all_solo, local_actors) = collect_all_routable_solo_targets(daemon, remote_nodes);
+    let (is_thread_header, seg_lines, parent_channel_hint) =
+        detect_thread_header(&all_lines, &all_solo, &local_actors, aliases, channel_names);
+    let make_diag = |hdr_hit: &'static str| ScreenHeaderDiag {
+        hdr_present: true,
+        hdr_lines,
+        hdr_thread: is_thread_header,
+        hdr_hit,
+        remote_clones_seen,
+    };
+
+    let (exact_norms, truncated_prefixes) = extract_header_segments_from_lines(&seg_lines);
     if exact_norms.is_empty() && truncated_prefixes.is_empty() {
-        return None;
+        return (None, make_diag("miss"));
     }
 
-    // Step A: Active clones (local + remote `same_owner`) — exact normalized title match.
+    // Active clones (local + remote `same_owner`) scoped to this token.
     let mut active_clones: Vec<ResolvedIngressTarget> = collect_active_clone_targets(clones);
     for proj in remote_nodes {
         for c in &proj.snapshot.clones {
@@ -629,6 +896,8 @@ pub(crate) fn resolve_screen_header_with_remotes(
         .into_iter()
         .filter(|t| is_target_allowed_for_token(t, token))
         .collect();
+
+    // Step A1: Exact normalized title match.
     let mut best_exact_len = 0usize;
     let mut exact_clone_matches: Vec<&ResolvedIngressTarget> = Vec::new();
     for t in &active_clones {
@@ -645,14 +914,58 @@ pub(crate) fn resolve_screen_header_with_remotes(
             );
         }
     }
-    if exact_clone_matches.len() == 1 {
-        return Some(exact_clone_matches[0].clone());
-    }
-    if exact_clone_matches.len() >= 2 {
-        return None;
+    if !exact_clone_matches.is_empty() {
+        return match disambiguate_clone_matches(&exact_clone_matches, parent_channel_hint) {
+            Some(hit) => (Some(hit), make_diag("clone_exact")),
+            None => (None, make_diag("miss")),
+        };
     }
 
-    // Step B: Active clones — unique mobile ellipsis-truncated prefix match (`>= 4` chars).
+    // Step A2: Active-clone-only leading `1..=2`-char OCR icon artifact stripping
+    // (space-separated `"彡 Title"` or glued `"今Title"` on `>= 4`-char clone names).
+    let mut icon_stripped_norms = Vec::new();
+    for line in &seg_lines {
+        if let Some(rest) = split_leading_short_token(line) {
+            let norm = normalize_match_key(strip_header_chrome(rest));
+            if norm.chars().count() >= 2 {
+                push_unique(&mut icon_stripped_norms, norm);
+            }
+        }
+    }
+    let mut best_icon_len = 0usize;
+    let mut icon_clone_matches: Vec<&ResolvedIngressTarget> = Vec::new();
+    for t in &active_clones {
+        let tn = normalize_match_key(t.display_name());
+        let tn_len = tn.chars().count();
+        if tn_len < 2 {
+            continue;
+        }
+        let space_hit = icon_stripped_norms.iter().any(|seg| seg == &tn);
+        let glued_hit = tn_len >= MIN_TRUNCATED_CLONE_PREFIX_CHARS
+            && exact_norms.iter().any(|seg| {
+                seg.ends_with(&tn) && (1..=2).contains(&seg.chars().count().saturating_sub(tn_len))
+            });
+        if space_hit || glued_hit {
+            push_ranked_match(&mut best_icon_len, &mut icon_clone_matches, t, tn_len);
+        }
+    }
+    if !icon_clone_matches.is_empty() {
+        return match disambiguate_clone_matches(&icon_clone_matches, parent_channel_hint) {
+            Some(hit) => (Some(hit), make_diag("clone_icon_strip")),
+            None => (None, make_diag("miss")),
+        };
+    }
+
+    // Step B: Active clones — unique mobile ellipsis-truncated prefix match (`>= 4` chars),
+    // including optional `1..=2`-char icon stripping.
+    let mut pref_candidates = truncated_prefixes.clone();
+    for line in &seg_lines {
+        if let Some(rest) = split_leading_short_token(line)
+            && let Some(pref) = extract_truncated_prefix(rest)
+        {
+            push_unique(&mut pref_candidates, pref);
+        }
+    }
     if !truncated_prefixes.is_empty() {
         let mut best_pref_len = 0usize;
         let mut pref_clone_matches: Vec<&ResolvedIngressTarget> = Vec::new();
@@ -661,7 +974,7 @@ pub(crate) fn resolve_screen_header_with_remotes(
             if tn.chars().count() < MIN_TRUNCATED_CLONE_PREFIX_CHARS {
                 continue;
             }
-            for pref in &truncated_prefixes {
+            for pref in &pref_candidates {
                 if pref.chars().count() >= MIN_TRUNCATED_CLONE_PREFIX_CHARS && tn.starts_with(pref)
                 {
                     push_ranked_match(
@@ -673,89 +986,82 @@ pub(crate) fn resolve_screen_header_with_remotes(
                 }
             }
         }
-        if pref_clone_matches.len() == 1 {
-            return Some(pref_clone_matches[0].clone());
+        if pref_clone_matches.is_empty() {
+            for t in &active_clones {
+                let tn = normalize_match_key(t.display_name());
+                if tn.chars().count() < MIN_TRUNCATED_CLONE_PREFIX_CHARS {
+                    continue;
+                }
+                for pref in &truncated_prefixes {
+                    let plen = pref.chars().count();
+                    for skip in 1..=2 {
+                        if plen.saturating_sub(skip) >= MIN_TRUNCATED_CLONE_PREFIX_CHARS {
+                            let stripped: String = pref.chars().skip(skip).collect();
+                            if tn.starts_with(&stripped) {
+                                push_ranked_match(
+                                    &mut best_pref_len,
+                                    &mut pref_clone_matches,
+                                    t,
+                                    stripped.chars().count(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if pref_clone_matches.len() >= 2 {
-            return None;
+        if !pref_clone_matches.is_empty() {
+            return match disambiguate_clone_matches(&pref_clone_matches, parent_channel_hint) {
+                Some(hit) => (Some(hit), make_diag("clone_prefix")),
+                None => (None, make_diag("miss")),
+            };
         }
     }
 
-    // Thread headers must never fall back to the parent `#channel` solo route when the clone
-    // is archived or hosted on another node.
+    // Thread headers must never fall back to the parent solo route when the clone is
+    // archived, renamed, or hosted on another node.
     if is_thread_header {
-        return None;
+        return (None, make_diag("miss"));
     }
 
     // Step C: Active unrestricted `PrivateSolo` routes (local + remote) — exact normalized match.
-    let local_solo = collect_active_solo_targets(daemon);
-    let local_actors: BTreeSet<String> = local_solo
-        .iter()
-        .map(|t| t.actor_or_clone_id().to_owned())
-        .collect();
-    let mut all_solo = local_solo;
-    for proj in remote_nodes {
-        for r in proj.snapshot.routes.iter().filter(|r| r.ingress_routable) {
-            all_solo.push(remote_route_to_target(&proj.node_id, proj.connected, r));
-        }
-    }
     let solo_targets: Vec<ResolvedIngressTarget> = all_solo
         .into_iter()
         .filter(|t| is_target_allowed_for_token(t, token))
         .collect();
-    let mut best_solo_len = 0usize;
-    let mut solo_matches: Vec<&ResolvedIngressTarget> = Vec::new();
-    for t in &solo_targets {
-        let mut candidates = vec![
-            t.display_name().to_owned(),
-            t.actor_or_clone_id().to_owned(),
-        ];
-        match t {
-            ResolvedIngressTarget::SoloRoute { lane_key, .. } => {
-                candidates.push(lane_key.clone());
-                if let Some(ch_name) = channel_names.get(&t.channel_id()) {
-                    candidates.push(ch_name.clone());
-                }
-                if let Some(extra) = aliases.get(t.actor_or_clone_id()) {
-                    candidates.extend(extra.iter().cloned());
-                }
-            }
-            ResolvedIngressTarget::RemoteSoloRoute {
-                node_id,
-                lane_key,
-                actor_key,
-                channel_name,
-                ..
-            } => {
-                candidates.push(lane_key.clone());
-                if let Some(ch_name) = channel_name {
-                    candidates.push(ch_name.clone());
-                } else if let Some(ch_name) = channel_names.get(&t.channel_id()) {
-                    candidates.push(ch_name.clone());
-                }
-                let q_key = format!("{node_id}:{actor_key}");
-                if let Some(extra) = aliases.get(&q_key) {
-                    candidates.extend(extra.iter().cloned());
-                }
-                if !local_actors.contains(actor_key)
-                    && let Some(extra) = aliases.get(actor_key)
-                {
-                    candidates.extend(extra.iter().cloned());
-                }
-            }
-            _ => {}
-        }
-        for cand in candidates {
-            let cn = normalize_match_key(&cand);
-            if cn.chars().count() < 2 {
-                continue;
-            }
-            if exact_norms.iter().any(|seg| seg == &cn) {
-                push_ranked_match(&mut best_solo_len, &mut solo_matches, t, cn.chars().count());
-            }
-        }
+    let solo_matches = match_solo_targets_for_norms(
+        &solo_targets,
+        &local_actors,
+        aliases,
+        channel_names,
+        &exact_norms,
+    );
+    if solo_matches.len() == 1 {
+        (Some(solo_matches[0].clone()), make_diag("solo"))
+    } else {
+        (None, make_diag("miss"))
     }
-    (solo_matches.len() == 1).then(|| solo_matches[0].clone())
+}
+
+pub(crate) fn resolve_screen_header_with_remotes(
+    daemon: &ValidatedDaemon,
+    clones: &CloneRegistry,
+    remote_nodes: &[SameOwnerNodeProjection],
+    aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
+    token: &IngressTokenConfig,
+    raw_header: &str,
+) -> Option<ResolvedIngressTarget> {
+    resolve_screen_header_with_remotes_diag(
+        daemon,
+        clones,
+        remote_nodes,
+        aliases,
+        channel_names,
+        token,
+        raw_header,
+    )
+    .0
 }
 
 #[cfg(test)]

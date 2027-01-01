@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.24.2`
+
+- **Mobile no-`#` Thread header isolation, active-clone icon OCR stripping & safe diagnostics (`src/daemon/ingress/router.rs`, `src/daemon/ingress/dispatch.rs`, `docs/recipes/external-voice-ingress.md`)**:
+  - Detect Discord iOS two-line Thread headers even when the parent channel subtitle lacks a leading `#` (after filtering clock/status-bar lines such as `11:33` + Focus-mode glyph): if the first meaningful line does not start with `#` or match any solo route and a following subtitle line matches a known local or remote `ingress_routable` solo route (allowing a single leading icon/symbol prefix), isolate strictly to active Clone Threads and record `parent_channel_hint` so unmatched Threads never fall back to the parent solo route.
+  - Strip leading `1..=2`-char OCR icon artifacts strictly when matching active Clone Threads (never widening `PrivateSolo` matching): supports both space-separated glyphs (e.g. `"// Title >"` or `"x Title >"`) and glued prefixes on `>= 4`-char normalized clone names, plus ellipsis-truncated prefixes, requiring a unique match (or unique narrowing via `parent_channel_hint`).
+  - Add 5 zero-plaintext diagnostic fields (`hdr_present`, `hdr_lines`, `hdr_thread`, `hdr_hit`, `remote_clones_seen`) to `ingress_accepted` JSONL logs for rapid triage without recording OCR text or clone names.
+
 ## `v0.24.1`
 
 - **Zero-token voice ingress placeholder feedback (`src/preview/http.rs`, `src/daemon/ingress/dispatch.rs`, `src/daemon/ingress/mod.rs`)**:

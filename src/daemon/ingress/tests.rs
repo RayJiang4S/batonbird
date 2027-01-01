@@ -4244,3 +4244,347 @@ fn federated_ingress_routing_guardrails_dedupe_offline_and_retention_isolation()
     thread::sleep(Duration::from_millis(60));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ios_no_hash_thread_header_icon_ocr_disambiguation_and_diag() {
+    use crate::daemon::federation::control::{
+        NodeTopologySnapshot, RemoteBotSummary, RemoteCloneSummary, RemoteRouteSummary,
+        SameOwnerNodeProjection,
+    };
+
+    let dir = unique_dir("ios-thread-ocr");
+    fs::create_dir_all(dir.join("state")).unwrap();
+    let doc = json!({
+        "version": 1,
+        "locale": "zh-CN",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "desktop_socket": dir.join("desktop.sock"),
+        "bots": [
+            {"actor_key": "coordinator", "bot": 10, "display_name": "👑 Alpha", "keychain_service": "s", "keychain_account": "a"},
+            {"actor_key": "builder", "bot": 20, "display_name": "🔧 蓝星工坊", "keychain_service": "s", "keychain_account": "b"}
+        ],
+        "routes": [
+            {
+                "lane_key": "coordinator-solo",
+                "channel": 100,
+                "bot_actor": "coordinator",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-c"), "conversation": "11111111-2222-3333-4444-555555555555"}
+            },
+            {
+                "lane_key": "builder-solo",
+                "channel": 200,
+                "bot_actor": "builder",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-b"), "conversation": "22222222-2222-3333-4444-555555555555"}
+            }
+        ],
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18499",
+            "aliases": {
+                "node-work:workdesk": ["远端工位", "工位助手"]
+            },
+            "tokens": [
+                {
+                    "id": "phone-full",
+                    "token_env": "BATONBIRD_TEST_OCR_FULL",
+                    "default_target": "coordinator",
+                    "allowed_trust_domains": ["personal", "company"],
+                    "allow_clones": true
+                },
+                {
+                    "id": "phone-personal-only",
+                    "token_env": "BATONBIRD_TEST_OCR_PERSONAL",
+                    "default_target": "coordinator",
+                    "allowed_trust_domains": ["personal"],
+                    "allow_clones": true
+                }
+            ]
+        }
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+    let aliases = daemon.hot_ingress_aliases();
+    let channel_names = BTreeMap::new();
+    let full_tok = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+    let personal_tok = daemon.config.ingress.as_ref().unwrap().tokens[1].clone();
+
+    let remote_nodes = vec![SameOwnerNodeProjection {
+        node_id: "node-work".to_owned(),
+        connected: true,
+        snapshot: NodeTopologySnapshot {
+            node_id: "node-work".to_owned(),
+            display_name: Some("WorkStation".to_owned()),
+            version: "0.24.2".to_owned(),
+            bots: vec![RemoteBotSummary {
+                actor_key: "workdesk".to_owned(),
+                bot_id: 30,
+                display_name: "🏢 远端工位".to_owned(),
+                online: true,
+            }],
+            routes: vec![RemoteRouteSummary {
+                lane_key: "workdesk-solo".to_owned(),
+                bot_actor: "workdesk".to_owned(),
+                channel_id: 500,
+                trust_domain: "company".to_owned(),
+                is_desktop: true,
+                in_flight: false,
+                queued: 0,
+                model_label: "gemini".to_owned(),
+                display_name: "🏢 远端工位".to_owned(),
+                started_epoch: None,
+                stage_note: None,
+                badge_label: None,
+                channel_name: Some("🏢·远端工位".to_owned()),
+                ingress_routable: true,
+            }],
+            clones: vec![
+                RemoteCloneSummary {
+                    clone_id: "clone-work-tech".to_owned(),
+                    name: "技术支持".to_owned(),
+                    owner_bot: "workdesk".to_owned(),
+                    thread_id: 9601,
+                    parent_channel: 500,
+                    trust_domain: "company".to_owned(),
+                    engine: "agy".to_owned(),
+                    is_desktop_proxy: false,
+                    in_flight: false,
+                    started_epoch: None,
+                    stage_note: None,
+                    badge_label: None,
+                },
+                RemoteCloneSummary {
+                    clone_id: "clone-work-oncall".to_owned(),
+                    name: "日常 Oncall".to_owned(),
+                    owner_bot: "workdesk".to_owned(),
+                    thread_id: 9602,
+                    parent_channel: 500,
+                    trust_domain: "company".to_owned(),
+                    engine: "agy".to_owned(),
+                    is_desktop_proxy: false,
+                    in_flight: false,
+                    started_epoch: None,
+                    stage_note: None,
+                    badge_label: None,
+                },
+                RemoteCloneSummary {
+                    clone_id: "clone-work-ticket".to_owned(),
+                    name: "工单排查专项".to_owned(),
+                    owner_bot: "workdesk".to_owned(),
+                    thread_id: 9603,
+                    parent_channel: 500,
+                    trust_domain: "company".to_owned(),
+                    engine: "agy".to_owned(),
+                    is_desktop_proxy: false,
+                    in_flight: false,
+                    started_epoch: None,
+                    stage_note: None,
+                    badge_label: None,
+                },
+            ],
+            active_routes: 1,
+            active_clones: 3,
+            pending_ask_count: 0,
+            pending_asks: Vec::new(),
+            recent_completions: Vec::new(),
+            offline_waiters_count: 0,
+            degraded_lanes_count: 0,
+            updated_epoch: 1_800_000_000,
+        },
+    }];
+
+    // 1. Glued and space-separated leading icon OCR noise on 4-char `技术支持` and `日常 Oncall`
+    //    with no-`#` Discord iOS subtitle `•远端工位` / `💼·远端工位`.
+    for (hdr, expected_id) in [
+        (
+            "11:33 巴\n今技术支持〉\n•远端工位",
+            "node-work:clone-work-tech",
+        ),
+        (
+            "11:33 巴\n彡 技术支持 >\n•远端工位",
+            "node-work:clone-work-tech",
+        ),
+        ("乡 技术支持 >\n💼·远端工位", "node-work:clone-work-tech"),
+        (
+            "11:33 巴\n今日常 Oncall〉\n•远端工位",
+            "node-work:clone-work-oncall",
+        ),
+    ] {
+        let (hit, diag) = router::resolve_screen_header_with_remotes_diag(
+            &daemon,
+            &clones,
+            &remote_nodes,
+            &aliases,
+            &channel_names,
+            &full_tok,
+            hdr,
+        );
+        assert_eq!(
+            hit.as_ref().map(|t| t.target_id_for_response()),
+            Some(expected_id.to_owned()),
+            "hdr={hdr:?} diag={diag:?}"
+        );
+        assert!(diag.hdr_present);
+        assert!(diag.hdr_thread, "hdr={hdr:?} diag={diag:?}");
+        assert_eq!(
+            diag.hdr_hit, "clone_icon_strip",
+            "hdr={hdr:?} diag={diag:?}"
+        );
+        assert_eq!(diag.remote_clones_seen, 3);
+    }
+
+    // 2. 10% tight crop where subtitle is cut off still hits unique `技术支持` clone.
+    let (tight_hit, tight_diag) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &full_tok,
+        "11:33 巴\n今技术支持〉",
+    );
+    assert_eq!(
+        tight_hit.as_ref().map(|t| t.target_id_for_response()),
+        Some("node-work:clone-work-tech".to_owned())
+    );
+    assert!(!tight_diag.hdr_thread);
+    assert_eq!(tight_diag.hdr_hit, "clone_icon_strip");
+
+    // 3. Unknown/archived clone title + no-`#` parent subtitle MUST return `None`
+    //    and NEVER degrade to parent solo `workdesk`.
+    for hdr in [
+        "11:33 巴\n已归档不存在分身 >\n•远端工位",
+        "未同步分身 >\n💼·远端工位",
+    ] {
+        let (miss, diag) = router::resolve_screen_header_with_remotes_diag(
+            &daemon,
+            &clones,
+            &remote_nodes,
+            &aliases,
+            &channel_names,
+            &full_tok,
+            hdr,
+        );
+        assert!(
+            miss.is_none(),
+            "must not fall back to parent solo: {hdr:?} -> {miss:?}"
+        );
+        assert!(diag.hdr_thread, "hdr={hdr:?} diag={diag:?}");
+        assert_eq!(diag.hdr_hit, "miss", "hdr={hdr:?} diag={diag:?}");
+    }
+
+    // 4. Ellipsis-truncated glued leading icon (`今工单排查…` -> `工单排查`, 4 chars).
+    let (pref_hit, pref_diag) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &full_tok,
+        "今工单排查…\n•远端工位",
+    );
+    assert_eq!(
+        pref_hit.as_ref().map(|t| t.target_id_for_response()),
+        Some("node-work:clone-work-ticket".to_owned())
+    );
+    assert!(pref_diag.hdr_thread);
+    assert_eq!(pref_diag.hdr_hit, "clone_prefix");
+
+    // 5. Same-name `技术支持` clones across different parent channels disambiguate via
+    //    `parent_channel_hint`, and fail closed (`None`) when the subtitle is absent.
+    clones
+        .insert(mk_headless_clone(
+            "clone-local-tech",
+            "builder",
+            200,
+            9701,
+            "技术支持",
+            "personal",
+            dir.join("local-tech"),
+        ))
+        .unwrap();
+    let (rem_disamb, _) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &full_tok,
+        "今技术支持〉\n•远端工位",
+    );
+    assert_eq!(
+        rem_disamb.as_ref().map(|t| t.target_id_for_response()),
+        Some("node-work:clone-work-tech".to_owned())
+    );
+    let (loc_disamb, _) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &full_tok,
+        "今技术支持〉\n•蓝星工坊",
+    );
+    assert_eq!(
+        loc_disamb.as_ref().map(|t| t.target_id_for_response()),
+        Some("clone-local-tech".to_owned())
+    );
+    let (ambig_hit, ambig_diag) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &full_tok,
+        "今技术支持〉",
+    );
+    assert!(
+        ambig_hit.is_none(),
+        "ambiguous clone without subtitle must fail closed"
+    );
+    assert_eq!(ambig_diag.hdr_hit, "miss");
+
+    // 6. Normal solo channel header with chat line underneath still resolves as `solo`.
+    let (solo_hit, solo_diag) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &full_tok,
+        "11:33 巴\n# 👑·Alpha\n刚查了一下远端工位",
+    );
+    assert_eq!(
+        solo_hit.as_ref().map(|t| t.target_id_for_response()),
+        Some("coordinator".to_owned())
+    );
+    assert!(!solo_diag.hdr_thread);
+    assert_eq!(solo_diag.hdr_hit, "solo");
+
+    // 7. Personal-only token cannot match company Thread even with no-`#` subtitle.
+    let (denied_hit, denied_diag) = router::resolve_screen_header_with_remotes_diag(
+        &daemon,
+        &clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        &personal_tok,
+        "11:33 巴\n技术支持 >\n•远端工位",
+    );
+    assert!(denied_hit.is_none());
+    assert!(denied_diag.hdr_thread);
+    assert_eq!(denied_diag.hdr_hit, "miss");
+    assert_eq!(denied_diag.remote_clones_seen, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}

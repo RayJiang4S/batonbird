@@ -6,8 +6,9 @@
 use super::{
     auth::SoftWarnInfo,
     router::{
-        ResolvedIngressTarget, RouteResolution, resolve_default_target,
-        resolve_ingress_route_with_remotes, resolve_screen_header_with_remotes,
+        ResolvedIngressTarget, RouteResolution, ScreenHeaderDiag, count_allowed_remote_clones,
+        resolve_default_target, resolve_ingress_route_with_remotes,
+        resolve_screen_header_with_remotes_diag,
     },
 };
 use crate::{
@@ -1427,19 +1428,25 @@ pub(crate) fn process_ingress_job(
         .map(|f| f.topology.same_owner_snapshots())
         .unwrap_or_default();
     let aliases = ctx.daemon.hot_ingress_aliases();
+    let (screen_target_opt, screen_diag) = match job.screen_header.as_deref() {
+        Some(hdr) => resolve_screen_header_with_remotes_diag(
+            &ctx.daemon,
+            &ctx.clones,
+            &remote_nodes,
+            &aliases,
+            &job.channel_names,
+            &job.token,
+            hdr,
+        ),
+        None => (
+            None,
+            ScreenHeaderDiag::absent(count_allowed_remote_clones(&remote_nodes, &job.token)),
+        ),
+    };
     let screen_is_remote = job.explicit_target.is_none()
-        && job.screen_header.as_deref().is_some_and(|hdr| {
-            resolve_screen_header_with_remotes(
-                &ctx.daemon,
-                &ctx.clones,
-                &remote_nodes,
-                &aliases,
-                &job.channel_names,
-                &job.token,
-                hdr,
-            )
-            .is_some_and(|t| t.remote_node_id().is_some())
-        });
+        && screen_target_opt
+            .as_ref()
+            .is_some_and(|t| t.remote_node_id().is_some());
     let target_is_remote = job
         .pre_resolved
         .as_ref()
@@ -1636,6 +1643,11 @@ pub(crate) fn process_ingress_job(
             "in_target_channel": in_target_channel,
             "target": target.target_id_for_response(),
             "remote_node": remote_node_id,
+            "hdr_present": screen_diag.hdr_present,
+            "hdr_lines": screen_diag.hdr_lines,
+            "hdr_thread": screen_diag.hdr_thread,
+            "hdr_hit": screen_diag.hdr_hit,
+            "remote_clones_seen": screen_diag.remote_clones_seen,
             "elapsed_ms": job.started.elapsed().as_millis() as u64,
         }));
         if forward_ingress_to_remote(
@@ -1681,6 +1693,11 @@ pub(crate) fn process_ingress_job(
         "route_source": route_source,
         "in_target_channel": in_target_channel,
         "target": actor_label,
+        "hdr_present": screen_diag.hdr_present,
+        "hdr_lines": screen_diag.hdr_lines,
+        "hdr_thread": screen_diag.hdr_thread,
+        "hdr_hit": screen_diag.hdr_hit,
+        "remote_clones_seen": screen_diag.remote_clones_seen,
         "elapsed_ms": job.started.elapsed().as_millis() as u64,
     }));
 

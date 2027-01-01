@@ -252,6 +252,7 @@ pub(super) struct PendingAutoReply {
     pub(super) reply_gen_at_push: u64,
     pub(super) matched_step: Option<u64>,
     pub(super) reply_user_id: Option<u64>,
+    pub(super) ping_owner_on_reply: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,6 +382,7 @@ fn rehydrate_persisted_in_flight_locked(inner: &mut HubInner, bot: &str, now: In
                 reply_user_id: meta
                     .reply_user_id
                     .or((item.sender_id != 0).then_some(item.sender_id)),
+                ping_owner_on_reply: meta.ping_owner_on_reply || item.ping_owner_on_reply,
             });
         }
     }
@@ -682,6 +684,7 @@ impl DesktopHub {
                                 prefix_fingerprint,
                                 matched_user_step: None,
                                 reply_user_id: (item.sender_id != 0).then_some(item.sender_id),
+                                ping_owner_on_reply: item.ping_owner_on_reply,
                             },
                         );
                     }
@@ -699,6 +702,7 @@ impl DesktopHub {
                         reply_gen_at_push,
                         matched_step: None,
                         reply_user_id: (item.sender_id != 0).then_some(item.sender_id),
+                        ping_owner_on_reply: item.ping_owner_on_reply,
                     });
                 }
                 inner.sidecar_inflight_pushes.insert(
@@ -1068,6 +1072,23 @@ impl DesktopHub {
             let _ = queue.set_in_flight_matched_user_step(actor, msg_id, step_index);
         }
         Some((msg_id, channel, reply_gen_at_push, reply_user_id))
+    }
+
+    pub(crate) fn should_ping_owner_on_reply(&self, actor: &str, msg_id: u64) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        if inner.auto_reply_pushes.get(actor).is_some_and(|q| {
+            q.iter()
+                .any(|e| e.msg_id == msg_id && e.ping_owner_on_reply)
+        }) {
+            return true;
+        }
+        inner
+            .queues
+            .get(actor)
+            .and_then(|q| q.in_flight(actor))
+            .is_some_and(|it| it.msg_id == msg_id && it.ping_owner_on_reply)
     }
 
     pub fn sidecar_report_states(&self, states: Vec<SidecarConvState>) -> Value {
@@ -2120,6 +2141,9 @@ impl DesktopHub {
                     .in_flight(bot)
                     .filter(|it| it.msg_id == msg_id && it.sender_id != 0)
                     .map(|it| it.sender_id);
+                let ping_owner_on_reply = queue
+                    .in_flight(bot)
+                    .is_some_and(|it| it.msg_id == msg_id && it.ping_owner_on_reply);
                 let _ = queue.set_in_flight_auto_reply(
                     bot,
                     PersistedAutoReplyMeta {
@@ -2129,6 +2153,7 @@ impl DesktopHub {
                         prefix_fingerprint,
                         matched_user_step: Some(step_index),
                         reply_user_id,
+                        ping_owner_on_reply,
                     },
                 );
             }

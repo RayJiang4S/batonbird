@@ -618,6 +618,115 @@ pub fn disk_free_bytes(path: &Path) -> Option<u64> {
     }
 }
 
+/// Reject macOS `/Volumes/<VolName>` mount points that share the parent `/Volumes` device ID
+/// (indicating an unmounted directory sitting on the internal boot volume).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn check_mount_device_ids(vol_dev: u64, parent_dev: u64) -> Result<()> {
+    if vol_dev != parent_dev {
+        Ok(())
+    } else {
+        Err("external_volume_unmounted")
+    }
+}
+
+/// Fail-closed check ensuring an external volume path is actually mounted before any
+/// directory creation or write is attempted. Never creates directories on an unmounted volume.
+pub fn verify_retain_root_mounted(root: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        if !root.starts_with("/Volumes") {
+            return Ok(());
+        }
+        let mut comps = root.components();
+        // Expect RootDir, Normal("Volumes"), Normal("<VolName>").
+        let Some(std::path::Component::RootDir) = comps.next() else {
+            return Err("external_volume_unmounted");
+        };
+        let Some(std::path::Component::Normal(v)) = comps.next() else {
+            return Err("external_volume_unmounted");
+        };
+        if v != "Volumes" {
+            return Ok(());
+        }
+        let Some(std::path::Component::Normal(vol_name)) = comps.next() else {
+            return Err("external_volume_unmounted");
+        };
+        let parent_meta = fs::metadata("/Volumes").map_err(|_| "external_volume_unmounted")?;
+        let vol_root = Path::new("/Volumes").join(vol_name);
+        let vol_meta = fs::metadata(&vol_root).map_err(|_| "external_volume_unmounted")?;
+        if !vol_meta.is_dir() {
+            return Err("external_volume_unmounted");
+        }
+        check_mount_device_ids(vol_meta.dev(), parent_meta.dev())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let under_mount = root.starts_with("/mnt") || root.starts_with("/media");
+        if !under_mount {
+            return Ok(());
+        }
+        let mut comps = root.components();
+        let Some(std::path::Component::RootDir) = comps.next() else {
+            return Err("external_volume_unmounted");
+        };
+        let Some(std::path::Component::Normal(base)) = comps.next() else {
+            return Err("external_volume_unmounted");
+        };
+        let Some(std::path::Component::Normal(vol_name)) = comps.next() else {
+            return Err("external_volume_unmounted");
+        };
+        let mount_root = Path::new("/").join(base).join(vol_name);
+        if !mount_root.is_dir() {
+            return Err("external_volume_unmounted");
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        let mut comps = root.components();
+        if let Some(std::path::Component::Prefix(prefix)) = comps.next() {
+            let mut drive_root = std::path::PathBuf::from(prefix.as_os_str());
+            drive_root.push(std::path::MAIN_SEPARATOR_STR);
+            if !drive_root.is_dir() {
+                return Err("external_volume_unmounted");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Hard-link `src` to `dst` when on the same filesystem (`Ok(true)`), otherwise fall back
+/// to an atomic `0600` stream copy (`Ok(false)`).
+pub fn hard_link_or_copy_private(src: &Path, dst: &Path) -> Result<bool> {
+    if fs::hard_link(src, dst).is_ok() {
+        return Ok(true);
+    }
+    let parent = dst.parent().ok_or("media_retain_copy_failed")?;
+    ensure_private_dir(parent)?;
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp = parent.join(format!(".bb-retain-{}-{unique}.tmp", std::process::id()));
+    let copy_res = (|| -> io::Result<()> {
+        let mut reader = File::open(src)?;
+        let mut writer = open_private_write(&tmp, false)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if copy_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+        return Err("media_retain_copy_failed");
+    }
+    replace_file_atomic(&tmp, dst).map_err(|_| {
+        let _ = fs::remove_file(&tmp);
+        "media_retain_copy_failed"
+    })?;
+    let _ = sync_dir(parent);
+    Ok(false)
+}
+
 /// Probe macOS external volumes (`/Volumes/*`) with a bounded `/bin/ls -A` call.
 pub fn probe_external_volume(path: &Path, timeout: Duration) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
@@ -667,5 +776,45 @@ mod tests {
         let missing = base.join(format!("bb-nonexistent-disk-probe-{}", std::process::id()));
         let child_bytes = disk_free_bytes(&missing).expect("ancestor filesystem space");
         assert!(child_bytes > 0);
+    }
+
+    #[test]
+    fn retain_mount_guard_and_hard_link_or_copy_private() {
+        assert!(check_mount_device_ids(10, 20).is_ok());
+        assert_eq!(
+            check_mount_device_ids(42, 42),
+            Err("external_volume_unmounted")
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let fake_vol = Path::new("/Volumes/__bb_nonexistent_volume_test__");
+            let fake_target = fake_vol.join("archive");
+            assert_eq!(
+                verify_retain_root_mounted(&fake_target),
+                Err("external_volume_unmounted")
+            );
+            assert!(!fake_vol.exists());
+            assert!(!fake_target.exists());
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-retain-fs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        ensure_private_dir(&dir).unwrap();
+        let src = dir.join("src.m4a");
+        let dst = dir.join("dst.m4a");
+        fs::write(&src, b"ftypM4A hello").unwrap();
+        let linked = hard_link_or_copy_private(&src, &dst).unwrap();
+        assert!(linked);
+        assert_eq!(fs::read(&dst).unwrap(), b"ftypM4A hello");
+        let _ = fs::remove_file(&src);
+        assert_eq!(fs::read(&dst).unwrap(), b"ftypM4A hello");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -2914,6 +2914,11 @@ mod tests {
             jobs_dir: None,
             disabled_quota_pools: BTreeSet::new(),
             media: crate::daemon_config::MediaConfig::default(),
+            ingress_aliases: std::collections::BTreeMap::new(),
+            ingress_limits: crate::daemon_config::IngressRateLimitConfig::default(),
+            ingress_token_limits: std::collections::BTreeMap::new(),
+            ingress_echo_audio: true,
+            ingress_wait_route_ms: crate::daemon_config::DEFAULT_INGRESS_WAIT_ROUTE_MS,
         };
         hot_state.disabled_quota_pools.clear();
         let hot = Arc::new(RwLock::new(hot_state));

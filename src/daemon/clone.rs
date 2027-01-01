@@ -1768,6 +1768,9 @@ pub(crate) enum CloneTurnNotifyMode {
     /// Owner resolved an interactive `ask` prompt or a peer `escalate` woke the clone:
     /// non-silent standalone reply (`flags = 0`, no reply anchor) and L1 failure (`<@owner>`).
     OwnerInteractive,
+    /// Authenticated External Voice Ingress turn: references the bot-authored L3 echo with
+    /// `replied_user: false` and explicit `mention_owner` so the owner receives an L1 mobile push.
+    ExternalIngress { reply_to: Option<Id>, owner_id: u64 },
     /// Background internal choreography (`peer_bus` non-escalate non-handback, `clone spawn` initial brief):
     /// L3 silent reply (`flags = 4096` all segments, zero owner mention).
     /// `alert_owner_on_failure = true` for `clone spawn`, `false` for `peer_bus` (which auto-escalates to initiator).
@@ -1781,7 +1784,10 @@ impl CloneTurnNotifyMode {
     pub(crate) fn reply_base_flags(self) -> u64 {
         match self {
             Self::BackgroundSilent { .. } | Self::BackgroundHandback => FLAG_SUPPRESS_NOTIFICATIONS,
-            Self::OwnerDirect { .. } | Self::DelegateDirect { .. } | Self::OwnerInteractive => 0,
+            Self::OwnerDirect { .. }
+            | Self::DelegateDirect { .. }
+            | Self::OwnerInteractive
+            | Self::ExternalIngress { .. } => 0,
         }
     }
 
@@ -1790,9 +1796,17 @@ impl CloneTurnNotifyMode {
             Self::OwnerDirect { reply_to } | Self::DelegateDirect { reply_to, .. } => {
                 Some((reply_to, notify_replied_user))
             }
+            Self::ExternalIngress { reply_to, .. } => reply_to.map(|id| (id, false)),
             Self::OwnerInteractive | Self::BackgroundSilent { .. } | Self::BackgroundHandback => {
                 None
             }
+        }
+    }
+
+    pub(crate) fn mention_owner(self) -> Option<u64> {
+        match self {
+            Self::ExternalIngress { owner_id, .. } => Some(owner_id),
+            _ => None,
         }
     }
 
@@ -1801,6 +1815,7 @@ impl CloneTurnNotifyMode {
             self,
             Self::OwnerDirect { .. }
                 | Self::OwnerInteractive
+                | Self::ExternalIngress { .. }
                 | Self::BackgroundSilent {
                     alert_owner_on_failure: true
                 }
@@ -1826,6 +1841,7 @@ impl CloneTurnNotifyMode {
         match self {
             Self::OwnerDirect { .. }
             | Self::OwnerInteractive
+            | Self::ExternalIngress { .. }
             | Self::BackgroundSilent {
                 alert_owner_on_failure: true,
             } => super::cockpit::CockpitCompletionPolicy::InsertOrRefresh,
@@ -2588,7 +2604,7 @@ fn execute_clone_turn_inner(
         &plan,
         base_flags,
         None,
-        None,
+        notify_mode.mention_owner(),
         reply_anchor,
     )?;
     let first_sent_id = sent_ids.first().copied();
@@ -2766,6 +2782,14 @@ pub(crate) fn spawn_owner_clone_turn(
                         let _ = api.trigger_typing(tid);
                     }
                 },
+            );
+            super::media::retain::retain_batch_async(
+                &media_cfg,
+                &daemon.config.state_dir,
+                "discord",
+                &rec.clone_id,
+                msg.id.get(),
+                &media_batch,
             );
             let stt_trace_preview = if media_cfg.audio.echo_transcript
                 == crate::daemon_config::EchoTranscriptMode::Trace
@@ -3026,6 +3050,14 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                     daemon.default_locale,
                 );
             }
+            super::media::retain::retain_batch_async(
+                &media_cfg,
+                &daemon.config.state_dir,
+                "discord",
+                &rec.clone_id,
+                msg.id.get(),
+                &media_batch,
+            );
             let trace_header_note = if media_cfg.audio.echo_transcript
                 == crate::daemon_config::EchoTranscriptMode::Trace
             {
@@ -3093,6 +3125,7 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 trace_channel: rec.thread_id,
                 trace_card_id: None,
                 offline_notified: false,
+                ping_owner_on_reply: false,
             };
             let _ = desktop_hub.enqueue_inbound(
                 item,
@@ -5766,6 +5799,7 @@ mod tests {
             trace_channel: 8888,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         hub.enqueue_inbound(
             item,
@@ -7616,6 +7650,7 @@ mod tests {
             trace_channel: 8101,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         assert!(q_peer.enqueue(item_peer).unwrap().is_some());
         let claimed = q_peer.claim_next("peer-desk").unwrap().unwrap();
@@ -7647,6 +7682,7 @@ mod tests {
             trace_channel: 100,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         assert!(q_lead.enqueue(item_lead).unwrap().is_some());
         assert!(q_lead.claim_next("lead").unwrap().is_some());

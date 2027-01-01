@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.23.2-2563EB?style=flat-square" alt="Version v0.23.2"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.24.0-2563EB?style=flat-square" alt="Version v0.24.0"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -59,15 +59,15 @@ Your assistant runs `batonbird init --check-env --json`, checks installed CLIs, 
 ```sh
 # 1a. Fast path (Apple Silicon macOS): download prebuilt binaries
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.2-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.24.0-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.23.2-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.23.2-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.23.2-macos-arm64
+install -m 755 /tmp/batonbird-v0.24.0-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.24.0-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.24.0-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. Windows x64 (PowerShell): download prebuilt archive
-# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.23.2-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
+# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.24.0-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
 # Expand-Archive -Path "$env:TEMP\batonbird.zip" -DestinationPath "$env:LOCALAPPDATA\BatonBird\bin" -Force
 # Remove-Item "$env:TEMP\batonbird.zip"
 
@@ -95,7 +95,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## Why BatonBird
 
-| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.23.2`) |
+| Capability | Plain Terminal CLI | Typical Chat-Bot Wrappers | BatonBird (`v0.24.0`) |
 | :--- | :--- | :--- | :--- |
 | **Runtime footprint** | Local terminal session | Node.js / Python + extra deps | **Single ~9.8 MB Rust binary** (7 crates + `libc`) |
 | **Mid-turn `Steer`** | Manual Ctrl-C or wait | Cancels and restarts the turn | **Native `turn/steer`** (`codex app-server`, `agy acp`) |
@@ -192,13 +192,14 @@ Supporting mobile polish:
 - **Lightweight observability (`v0.8.5` / `v0.10.5`)**: serve-mode `super::emit` events carry millisecond `ts` timestamps, `status --stats --json` and `/v1/federation/health` expose 12 lock-free `runtime_stats` counters, a safe in-place 16 MiB `stdout.log` rotator preserves open `launchd` file descriptors, read-only Discord scope checks retry transient flakes (`3` backoff retries + explicit owner notice), and long replies stay segmented inline up to `12,000` chars (`delivery.max_inline_chars`) with 0-token section TOCs on overflow.
 - **Clone-to-root peer routing (`v0.10.5`)**: optional `peer_bus.clone_to_root_policy` (`owner_only` default, `allowlist` + `allow_clone_to_roots`, or `same_domain`) lets Clone Threads reach same-domain root bots in 1 hop while keeping cross-owner clone-to-clone links explicit (`clone link`) and `family_restricted` / `shared_room` permanently locked.
 
-### 6. Windows Native PAL, Reverse-WSS & Smooth Upgrades (`v0.16`–`v0.23.2`)
+### 6. Windows Native PAL, Reverse-WSS & External Voice Ingress (`v0.16`–`v0.24.0`)
 - **Windows native PAL (`v0.17.0`–`v0.20.5`)**: `src/platform/` abstracts Named Pipes, Job Objects, Credential Manager, `statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`, `BATONBIRD_HOME` isolation, and hermetic `sidecar install` `--socket` pinning.
 - **Same-owner multi-node Reverse-WSS (`v0.18.0`–`v0.23.1`)**: modular `src/daemon/federation/` connects outbound-only spoke nodes (zero inbound ports) for exact cross-node `/status`, `/model`, `/quota`, `/stop`, `/compact`, `/cmd`, `/jobs` (with sanitized entries & remote issue dispatch), and Live Cockpit Idle Overview while isolating `cross_owner_peer` nodes and surfacing non-sensitive `source_trust_domain` / `target_trust_domain` diagnostics on `403` denials.
 - **Trusted human delegates (`v0.19.0`)**: optional `trusted_delegates` (max `4`, explicit `@Bot`, speaker-attributed headers, JSONL `acting_user` + `resource_owner` audit trail, zero approval/hook bypass).
 - **Inbound voice STT & image metadata (`v0.20.0`–`v0.20.1`)**: optional `media.audio` ordered fallback (`gemini_interactions` / `openai_compatible` / shell-free `cli`) with quiet expandable L3 transcript echoes + always-on zero-token `WxH` / `[heavy_image]` annotations.
 - **Scoped member lookup & multi-user `--mention` (`v0.21.0`)**: `batonbird members` resolves authorized route members without privileged `GUILD_MEMBERS` intent; `--mention <owner|uid[,uid...]>` stays L1 push-enabled and decoupled from silent `--mention-bot`.
 - **Smooth-upgrade hardening (`v0.20.2`–`v0.23.1`)**: descendant-tree / Job Object liveness across `setsid()`, resilient Discord readback/callback/CDN retries, two-phase `drain --headless-only`, cooperative cross-platform `batonbird shutdown [--grace <secs>]` IPC (parity with macOS `SIGTERM` without `TerminateProcess` hard kills), and `[SYSTEM_RECOVERY]` auto-replay across both human solo turns and local `peer_bus` `dispatch`/`followup` turns.
+- **External Voice & Text Ingress + local media retention (`v0.24.0`)**: optional loopback-only `POST /v1/ingress/voice|text` for iPhone Action Button / Raycast / Tasker (container magic-byte checks, persistent daily budgets with 50% soft warning & 100% `429` circuit breaker, 4-tier 0-token routing with aliases and `screen_hint`, L3 echo with `.m4a` up to `9.5 MiB`, L1 owner-ping replies, and `open_url` deep links), paired with optional side-channel `media.retain_media` / `media.retain_dir` (hard-link first, macOS `/Volumes/*` unmounted guard, zero cloud coupling).
 
 ## Optional Recipes
 
@@ -213,6 +214,7 @@ Keep your starter setup minimal, then enable optional workflows whenever you nee
 | **Multi-Node Federation** | Same-owner Reverse-WSS (zero inbound ports) & cross-owner peering | [`docs/recipes/multi-node-federation.md`](docs/recipes/multi-node-federation.md) |
 | **Trusted Delegates** | Explicit `@Bot` human co-operators with audit attribution | [`docs/recipes/trusted-delegates.md`](docs/recipes/trusted-delegates.md) |
 | **Assistant Teleport & Canonical IR** | High-fidelity cross-engine & cross-node Clone migration | [`docs/recipes/teleport-and-ir.md`](docs/recipes/teleport-and-ir.md) |
+| **External Voice Ingress & Media Retain** | Loopback webhook for Action Button / Raycast / Tasker + optional local archive | [`docs/recipes/external-voice-ingress.md`](docs/recipes/external-voice-ingress.md) |
 
 ## Architecture
 

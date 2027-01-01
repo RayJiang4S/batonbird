@@ -1075,6 +1075,7 @@ fn send_l1_auto_reply(
     reply_to: Id,
     raw: &str,
     owner_id: Option<u64>,
+    ping_owner_on_reply: bool,
     workspace_root: Option<&Path>,
     home_dir: Option<&Path>,
     locale: Locale,
@@ -1101,7 +1102,7 @@ fn send_l1_auto_reply(
         0,
         None,
         owner_id,
-        Some((reply_to, true)),
+        Some((reply_to, !ping_owner_on_reply)),
     )
     .ok()
     .filter(|ids| !ids.is_empty())
@@ -1511,6 +1512,7 @@ impl DesktopMirrorState {
         }
         let had_error = self.last_turn_error.is_some();
         if let Some(err_reason) = self.last_turn_error.take() {
+            let ping_owner = h.should_ping_owner_on_reply(actor, msg_id);
             let _ = h.complete_turn(actor, Some(msg_id), false);
             h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
             h.bump_passive_fold(actor);
@@ -1532,6 +1534,7 @@ impl DesktopMirrorState {
                         reply_to,
                         &notice,
                         reply_user_id.or(self.owner_id),
+                        ping_owner,
                         self.workspace_root.as_deref(),
                         self.home_dir.as_deref(),
                         locale,
@@ -1973,6 +1976,7 @@ impl DesktopMirrorState {
                     reply_to,
                     &cleaned_raw,
                     item_reply_user_id.or(self.owner_id),
+                    item.ping_owner_on_reply,
                     self.workspace_root.as_deref(),
                     self.home_dir.as_deref(),
                     locale,
@@ -2375,6 +2379,7 @@ impl DesktopMirrorState {
                         }) = self.turn_kind
                             && let (Some(h), Some(actor)) = (hub, self.actor_key.as_deref())
                         {
+                            let ping_owner = h.should_ping_owner_on_reply(actor, msg_id);
                             let _ = h.complete_turn(actor, Some(msg_id), false);
                             h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
                             h.bump_passive_fold(actor);
@@ -2395,6 +2400,7 @@ impl DesktopMirrorState {
                                         reply_to,
                                         crate::i18n::desktop_auto_reply_cancelled_notice(locale),
                                         reply_user_id.or(self.owner_id),
+                                        ping_owner,
                                         self.workspace_root.as_deref(),
                                         self.home_dir.as_deref(),
                                         locale,
@@ -2754,6 +2760,7 @@ impl DesktopMirrorState {
                         }) = self.turn_kind
                         {
                             if let (Some(h), Some(actor)) = (hub, self.actor_key.as_deref()) {
+                                let ping_owner = h.should_ping_owner_on_reply(actor, msg_id);
                                 let _ = h.complete_turn(actor, Some(msg_id), false);
                                 h.clear_unreplied_human_turn(actor, Some(channel), Some(msg_id));
                                 h.bump_passive_fold(actor);
@@ -2781,6 +2788,7 @@ impl DesktopMirrorState {
                                             reply_to,
                                             &notice,
                                             reply_user_id.or(self.owner_id),
+                                            ping_owner,
                                             self.workspace_root.as_deref(),
                                             self.home_dir.as_deref(),
                                             locale,
@@ -2937,6 +2945,11 @@ impl DesktopMirrorState {
                             }
                             let target_ch = Id::new(channel).unwrap_or(self.channel);
                             let cleaned_raw = strip_accidental_silent_directives(&raw);
+                            let ping_owner =
+                                hub.zip(self.actor_key.as_deref())
+                                    .is_some_and(|(h, actor)| {
+                                        h.should_ping_owner_on_reply(actor, msg_id)
+                                    });
                             let sent_opt = Id::new(msg_id).and_then(|reply_to| {
                                 send_l1_auto_reply(
                                     api,
@@ -2944,6 +2957,7 @@ impl DesktopMirrorState {
                                     reply_to,
                                     &cleaned_raw,
                                     reply_user_id.or(self.owner_id),
+                                    ping_owner,
                                     self.workspace_root.as_deref(),
                                     self.home_dir.as_deref(),
                                     locale,
@@ -4165,6 +4179,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             trace_channel: 222,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(human).unwrap();
         let poll = hub.sidecar_poll(
@@ -4305,6 +4320,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             trace_channel: 222,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         }
     }
 
@@ -5255,6 +5271,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             trace_channel: 333,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(human).unwrap();
         let _ = hub.sidecar_poll(
@@ -5441,6 +5458,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             trace_channel: channel,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         let _ = hub.enqueue_local_notify(human).unwrap();
         let _ = hub.sidecar_poll(
@@ -5660,6 +5678,7 @@ File at /Users/alice/projects/demo/src/lib.rs and fake discord MTIzNDU2Nzg5MDEyM
             trace_channel: 777001,
             trace_card_id: None,
             offline_notified: false,
+            ping_owner_on_reply: false,
         };
         item.prompt = "delegate prompt body".to_owned();
         q.enqueue(item).unwrap();

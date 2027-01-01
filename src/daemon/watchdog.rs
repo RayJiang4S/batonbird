@@ -524,6 +524,10 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
     let mut remote_tracker = RemoteHealthTracker::default();
     let mut last_quota_keepalive: Option<Instant> = None;
     let _ = cleanup_daemon_tmpdirs(&ctx.daemon.config.state_dir);
+    let _ = super::ingress::dispatch::cleanup_stale_ingress_tmp(
+        &ctx.daemon.config.state_dir,
+        Duration::from_secs(3600),
+    );
     maybe_rotate_stdout_log(STDOUT_ROTATE_MAX_BYTES);
     let mut last_tmp_cleanup = Instant::now();
 
@@ -542,6 +546,10 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
         let now = now_epoch_secs();
         if last_tmp_cleanup.elapsed() >= TMP_CLEANUP_INTERVAL {
             let _ = cleanup_daemon_tmpdirs(&ctx.daemon.config.state_dir);
+            let _ = super::ingress::dispatch::cleanup_stale_ingress_tmp(
+                &ctx.daemon.config.state_dir,
+                Duration::from_secs(3600),
+            );
             let mut archived_ids = std::collections::BTreeSet::new();
             let mut active_actors = std::collections::BTreeSet::new();
             if let Ok(clones) = super::clone::CloneRegistry::open(&ctx.daemon.config.state_dir) {

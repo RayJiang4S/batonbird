@@ -1280,6 +1280,7 @@ pub(crate) fn dispatch_peer_send_inner(
                 trace_channel: target_clone.thread_id,
                 trace_card_id: None,
                 offline_notified: true,
+                ping_owner_on_reply: false,
             };
             let delivered_now = hub.enqueue_local_notify_traced(
                 item,
@@ -1403,6 +1404,7 @@ pub(crate) fn dispatch_peer_send_inner(
             trace_channel: 0,
             trace_card_id: None,
             offline_notified: true,
+            ping_owner_on_reply: false,
         };
         let delivered_now = hub.enqueue_local_notify(item)?;
         if !is_auto_handback {
@@ -1485,6 +1487,7 @@ pub(crate) fn dispatch_peer_send_inner(
                 trace_channel: route.spec.channel.get(),
                 trace_card_id: None,
                 offline_notified: true,
+                ping_owner_on_reply: false,
             };
             let delivered_now = hub.enqueue_local_notify_traced(
                 item,

@@ -2,6 +2,17 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.23.6`
+
+- **Zero-token AGY image pressure sentinel (`src/daemon/image_guard.rs`, `src/daemon_config.rs`, `src/daemon/model_badge.rs`)**:
+  - Add a `256 KiB` reverse chunked `transcript.jsonl` scanner (capped at `8 MiB`, carrying partial lines across chunk boundaries and pre-filtering for `"CHECKPOINT"` / `"media"`) that counts all `status == "DONE"` `USER_INPUT.media` and `GENERIC.media` `image/*` items accumulated since the latest `CHECKPOINT` (`status == "DONE"`) across Antigravity Desktop and headless AGY (including `read_file`, `generate_image`, multi-image uploads, and extensionless HEIC while excluding tool errors and non-image media).
+  - Add hot-reloadable `media.image_guard` (`enabled=true`, `warn_images=100`, `high_images=200`, `urgent_images=260`, `idle_debounce_secs=900`, `urgent_idle_secs=120`, `auto_compact_headless=true`, `failure_cooldown_secs=3600`, `restart_required = []`) with bounds validation and sanitized `media_audit_json` output.
+  - Persist reminder deduplication and circuit-breaker state atomically (`0600`) in `<state_dir>/image-guard-state.json`: `100..199` emits a one-time reminder per `checkpoint_step` (resetting on each new `CHECKPOINT`), while `200+` reminds on every Antigravity Desktop turn (no remote Desktop compact API exists).
+  - Extend `BadgeDecoration` with `footer_notice` and `with_footer_notice` so image reminders coexist cleanly with `model_badge`, top `-# ` headers, trailing `-# <@uid>` L1 mentions, and Discord's 2000 UTF-16 limit.
+- **Five-gate idle auto-compact for headless AGY (`src/daemon/image_guard.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/turn.rs`, `src/daemon/clone.rs`, `src/daemon/slash_exec.rs`, `src/daemon/telemetry.rs`)**:
+  - Add a 30s low-frequency background scanner enforcing 5 safety gates before compacting eligible headless AGY routes and active Clone Threads: idle debounce (`900s`, shortened to `120s` at `>= 260` images), `in_flight == false && queued == 0` with non-blocking `conv_locks.try_lock`, no pending `ask` approval, no open `peer_bus`/`collab` chain, and no active `failure_cooldown_secs` circuit breaker.
+  - Re-scan `transcript.jsonl` after locking to avoid racing manual `/compact` or new turns, verify a real new `CHECKPOINT` before emitting one L3 silent (`flags: 4096`) completion receipt, and enter a 60-minute persisted cooldown (degrading to footer reminders) on errors or missing checkpoints.
+
 ## `v0.23.5`
 
 - **Hot-reloadable node `display_name` shared across Live Cockpit and `/jobs` (`src/daemon_config.rs`, `src/daemon/cockpit.rs`, `src/daemon/jobs.rs`)**:

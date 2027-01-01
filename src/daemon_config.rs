@@ -1210,7 +1210,7 @@ pub const MAX_INGRESS_AUDIO_BYTES: u64 = 15 * 1024 * 1024;
 pub const DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES: u64 = 9_961_472; // 9.5 MiB
 pub const MAX_INGRESS_DISCORD_ATTACH_MAX_BYTES: u64 = 9_961_472;
 pub const DEFAULT_INGRESS_WAIT_ROUTE_MS: u64 = 4_000;
-pub const MAX_INGRESS_WAIT_ROUTE_MS: u64 = 10_000;
+pub const MAX_INGRESS_WAIT_ROUTE_MS: u64 = 25_000;
 pub const MAX_INGRESS_TOKENS: usize = 16;
 pub const MAX_INGRESS_ALIASES_PER_ACTOR: usize = 16;
 pub const DEFAULT_INGRESS_REQ_PER_MIN: u32 = 20;
@@ -6250,6 +6250,25 @@ mod tests {
         assert_eq!(
             base.node_display_label_with_remote("work-node", Some("🏢 Remote Box")),
             "🏢 Work PC"
+        );
+    }
+
+    #[test]
+    fn ingress_wait_route_ms_default_and_25s_cap_validation() {
+        assert_eq!(DEFAULT_INGRESS_WAIT_ROUTE_MS, 4_000);
+        assert_eq!(MAX_INGRESS_WAIT_ROUTE_MS, 25_000);
+        let cfg_ok = IngressConfig {
+            default_wait_route_ms: 25_000,
+            ..IngressConfig::default()
+        };
+        assert_eq!(validate_ingress_config(&cfg_ok, &[]), Ok(()));
+        let cfg_over = IngressConfig {
+            default_wait_route_ms: 25_001,
+            ..IngressConfig::default()
+        };
+        assert_eq!(
+            validate_ingress_config(&cfg_over, &[]),
+            Err("daemon_ingress_config")
         );
     }
 }

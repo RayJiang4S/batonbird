@@ -65,6 +65,7 @@ Add the optional `ingress` block (and optional `media.retain_media` / `media.ret
 Notes:
 - `listen_addr` is **enforced loopback-only** (`127.0.0.1` or `[::1]`) by both `--offline-check` and startup.
 - `ingress.aliases`, `ingress.limits`, `echo_audio_attachment`, `default_wait_route_ms`, and `media.retain_*` hot-reload via `batonbird reload`.
+- `default_wait_route_ms` (and per-request `wait_route_ms`) defaults to `4000` ms and accepts up to `25000` ms, leaving headroom for 1–2 min audio STT + retries while staying below iOS Shortcuts' ~30s timeout.
 - Each token is strictly scoped to its `allowed_trust_domains` (restricted/shared domains are always rejected) and cannot reach disallowed domains via `target`, `screen_header`, or `voice_prefix`.
 
 ## 2. Routing Order (Zero Extra LLM Calls)

@@ -974,9 +974,9 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
         size: 1024,
         bytes: vec![0u8; 1024],
     };
-    let built = dispatch::build_audio_code_attachment(&ctx, "ing-1800000000-1", &small_audio)
-        .expect("should build attachment");
-    assert_eq!(built.filename, "voice-ing-1800000000-1.m4a");
+    let built =
+        dispatch::build_audio_code_attachment(&ctx, &small_audio).expect("should build attachment");
+    assert_eq!(built.filename, "voice-message.m4a");
     assert!(built.filename.is_ascii());
     let oversized_audio = dispatch::IngressAudioInput {
         temp_path: dir.join("big.m4a"),
@@ -986,9 +986,7 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
         size: crate::daemon_config::DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES + 1,
         bytes: vec![0u8; 16],
     };
-    assert!(
-        dispatch::build_audio_code_attachment(&ctx, "ing-1800000000-2", &oversized_audio).is_none()
-    );
+    assert!(dispatch::build_audio_code_attachment(&ctx, &oversized_audio).is_none());
 
     // 7. Verify ExternalIngress L1 owner-ping sets replied_user=false, flags=0, allowed_mentions=[owner].
     let notify = crate::daemon::clone::CloneTurnNotifyMode::ExternalIngress {
@@ -1636,7 +1634,7 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     let echo_store = TranscriptEchoStore::new();
     let echo_cache = dispatch::IngressEchoCache::new();
     let att = CodeAttachment {
-        filename: dispatch::safe_ascii_audio_filename("ing-1800000000-1", "m4a"),
+        filename: dispatch::safe_ascii_audio_filename("m4a"),
         content_type: "audio/m4a",
         bytes: b"\x00\x00\x00\x18ftypM4A ok".to_vec(),
     };
@@ -1685,7 +1683,7 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
         assert!(raw.contains("https://cdn.discordapp.com/avatars/1/avhash123.png"));
         assert!(raw.contains("\"flags\":4096"));
         assert!(raw.contains("\"parse\":[]"));
-        assert!(raw.contains("voice-ing-1800000000-1.m4a"));
+        assert!(raw.contains("voice-message.m4a"));
     }
 
     // 2. Second solo call reuses cached owner profile AND cached webhook without GET/POST /webhooks.

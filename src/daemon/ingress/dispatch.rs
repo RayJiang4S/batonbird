@@ -143,19 +143,9 @@ impl IngressEchoCache {
     }
 }
 
-/// Produce a strictly ASCII-safe multipart filename so non-ASCII mobile filenames
-/// (e.g. localized iOS recordings with spaces) never trip `build_multipart_body`.
-pub(crate) fn safe_ascii_audio_filename(request_id: &str, ext: &str) -> String {
-    let safe_id: String = request_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(48)
-        .collect();
-    let id_part = if safe_id.is_empty() {
-        "audio"
-    } else {
-        safe_id.as_str()
-    };
+/// Produce a strictly ASCII-safe multipart filename matching native Discord voice messages
+/// (`voice-message.<ext>`) so localized mobile filenames never trip `build_multipart_body`.
+pub(crate) fn safe_ascii_audio_filename(ext: &str) -> String {
     let safe_ext: String = ext
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -167,7 +157,7 @@ pub(crate) fn safe_ascii_audio_filename(request_id: &str, ext: &str) -> String {
     } else {
         safe_ext.as_str()
     };
-    format!("voice-{id_part}.{ext_part}")
+    format!("voice-message.{ext_part}")
 }
 
 pub(crate) struct IngressAudioInput {
@@ -601,7 +591,6 @@ fn enqueue_desktop_ingress(
 
 pub(crate) fn build_audio_code_attachment(
     ctx: &DesktopIpcContext,
-    request_id: &str,
     audio: &IngressAudioInput,
 ) -> Option<CodeAttachment> {
     if !ctx.daemon.hot_ingress_echo_audio() {
@@ -618,7 +607,7 @@ pub(crate) fn build_audio_code_attachment(
         return None;
     }
     Some(CodeAttachment {
-        filename: safe_ascii_audio_filename(request_id, audio.ext),
+        filename: safe_ascii_audio_filename(audio.ext),
         content_type: audio.content_type,
         bytes: audio.bytes.clone(),
     })
@@ -830,7 +819,7 @@ pub(crate) fn process_ingress_job(
     let audio_att = job
         .audio
         .as_ref()
-        .and_then(|a| build_audio_code_attachment(ctx, &job.request_id, a));
+        .and_then(|a| build_audio_code_attachment(ctx, a));
     let owner_id = ctx.daemon.config.owner;
     let parent_channel_id = Id::new(target.webhook_parent_channel_id()).unwrap_or(channel_id);
     let thread_id = target.webhook_thread_id().and_then(Id::new);

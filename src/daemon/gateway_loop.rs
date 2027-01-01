@@ -1824,6 +1824,43 @@ fn run_bot_gateway(
                             &content,
                         );
                     }
+                    ButtonAction::CockpitNodeDetail { node_id } => {
+                        if !parsed.is_owner {
+                            let _ = spec.api.respond_interaction_ephemeral(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                locale.pick("Owner only.", "仅主人可执行此操作。"),
+                            );
+                            return;
+                        }
+                        let snap = if let Some(ref ck) = spec.cockpit {
+                            ck.snapshot_no_probe()
+                        } else {
+                            let card = crate::components_v2::status_notice_card(
+                                0xF39C12,
+                                locale.pick("Live Cockpit Unavailable", "运行中枢未启用"),
+                                locale.pick(
+                                    "Live Cockpit is disabled on this node.",
+                                    "当前节点未启用实时运行中枢。",
+                                ),
+                                locale
+                                    .pick("0-Token · Only visible to you", "0-Token · 仅自己可见"),
+                            );
+                            let _ = spec.api.respond_interaction_ephemeral_v2(
+                                &parsed.interaction_id,
+                                &parsed.token,
+                                &card,
+                            );
+                            return;
+                        };
+                        let card =
+                            super::cockpit::render_cockpit_node_detail_v2(&snap, &node_id, locale);
+                        let _ = spec.api.respond_interaction_ephemeral_v2(
+                            &parsed.interaction_id,
+                            &parsed.token,
+                            &card,
+                        );
+                    }
                     ButtonAction::ResumeInterrupted { lane_key, msg_id } => {
                         if !parsed.is_owner {
                             let _ = spec.api.respond_interaction_ephemeral(

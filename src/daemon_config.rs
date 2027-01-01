@@ -520,6 +520,8 @@ impl NodeTrustTier {
 pub struct FederationNodeConfig {
     pub node_id: String,
     #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     pub trust_tier: NodeTrustTier,
@@ -553,6 +555,8 @@ pub struct FederationConfig {
     #[serde(default)]
     pub node_id: String,
     #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
     pub listen_addr: String,
     #[serde(default)]
     pub keychain_service: Option<String>,
@@ -571,6 +575,7 @@ impl Default for FederationConfig {
         Self {
             enabled: false,
             node_id: String::new(),
+            display_name: None,
             listen_addr: String::new(),
             keychain_service: None,
             default_reply_ttl_secs: default_federation_reply_ttl_secs(),
@@ -579,6 +584,97 @@ impl Default for FederationConfig {
             nodes: Vec::new(),
         }
     }
+}
+
+pub const MAX_NODE_DISPLAY_NAME_CHARS: usize = 40;
+
+/// Sanitize a human-friendly node display name: strips control characters and
+/// Discord markdown control tokens, collapses whitespace, and truncates to
+/// `MAX_NODE_DISPLAY_NAME_CHARS` Unicode scalar values.
+pub fn sanitize_node_display_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| {
+            if c.is_control() {
+                Some(' ')
+            } else if matches!(c, '*' | '`' | '_' | '~' | '|' | '[' | ']' | '<' | '>') {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let clipped: String = cleaned
+        .chars()
+        .take(MAX_NODE_DISPLAY_NAME_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    (!clipped.is_empty()).then_some(clipped)
+}
+
+/// Returns `true` when `s` starts with a leading emoji/pictograph/symbol scalar.
+pub fn starts_with_display_emoji(s: &str) -> bool {
+    s.trim().chars().next().is_some_and(|c| {
+        matches!(
+            c,
+            '\u{1F300}'..='\u{1FAFF}'
+                | '\u{1F1E6}'..='\u{1F1FF}'
+                | '\u{2600}'..='\u{27BF}'
+                | '\u{2300}'..='\u{23FF}'
+                | '\u{2B00}'..='\u{2BFF}'
+        )
+    })
+}
+
+/// Format a node label for Discord UI without duplicating the default `🖥️ ` icon
+/// when the friendly name already begins with a custom emoji.
+pub fn format_node_display_label(display_name: Option<&str>, fallback: &str) -> String {
+    if let Some(clean) = display_name.and_then(sanitize_node_display_name) {
+        if starts_with_display_emoji(&clean) {
+            return clean;
+        }
+        return format!("🖥️ {clean}");
+    }
+    let fb = sanitize_node_display_name(fallback).unwrap_or_else(|| fallback.trim().to_owned());
+    if starts_with_display_emoji(&fb) {
+        fb
+    } else {
+        format!("🖥️ {fb}")
+    }
+}
+
+/// Strip a leading default `🖥️ ` prefix when swapping in a status dot (e.g. `🔴`).
+pub fn strip_default_node_icon(label: &str) -> &str {
+    label
+        .strip_prefix("🖥️ ")
+        .or_else(|| label.strip_prefix("🖥 "))
+        .unwrap_or(label)
+        .trim()
+}
+
+/// Render a node heading with the icon outside bold markers (e.g. `🖥️ **Local**`
+/// or `🏠 **Home Mac**`) so Discord bold typography stays crisp.
+pub fn format_bold_node_heading(label: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(rest) = trimmed.strip_prefix("🖥️ ") {
+        return format!("🖥️ **{}**", rest.trim());
+    }
+    if let Some(rest) = trimmed.strip_prefix("🖥 ") {
+        return format!("🖥 **{}**", rest.trim());
+    }
+    if starts_with_display_emoji(trimmed)
+        && let Some((icon, rest)) = trimmed.split_once(char::is_whitespace)
+    {
+        let tail = rest.trim();
+        if !tail.is_empty() {
+            return format!("{icon} **{tail}**");
+        }
+    }
+    format!("**{trimmed}**")
 }
 
 pub fn is_valid_federation_node_id(raw: &str) -> bool {
@@ -1355,6 +1451,8 @@ pub(crate) struct HotDaemonState {
     pub(crate) media: MediaConfig,
     pub(crate) delivery_model_badge: ModelBadgeMode,
     pub(crate) route_model_badges: BTreeMap<String, Option<ModelBadgeMode>>,
+    pub(crate) federation_display_name: Option<String>,
+    pub(crate) federation_node_display_names: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2086,6 +2184,28 @@ impl ValidatedDaemon {
                 route_desktop_models.insert(route.spec.lane_key.clone(), norm_model);
             }
         }
+        let federation_display_name = cfg
+            .federation
+            .as_ref()
+            .and_then(|f| f.display_name.as_deref())
+            .and_then(sanitize_node_display_name);
+        let federation_node_display_names: BTreeMap<String, Option<String>> = cfg
+            .federation
+            .as_ref()
+            .map(|f| {
+                f.nodes
+                    .iter()
+                    .map(|n| {
+                        (
+                            n.node_id.clone(),
+                            n.display_name
+                                .as_deref()
+                                .and_then(sanitize_node_display_name),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let hot = Arc::new(RwLock::new(HotDaemonState {
             route_deliveries,
             route_reply_modes,
@@ -2100,6 +2220,8 @@ impl ValidatedDaemon {
             media: cfg.media.clone(),
             delivery_model_badge: cfg.delivery.model_badge,
             route_model_badges,
+            federation_display_name,
+            federation_node_display_names,
         }));
         let compiled = Self {
             config: cfg,
@@ -2486,7 +2608,17 @@ impl ValidatedDaemon {
         if norm_routes(&self.config.routes) != norm_routes(&fresh.config.routes) {
             restart_required.push("routes".to_owned());
         }
-        if self.config.federation != fresh.config.federation {
+        let norm_fed = |fed: &Option<FederationConfig>| -> Option<FederationConfig> {
+            fed.as_ref().map(|f| {
+                let mut copy = f.clone();
+                copy.display_name = None;
+                for n in &mut copy.nodes {
+                    n.display_name = None;
+                }
+                copy
+            })
+        };
+        if norm_fed(&self.config.federation) != norm_fed(&fresh.config.federation) {
             restart_required.push("federation".to_owned());
         }
         if self.config.cockpit != fresh.config.cockpit {
@@ -2603,6 +2735,35 @@ impl ValidatedDaemon {
             if hot.route_model_badges != fresh_route_model_badges {
                 reloaded_fields.push("routes.model_badge".to_owned());
             }
+            let fresh_fed_display_name = fresh
+                .config
+                .federation
+                .as_ref()
+                .and_then(|f| f.display_name.as_deref())
+                .and_then(sanitize_node_display_name);
+            let fresh_fed_node_display_names: BTreeMap<String, Option<String>> = fresh
+                .config
+                .federation
+                .as_ref()
+                .map(|f| {
+                    f.nodes
+                        .iter()
+                        .map(|n| {
+                            (
+                                n.node_id.clone(),
+                                n.display_name
+                                    .as_deref()
+                                    .and_then(sanitize_node_display_name),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if hot.federation_display_name != fresh_fed_display_name
+                || hot.federation_node_display_names != fresh_fed_node_display_names
+            {
+                reloaded_fields.push("federation.display_name".to_owned());
+            }
             hot.route_deliveries = fresh_route_deliveries;
             hot.route_reply_modes = fresh_route_reply_modes;
             hot.route_desktop_models = fresh_route_desktop_models;
@@ -2616,6 +2777,8 @@ impl ValidatedDaemon {
             hot.media = fresh.config.media.clone();
             hot.delivery_model_badge = fresh.config.delivery.model_badge;
             hot.route_model_badges = fresh_route_model_badges;
+            hot.federation_display_name = fresh_fed_display_name;
+            hot.federation_node_display_names = fresh_fed_node_display_names;
         }
         HotReloadReport {
             reloaded_fields,
@@ -2674,6 +2837,73 @@ impl ValidatedDaemon {
                     .find(|r| r.spec.mode.is_live() && r.bot.actor_key == actor_key)
             })
             .map(|r| r.spec.trust_domain.as_str())
+    }
+
+    pub fn hot_local_node_display_name(&self) -> Option<String> {
+        self.hot
+            .read()
+            .ok()
+            .and_then(|h| h.federation_display_name.clone())
+            .or_else(|| {
+                self.config
+                    .federation
+                    .as_ref()
+                    .and_then(|f| f.display_name.as_deref())
+                    .and_then(sanitize_node_display_name)
+            })
+    }
+
+    pub fn hot_peer_node_display_name(&self, node_id: &str) -> Option<String> {
+        self.hot
+            .read()
+            .ok()
+            .and_then(|h| {
+                h.federation_node_display_names
+                    .get(node_id)
+                    .cloned()
+                    .flatten()
+            })
+            .or_else(|| {
+                self.config
+                    .federation
+                    .as_ref()
+                    .and_then(|f| f.nodes.iter().find(|n| n.node_id == node_id))
+                    .and_then(|n| n.display_name.as_deref())
+                    .and_then(sanitize_node_display_name)
+            })
+    }
+
+    pub fn local_node_display_label(&self, locale: crate::i18n::Locale) -> String {
+        let local_name = self.hot_local_node_display_name();
+        format_node_display_label(local_name.as_deref(), locale.pick("Local", "本机节点"))
+    }
+
+    /// Resolve a node's display label with 3-tier precedence:
+    /// Hub `federation.nodes[].display_name` -> Spoke self-reported `display_name` -> `node_id`.
+    pub fn node_display_label_with_remote(
+        &self,
+        node_id: &str,
+        remote_display_name: Option<&str>,
+    ) -> String {
+        let is_local = self
+            .config
+            .federation
+            .as_ref()
+            .is_some_and(|f| !f.node_id.is_empty() && f.node_id == node_id);
+        if is_local {
+            return format_node_display_label(
+                self.hot_local_node_display_name().as_deref(),
+                node_id,
+            );
+        }
+        let chosen = self
+            .hot_peer_node_display_name(node_id)
+            .or_else(|| remote_display_name.and_then(sanitize_node_display_name));
+        format_node_display_label(chosen.as_deref(), node_id)
+    }
+
+    pub fn node_display_label(&self, node_id: &str) -> String {
+        self.node_display_label_with_remote(node_id, None)
     }
 
     pub fn actor_display_name(&self, actor_key: &str) -> String {
@@ -5308,6 +5538,88 @@ mod tests {
         assert_eq!(
             d_default.effective_route_model_badge(&first_lane),
             ModelBadgeMode::Off
+        );
+    }
+
+    #[test]
+    fn node_display_name_sanitizes_dedupes_emoji_and_hot_reloads_without_restart() {
+        assert_eq!(
+            sanitize_node_display_name("  🏠  *Home* `Mac`\n_mini_  "),
+            Some("🏠 Home Mac mini".to_owned())
+        );
+        assert_eq!(
+            sanitize_node_display_name(&"a".repeat(60))
+                .unwrap()
+                .chars()
+                .count(),
+            MAX_NODE_DISPLAY_NAME_CHARS
+        );
+        assert_eq!(sanitize_node_display_name("  \n*`~  "), None);
+        assert_eq!(
+            format_node_display_label(Some("🏠 Home Mac"), "hub"),
+            "🏠 Home Mac"
+        );
+        assert_eq!(
+            format_node_display_label(Some("Office PC"), "win"),
+            "🖥️ Office PC"
+        );
+        assert_eq!(format_node_display_label(None, "win"), "🖥️ win");
+        assert_eq!(format_bold_node_heading("🏠 Home Mac"), "🏠 **Home Mac**");
+        assert_eq!(format_bold_node_heading("🖥️ Office PC"), "🖥️ **Office PC**");
+
+        let mut doc = synthetic_multi_bot_json();
+        doc["federation"] = json!({
+            "enabled": true,
+            "node_id": "hub-node",
+            "listen_addr": "127.0.0.1:18443",
+            "display_name": "🏠 Home Hub",
+            "nodes": [{
+                "node_id": "work-node",
+                "trust_tier": "same_owner",
+                "secret_env": "TEST_FED_SECRET",
+                "allowed_trust_domains": ["personal"]
+            }]
+        });
+        let base = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            base.local_node_display_label(crate::i18n::Locale::En),
+            "🏠 Home Hub"
+        );
+        // Spoke self-reported display_name beats node_id fallback.
+        assert_eq!(
+            base.node_display_label_with_remote("work-node", Some("🏢 Remote Box")),
+            "🏢 Remote Box"
+        );
+        assert_eq!(base.node_display_label("work-node"), "🖥️ work-node");
+
+        // Hot-reload Hub override beats Spoke self-reported name with zero restart_required.
+        doc["federation"]["display_name"] = json!("Primary Mac");
+        doc["federation"]["nodes"][0]["display_name"] = json!("🏢 Work PC");
+        let fresh = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = base.apply_hot_reload(&fresh);
+        assert!(
+            report.restart_required.is_empty(),
+            "unexpected restart_required: {:?}",
+            report.restart_required
+        );
+        assert!(
+            report
+                .reloaded_fields
+                .contains(&"federation.display_name".to_owned())
+        );
+        assert_eq!(
+            base.local_node_display_label(crate::i18n::Locale::En),
+            "🖥️ Primary Mac"
+        );
+        assert_eq!(
+            base.node_display_label_with_remote("work-node", Some("🏢 Remote Box")),
+            "🏢 Work PC"
         );
     }
 }

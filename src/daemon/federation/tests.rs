@@ -1106,6 +1106,7 @@ fn build_deferred_test_context(
     );
     let fed_cfg = FederationConfig {
         enabled: true,
+        display_name: None,
         node_id: "host-a".to_owned(),
         listen_addr: listen_addr.to_string(),
         keychain_service: None,
@@ -1307,6 +1308,7 @@ fn build_same_owner_context(
     let peer_id = peer_cfg.node_id.clone();
     let fed_cfg = FederationConfig {
         enabled: true,
+        display_name: None,
         node_id: node_id.to_owned(),
         listen_addr: listen_addr.to_owned(),
         keychain_service: None,
@@ -1593,6 +1595,7 @@ fn topology_registry_enforces_domain_isolation_and_single_home_node() {
 
     let valid_snap = NodeTopologySnapshot {
         node_id: "node-w".to_owned(),
+        display_name: None,
         version: "0.18.0".to_owned(),
         bots: vec![RemoteBotSummary {
             actor_key: "w-bot".to_owned(),
@@ -1610,6 +1613,9 @@ fn topology_registry_enforces_domain_isolation_and_single_home_node() {
             queued: 0,
             model_label: "gemini".to_owned(),
             display_name: "Work".to_owned(),
+            started_epoch: None,
+            stage_note: None,
+            badge_label: None,
         }],
         clones: vec![RemoteCloneSummary {
             clone_id: "clone-w-1".to_owned(),
@@ -1621,10 +1627,15 @@ fn topology_registry_enforces_domain_isolation_and_single_home_node() {
             engine: "agy".to_owned(),
             is_desktop_proxy: false,
             in_flight: false,
+            started_epoch: None,
+            stage_note: None,
+            badge_label: None,
         }],
         active_routes: 0,
         active_clones: 0,
         pending_ask_count: 0,
+        pending_asks: Vec::new(),
+        recent_completions: Vec::new(),
         offline_waiters_count: 0,
         degraded_lanes_count: 0,
         updated_epoch: now_epoch_secs(),
@@ -1982,6 +1993,7 @@ fn hub_to_spoke_slash_routing_all_commands_unbound_fail_closed_hot_model_and_col
         FederationManager::open_with_config(
             FederationConfig {
                 enabled: true,
+                display_name: None,
                 node_id: "hub-main".to_owned(),
                 listen_addr: "127.0.0.1:0".to_owned(),
                 keychain_service: None,
@@ -2092,6 +2104,7 @@ fn hub_to_spoke_slash_routing_all_commands_unbound_fail_closed_hot_model_and_col
         FederationManager::open_with_config(
             FederationConfig {
                 enabled: true,
+                display_name: None,
                 node_id: "spoke-work".to_owned(),
                 listen_addr: String::new(),
                 keychain_service: None,
@@ -2542,6 +2555,7 @@ fn hub_to_spoke_slash_routing_all_commands_unbound_fail_closed_hot_model_and_col
         FederationManager::open_with_config(
             FederationConfig {
                 enabled: true,
+                display_name: None,
                 node_id: "spoke-work-cold".to_owned(),
                 listen_addr: String::new(),
                 keychain_service: None,
@@ -3788,4 +3802,101 @@ fn teleport_v0230_gate4_blocks_broken_script_and_engine_overflow_and_unfreezes_s
     dst_srv.wake_and_join();
     let _ = fs::remove_dir_all(&src_dir);
     let _ = fs::remove_dir_all(&dst_dir);
+}
+
+#[test]
+fn v0235_topology_snapshot_backward_compat_deserializes_v0234_json_and_clear_recent_rpc() {
+    let legacy_json = json!({
+        "node_id": "node-legacy",
+        "version": "0.23.4",
+        "bots": [{
+            "actor_key": "bot-l",
+            "bot_id": 10,
+            "display_name": "Legacy",
+            "online": true
+        }],
+        "routes": [{
+            "lane_key": "legacy-solo",
+            "bot_actor": "bot-l",
+            "channel_id": 900,
+            "trust_domain": "personal",
+            "is_desktop": true,
+            "in_flight": false,
+            "queued": 0,
+            "model_label": "gemini-4-neon-high",
+            "display_name": "Legacy"
+        }],
+        "clones": [{
+            "clone_id": "c-legacy",
+            "name": "Old Clone",
+            "owner_bot": "bot-l",
+            "thread_id": 901,
+            "parent_channel": 900,
+            "trust_domain": "personal",
+            "engine": "agy",
+            "is_desktop_proxy": false,
+            "in_flight": false
+        }],
+        "active_routes": 0,
+        "active_clones": 0,
+        "pending_ask_count": 1,
+        "offline_waiters_count": 0,
+        "degraded_lanes_count": 0,
+        "updated_epoch": 1700000000
+    });
+    let parsed: NodeTopologySnapshot =
+        serde_json::from_value(legacy_json).expect("v0.23.4 JSON must deserialize cleanly");
+    assert_eq!(parsed.node_id, "node-legacy");
+    assert_eq!(parsed.display_name, None);
+    assert!(parsed.pending_asks.is_empty());
+    assert!(parsed.recent_completions.is_empty());
+    assert_eq!(parsed.routes[0].started_epoch, None);
+    assert_eq!(parsed.routes[0].stage_note, None);
+    assert_eq!(parsed.routes[0].badge_label, None);
+    assert_eq!(parsed.clones[0].started_epoch, None);
+    assert_eq!(parsed.clones[0].stage_note, None);
+    assert_eq!(parsed.clones[0].badge_label, None);
+
+    // Verify clear_recent RPC endpoint returns 200 ok and topology snapshot populates new fields.
+    let secret = b"0123456789abcdef0123456789abcdef".to_vec();
+    let peer_cfg = FederationNodeConfig {
+        node_id: "hub-peer".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["personal".to_owned()],
+        secret_env: Some("TEST_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let (dir, ctx, fed) = build_same_owner_context(
+        "v0235-topo-clear",
+        "spoke-a",
+        "127.0.0.1:0",
+        10,
+        100,
+        "personal",
+        peer_cfg.clone(),
+        &secret,
+    );
+    let snap = super::control::collect_local_topology_snapshot(&ctx, &fed, &peer_cfg);
+    assert_eq!(snap.node_id, "spoke-a");
+    assert_eq!(snap.routes.len(), 1);
+    let (code, body) = super::control::handle_control_rpc(
+        &ctx,
+        &fed,
+        &peer_cfg.node_id,
+        super::control::PATH_CONTROL_COCKPIT_CLEAR_RECENT,
+        &json!({}),
+    );
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["ok"], true);
+
+    // Peer with a different allowed trust domain must see 0 routes/asks/completions.
+    let other_peer = FederationNodeConfig {
+        allowed_trust_domains: vec!["other".to_owned()],
+        ..peer_cfg
+    };
+    let filtered = super::control::collect_local_topology_snapshot(&ctx, &fed, &other_peer);
+    assert!(filtered.routes.is_empty());
+    assert!(filtered.pending_asks.is_empty());
+    assert!(filtered.recent_completions.is_empty());
+    let _ = fs::remove_dir_all(&dir);
 }

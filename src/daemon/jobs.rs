@@ -511,12 +511,31 @@ pub struct JobEntry {
 #[derive(Clone, Debug, Default)]
 pub struct RemoteNodeJobs {
     pub node_id: String,
+    pub display_name: Option<String>,
     pub online: bool,
     pub error: Option<String>,
     pub source_missing: bool,
     pub entries: Vec<JobEntry>,
     pub disabled_count: usize,
     pub pending_wakes_count: usize,
+}
+
+fn resolve_remote_node_label(
+    daemon: Option<&ValidatedDaemon>,
+    node_id: &str,
+    remote_display: Option<&str>,
+) -> String {
+    match daemon {
+        Some(d) => d.node_display_label_with_remote(node_id, remote_display),
+        None => crate::daemon_config::format_node_display_label(remote_display, node_id),
+    }
+}
+
+fn resolve_local_node_label(daemon: Option<&ValidatedDaemon>, locale: Locale) -> String {
+    match daemon {
+        Some(d) => d.local_node_display_label(locale),
+        None => locale.pick("🖥️ Local Node", "🖥️ 本机节点").to_owned(),
+    }
 }
 
 pub fn parse_remote_node_jobs(
@@ -526,6 +545,9 @@ pub fn parse_remote_node_jobs(
     match res {
         Ok(body) => {
             let source_missing = body["source_missing"] == true;
+            let display_name = body["display_name"]
+                .as_str()
+                .and_then(crate::daemon_config::sanitize_node_display_name);
             let disabled_count = body["disabled_count"].as_u64().unwrap_or(0) as usize;
             let pending_wakes_count = body["pending_wakes_count"].as_u64().unwrap_or(0) as usize;
             let mut entries = Vec::new();
@@ -581,6 +603,7 @@ pub fn parse_remote_node_jobs(
             }
             RemoteNodeJobs {
                 node_id: node_id.to_owned(),
+                display_name,
                 online: true,
                 error: None,
                 source_missing,
@@ -933,8 +956,13 @@ pub(crate) fn format_job_line_with_node(
     };
     let node_tag = if show_node {
         match j.node_id.as_deref() {
-            Some(nid) => format!(" · 🖥️`{nid}`"),
-            None => format!(" · 🖥️{}", locale.pick("local", "本机")),
+            Some(nid) => {
+                let lbl = daemon
+                    .map(|d| d.node_display_label(nid))
+                    .unwrap_or_else(|| crate::daemon_config::format_node_display_label(None, nid));
+                format!(" · {lbl}")
+            }
+            None => format!(" · {}", resolve_local_node_label(daemon, locale)),
         }
     } else {
         String::new()
@@ -1725,6 +1753,46 @@ pub fn build_jobs_v2_dashboard_in(
         "custom_id": format!("bb:jobs_refresh:{}:{subfilter}:{node_scope}:{owner}", view.as_str())
     });
 
+    let remote_node_labels: BTreeMap<String, String> = remote_nodes
+        .iter()
+        .map(|rn| {
+            (
+                rn.node_id.clone(),
+                resolve_remote_node_label(daemon, &rn.node_id, rn.display_name.as_deref()),
+            )
+        })
+        .collect();
+    let format_line_with_friendly_node =
+        |j: &JobEntry, show_owner_col: bool, show_node_col: bool| -> String {
+            let base = format_job_line_with_node(j, show_owner_col, false, daemon, locale);
+            if !show_node_col {
+                return base;
+            }
+            let node_lbl = match j.node_id.as_deref() {
+                Some(nid) => remote_node_labels
+                    .get(nid)
+                    .cloned()
+                    .unwrap_or_else(|| resolve_remote_node_label(daemon, nid, None)),
+                None => resolve_local_node_label(daemon, locale),
+            };
+            let engine_part = j
+                .engine
+                .as_deref()
+                .map(|e| format!(" · `{e}`"))
+                .unwrap_or_default();
+            let marker = format!("{engine_part} · {}", j.cadence.short_label_in(locale));
+            if let Some(pos) = base.find(&marker) {
+                let mut out = String::with_capacity(base.len() + node_lbl.len() + 4);
+                out.push_str(&base[..pos]);
+                out.push_str(" · ");
+                out.push_str(&node_lbl);
+                out.push_str(&base[pos..]);
+                out
+            } else {
+                format!("{base} · {node_lbl}")
+            }
+        };
+
     // Build interactive action rows (strictly <= 40 V2 components total).
     let mut rows: Vec<Value> = Vec::new();
     if has_remotes {
@@ -1746,7 +1814,7 @@ pub fn build_jobs_v2_dashboard_in(
             "default": node_scope == "all"
         }));
         node_opts.push(json!({
-            "label": locale.pick("🖥️ Local Node", "🖥️ 本机节点"),
+            "label": truncate_chars(&resolve_local_node_label(daemon, locale), 100),
             "value": "local",
             "description": if local_snap.source_missing {
                 locale.pick("No jobs directory", "未配置任务目录").to_owned()
@@ -1792,9 +1860,22 @@ pub fn build_jobs_v2_dashboard_in(
                     }
                 }
             };
-            let prefix = if !rn.online { "🔴" } else { "🖥️" };
+            let base_label = remote_node_labels
+                .get(&rn.node_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    resolve_remote_node_label(daemon, &rn.node_id, rn.display_name.as_deref())
+                });
+            let opt_label = if !rn.online {
+                format!(
+                    "🔴 {}",
+                    crate::daemon_config::strip_default_node_icon(&base_label)
+                )
+            } else {
+                base_label
+            };
             node_opts.push(json!({
-                "label": truncate_chars(&format!("{prefix} {}", rn.node_id), 100),
+                "label": truncate_chars(&opt_label, 100),
                 "value": rn.node_id,
                 "description": truncate_chars(&desc, 100),
                 "default": node_scope == rn.node_id
@@ -2046,15 +2127,24 @@ pub fn build_jobs_v2_dashboard_in(
     // Offline / missing notes banner when relevant.
     let mut status_notes: Vec<String> = Vec::new();
     for (nid, err) in &offline_nodes {
+        let lbl = remote_node_labels
+            .get(*nid)
+            .cloned()
+            .unwrap_or_else(|| resolve_remote_node_label(daemon, nid, None));
+        let lbl_bare = crate::daemon_config::strip_default_node_icon(&lbl);
         status_notes.push(match locale {
-            Locale::En => format!("🔴 Node `{nid}` offline/timeout (`{err}`)"),
-            Locale::ZhCn => format!("🔴 节点 `{nid}` 离线或超时（`{err}`）"),
+            Locale::En => format!("🔴 {lbl_bare} offline/timeout (`{err}`)"),
+            Locale::ZhCn => format!("🔴 {lbl_bare} 离线或超时（`{err}`）"),
         });
     }
     for nid in &missing_nodes {
+        let lbl = remote_node_labels
+            .get(*nid)
+            .cloned()
+            .unwrap_or_else(|| resolve_remote_node_label(daemon, nid, None));
         status_notes.push(match locale {
-            Locale::En => format!("⚪ Node `{nid}` has no scheduler directory configured"),
-            Locale::ZhCn => format!("⚪ 节点 `{nid}` 未配置调度任务目录"),
+            Locale::En => format!("⚪ {lbl} has no scheduler directory configured"),
+            Locale::ZhCn => format!("⚪ {lbl} 未配置调度任务目录"),
         });
     }
 
@@ -2135,15 +2225,7 @@ pub fn build_jobs_v2_dashboard_in(
                     });
                     let issue_lines: Vec<String> = issues
                         .iter()
-                        .map(|j| {
-                            format_job_line_with_node(
-                                j,
-                                show_owner_tag,
-                                show_node_tag,
-                                daemon,
-                                locale,
-                            )
-                        })
+                        .map(|j| format_line_with_friendly_node(j, show_owner_tag, show_node_tag))
                         .collect();
                     append_bounded_lines(&mut hdr, &issue_lines, 10, locale);
                 }
@@ -2166,15 +2248,23 @@ pub fn build_jobs_v2_dashboard_in(
                         let mut node_parts = Vec::new();
                         if include_local && !local_snap.source_missing {
                             let lc = local_snap.entries.iter().filter(|j| j.enabled).count();
-                            node_parts.push(match locale {
-                                Locale::En => format!("🖥️ Local `{lc}`"),
-                                Locale::ZhCn => format!("🖥️ 本机 `{lc}`"),
-                            });
+                            let l_lbl = resolve_local_node_label(daemon, locale);
+                            node_parts.push(format!("{l_lbl} `{lc}`"));
                         }
                         for rn in remote_nodes {
                             if rn.online && !rn.source_missing {
                                 let rc = rn.entries.iter().filter(|j| j.enabled).count();
-                                node_parts.push(format!("🖥️ `{}` `{rc}`", rn.node_id));
+                                let r_lbl = remote_node_labels
+                                    .get(&rn.node_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        resolve_remote_node_label(
+                                            daemon,
+                                            &rn.node_id,
+                                            rn.display_name.as_deref(),
+                                        )
+                                    });
+                                node_parts.push(format!("{r_lbl} `{rc}`"));
                             }
                         }
                         if !node_parts.is_empty() {
@@ -2204,7 +2294,7 @@ pub fn build_jobs_v2_dashboard_in(
                     }
                     let lines: Vec<String> = active
                         .iter()
-                        .map(|j| format_job_line_with_node(j, false, show_node_tag, daemon, locale))
+                        .map(|j| format_line_with_friendly_node(j, false, show_node_tag))
                         .collect();
                     (Some(hdr), lines)
                 }
@@ -2241,12 +2331,10 @@ pub fn build_jobs_v2_dashboard_in(
                         });
                     }
                     for j in group {
-                        lines.push(format_job_line_with_node(
+                        lines.push(format_line_with_friendly_node(
                             j,
                             show_owner_tag,
                             show_node_tag,
-                            daemon,
-                            locale,
                         ));
                     }
                 }
@@ -2293,9 +2381,7 @@ pub fn build_jobs_v2_dashboard_in(
                 filtered.sort_by_key(|j| std::cmp::Reverse(j.last_run_epoch.unwrap_or(i64::MIN)));
                 let lines: Vec<String> = filtered
                     .iter()
-                    .map(|j| {
-                        format_job_line_with_node(j, show_owner_tag, show_node_tag, daemon, locale)
-                    })
+                    .map(|j| format_line_with_friendly_node(j, show_owner_tag, show_node_tag))
                     .collect();
                 let hdr = if lines.is_empty() {
                     Some(
@@ -2391,12 +2477,10 @@ pub fn build_jobs_v2_dashboard_in(
                             }
                         });
                         for j in group {
-                            lines.push(format_job_line_with_node(
+                            lines.push(format_line_with_friendly_node(
                                 j,
                                 show_owner_tag,
                                 show_node_tag,
-                                daemon,
-                                locale,
                             ));
                         }
                     }
@@ -2504,15 +2588,16 @@ pub fn append_remote_jobs_sections_to_v2(
     for (node_id, res) in remote_jobs {
         match res {
             Ok(body) => {
+                let raw_disp = body["display_name"].as_str();
+                let node_lbl = crate::daemon_config::format_node_display_label(raw_disp, node_id);
+                let node_hdr = crate::daemon_config::format_bold_node_heading(&node_lbl);
                 if body["source_missing"] == true {
                     lines.push(match locale {
                         Locale::En => {
-                            format!(
-                                "**🖥️ Node `{node_id}`** · ⚪ no scheduler directory configured"
-                            )
+                            format!("{node_hdr} · ⚪ no scheduler directory configured")
                         }
                         Locale::ZhCn => {
-                            format!("**🖥️ 节点 `{node_id}`** · ⚪ 未配置调度任务目录")
+                            format!("{node_hdr} · ⚪ 未配置调度任务目录")
                         }
                     });
                     continue;
@@ -2531,10 +2616,10 @@ pub fn append_remote_jobs_sections_to_v2(
                 };
                 let mut hdr = match locale {
                     Locale::En => format!(
-                        "{dot} **Node `{node_id}`** · active `{active}` · disabled `{disabled}` · failed `{failed}` · blocked `{blocked}`"
+                        "{dot} {node_hdr} · active `{active}` · disabled `{disabled}` · failed `{failed}` · blocked `{blocked}`"
                     ),
                     Locale::ZhCn => format!(
-                        "{dot} **节点 `{node_id}`** · 运行中 `{active}` · 停用 `{disabled}` · 失败 `{failed}` · 阻塞 `{blocked}`"
+                        "{dot} {node_hdr} · 运行中 `{active}` · 停用 `{disabled}` · 失败 `{failed}` · 阻塞 `{blocked}`"
                     ),
                 };
                 if wakes > 0 {
@@ -3361,5 +3446,103 @@ mod tests {
         assert!(cad_body2.contains("**📅 Daily · `11` job(s)**"));
         assert!(cad_body2.contains("Daily 11"));
         assert!(!cad_body2.contains("Daily 10"));
+    }
+
+    #[test]
+    fn jobs_v2_renders_friendly_node_display_names_with_emoji_dedupe() {
+        let now = 1_700_000_000i64;
+        let local_snap = JobsSnapshot {
+            source_missing: false,
+            entries: vec![JobEntry {
+                id: "local-1".to_owned(),
+                owner: "ops".to_owned(),
+                title: "Local Check".to_owned(),
+                tier: JobTier::T0,
+                engine: None,
+                cadence: JobCadence::Daily,
+                nature: JobNature::Watch,
+                enabled: true,
+                cron: "0 9 * * *".to_owned(),
+                last_status: Some("ok".to_owned()),
+                last_timestamp: None,
+                last_time_short: Some("09:00".to_owned()),
+                last_run_epoch: Some(now - 60),
+                last_rc: Some(0),
+                last_log: None,
+                health: JobHealth::Ok,
+                node_id: None,
+                owner_label_override: None,
+            }],
+        };
+        let remote = parse_remote_node_jobs(
+            "work-win",
+            &Ok(json!({
+                "ok": true,
+                "node_id": "work-win",
+                "display_name": "🏢 Work PC",
+                "source_missing": false,
+                "disabled_count": 0,
+                "pending_wakes_count": 0,
+                "entries": [{
+                    "id": "win-1",
+                    "owner": "win-ops",
+                    "title": "Build Audit",
+                    "tier": "t1",
+                    "engine": "agy",
+                    "cron": "0 10 * * *",
+                    "enabled": true,
+                    "last_status": "failed",
+                    "last_time_short": "10:00",
+                    "last_run_epoch": now - 30,
+                    "health": "failed"
+                }]
+            })),
+        );
+        assert_eq!(remote.display_name.as_deref(), Some("🏢 Work PC"));
+
+        let v2 = build_jobs_v2_dashboard_in(
+            &local_snap,
+            &[remote],
+            "all",
+            JobsView::Overview,
+            "all",
+            "all",
+            now,
+            None,
+            Locale::ZhCn,
+            None,
+            &[],
+        );
+        let s = v2.to_string();
+        assert!(s.contains("🏢 Work PC"), "missing friendly name: {s}");
+        assert!(!s.contains("🖥️ 🏢"), "duplicate icon found: {s}");
+        assert!(
+            s.contains("\"value\":\"work-win\""),
+            "raw node_id value lost: {s}"
+        );
+        assert!(
+            s.contains("work-win:win-1"),
+            "dispatch payload must keep raw node_id: {s}"
+        );
+
+        let appended = append_remote_jobs_sections_to_v2(
+            json!([{"type": 17, "components": [{"type": 10, "content": "-# footer"}]}]),
+            &[(
+                "work-win".to_owned(),
+                Ok(json!({
+                    "display_name": "🏢 Work PC",
+                    "source_missing": false,
+                    "active_count": 1,
+                    "disabled_count": 0,
+                    "failed_count": 0,
+                    "blocked_count": 0,
+                    "pending_wakes_count": 0,
+                })),
+            )],
+            Locale::ZhCn,
+        )
+        .to_string();
+        assert!(appended.contains("🏢 **Work PC**"), "{appended}");
+        assert!(!appended.contains("🖥️ 🏢"), "{appended}");
     }
 }

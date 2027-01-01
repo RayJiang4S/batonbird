@@ -489,7 +489,8 @@ pub(crate) fn is_readonly_component_action(action: &ButtonAction) -> bool {
         | ButtonAction::AskAnswer { .. }
         | ButtonAction::CockpitRefresh
         | ButtonAction::CockpitClearRecent
-        | ButtonAction::CockpitBrowseClones { .. } => false,
+        | ButtonAction::CockpitBrowseClones { .. }
+        | ButtonAction::CockpitNodeDetail { .. } => false,
     }
 }
 
@@ -534,6 +535,7 @@ fn button_action_audit_tag(action: &ButtonAction) -> &'static str {
         ButtonAction::CockpitRefresh => "cockpit_refresh",
         ButtonAction::CockpitClearRecent => "cockpit_clear_recent",
         ButtonAction::CockpitBrowseClones { .. } => "cockpit_browse_clones",
+        ButtonAction::CockpitNodeDetail { .. } => "cockpit_node_detail",
         ButtonAction::CloneArchive { .. } => "clone_archive",
         ButtonAction::OpenCloneModal { .. } => "open_clone_modal",
         ButtonAction::AskAnswer { .. } => "ask_answer",

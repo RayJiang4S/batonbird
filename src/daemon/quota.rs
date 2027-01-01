@@ -2916,6 +2916,8 @@ mod tests {
             media: crate::daemon_config::MediaConfig::default(),
             delivery_model_badge: crate::daemon_config::ModelBadgeMode::default(),
             route_model_badges: std::collections::BTreeMap::new(),
+            federation_display_name: None,
+            federation_node_display_names: std::collections::BTreeMap::new(),
         };
         hot_state.disabled_quota_pools.clear();
         let hot = Arc::new(RwLock::new(hot_state));

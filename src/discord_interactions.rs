@@ -151,6 +151,9 @@ pub enum ButtonAction {
     CockpitBrowseClones {
         owner_bot: String,
     },
+    CockpitNodeDetail {
+        node_id: String,
+    },
     CloneArchive {
         clone_id: String,
     },
@@ -513,6 +516,16 @@ pub fn parse_button_interaction(
         ButtonAction::CockpitRefresh
     } else if custom_id == "bb:cockpit_clear_recent" {
         ButtonAction::CockpitClearRecent
+    } else if let Some(target) = custom_id.strip_prefix("bb:cockpit_node:") {
+        if comp_type != 2
+            || target == "all"
+            || (target != "local" && !crate::daemon_config::is_valid_federation_node_id(target))
+        {
+            return None;
+        }
+        ButtonAction::CockpitNodeDetail {
+            node_id: target.to_owned(),
+        }
     } else if custom_id == "bb:quota_refresh" {
         ButtonAction::QuotaRefresh {
             view: "overview".to_owned(),
@@ -1028,6 +1041,50 @@ mod tests {
         .unwrap();
         assert_eq!(clr_parsed.action, ButtonAction::CockpitClearRecent);
         assert!(clr_parsed.is_owner);
+
+        let node_local = parse_button_interaction(
+            &btn_frame(2, "bb:cockpit_node:local", json!([]), "1"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            node_local.action,
+            ButtonAction::CockpitNodeDetail {
+                node_id: "local".to_owned(),
+            }
+        );
+        let node_remote = parse_button_interaction(
+            &btn_frame(2, "bb:cockpit_node:node-win", json!([]), "1"),
+            guild,
+            owner,
+        )
+        .unwrap();
+        assert_eq!(
+            node_remote.action,
+            ButtonAction::CockpitNodeDetail {
+                node_id: "node-win".to_owned(),
+            }
+        );
+        for bad in ["all", "", "../bad", "UPPER", "bad:id"] {
+            assert!(
+                parse_button_interaction(
+                    &btn_frame(2, &format!("bb:cockpit_node:{bad}"), json!([]), "1"),
+                    guild,
+                    owner,
+                )
+                .is_none(),
+                "expected reject for {bad}"
+            );
+        }
+        assert!(
+            parse_button_interaction(
+                &btn_frame(3, "bb:cockpit_node:local", json!(["local"]), "1"),
+                guild,
+                owner,
+            )
+            .is_none()
+        );
 
         let browse_parsed = parse_button_interaction(
             &btn_frame(3, "bb:cockpit_browse_clones", json!(["ops"]), "1"),

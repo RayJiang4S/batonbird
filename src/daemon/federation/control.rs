@@ -37,6 +37,7 @@ pub const PATH_CONTROL_STATUS_ALL: &str = "/v1/federation/control/status_all";
 pub const PATH_CONTROL_QUOTA: &str = "/v1/federation/control/quota";
 pub const PATH_CONTROL_JOBS: &str = "/v1/federation/control/jobs";
 pub const PATH_CONTROL_JOBS_DISPATCH: &str = "/v1/federation/control/jobs_dispatch";
+pub const PATH_CONTROL_COCKPIT_CLEAR_RECENT: &str = "/v1/federation/control/cockpit/clear_recent";
 
 pub(crate) const REMOTE_SLASH_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const REMOTE_AUTOCOMPLETE_TIMEOUT: Duration = Duration::from_millis(2200);
@@ -61,6 +62,12 @@ pub(crate) struct RemoteRouteSummary {
     pub(crate) queued: u64,
     pub(crate) model_label: String,
     pub(crate) display_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stage_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) badge_label: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,11 +81,56 @@ pub(crate) struct RemoteCloneSummary {
     pub(crate) engine: String,
     pub(crate) is_desktop_proxy: bool,
     pub(crate) in_flight: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) started_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stage_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) badge_label: Option<String>,
+}
+
+fn default_remote_recent_ok() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RemotePendingAskSummary {
+    pub(crate) actor: String,
+    pub(crate) owner_display: String,
+    pub(crate) channel_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) message_id: Option<u64>,
+    #[serde(default)]
+    pub(crate) is_clone: bool,
+    pub(crate) title: String,
+    #[serde(default)]
+    pub(crate) danger: bool,
+    pub(crate) expires_epoch: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RemoteRecentCompletionSummary {
+    pub(crate) owner_bot: String,
+    pub(crate) owner_display: String,
+    pub(crate) channel_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) message_id: Option<u64>,
+    #[serde(default)]
+    pub(crate) is_clone: bool,
+    #[serde(default = "default_remote_recent_ok")]
+    pub(crate) ok: bool,
+    #[serde(default)]
+    pub(crate) soft_stale: bool,
+    pub(crate) ended_epoch: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) summary: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct NodeTopologySnapshot {
     pub(crate) node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) display_name: Option<String>,
     pub(crate) version: String,
     #[serde(default)]
     pub(crate) bots: Vec<RemoteBotSummary>,
@@ -92,6 +144,10 @@ pub(crate) struct NodeTopologySnapshot {
     pub(crate) active_clones: u64,
     #[serde(default)]
     pub(crate) pending_ask_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending_asks: Vec<RemotePendingAskSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) recent_completions: Vec<RemoteRecentCompletionSummary>,
     #[serde(default)]
     pub(crate) offline_waiters_count: usize,
     #[serde(default)]
@@ -414,6 +470,23 @@ pub(crate) fn collect_local_topology_snapshot(
         trace_reg.as_deref(),
     );
 
+    let trace_entries = trace_reg.as_deref().map(|r| r.list()).unwrap_or_default();
+    let hub_statuses = ctx
+        .hub
+        .as_ref()
+        .map(|h| h.bot_statuses())
+        .unwrap_or_default();
+    let hub_busy_actors: std::collections::BTreeSet<String> = hub_statuses
+        .iter()
+        .filter_map(|st| {
+            let bot = st["bot"].as_str()?;
+            let is_busy = !st["in_flight"].is_null()
+                || st["active_trace"].as_bool().unwrap_or(false)
+                || st["run_state"].as_str() == Some("RUN_STATE_RUNNING");
+            is_busy.then(|| bot.to_owned())
+        })
+        .collect();
+
     let mut allowed_bots = std::collections::BTreeSet::new();
     let mut routes = Vec::new();
     for r in &ctx.daemon.routes {
@@ -433,16 +506,101 @@ pub(crate) fn collect_local_topology_snapshot(
             &catalog,
             ctx.daemon.default_locale,
         );
+        let is_desktop = matches!(r.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. });
+        let trace_match = trace_entries.iter().find(|e| {
+            e.channel_id == r.spec.channel.get()
+                && ctx.clones.find_by_thread_id(e.channel_id).is_none()
+        });
+        let started_epoch = trace_match
+            .filter(|e| e.started_epoch > 0)
+            .map(|e| e.started_epoch);
+        let stage_note = trace_match
+            .and_then(|e| e.header_note.as_deref())
+            .and_then(|n| crate::daemon::cockpit::sanitize_note_text(n, 48));
+        let in_flight = lane_tel.is_some_and(|l| l["in_flight"] == true)
+            || trace_match.is_some()
+            || (is_desktop && hub_busy_actors.contains(&r.bot.actor_key));
+        let badge_label = match &hot_route.spec.runtime {
+            DaemonRuntimeSpec::DesktopPull { desktop_model, .. } => {
+                let eff_m = ov
+                    .as_ref()
+                    .and_then(|o| o.model.as_deref())
+                    .filter(|m| crate::neon::is_valid_desktop_model(m))
+                    .or(desktop_model.as_deref());
+                eff_m.and_then(|m| crate::daemon::model_badge::format_agy_badge_model(m, None))
+            }
+            DaemonRuntimeSpec::Agy { models, .. } => {
+                let eff_engine =
+                    crate::daemon::overrides::effective_engine_for_route(&hot_route, ov.as_ref());
+                let eff_m = ov
+                    .as_ref()
+                    .and_then(|o| o.model.as_deref())
+                    .unwrap_or_else(|| {
+                        if eff_engine == crate::daemon::engines::ActiveEngine::Agy {
+                            models
+                                .first()
+                                .map(|s| s.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(crate::neon::MODEL)
+                        } else {
+                            eff_engine.adapter().default_model()
+                        }
+                    });
+                let eff_p = if eff_engine == crate::daemon::engines::ActiveEngine::Agy {
+                    ov.as_ref().and_then(|o| o.planner.as_deref()).or_else(|| {
+                        models
+                            .get(1)
+                            .map(|s| s.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                } else {
+                    None
+                };
+                let eff_e = ov.as_ref().and_then(|o| o.effort.as_deref());
+                crate::daemon::model_badge::format_headless_badge_model(
+                    eff_engine, eff_m, eff_p, eff_e,
+                )
+            }
+            DaemonRuntimeSpec::Codex { model, effort, .. } => {
+                let eff_engine =
+                    crate::daemon::overrides::effective_engine_for_route(&hot_route, ov.as_ref());
+                let eff_m = ov
+                    .as_ref()
+                    .and_then(|o| o.model.as_deref())
+                    .unwrap_or_else(|| {
+                        if eff_engine == crate::daemon::engines::ActiveEngine::Codex {
+                            model.as_str()
+                        } else {
+                            eff_engine.adapter().default_model()
+                        }
+                    });
+                let eff_p = if eff_engine == crate::daemon::engines::ActiveEngine::Agy {
+                    ov.as_ref().and_then(|o| o.planner.as_deref())
+                } else {
+                    None
+                };
+                let eff_e = ov.as_ref().and_then(|o| o.effort.as_deref()).or_else(|| {
+                    (eff_engine == crate::daemon::engines::ActiveEngine::Codex)
+                        .then_some(effort.as_str())
+                });
+                crate::daemon::model_badge::format_headless_badge_model(
+                    eff_engine, eff_m, eff_p, eff_e,
+                )
+            }
+        };
         routes.push(RemoteRouteSummary {
             lane_key: r.spec.lane_key.clone(),
             bot_actor: r.bot.actor_key.clone(),
             channel_id: r.spec.channel.get(),
             trust_domain: r.spec.trust_domain.clone(),
-            is_desktop: matches!(r.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. }),
-            in_flight: lane_tel.is_some_and(|l| l["in_flight"] == true),
+            is_desktop,
+            in_flight,
             queued: lane_tel.and_then(|l| l["queued"].as_u64()).unwrap_or(0),
             model_label: crate::live_trace::shorten_long_paths_in_text(&model_label),
             display_name: slash::human_bot_title(&r.bot),
+            started_epoch,
+            stage_note,
+            badge_label,
         });
     }
 
@@ -460,15 +618,49 @@ pub(crate) fn collect_local_topology_snapshot(
         }
         allowed_bots.insert(c.owner_bot.clone());
         let is_desktop_proxy = c.desktop_actor.is_some();
+        let ov = ctx.overrides.get(&c.clone_id);
+        let eff_engine = ov.as_ref().and_then(|o| o.engine).unwrap_or(c.engine);
         let engine = if is_desktop_proxy {
             "desktop".to_owned()
         } else {
-            ctx.overrides
-                .get(&c.clone_id)
-                .and_then(|o| o.engine)
-                .unwrap_or(c.engine)
-                .as_str()
-                .to_owned()
+            eff_engine.as_str().to_owned()
+        };
+        let trace_match = trace_entries
+            .iter()
+            .find(|e| e.channel_id == c.thread_id || e.actor_key == c.clone_id);
+        let started_epoch = trace_match
+            .filter(|e| e.started_epoch > 0)
+            .map(|e| e.started_epoch);
+        let stage_note = trace_match
+            .and_then(|e| e.header_note.as_deref())
+            .and_then(|n| crate::daemon::cockpit::sanitize_note_text(n, 48));
+        let in_flight = ctx.clones.is_in_flight(&c.clone_id)
+            || trace_match.is_some()
+            || c.desktop_actor
+                .as_deref()
+                .is_some_and(|da| hub_busy_actors.contains(da));
+        let badge_label = if is_desktop_proxy {
+            let eff_m = ov
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .filter(|m| crate::neon::is_valid_desktop_model(m))
+                .or(c.model.as_deref());
+            eff_m.and_then(|m| crate::daemon::model_badge::format_agy_badge_model(m, None))
+        } else {
+            let eff_m = ov
+                .as_ref()
+                .and_then(|o| o.model.as_deref())
+                .or(c.model.as_deref())
+                .unwrap_or_else(|| eff_engine.adapter().default_model());
+            let eff_p = ov
+                .as_ref()
+                .and_then(|o| o.planner.as_deref())
+                .or(c.planner.as_deref());
+            let eff_e = ov
+                .as_ref()
+                .and_then(|o| o.effort.as_deref())
+                .or(c.effort.as_deref());
+            crate::daemon::model_badge::format_headless_badge_model(eff_engine, eff_m, eff_p, eff_e)
         };
         clones.push(RemoteCloneSummary {
             clone_id: c.clone_id.clone(),
@@ -479,9 +671,108 @@ pub(crate) fn collect_local_topology_snapshot(
             trust_domain: c.trust_domain.clone(),
             engine,
             is_desktop_proxy,
-            in_flight: ctx.clones.is_in_flight(&c.clone_id),
+            in_flight,
+            started_epoch,
+            stage_note,
+            badge_label,
         });
     }
+
+    let pending_asks: Vec<RemotePendingAskSummary> = ctx
+        .ask_store
+        .list_pending(std::time::Instant::now())
+        .into_iter()
+        .filter_map(|ask| {
+            if let Some(rec) = ctx.clones.find_by_thread_id(ask.channel_id) {
+                if !is_domain_allowed_for_node(peer, &rec.trust_domain) {
+                    return None;
+                }
+                let title =
+                    crate::daemon::cockpit::sanitize_note_text(&ask.title, 56).unwrap_or_default();
+                return Some(RemotePendingAskSummary {
+                    actor: ask.actor,
+                    owner_display: ctx.daemon.actor_display_name(&rec.owner_bot),
+                    channel_id: ask.channel_id,
+                    message_id: ask.message_id,
+                    is_clone: true,
+                    title,
+                    danger: ask.danger,
+                    expires_epoch: ask.expires_epoch,
+                });
+            }
+            let route = ctx.daemon.routes.iter().find(|r| {
+                r.spec.mode.is_live()
+                    && (r.spec.channel.get() == ask.channel_id
+                        || r.spec.lane_key == ask.actor
+                        || r.bot.actor_key == ask.actor)
+            });
+            let domain = route
+                .map(|r| r.spec.trust_domain.as_str())
+                .or_else(|| ctx.daemon.actor_trust_domain(&ask.actor))?;
+            if !is_domain_allowed_for_node(peer, domain) {
+                return None;
+            }
+            let owner_bot = route
+                .map(|r| r.bot.actor_key.as_str())
+                .unwrap_or(ask.actor.as_str());
+            let owner_display = ctx.daemon.actor_display_name(owner_bot);
+            let title =
+                crate::daemon::cockpit::sanitize_note_text(&ask.title, 56).unwrap_or_default();
+            Some(RemotePendingAskSummary {
+                actor: ask.actor,
+                owner_display,
+                channel_id: ask.channel_id,
+                message_id: ask.message_id,
+                is_clone: false,
+                title,
+                danger: ask.danger,
+                expires_epoch: ask.expires_epoch,
+            })
+        })
+        .take(12)
+        .collect();
+
+    let recent_completions: Vec<RemoteRecentCompletionSummary> =
+        crate::daemon::cockpit::snapshot_recent_completions(&ctx.daemon, &ctx.clones)
+            .into_iter()
+            .filter_map(|it| {
+                let domain = if it.is_clone {
+                    ctx.clones
+                        .find_by_thread_id(it.channel_id)
+                        .map(|r| r.trust_domain)
+                } else {
+                    ctx.daemon
+                        .routes
+                        .iter()
+                        .find(|r| r.spec.mode.is_live() && r.spec.channel.get() == it.channel_id)
+                        .map(|r| r.spec.trust_domain.clone())
+                        .or_else(|| {
+                            ctx.daemon
+                                .actor_trust_domain(&it.owner_bot)
+                                .map(str::to_owned)
+                        })
+                }?;
+                if !is_domain_allowed_for_node(peer, &domain) {
+                    return None;
+                }
+                let summary = it
+                    .summary
+                    .as_deref()
+                    .and_then(|s| crate::daemon::cockpit::sanitize_note_text(s, 48));
+                Some(RemoteRecentCompletionSummary {
+                    owner_bot: it.owner_bot,
+                    owner_display: it.owner_display,
+                    channel_id: it.channel_id,
+                    message_id: it.message_id,
+                    is_clone: it.is_clone,
+                    ok: it.ok,
+                    soft_stale: it.soft_stale,
+                    ended_epoch: it.ended_epoch,
+                    summary,
+                })
+            })
+            .take(12)
+            .collect();
 
     let mut bots = Vec::new();
     for actor_key in allowed_bots {
@@ -505,6 +796,7 @@ pub(crate) fn collect_local_topology_snapshot(
 
     NodeTopologySnapshot {
         node_id: fed.config.node_id.clone(),
+        display_name: ctx.daemon.hot_local_node_display_name(),
         version: crate::daemon::VERSION.to_owned(),
         bots,
         active_routes: routes.iter().filter(|r| r.in_flight).count() as u64,
@@ -512,6 +804,8 @@ pub(crate) fn collect_local_topology_snapshot(
         routes,
         clones,
         pending_ask_count: ops.pending_ask_count as u64,
+        pending_asks,
+        recent_completions,
         offline_waiters_count: ops.offline_waiters.len(),
         degraded_lanes_count: ops.degraded_lanes.len(),
         updated_epoch: now_epoch_secs(),
@@ -672,6 +966,7 @@ fn build_remote_jobs_summary(
     json!({
         "ok": true,
         "node_id": fed.config.node_id,
+        "display_name": ctx.daemon.hot_local_node_display_name(),
         "source_missing": snap.source_missing,
         "active_count": active.len(),
         "disabled_count": disabled_count,
@@ -944,6 +1239,10 @@ pub(crate) fn handle_control_rpc(
             }
         }
         PATH_CONTROL_JOBS => (200, build_remote_jobs_summary(ctx, fed, peer_cfg, locale)),
+        PATH_CONTROL_COCKPIT_CLEAR_RECENT => {
+            let cleared = crate::daemon::cockpit::clear_recent_completions();
+            (200, json!({"ok": true, "cleared": cleared}))
+        }
         PATH_CONTROL_JOBS_DISPATCH => {
             let Some(job_id) = body["job_id"]
                 .as_str()

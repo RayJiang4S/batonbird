@@ -2,6 +2,13 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.23.4`
+
+- **Headless AGY `Orchestrator` planner effort badge (`src/daemon/model_badge.rs`, `src/daemon/turn.rs`, `src/daemon/clone.rs`, `src/daemon/slash_model.rs`)**:
+  - Add `format_headless_agy_badge_model` and `format_headless_badge_model` and extend `resolve_headless_executed_badge` with `requested_planner` so headless AGY orchestrators display `Orchestrator (Neon) · <Effort>` / `Orchestrator (Carbon) · <Effort>` derived from the resolved planner (`High` for persistent ACP defaults; dynamic `Low`/`Medium`/`High`/`XHigh` for one-shot CLI turns).
+  - Keep Antigravity Desktop orchestrator badges pure (`Orchestrator (Neon)` / `Orchestrator (Carbon)`) with no effort suffix where planner effort is not independently selectable.
+  - Reuse `resolve_agy_acp_selection` in headless `turn.rs` and `clone.rs` and align Drift Guard expectations across `clone switch`, `/model`, and engine switches so planner-qualified labels never trigger false drift alerts while real cross-family drift still warns once.
+
 ## `v0.23.3`
 
 - **Fix desktop `Orchestrator` silent downgrade lock-in (`src/desktop_pull/transcript.rs`, `src/daemon/desktop_ipc.rs`)**:

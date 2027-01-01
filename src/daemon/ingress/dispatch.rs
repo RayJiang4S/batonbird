@@ -6,19 +6,32 @@
 use super::{
     auth::SoftWarnInfo,
     router::{
-        ResolvedIngressTarget, RouteResolution, resolve_default_target, resolve_ingress_route,
+        ResolvedIngressTarget, RouteResolution, resolve_default_target,
+        resolve_ingress_route_with_remotes, resolve_screen_header_with_remotes,
     },
 };
 use crate::{
+    collab::is_restricted_shared_domain,
     daemon::{
-        clone::CloneTurnNotifyMode,
+        clone::{CloneStatus, CloneTurnNotifyMode},
         desktop_ipc::DesktopIpcContext,
+        federation::{
+            FederationManager,
+            auth::is_domain_allowed_for_node,
+            control::{
+                INGRESS_FORWARD_MAX_AUDIO_BYTES, INGRESS_FORWARD_MAX_BODY_BYTES,
+                PATH_CONTROL_INGRESS_FORWARD, REMOTE_INGRESS_FORWARD_TIMEOUT,
+            },
+            transport,
+        },
         media::{self, AudioPreprocessOutcome, AudioTranscriptResult, TranscriptEchoStore},
         peer_bus::next_local_msg_id,
         persistent_watchdog::SteerOutcome,
         turn::execute_ingress_headless_turn,
     },
-    daemon_config::{DaemonRuntimeSpec, IngressTokenConfig},
+    daemon_config::{
+        DaemonRuntimeSpec, FederationNodeConfig, IngressTokenConfig, LaneMode, RouteSurfaceSpec,
+    },
     desktop_pull::{DEFAULT_OFFLINE_NOTICE_DELAY, DesktopQueueItem},
     discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
     i18n::Locale,
@@ -84,6 +97,8 @@ impl VoicePlaceholderHandle {
         let actor_key = match &anchor.target {
             ResolvedIngressTarget::SoloRoute { actor_key, .. } => actor_key.clone(),
             ResolvedIngressTarget::ActiveClone { owner_bot, .. } => owner_bot.clone(),
+            ResolvedIngressTarget::RemoteSoloRoute { .. }
+            | ResolvedIngressTarget::RemoteClone { .. } => return None,
         };
         let owner_id = ctx.daemon.config.owner;
         let delay = anchor.delay;
@@ -242,6 +257,7 @@ pub(crate) struct IngressDispatchJob {
     pub(crate) audio: Option<IngressAudioInput>,
     pub(crate) pre_resolved: Option<(ResolvedIngressTarget, &'static str, bool)>,
     pub(crate) placeholder_anchor: Option<VoicePlaceholderAnchor>,
+    pub(crate) idempotency_key: Option<String>,
     pub(crate) soft_warn: Option<SoftWarnInfo>,
     pub(crate) started: Instant,
 }
@@ -583,8 +599,578 @@ fn find_client_for_target(
     let key = match target {
         ResolvedIngressTarget::SoloRoute { actor_key, .. } => actor_key,
         ResolvedIngressTarget::ActiveClone { owner_bot, .. } => owner_bot,
+        ResolvedIngressTarget::RemoteSoloRoute { .. }
+        | ResolvedIngressTarget::RemoteClone { .. } => return None,
     };
     ctx.clients.get(key).cloned()
+}
+
+fn cleanup_temp_audio_only(audio: Option<&IngressAudioInput>) {
+    if let Some(a) = audio {
+        let _ = std::fs::remove_file(&a.temp_path);
+    }
+}
+
+fn is_remote_reachable(fed: &FederationManager, node_id: &str) -> Option<FederationNodeConfig> {
+    let peer = fed.node_config(node_id)?;
+    if peer.trust_tier != crate::daemon_config::NodeTrustTier::SameOwner {
+        return None;
+    }
+    if fed.tunnels.has_session(node_id) || !peer.base_url.trim().is_empty() {
+        Some(peer.clone())
+    } else {
+        None
+    }
+}
+
+fn emit_remote_offline_alert(
+    ctx: &DesktopIpcContext,
+    token: &IngressTokenConfig,
+    node_id: &str,
+    target_name: &str,
+) {
+    let loc = ctx.daemon.default_locale;
+    let text = match loc {
+        Locale::ZhCn => format!(
+            "⚠️ 远端节点 `{node_id}` 当前离线或不可达，未投递至「{target_name}」（已取消转发）。"
+        ),
+        Locale::En => format!(
+            "⚠️ Remote node `{node_id}` is offline or unreachable; voice turn for **{target_name}** was not forwarded."
+        ),
+    };
+    emit_owner_alert(ctx, token, &text);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_ingress_to_remote(
+    ctx: &DesktopIpcContext,
+    fed: &FederationManager,
+    peer_cfg: &FederationNodeConfig,
+    target: &ResolvedIngressTarget,
+    job: &IngressDispatchJob,
+    final_prompt: &str,
+    audio_transcript: Option<&AudioTranscriptResult>,
+) -> std::result::Result<(), &'static str> {
+    let target_kind = match target {
+        ResolvedIngressTarget::RemoteSoloRoute { .. } => "solo",
+        ResolvedIngressTarget::RemoteClone { .. } => "clone",
+        _ => return Err("not_remote"),
+    };
+    let is_audio = job.audio.is_some();
+    let idem_key = job
+        .idempotency_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&job.request_id);
+    let mut payload = json!({
+        "request_id": job.request_id,
+        "idempotency_key": idem_key,
+        "forwarded": true,
+        "hop": 1,
+        "source_node": fed.config.node_id,
+        "target_kind": target_kind,
+        "target_id": target.actor_or_clone_id(),
+        "channel_id": target.channel_id(),
+        "trust_domain": target.trust_domain(),
+        "text": final_prompt,
+        "is_audio": is_audio,
+        "audio_dropped": false,
+    });
+    if let Some(tr) = audio_transcript {
+        payload["transcript"] = json!({
+            "text": tr.text,
+            "provider_kind": tr.provider_kind,
+            "model": tr.model,
+            "duration_secs": tr.duration_secs,
+            "elapsed_ms": tr.elapsed_ms,
+            "truncated": tr.truncated,
+        });
+    }
+    let mut attached_audio = false;
+    if let Some(ref audio) = job.audio {
+        if audio.bytes.len() <= INGRESS_FORWARD_MAX_AUDIO_BYTES {
+            payload["audio"] = json!({
+                "data_b64": media::base64_encode(&audio.bytes),
+                "ext": audio.ext,
+                "content_type": audio.content_type,
+            });
+            attached_audio = true;
+        } else {
+            payload["audio_dropped"] = json!(true);
+        }
+    }
+    if attached_audio
+        && serde_json::to_vec(&payload).map_or(usize::MAX, |v| v.len())
+            > INGRESS_FORWARD_MAX_BODY_BYTES
+    {
+        if let Some(m) = payload.as_object_mut() {
+            m.remove("audio");
+        }
+        payload["audio_dropped"] = json!(true);
+        attached_audio = false;
+    }
+    let mut res = transport::send_rpc(
+        fed,
+        peer_cfg,
+        "POST",
+        PATH_CONTROL_INGRESS_FORWARD,
+        &payload,
+        REMOTE_INGRESS_FORWARD_TIMEOUT,
+    );
+    if attached_audio
+        && (matches!(
+            res,
+            Err("tunnel_frame_too_large") | Err("federation_body_too_large")
+        ) || matches!(&res, Ok(r) if r.status == 413))
+    {
+        if let Some(m) = payload.as_object_mut() {
+            m.remove("audio");
+        }
+        payload["audio_dropped"] = json!(true);
+        res = transport::send_rpc(
+            fed,
+            peer_cfg,
+            "POST",
+            PATH_CONTROL_INGRESS_FORWARD,
+            &payload,
+            REMOTE_INGRESS_FORWARD_TIMEOUT,
+        );
+    }
+    match res {
+        Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
+        Ok(resp) => {
+            let reason = resp.body["error"].as_str().unwrap_or("remote_rejected");
+            let _ = crate::daemon::emit(json!({
+                "ingress_forward_failed": true,
+                "request_id": job.request_id,
+                "remote_node": peer_cfg.node_id,
+                "status": resp.status,
+                "reason": reason,
+            }));
+            Err("remote_rejected")
+        }
+        Err(err) => {
+            let _ = crate::daemon::emit(json!({
+                "ingress_forward_failed": true,
+                "request_id": job.request_id,
+                "remote_node": peer_cfg.node_id,
+                "reason": err,
+            }));
+            let _ = ctx;
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_local_ingress_target(
+    ctx: &Arc<DesktopIpcContext>,
+    echo_store: &Arc<TranscriptEchoStore>,
+    target: &ResolvedIngressTarget,
+    final_prompt: String,
+    audio_transcript: Option<&AudioTranscriptResult>,
+    is_audio: bool,
+    audio_att: Option<&CodeAttachment>,
+    reusable_placeholder: Option<PostedPlaceholder>,
+    locale: Locale,
+) -> Option<Id> {
+    let synth_id = next_local_msg_id();
+    let Some(api) = find_client_for_target(ctx, target) else {
+        if let Some(p) = reusable_placeholder {
+            cleanup_placeholder(p);
+        }
+        return None;
+    };
+    let Some(channel_id) = Id::new(target.channel_id()) else {
+        if let Some(p) = reusable_placeholder {
+            cleanup_placeholder(p);
+        }
+        return None;
+    };
+    let owner_id = ctx.daemon.config.owner;
+    let parent_channel_id = Id::new(target.webhook_parent_channel_id()).unwrap_or(channel_id);
+    let thread_id = target.webhook_thread_id().and_then(Id::new);
+    let webhook_actor_key = match target {
+        ResolvedIngressTarget::SoloRoute { actor_key, .. } => actor_key.as_str(),
+        ResolvedIngressTarget::ActiveClone { owner_bot, .. } => owner_bot.as_str(),
+        ResolvedIngressTarget::RemoteSoloRoute { .. }
+        | ResolvedIngressTarget::RemoteClone { .. } => return None,
+    };
+    match target {
+        ResolvedIngressTarget::SoloRoute {
+            lane_key,
+            actor_key,
+            is_desktop,
+            ..
+        } => {
+            super::super::cockpit::mark_channel_seen(channel_id.get());
+            let steer_scope = (!*is_desktop).then_some(actor_key.as_str());
+            let steered = steer_scope.is_some_and(|scope| {
+                ctx.session_pool.has_active_turn(scope)
+                    && matches!(
+                        ctx.session_pool.try_steer(scope, &final_prompt, locale),
+                        SteerOutcome::Steered
+                    )
+            });
+            let echo_msg_id = send_or_patch_echo_message(
+                &api,
+                echo_store,
+                webhook_actor_key,
+                owner_id,
+                parent_channel_id,
+                thread_id,
+                channel_id,
+                &final_prompt,
+                audio_transcript,
+                is_audio,
+                steered,
+                audio_att,
+                reusable_placeholder,
+                locale,
+            );
+            if !steered {
+                if *is_desktop {
+                    let _ = enqueue_desktop_ingress(
+                        ctx,
+                        api,
+                        target,
+                        &final_prompt,
+                        echo_msg_id.map(Id::get).unwrap_or(synth_id),
+                    );
+                } else if let Some(lane_ctx) = ctx.lane_contexts.get(lane_key).cloned() {
+                    let tel = Arc::clone(&ctx.telemetry);
+                    let guard = tel.enter_queued(lane_key);
+                    let lk = lane_key.clone();
+                    let _ = std::thread::Builder::new()
+                        .name(format!("ingress-{actor_key}"))
+                        .spawn(move || {
+                            let res = execute_ingress_headless_turn(
+                                &lane_ctx,
+                                &tel,
+                                Some(guard),
+                                synth_id,
+                                echo_msg_id,
+                                &final_prompt,
+                            );
+                            tel.record_turn_result(&lk, res.is_ok());
+                        });
+                }
+            }
+            echo_msg_id
+        }
+        ResolvedIngressTarget::ActiveClone {
+            clone_id,
+            is_desktop_proxy,
+            ..
+        } => {
+            let steered = !*is_desktop_proxy
+                && ctx.session_pool.has_active_turn(clone_id)
+                && matches!(
+                    ctx.session_pool.try_steer(clone_id, &final_prompt, locale),
+                    SteerOutcome::Steered
+                );
+            let echo_msg_id = send_or_patch_echo_message(
+                &api,
+                echo_store,
+                webhook_actor_key,
+                owner_id,
+                parent_channel_id,
+                thread_id,
+                channel_id,
+                &final_prompt,
+                audio_transcript,
+                is_audio,
+                steered,
+                audio_att,
+                reusable_placeholder,
+                locale,
+            );
+            if !steered {
+                if *is_desktop_proxy {
+                    let _ = enqueue_desktop_ingress(
+                        ctx,
+                        api,
+                        target,
+                        &final_prompt,
+                        echo_msg_id.map(Id::get).unwrap_or(synth_id),
+                    );
+                } else {
+                    let d = Arc::clone(&ctx.daemon);
+                    let clones = Arc::clone(&ctx.clones);
+                    let conv_locks = Arc::clone(&ctx.conv_locks);
+                    let overrides = Arc::clone(&ctx.overrides);
+                    let model_catalog = Arc::clone(&ctx.model_catalog);
+                    let session_pool = Arc::clone(&ctx.session_pool);
+                    let live = Arc::clone(&ctx.live);
+                    let cid = clone_id.clone();
+                    let owner_id = ctx.daemon.config.owner.get();
+                    let _ = std::thread::Builder::new()
+                        .name(format!("ingress-{cid}"))
+                        .spawn(move || {
+                            let _ = crate::daemon::clone::execute_clone_turn(
+                                &d,
+                                &clones,
+                                &api,
+                                &conv_locks,
+                                &overrides,
+                                &model_catalog,
+                                &session_pool,
+                                &live,
+                                &cid,
+                                echo_msg_id.map(Id::get).unwrap_or(synth_id),
+                                &final_prompt,
+                                None,
+                                CloneTurnNotifyMode::ExternalIngress {
+                                    reply_to: echo_msg_id,
+                                    owner_id,
+                                },
+                            );
+                        });
+                }
+            }
+            echo_msg_id
+        }
+        ResolvedIngressTarget::RemoteSoloRoute { .. }
+        | ResolvedIngressTarget::RemoteClone { .. } => None,
+    }
+}
+
+/// Handle `POST /v1/federation/control/ingress/forward` on a `same_owner` spoke node:
+/// enforces single-hop loop guard, 10m idempotency, strict local target & trust-domain checks,
+/// optional bounded audio magic verification + spoke-only retention, and local Owner Webhook echo.
+pub(crate) fn handle_federated_ingress_forward(
+    ctx: &Arc<DesktopIpcContext>,
+    fed: &Arc<FederationManager>,
+    peer_cfg: &FederationNodeConfig,
+    sender_node: &str,
+    body: &serde_json::Value,
+    locale: Locale,
+) -> (u16, serde_json::Value) {
+    if body["forwarded"].as_bool() != Some(true) || body["hop"].as_u64() != Some(1) {
+        return (400, json!({"ok": false, "error": "ingress_forward_loop"}));
+    }
+    let Some(req_id) = body["request_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 96)
+    else {
+        return (400, json!({"ok": false, "error": "bad_payload"}));
+    };
+    let Some(idem_key) = body["idempotency_key"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    else {
+        return (400, json!({"ok": false, "error": "bad_payload"}));
+    };
+    let Some(target_kind) = body["target_kind"].as_str().map(str::trim) else {
+        return (400, json!({"ok": false, "error": "bad_payload"}));
+    };
+    let Some(target_id) = body["target_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 96)
+    else {
+        return (400, json!({"ok": false, "error": "bad_payload"}));
+    };
+    let Some(text) = body["text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (400, json!({"ok": false, "error": "bad_payload"}));
+    };
+
+    if let Some(mut cached) =
+        fed.ingress_forward_idempotency
+            .get(sender_node, idem_key, Instant::now())
+    {
+        cached["deduped"] = json!(true);
+        return (200, cached);
+    }
+
+    let requested_channel_id = body["channel_id"].as_u64();
+    let local_target = match target_kind {
+        "solo" => ctx
+            .daemon
+            .routes
+            .iter()
+            .find(|r| {
+                r.spec.mode == LaneMode::Active
+                    && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                    && (r.bot.actor_key == target_id || r.spec.lane_key == target_id)
+                    && requested_channel_id.is_none_or(|cid| r.spec.channel.get() == cid)
+            })
+            .map(|r| {
+                let display_name = r
+                    .bot
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&r.bot.actor_key)
+                    .to_owned();
+                let is_desktop = matches!(r.spec.runtime, DaemonRuntimeSpec::DesktopPull { .. });
+                ResolvedIngressTarget::SoloRoute {
+                    lane_key: r.spec.lane_key.clone(),
+                    actor_key: r.bot.actor_key.clone(),
+                    display_name,
+                    channel_id: r.spec.channel.get(),
+                    trust_domain: r.spec.trust_domain.clone(),
+                    is_desktop,
+                }
+            }),
+        "clone" => ctx
+            .clones
+            .get(target_id)
+            .filter(|c| {
+                c.status == CloneStatus::Active
+                    && requested_channel_id.is_none_or(|cid| c.thread_id == cid)
+            })
+            .map(|c| ResolvedIngressTarget::ActiveClone {
+                clone_id: c.clone_id,
+                owner_bot: c.owner_bot,
+                display_name: c.name,
+                parent_channel: c.parent_channel,
+                thread_id: c.thread_id,
+                trust_domain: c.trust_domain,
+                is_desktop_proxy: c.desktop_actor.is_some(),
+            }),
+        _ => return (400, json!({"ok": false, "error": "bad_target_kind"})),
+    };
+    let Some(target) = local_target else {
+        return (
+            404,
+            json!({"ok": false, "error": "ingress_target_not_found"}),
+        );
+    };
+    if is_restricted_shared_domain(target.trust_domain())
+        || !is_domain_allowed_for_node(peer_cfg, target.trust_domain())
+    {
+        return (
+            403,
+            json!({"ok": false, "error": "federation_trust_domain_denied"}),
+        );
+    }
+
+    let is_audio = body["is_audio"].as_bool().unwrap_or(false);
+    let audio_transcript = body.get("transcript").and_then(|tv| {
+        let tr_text = tv["text"].as_str()?.trim();
+        if tr_text.is_empty() {
+            return None;
+        }
+        Some(AudioTranscriptResult {
+            text: tr_text.to_owned(),
+            provider_kind: tv["provider_kind"]
+                .as_str()
+                .unwrap_or("federated")
+                .to_owned(),
+            model: tv["model"].as_str().unwrap_or("remote").to_owned(),
+            duration_secs: tv["duration_secs"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok()),
+            elapsed_ms: tv["elapsed_ms"].as_u64().unwrap_or(0),
+            cached: false,
+            truncated: tv["truncated"].as_bool().unwrap_or(false),
+        })
+    });
+
+    let mut audio_att: Option<CodeAttachment> = None;
+    let mut retained_tmp: Option<(std::path::PathBuf, &'static str)> = None;
+    if let Some(av) = body.get("audio").filter(|v| v.is_object()) {
+        let Some(b64) = av["data_b64"].as_str().filter(|s| !s.is_empty()) else {
+            return (400, json!({"ok": false, "error": "invalid_audio"}));
+        };
+        let Some(bytes) = media::base64_decode(b64) else {
+            return (400, json!({"ok": false, "error": "invalid_audio"}));
+        };
+        if bytes.is_empty() || bytes.len() > INGRESS_FORWARD_MAX_AUDIO_BYTES {
+            return (413, json!({"ok": false, "error": "audio_too_large"}));
+        }
+        let Some((mime, ext)) = super::detect_audio_magic(&bytes) else {
+            return (400, json!({"ok": false, "error": "invalid_audio"}));
+        };
+        let attach_max = ctx
+            .daemon
+            .config
+            .ingress
+            .as_ref()
+            .map(|c| c.discord_attach_max_bytes)
+            .unwrap_or(crate::daemon_config::DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES);
+        if ctx.daemon.hot_ingress_echo_audio()
+            && attach_max > 0
+            && (bytes.len() as u64) <= attach_max
+        {
+            audio_att = Some(CodeAttachment {
+                filename: safe_ascii_audio_filename(ext),
+                content_type: mime,
+                bytes: bytes.clone(),
+            });
+        }
+        let media_cfg = ctx.daemon.hot_media();
+        let state_dir = ctx.daemon.config.state_dir.clone();
+        if media_cfg.effective_retain_dir(&state_dir).is_some() {
+            let safe_id: String = req_id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(64)
+                .collect();
+            let file_id = if safe_id.is_empty() {
+                format!("fwd-{}", next_local_msg_id())
+            } else {
+                safe_id
+            };
+            if let Ok(tp) = super::safe_temp_audio_path(&state_dir, &file_id, ext)
+                && crate::platform::fs::write_private_file_atomic(&tp, &bytes).is_ok()
+            {
+                retained_tmp = Some((tp, ext));
+            }
+        }
+    }
+
+    let actor_label = target.actor_or_clone_id().to_owned();
+    let echo_store = fed.echo_store();
+    let echo_msg_id = dispatch_local_ingress_target(
+        ctx,
+        &echo_store,
+        &target,
+        text.to_owned(),
+        audio_transcript.as_ref(),
+        is_audio,
+        audio_att.as_ref(),
+        None,
+        locale,
+    );
+    if let Some((tp, _)) = retained_tmp {
+        media::retain::retain_and_cleanup_temp_async(
+            ctx.daemon.hot_media(),
+            ctx.daemon.config.state_dir.clone(),
+            "ingress",
+            actor_label.clone(),
+            req_id.to_owned(),
+            tp,
+            audio_transcript,
+        );
+    }
+    let resp = json!({
+        "ok": true,
+        "request_id": req_id,
+        "target": actor_label,
+        "echo_message_id": echo_msg_id.map(|id| id.get().to_string()),
+        "deduped": false,
+    });
+    fed.ingress_forward_idempotency
+        .insert(sender_node, idem_key, resp.clone(), Instant::now());
+    let _ = crate::daemon::emit(json!({
+        "ingress_forwarded_received": true,
+        "request_id": req_id,
+        "from_node": sender_node,
+        "target": actor_label,
+        "is_audio": is_audio,
+        "has_audio": audio_att.is_some(),
+        "audio_dropped": body["audio_dropped"].as_bool().unwrap_or(false),
+    }));
+    (200, resp)
 }
 
 fn emit_owner_alert(ctx: &DesktopIpcContext, token: &IngressTokenConfig, text: &str) {
@@ -729,6 +1315,10 @@ fn enqueue_desktop_ingress(
                 DEFAULT_OFFLINE_NOTICE_DELAY,
             )
         }
+        ResolvedIngressTarget::RemoteSoloRoute { .. }
+        | ResolvedIngressTarget::RemoteClone { .. } => {
+            return Err("remote_target_unsupported");
+        }
     };
     let item = DesktopQueueItem {
         seq: 0,
@@ -802,6 +1392,30 @@ pub(crate) fn process_ingress_job(
     }
 
     // 1. Resolve text via STT (for audio) or direct text payload.
+    let remote_nodes = ctx
+        .federation
+        .as_deref()
+        .map(|f| f.topology.same_owner_snapshots())
+        .unwrap_or_default();
+    let aliases = ctx.daemon.hot_ingress_aliases();
+    let screen_is_remote = job.explicit_target.is_none()
+        && job.screen_header.as_deref().is_some_and(|hdr| {
+            resolve_screen_header_with_remotes(
+                &ctx.daemon,
+                &ctx.clones,
+                &remote_nodes,
+                &aliases,
+                &job.channel_names,
+                &job.token,
+                hdr,
+            )
+            .is_some_and(|t| t.remote_node_id().is_some())
+        });
+    let target_is_remote = job
+        .pre_resolved
+        .as_ref()
+        .is_some_and(|(t, _, _)| t.remote_node_id().is_some())
+        || screen_is_remote;
     let mut audio_transcript: Option<AudioTranscriptResult> = None;
     let mut placeholder_handle: Option<VoicePlaceholderHandle> = None;
     let raw_text = if let Some(ref audio) = job.audio {
@@ -819,15 +1433,19 @@ pub(crate) fn process_ingress_job(
                 }
             };
             emit_owner_alert(ctx, &job.token, notice);
-            media::retain::retain_and_cleanup_temp_async(
-                media_cfg,
-                state_dir,
-                "ingress",
-                job.token.default_target.clone(),
-                job.request_id,
-                audio.temp_path.clone(),
-                None,
-            );
+            if target_is_remote {
+                cleanup_temp_audio_only(job.audio.as_ref());
+            } else {
+                media::retain::retain_and_cleanup_temp_async(
+                    media_cfg,
+                    state_dir,
+                    "ingress",
+                    job.token.default_target.clone(),
+                    job.request_id,
+                    audio.temp_path.clone(),
+                    None,
+                );
+            }
             return;
         }
         if let Some(anchor) = job.placeholder_anchor.clone() {
@@ -869,15 +1487,19 @@ pub(crate) fn process_ingress_job(
                     }
                 };
                 emit_owner_alert(ctx, &job.token, &notice);
-                media::retain::retain_and_cleanup_temp_async(
-                    media_cfg,
-                    state_dir,
-                    "ingress",
-                    job.token.default_target.clone(),
-                    job.request_id,
-                    audio.temp_path.clone(),
-                    None,
-                );
+                if target_is_remote {
+                    cleanup_temp_audio_only(job.audio.as_ref());
+                } else {
+                    media::retain::retain_and_cleanup_temp_async(
+                        media_cfg,
+                        state_dir,
+                        "ingress",
+                        job.token.default_target.clone(),
+                        job.request_id,
+                        audio.temp_path.clone(),
+                        None,
+                    );
+                }
                 return;
             }
         }
@@ -886,14 +1508,14 @@ pub(crate) fn process_ingress_job(
     };
 
     // 2. Finalize routing.
-    let aliases = ctx.daemon.hot_ingress_aliases();
     let (target, route_source, in_target_channel, final_prompt) =
-        if let Some((t, src, in_target)) = job.pre_resolved {
+        if let Some((t, src, in_target)) = job.pre_resolved.clone() {
             (t, src, in_target, raw_text.trim().to_owned())
         } else {
-            match resolve_ingress_route(
+            match resolve_ingress_route_with_remotes(
                 &ctx.daemon,
                 &ctx.clones,
+                &remote_nodes,
                 &aliases,
                 &job.channel_names,
                 &job.token,
@@ -927,17 +1549,7 @@ pub(crate) fn process_ingress_job(
                     }));
                     on_route_resolved(None, "domain_denied", false);
                     emit_domain_denied_alert(ctx, &job.token, &target_name);
-                    if let Some(ref audio) = job.audio {
-                        media::retain::retain_and_cleanup_temp_async(
-                            media_cfg,
-                            state_dir,
-                            "ingress",
-                            job.token.default_target.clone(),
-                            job.request_id,
-                            audio.temp_path.clone(),
-                            audio_transcript,
-                        );
-                    }
+                    cleanup_temp_audio_only(job.audio.as_ref());
                     return;
                 }
                 Some(RouteResolution::ExplicitForbidden) | None => {
@@ -947,21 +1559,70 @@ pub(crate) fn process_ingress_job(
                         cleanup_placeholder(posted);
                     }
                     on_route_resolved(None, "forbidden", false);
-                    if let Some(ref audio) = job.audio {
-                        media::retain::retain_and_cleanup_temp_async(
-                            media_cfg,
-                            state_dir,
-                            "ingress",
-                            job.token.default_target.clone(),
-                            job.request_id,
-                            audio.temp_path.clone(),
-                            audio_transcript,
-                        );
-                    }
+                    cleanup_temp_audio_only(job.audio.as_ref());
                     return;
                 }
             }
         };
+
+    // Remote federated target: verify reachability before resolving `202`, forward over
+    // existing `same_owner` Reverse-WSS tunnel, and NEVER retain remote audio in Hub's
+    // personal archive directory.
+    if let Some(remote_node_id) = target.remote_node_id().map(str::to_owned) {
+        if let Some(ph) = placeholder_handle.take()
+            && let Some(posted) = ph.take_or_cancel()
+        {
+            cleanup_placeholder(posted);
+        }
+        let Some(fed) = ctx.federation.as_deref() else {
+            on_route_resolved(None, "remote_offline", false);
+            emit_remote_offline_alert(ctx, &job.token, &remote_node_id, target.display_name());
+            cleanup_temp_audio_only(job.audio.as_ref());
+            return;
+        };
+        let Some(peer_cfg) = is_remote_reachable(fed, &remote_node_id) else {
+            let _ = crate::daemon::emit(json!({
+                "ingress_forward_failed": true,
+                "request_id": job.request_id,
+                "remote_node": remote_node_id,
+                "reason": "remote_offline",
+            }));
+            on_route_resolved(None, "remote_offline", false);
+            emit_remote_offline_alert(ctx, &job.token, &remote_node_id, target.display_name());
+            cleanup_temp_audio_only(job.audio.as_ref());
+            return;
+        };
+        on_route_resolved(Some(target.clone()), route_source, in_target_channel);
+        let is_audio = job.audio.is_some();
+        let audio_bytes_len = job.audio.as_ref().map(|a| a.size).unwrap_or(0);
+        let _ = crate::daemon::emit(json!({
+            "ingress_accepted": true,
+            "request_id": job.request_id,
+            "token_id": job.token.id,
+            "kind": if is_audio { "voice" } else { "text" },
+            "bytes": audio_bytes_len,
+            "route_source": route_source,
+            "in_target_channel": in_target_channel,
+            "target": target.target_id_for_response(),
+            "remote_node": remote_node_id,
+            "elapsed_ms": job.started.elapsed().as_millis() as u64,
+        }));
+        if forward_ingress_to_remote(
+            ctx,
+            fed,
+            &peer_cfg,
+            &target,
+            &job,
+            &final_prompt,
+            audio_transcript.as_ref(),
+        )
+        .is_err()
+        {
+            emit_remote_offline_alert(ctx, &job.token, &remote_node_id, target.display_name());
+        }
+        cleanup_temp_audio_only(job.audio.as_ref());
+        return;
+    }
 
     on_route_resolved(Some(target.clone()), route_source, in_target_channel);
 
@@ -993,186 +1654,21 @@ pub(crate) fn process_ingress_job(
     }));
 
     // 3. Emit L3 silent echo (with `.m4a` if <= 9.5 MiB) and dispatch internally.
-    let synth_id = next_local_msg_id();
-    let Some(api) = find_client_for_target(ctx, &target) else {
-        if let Some(p) = reusable_placeholder {
-            cleanup_placeholder(p);
-        }
-        if let Some(ref audio) = job.audio {
-            media::retain::retain_and_cleanup_temp_async(
-                media_cfg,
-                state_dir,
-                "ingress",
-                actor_label,
-                job.request_id,
-                audio.temp_path.clone(),
-                audio_transcript,
-            );
-        }
-        return;
-    };
-    let Some(channel_id) = Id::new(target.channel_id()) else {
-        if let Some(p) = reusable_placeholder {
-            cleanup_placeholder(p);
-        }
-        if let Some(ref audio) = job.audio {
-            media::retain::retain_and_cleanup_temp_async(
-                media_cfg,
-                state_dir,
-                "ingress",
-                actor_label,
-                job.request_id,
-                audio.temp_path.clone(),
-                audio_transcript,
-            );
-        }
-        return;
-    };
     let audio_att = job
         .audio
         .as_ref()
         .and_then(|a| build_audio_code_attachment(ctx, a));
-    let owner_id = ctx.daemon.config.owner;
-    let parent_channel_id = Id::new(target.webhook_parent_channel_id()).unwrap_or(channel_id);
-    let thread_id = target.webhook_thread_id().and_then(Id::new);
-    let webhook_actor_key = match &target {
-        ResolvedIngressTarget::SoloRoute { actor_key, .. } => actor_key.as_str(),
-        ResolvedIngressTarget::ActiveClone { owner_bot, .. } => owner_bot.as_str(),
-    };
-
-    match &target {
-        ResolvedIngressTarget::SoloRoute {
-            lane_key,
-            actor_key,
-            is_desktop,
-            ..
-        } => {
-            super::super::cockpit::mark_channel_seen(channel_id.get());
-            let steer_scope = (!*is_desktop).then_some(actor_key.as_str());
-            let steered = steer_scope.is_some_and(|scope| {
-                ctx.session_pool.has_active_turn(scope)
-                    && matches!(
-                        ctx.session_pool.try_steer(scope, &final_prompt, locale),
-                        SteerOutcome::Steered
-                    )
-            });
-            let echo_msg_id = send_or_patch_echo_message(
-                &api,
-                echo_store,
-                webhook_actor_key,
-                owner_id,
-                parent_channel_id,
-                thread_id,
-                channel_id,
-                &final_prompt,
-                audio_transcript.as_ref(),
-                is_audio,
-                steered,
-                audio_att.as_ref(),
-                reusable_placeholder,
-                locale,
-            );
-            if !steered {
-                if *is_desktop {
-                    let _ = enqueue_desktop_ingress(
-                        ctx,
-                        api,
-                        &target,
-                        &final_prompt,
-                        echo_msg_id.map(Id::get).unwrap_or(synth_id),
-                    );
-                } else if let Some(lane_ctx) = ctx.lane_contexts.get(lane_key).cloned() {
-                    let tel = Arc::clone(&ctx.telemetry);
-                    let guard = tel.enter_queued(lane_key);
-                    let lk = lane_key.clone();
-                    let _ = std::thread::Builder::new()
-                        .name(format!("ingress-{actor_key}"))
-                        .spawn(move || {
-                            let res = execute_ingress_headless_turn(
-                                &lane_ctx,
-                                &tel,
-                                Some(guard),
-                                synth_id,
-                                echo_msg_id,
-                                &final_prompt,
-                            );
-                            tel.record_turn_result(&lk, res.is_ok());
-                        });
-                }
-            }
-        }
-        ResolvedIngressTarget::ActiveClone {
-            clone_id,
-            is_desktop_proxy,
-            ..
-        } => {
-            let steered = !*is_desktop_proxy
-                && ctx.session_pool.has_active_turn(clone_id)
-                && matches!(
-                    ctx.session_pool.try_steer(clone_id, &final_prompt, locale),
-                    SteerOutcome::Steered
-                );
-            let echo_msg_id = send_or_patch_echo_message(
-                &api,
-                echo_store,
-                webhook_actor_key,
-                owner_id,
-                parent_channel_id,
-                thread_id,
-                channel_id,
-                &final_prompt,
-                audio_transcript.as_ref(),
-                is_audio,
-                steered,
-                audio_att.as_ref(),
-                reusable_placeholder,
-                locale,
-            );
-            if !steered {
-                if *is_desktop_proxy {
-                    let _ = enqueue_desktop_ingress(
-                        ctx,
-                        api,
-                        &target,
-                        &final_prompt,
-                        echo_msg_id.map(Id::get).unwrap_or(synth_id),
-                    );
-                } else {
-                    let d = Arc::clone(&ctx.daemon);
-                    let clones = Arc::clone(&ctx.clones);
-                    let conv_locks = Arc::clone(&ctx.conv_locks);
-                    let overrides = Arc::clone(&ctx.overrides);
-                    let model_catalog = Arc::clone(&ctx.model_catalog);
-                    let session_pool = Arc::clone(&ctx.session_pool);
-                    let live = Arc::clone(&ctx.live);
-                    let cid = clone_id.clone();
-                    let owner_id = ctx.daemon.config.owner.get();
-                    let _ = std::thread::Builder::new()
-                        .name(format!("ingress-{cid}"))
-                        .spawn(move || {
-                            let _ = crate::daemon::clone::execute_clone_turn(
-                                &d,
-                                &clones,
-                                &api,
-                                &conv_locks,
-                                &overrides,
-                                &model_catalog,
-                                &session_pool,
-                                &live,
-                                &cid,
-                                echo_msg_id.map(Id::get).unwrap_or(synth_id),
-                                &final_prompt,
-                                None,
-                                CloneTurnNotifyMode::ExternalIngress {
-                                    reply_to: echo_msg_id,
-                                    owner_id,
-                                },
-                            );
-                        });
-                }
-            }
-        }
-    }
+    let _ = dispatch_local_ingress_target(
+        ctx,
+        echo_store,
+        &target,
+        final_prompt,
+        audio_transcript.as_ref(),
+        is_audio,
+        audio_att.as_ref(),
+        reusable_placeholder,
+        locale,
+    );
 
     if let Some(ref audio) = job.audio {
         media::retain::retain_and_cleanup_temp_async(

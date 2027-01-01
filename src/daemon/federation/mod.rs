@@ -178,6 +178,9 @@ pub(crate) struct FederationManager {
     pub(crate) http_agent: Agent,
     pub(crate) health_agent: Agent,
     quota_store: OnceLock<Arc<QuotaStore>>,
+    echo_store: OnceLock<Arc<crate::daemon::media::TranscriptEchoStore>>,
+    local_channel_names: std::sync::RwLock<BTreeMap<u64, String>>,
+    pub(crate) ingress_forward_idempotency: crate::daemon::ingress::auth::IdempotencyCache,
     secret_overrides: BTreeMap<String, Vec<u8>>,
     listener_state: Mutex<FederationListenerState>,
     listener_wake: Condvar,
@@ -228,6 +231,9 @@ impl FederationManager {
             http_agent: build_http_agent(CLIENT_HTTP_TIMEOUT),
             health_agent: build_http_agent(HEALTH_HTTP_TIMEOUT),
             quota_store: OnceLock::new(),
+            echo_store: OnceLock::new(),
+            local_channel_names: std::sync::RwLock::new(BTreeMap::new()),
+            ingress_forward_idempotency: crate::daemon::ingress::auth::IdempotencyCache::default(),
             secret_overrides,
             listener_state: Mutex::new(FederationListenerState::default()),
             listener_wake: Condvar::new(),
@@ -241,6 +247,30 @@ impl FederationManager {
 
     pub(crate) fn quota_store(&self) -> Option<Arc<QuotaStore>> {
         self.quota_store.get().cloned()
+    }
+
+    pub(crate) fn set_echo_store(&self, store: Arc<crate::daemon::media::TranscriptEchoStore>) {
+        let _ = self.echo_store.set(store);
+    }
+
+    pub(crate) fn echo_store(&self) -> Arc<crate::daemon::media::TranscriptEchoStore> {
+        Arc::clone(
+            self.echo_store
+                .get_or_init(|| Arc::new(crate::daemon::media::TranscriptEchoStore::new())),
+        )
+    }
+
+    pub(crate) fn update_local_channel_names(&self, names: BTreeMap<u64, String>) {
+        if let Ok(mut g) = self.local_channel_names.write() {
+            g.extend(names);
+        }
+    }
+
+    pub(crate) fn local_channel_name(&self, channel_id: u64) -> Option<String> {
+        self.local_channel_names
+            .read()
+            .ok()
+            .and_then(|g| g.get(&channel_id).cloned())
     }
 
     pub(crate) fn listener_snapshot(&self) -> FederationListenerState {
@@ -1082,6 +1112,10 @@ pub(crate) fn handle_federation_rpc(
         fed.config
             .max_body_bytes
             .max(super::teleport::rpc::TELEPORT_CHUNK_MAX_BODY_BYTES)
+    } else if path == control::PATH_CONTROL_INGRESS_FORWARD {
+        fed.config
+            .max_body_bytes
+            .max(control::INGRESS_FORWARD_MAX_BODY_BYTES)
     } else {
         fed.config.max_body_bytes
     };
@@ -1264,6 +1298,36 @@ pub(crate) fn handle_federation_rpc(
         }
         _ => (404, json!({"ok": false, "error": "not_found"})),
     }
+}
+
+pub(crate) fn spawn_channel_name_discovery(
+    ctx: Arc<DesktopIpcContext>,
+    fed: Arc<FederationManager>,
+) {
+    let _ = thread::Builder::new()
+        .name("fed-chan-names".to_owned())
+        .spawn(move || {
+            let mut fetched = BTreeMap::new();
+            for route in &ctx.daemon.routes {
+                if route.spec.mode != crate::daemon_config::LaneMode::Active
+                    || !matches!(
+                        route.spec.surface,
+                        crate::daemon_config::RouteSurfaceSpec::PrivateSolo
+                    )
+                    || is_restricted_shared_domain(&route.spec.trust_domain)
+                {
+                    continue;
+                }
+                if let Some(api) = ctx.clients.get(&route.bot.actor_key)
+                    && let Some(name) = api.fetch_channel_name(route.spec.channel)
+                {
+                    fetched.insert(route.spec.channel.get(), name);
+                }
+            }
+            if !fetched.is_empty() {
+                fed.update_local_channel_names(fetched);
+            }
+        });
 }
 
 #[cfg(test)]

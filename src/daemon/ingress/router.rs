@@ -9,12 +9,15 @@
 //! 4. `default_target` (verified inside token ACL)
 use crate::{
     collab::is_restricted_shared_domain,
-    daemon::clone::{CloneRecord, CloneRegistry, CloneStatus},
+    daemon::{
+        clone::{CloneRecord, CloneRegistry, CloneStatus},
+        federation::control::{RemoteCloneSummary, RemoteRouteSummary, SameOwnerNodeProjection},
+    },
     daemon_config::{
         CompiledRoute, IngressTokenConfig, LaneMode, RouteSurfaceSpec, ValidatedDaemon,
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_SCREEN_HEADER_CHARS: usize = 256;
 pub const MIN_TRUNCATED_CLONE_PREFIX_CHARS: usize = 4;
@@ -59,50 +62,100 @@ pub enum ResolvedIngressTarget {
         trust_domain: String,
         is_desktop_proxy: bool,
     },
+    RemoteSoloRoute {
+        node_id: String,
+        lane_key: String,
+        actor_key: String,
+        display_name: String,
+        channel_id: u64,
+        channel_name: Option<String>,
+        trust_domain: String,
+        is_desktop: bool,
+        online: bool,
+    },
+    RemoteClone {
+        node_id: String,
+        clone_id: String,
+        owner_bot: String,
+        display_name: String,
+        parent_channel: u64,
+        thread_id: u64,
+        trust_domain: String,
+        is_desktop_proxy: bool,
+        online: bool,
+    },
 }
 
 impl ResolvedIngressTarget {
     pub fn actor_or_clone_id(&self) -> &str {
         match self {
-            Self::SoloRoute { actor_key, .. } => actor_key,
-            Self::ActiveClone { clone_id, .. } => clone_id,
+            Self::SoloRoute { actor_key, .. } | Self::RemoteSoloRoute { actor_key, .. } => {
+                actor_key
+            }
+            Self::ActiveClone { clone_id, .. } | Self::RemoteClone { clone_id, .. } => clone_id,
+        }
+    }
+
+    pub fn remote_node_id(&self) -> Option<&str> {
+        match self {
+            Self::RemoteSoloRoute { node_id, .. } | Self::RemoteClone { node_id, .. } => {
+                Some(node_id.as_str())
+            }
+            Self::SoloRoute { .. } | Self::ActiveClone { .. } => None,
+        }
+    }
+
+    pub fn target_id_for_response(&self) -> String {
+        match self.remote_node_id() {
+            Some(node_id) => format!("{node_id}:{}", self.actor_or_clone_id()),
+            None => self.actor_or_clone_id().to_owned(),
         }
     }
 
     pub fn display_name(&self) -> &str {
         match self {
-            Self::SoloRoute { display_name, .. } | Self::ActiveClone { display_name, .. } => {
-                display_name
-            }
+            Self::SoloRoute { display_name, .. }
+            | Self::ActiveClone { display_name, .. }
+            | Self::RemoteSoloRoute { display_name, .. }
+            | Self::RemoteClone { display_name, .. } => display_name,
         }
     }
 
     pub fn channel_id(&self) -> u64 {
         match self {
-            Self::SoloRoute { channel_id, .. } => *channel_id,
-            Self::ActiveClone { thread_id, .. } => *thread_id,
+            Self::SoloRoute { channel_id, .. } | Self::RemoteSoloRoute { channel_id, .. } => {
+                *channel_id
+            }
+            Self::ActiveClone { thread_id, .. } | Self::RemoteClone { thread_id, .. } => *thread_id,
         }
     }
 
     pub fn webhook_parent_channel_id(&self) -> u64 {
         match self {
-            Self::SoloRoute { channel_id, .. } => *channel_id,
-            Self::ActiveClone { parent_channel, .. } => *parent_channel,
+            Self::SoloRoute { channel_id, .. } | Self::RemoteSoloRoute { channel_id, .. } => {
+                *channel_id
+            }
+            Self::ActiveClone { parent_channel, .. } | Self::RemoteClone { parent_channel, .. } => {
+                *parent_channel
+            }
         }
     }
 
     pub fn webhook_thread_id(&self) -> Option<u64> {
         match self {
-            Self::SoloRoute { .. } => None,
-            Self::ActiveClone { thread_id, .. } => Some(*thread_id),
+            Self::SoloRoute { .. } | Self::RemoteSoloRoute { .. } => None,
+            Self::ActiveClone { thread_id, .. } | Self::RemoteClone { thread_id, .. } => {
+                Some(*thread_id)
+            }
         }
     }
 
     pub fn trust_domain(&self) -> &str {
         match self {
-            Self::SoloRoute { trust_domain, .. } | Self::ActiveClone { trust_domain, .. } => {
-                trust_domain
-            }
+            Self::SoloRoute { trust_domain, .. }
+            | Self::ActiveClone { trust_domain, .. }
+            | Self::RemoteSoloRoute { trust_domain, .. }
+            | Self::RemoteClone { trust_domain, .. } => trust_domain,
         }
     }
 
@@ -166,6 +219,47 @@ fn clone_to_target(rec: &CloneRecord) -> ResolvedIngressTarget {
     }
 }
 
+fn remote_route_to_target(
+    node_id: &str,
+    online: bool,
+    r: &RemoteRouteSummary,
+) -> ResolvedIngressTarget {
+    let display_name = if r.display_name.trim().is_empty() {
+        r.bot_actor.clone()
+    } else {
+        r.display_name.trim().to_owned()
+    };
+    ResolvedIngressTarget::RemoteSoloRoute {
+        node_id: node_id.to_owned(),
+        lane_key: r.lane_key.clone(),
+        actor_key: r.bot_actor.clone(),
+        display_name,
+        channel_id: r.channel_id,
+        channel_name: r.channel_name.clone(),
+        trust_domain: r.trust_domain.clone(),
+        is_desktop: r.is_desktop,
+        online,
+    }
+}
+
+fn remote_clone_to_target(
+    node_id: &str,
+    online: bool,
+    c: &RemoteCloneSummary,
+) -> ResolvedIngressTarget {
+    ResolvedIngressTarget::RemoteClone {
+        node_id: node_id.to_owned(),
+        clone_id: c.clone_id.clone(),
+        owner_bot: c.owner_bot.clone(),
+        display_name: c.name.clone(),
+        parent_channel: c.parent_channel,
+        thread_id: c.thread_id,
+        trust_domain: c.trust_domain.clone(),
+        is_desktop_proxy: c.is_desktop_proxy,
+        online,
+    }
+}
+
 pub fn is_target_allowed_for_token(
     target: &ResolvedIngressTarget,
     token: &IngressTokenConfig,
@@ -180,7 +274,11 @@ pub fn is_target_allowed_for_token(
     {
         return false;
     }
-    if matches!(target, ResolvedIngressTarget::ActiveClone { .. }) && !token.allow_clones {
+    if matches!(
+        target,
+        ResolvedIngressTarget::ActiveClone { .. } | ResolvedIngressTarget::RemoteClone { .. }
+    ) && !token.allow_clones
+    {
         return false;
     }
     if !token.allowed_targets.is_empty() {
@@ -197,6 +295,29 @@ pub fn is_target_allowed_for_token(
                 ..
             } => {
                 if !allowed.clone().any(|a| a == clone_id || a == owner_bot) {
+                    return false;
+                }
+            }
+            ResolvedIngressTarget::RemoteSoloRoute {
+                node_id, actor_key, ..
+            } => {
+                let qualified = format!("{node_id}:{actor_key}");
+                if !allowed.clone().any(|a| a == qualified || a == actor_key) {
+                    return false;
+                }
+            }
+            ResolvedIngressTarget::RemoteClone {
+                node_id,
+                clone_id,
+                owner_bot,
+                ..
+            } => {
+                let q_clone = format!("{node_id}:{clone_id}");
+                let q_owner = format!("{node_id}:{owner_bot}");
+                if !allowed
+                    .clone()
+                    .any(|a| a == q_clone || a == q_owner || a == clone_id || a == owner_bot)
+                {
                     return false;
                 }
             }
@@ -435,10 +556,16 @@ fn extract_header_segments_from_lines(lines: &[&str]) -> (Vec<String>, Vec<Strin
     (exact_norms, truncated_prefixes)
 }
 
-fn target_dedupe_key(t: &ResolvedIngressTarget) -> &str {
+fn target_dedupe_key(t: &ResolvedIngressTarget) -> String {
     match t {
-        ResolvedIngressTarget::SoloRoute { lane_key, .. } => lane_key,
-        ResolvedIngressTarget::ActiveClone { clone_id, .. } => clone_id,
+        ResolvedIngressTarget::SoloRoute { lane_key, .. } => format!("local:{lane_key}"),
+        ResolvedIngressTarget::ActiveClone { clone_id, .. } => format!("local:{clone_id}"),
+        ResolvedIngressTarget::RemoteSoloRoute {
+            node_id, lane_key, ..
+        } => format!("{node_id}:{lane_key}"),
+        ResolvedIngressTarget::RemoteClone {
+            node_id, clone_id, ..
+        } => format!("{node_id}:{clone_id}"),
     }
 }
 
@@ -459,15 +586,19 @@ fn push_ranked_match<'a>(
 }
 
 /// Resolve a sanitized read-only Discord top-bar OCR `screen_header` against:
-/// 1. Active unrestricted Clone Threads (exact title match, then unique `>= 4`-char truncated prefix);
-/// 2. Active unrestricted `PrivateSolo` routes (exact normalized match on `display_name`,
-///    `actor_key`, `lane_key`, cached Discord channel display name, and hot-reloaded `aliases`).
+/// 1. Active unrestricted Clone Threads (local + synced `same_owner` remote clones: exact title
+///    match, then unique `>= 4`-char truncated prefix). Multi-line Thread headers never degrade to
+///    parent solo channels on miss.
+/// 2. Active unrestricted `PrivateSolo` routes (local + synced `same_owner` remote routes: exact
+///    normalized match on `display_name`, `actor_key`, `lane_key`, cached/synced channel display
+///    name, and hot-reloaded `aliases` including `"node_id:actor_key"`).
 ///
 /// Strictly avoids loose substring matching on solo routes so server names on Discord's channel
 /// list screen never falsely match. Returns `None` on zero matches or ambiguity.
-pub fn resolve_screen_header(
+pub(crate) fn resolve_screen_header_with_remotes(
     daemon: &ValidatedDaemon,
     clones: &CloneRegistry,
+    remote_nodes: &[SameOwnerNodeProjection],
     aliases: &BTreeMap<String, Vec<String>>,
     channel_names: &BTreeMap<u64, String>,
     token: &IngressTokenConfig,
@@ -487,8 +618,14 @@ pub fn resolve_screen_header(
         return None;
     }
 
-    // Step A: Active clones — exact normalized title match.
-    let active_clones: Vec<ResolvedIngressTarget> = collect_active_clone_targets(clones)
+    // Step A: Active clones (local + remote `same_owner`) — exact normalized title match.
+    let mut active_clones: Vec<ResolvedIngressTarget> = collect_active_clone_targets(clones);
+    for proj in remote_nodes {
+        for c in &proj.snapshot.clones {
+            active_clones.push(remote_clone_to_target(&proj.node_id, proj.connected, c));
+        }
+    }
+    let active_clones: Vec<ResolvedIngressTarget> = active_clones
         .into_iter()
         .filter(|t| is_target_allowed_for_token(t, token))
         .collect();
@@ -550,8 +687,19 @@ pub fn resolve_screen_header(
         return None;
     }
 
-    // Step C: Active unrestricted `PrivateSolo` routes — exact normalized match only.
-    let solo_targets: Vec<ResolvedIngressTarget> = collect_active_solo_targets(daemon)
+    // Step C: Active unrestricted `PrivateSolo` routes (local + remote) — exact normalized match.
+    let local_solo = collect_active_solo_targets(daemon);
+    let local_actors: BTreeSet<String> = local_solo
+        .iter()
+        .map(|t| t.actor_or_clone_id().to_owned())
+        .collect();
+    let mut all_solo = local_solo;
+    for proj in remote_nodes {
+        for r in proj.snapshot.routes.iter().filter(|r| r.ingress_routable) {
+            all_solo.push(remote_route_to_target(&proj.node_id, proj.connected, r));
+        }
+    }
+    let solo_targets: Vec<ResolvedIngressTarget> = all_solo
         .into_iter()
         .filter(|t| is_target_allowed_for_token(t, token))
         .collect();
@@ -562,14 +710,40 @@ pub fn resolve_screen_header(
             t.display_name().to_owned(),
             t.actor_or_clone_id().to_owned(),
         ];
-        if let ResolvedIngressTarget::SoloRoute { lane_key, .. } = t {
-            candidates.push(lane_key.clone());
-        }
-        if let Some(ch_name) = channel_names.get(&t.channel_id()) {
-            candidates.push(ch_name.clone());
-        }
-        if let Some(extra) = aliases.get(t.actor_or_clone_id()) {
-            candidates.extend(extra.iter().cloned());
+        match t {
+            ResolvedIngressTarget::SoloRoute { lane_key, .. } => {
+                candidates.push(lane_key.clone());
+                if let Some(ch_name) = channel_names.get(&t.channel_id()) {
+                    candidates.push(ch_name.clone());
+                }
+                if let Some(extra) = aliases.get(t.actor_or_clone_id()) {
+                    candidates.extend(extra.iter().cloned());
+                }
+            }
+            ResolvedIngressTarget::RemoteSoloRoute {
+                node_id,
+                lane_key,
+                actor_key,
+                channel_name,
+                ..
+            } => {
+                candidates.push(lane_key.clone());
+                if let Some(ch_name) = channel_name {
+                    candidates.push(ch_name.clone());
+                } else if let Some(ch_name) = channel_names.get(&t.channel_id()) {
+                    candidates.push(ch_name.clone());
+                }
+                let q_key = format!("{node_id}:{actor_key}");
+                if let Some(extra) = aliases.get(&q_key) {
+                    candidates.extend(extra.iter().cloned());
+                }
+                if !local_actors.contains(actor_key)
+                    && let Some(extra) = aliases.get(actor_key)
+                {
+                    candidates.extend(extra.iter().cloned());
+                }
+            }
+            _ => {}
         }
         for cand in candidates {
             let cn = normalize_match_key(&cand);
@@ -582,6 +756,26 @@ pub fn resolve_screen_header(
         }
     }
     (solo_matches.len() == 1).then(|| solo_matches[0].clone())
+}
+
+#[cfg(test)]
+pub fn resolve_screen_header(
+    daemon: &ValidatedDaemon,
+    clones: &CloneRegistry,
+    aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
+    token: &IngressTokenConfig,
+    raw_header: &str,
+) -> Option<ResolvedIngressTarget> {
+    resolve_screen_header_with_remotes(
+        daemon,
+        clones,
+        &[],
+        aliases,
+        channel_names,
+        token,
+        raw_header,
+    )
 }
 
 fn collect_active_solo_targets(daemon: &ValidatedDaemon) -> Vec<ResolvedIngressTarget> {
@@ -623,16 +817,41 @@ pub fn resolve_default_target(
         .filter(|t| is_target_allowed_for_token(t, token))
 }
 
-/// Resolve an explicit `target` parameter (actor key or clone ID). Fail-closed if unknown or forbidden.
-pub fn resolve_explicit_target(
+/// Resolve an explicit `target` parameter (local actor/lane/clone, or remote `"node_id:target"`).
+/// Fail-closed if unknown or forbidden.
+pub(crate) fn resolve_explicit_target_with_remotes(
     daemon: &ValidatedDaemon,
     clones: &CloneRegistry,
+    remote_nodes: &[SameOwnerNodeProjection],
     token: &IngressTokenConfig,
     raw_target: &str,
 ) -> Option<ResolvedIngressTarget> {
     let key = raw_target.trim();
     if key.is_empty() {
         return None;
+    }
+    if let Some((node_id, sub)) = key.split_once(':') {
+        let node_id = node_id.trim();
+        let sub = sub.trim();
+        if node_id.is_empty() || sub.is_empty() {
+            return None;
+        }
+        let proj = remote_nodes.iter().find(|p| p.node_id == node_id)?;
+        let found = proj
+            .snapshot
+            .routes
+            .iter()
+            .filter(|r| r.ingress_routable)
+            .find(|r| r.bot_actor == sub || r.lane_key == sub)
+            .map(|r| remote_route_to_target(&proj.node_id, proj.connected, r))
+            .or_else(|| {
+                proj.snapshot
+                    .clones
+                    .iter()
+                    .find(|c| c.clone_id == sub)
+                    .map(|c| remote_clone_to_target(&proj.node_id, proj.connected, c))
+            })?;
+        return is_target_allowed_for_token(&found, token).then_some(found);
     }
     let found = daemon
         .routes
@@ -648,8 +867,30 @@ pub fn resolve_explicit_target(
                 .get(key)
                 .filter(|c| c.status == CloneStatus::Active)
                 .map(|c| clone_to_target(&c))
+        })
+        .or_else(|| {
+            let mut hits = Vec::new();
+            for proj in remote_nodes {
+                for c in &proj.snapshot.clones {
+                    if c.clone_id == key {
+                        hits.push(remote_clone_to_target(&proj.node_id, proj.connected, c));
+                    }
+                }
+            }
+            (hits.len() == 1).then(|| hits.remove(0))
         })?;
     is_target_allowed_for_token(&found, token).then_some(found)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn resolve_explicit_target(
+    daemon: &ValidatedDaemon,
+    clones: &CloneRegistry,
+    token: &IngressTokenConfig,
+    raw_target: &str,
+) -> Option<ResolvedIngressTarget> {
+    resolve_explicit_target_with_remotes(daemon, clones, &[], token, raw_target)
 }
 
 fn strip_leading_fillers<'a>(raw: &'a str, fillers: &[&str]) -> &'a str {
@@ -757,10 +998,16 @@ fn strip_trailing_alias_particles(rest: &str, had_verb: bool) -> Option<String> 
 
 fn build_alias_table(
     daemon: &ValidatedDaemon,
+    remote_nodes: &[SameOwnerNodeProjection],
     aliases: &BTreeMap<String, Vec<String>>,
 ) -> Vec<(String, ResolvedIngressTarget)> {
     let mut table = Vec::new();
-    for t in collect_active_solo_targets(daemon) {
+    let local_solo = collect_active_solo_targets(daemon);
+    let local_actors: BTreeSet<String> = local_solo
+        .iter()
+        .map(|t| t.actor_or_clone_id().to_owned())
+        .collect();
+    for t in local_solo {
         // Strip leading emojis / punctuation from display name for spoken alias matching.
         let disp_clean: String = t
             .display_name()
@@ -784,6 +1031,42 @@ fn build_alias_table(
             }
         }
     }
+    for proj in remote_nodes {
+        for r in proj.snapshot.routes.iter().filter(|r| r.ingress_routable) {
+            let t = remote_route_to_target(&proj.node_id, proj.connected, r);
+            let disp_clean: String = t
+                .display_name()
+                .chars()
+                .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+                .collect();
+            let disp_trimmed = disp_clean.trim();
+            if disp_trimmed.chars().count() >= 2 {
+                table.push((disp_trimmed.to_owned(), t.clone()));
+            }
+            if !local_actors.contains(&r.bot_actor) && r.bot_actor.chars().count() >= 2 {
+                table.push((r.bot_actor.clone(), t.clone()));
+            }
+            let q_key = format!("{}:{}", proj.node_id, r.bot_actor);
+            if let Some(extra) = aliases.get(&q_key) {
+                for a in extra {
+                    let ta = a.trim();
+                    if !ta.is_empty() {
+                        table.push((ta.to_owned(), t.clone()));
+                    }
+                }
+            }
+            if !local_actors.contains(&r.bot_actor)
+                && let Some(extra) = aliases.get(&r.bot_actor)
+            {
+                for a in extra {
+                    let ta = a.trim();
+                    if !ta.is_empty() {
+                        table.push((ta.to_owned(), t.clone()));
+                    }
+                }
+            }
+        }
+    }
     // Longest alias first (character count descending) for greedy unambiguous matching.
     table.sort_by_key(|(a, _)| std::cmp::Reverse(a.chars().count()));
     table
@@ -791,6 +1074,7 @@ fn build_alias_table(
 
 fn resolve_voice_prefix_with_mode(
     daemon: &ValidatedDaemon,
+    remote_nodes: &[SameOwnerNodeProjection],
     aliases: &BTreeMap<String, Vec<String>>,
     token: &IngressTokenConfig,
     transcript: &str,
@@ -807,7 +1091,7 @@ fn resolve_voice_prefix_with_mode(
         let after_filler = strip_leading_fillers(trimmed, VOCATIVE_FILLER_PREFIXES);
         (after_filler, false)
     };
-    let table = build_alias_table(daemon, aliases);
+    let table = build_alias_table(daemon, remote_nodes, aliases);
 
     for (alias, target) in table {
         if let Some(rest) = match_alias_prefix(candidate_text, &alias)
@@ -831,21 +1115,35 @@ fn resolve_voice_prefix_with_mode(
 }
 
 /// Evaluate position-0 deterministic `voice_prefix` routing across ALL active solo routes
-/// so cross-domain references trigger `DomainDenied` instead of silently misrouting.
+/// (local and synced `same_owner` remote routes) so cross-domain references trigger `DomainDenied`
+/// instead of silently misrouting.
+pub(crate) fn resolve_voice_prefix_with_remotes(
+    daemon: &ValidatedDaemon,
+    remote_nodes: &[SameOwnerNodeProjection],
+    aliases: &BTreeMap<String, Vec<String>>,
+    token: &IngressTokenConfig,
+    transcript: &str,
+) -> Option<RouteResolution> {
+    resolve_voice_prefix_with_mode(daemon, remote_nodes, aliases, token, transcript, true)
+}
+
+#[cfg(test)]
 pub fn resolve_voice_prefix(
     daemon: &ValidatedDaemon,
     aliases: &BTreeMap<String, Vec<String>>,
     token: &IngressTokenConfig,
     transcript: &str,
 ) -> Option<RouteResolution> {
-    resolve_voice_prefix_with_mode(daemon, aliases, token, transcript, true)
+    resolve_voice_prefix_with_remotes(daemon, &[], aliases, token, transcript)
 }
 
-/// Unified 4-tier ingress router (Strategy Y).
+/// Unified 4-tier ingress router (Strategy Y) spanning local routes/clones and synced
+/// `same_owner` federated nodes.
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_ingress_route(
+pub(crate) fn resolve_ingress_route_with_remotes(
     daemon: &ValidatedDaemon,
     clones: &CloneRegistry,
+    remote_nodes: &[SameOwnerNodeProjection],
     aliases: &BTreeMap<String, Vec<String>>,
     channel_names: &BTreeMap<u64, String>,
     token: &IngressTokenConfig,
@@ -854,7 +1152,13 @@ pub fn resolve_ingress_route(
     transcript: Option<&str>,
 ) -> Option<RouteResolution> {
     if let Some(raw_target) = explicit_target.map(str::trim).filter(|s| !s.is_empty()) {
-        return match resolve_explicit_target(daemon, clones, token, raw_target) {
+        return match resolve_explicit_target_with_remotes(
+            daemon,
+            clones,
+            remote_nodes,
+            token,
+            raw_target,
+        ) {
             Some(target) => Some(RouteResolution::Matched {
                 target,
                 route_source: "explicit",
@@ -866,11 +1170,19 @@ pub fn resolve_ingress_route(
     }
     let clean_text = transcript.map(str::trim).filter(|s| !s.is_empty());
     if let Some(header) = screen_header.and_then(sanitize_screen_header)
-        && let Some(screen_target) =
-            resolve_screen_header(daemon, clones, aliases, channel_names, token, &header)
+        && let Some(screen_target) = resolve_screen_header_with_remotes(
+            daemon,
+            clones,
+            remote_nodes,
+            aliases,
+            channel_names,
+            token,
+            &header,
+        )
     {
         if let Some(text) = clean_text {
-            match resolve_voice_prefix_with_mode(daemon, aliases, token, text, false) {
+            match resolve_voice_prefix_with_mode(daemon, remote_nodes, aliases, token, text, false)
+            {
                 Some(RouteResolution::Matched {
                     target,
                     route_source,
@@ -905,7 +1217,8 @@ pub fn resolve_ingress_route(
         });
     }
     if let Some(text) = clean_text
-        && let Some(res) = resolve_voice_prefix(daemon, aliases, token, text)
+        && let Some(res) =
+            resolve_voice_prefix_with_remotes(daemon, remote_nodes, aliases, token, text)
     {
         return Some(res);
     }
@@ -915,4 +1228,29 @@ pub fn resolve_ingress_route(
         stripped_text: None,
         in_target_channel: false,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_ingress_route(
+    daemon: &ValidatedDaemon,
+    clones: &CloneRegistry,
+    aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
+    token: &IngressTokenConfig,
+    explicit_target: Option<&str>,
+    screen_header: Option<&str>,
+    transcript: Option<&str>,
+) -> Option<RouteResolution> {
+    resolve_ingress_route_with_remotes(
+        daemon,
+        clones,
+        &[],
+        aliases,
+        channel_names,
+        token,
+        explicit_target,
+        screen_header,
+        transcript,
+    )
 }

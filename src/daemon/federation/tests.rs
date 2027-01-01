@@ -1620,6 +1620,8 @@ fn topology_registry_enforces_domain_isolation_and_single_home_node() {
             started_epoch: None,
             stage_note: None,
             badge_label: None,
+            channel_name: None,
+            ingress_routable: true,
         }],
         clones: vec![RemoteCloneSummary {
             clone_id: "clone-w-1".to_owned(),

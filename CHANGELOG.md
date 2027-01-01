@@ -2,6 +2,17 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.24.1`
+
+- **Zero-token voice ingress placeholder feedback (`src/preview/http.rs`, `src/daemon/ingress/dispatch.rs`, `src/daemon/ingress/mod.rs`)**:
+  - When `/v1/ingress/voice` matches a local `screen_header` anchor `S` without an explicit `target`, trigger an immediate `0ms` `POST /channels/{S}/typing` indicator and serialize a `0.8s` deferred timer against STT completion via a mutex-guarded state machine (`Pending`/`Posting`/`Posted`/`Settled`) to eliminate orphan placeholder races.
+  - When STT exceeds `0.8s` and the channel webhook is available (not in `403` cooldown), post an L3 silent Owner-branded placeholder (`-# 🎙️ Transcribing voice…` / localized equivalent, `?thread_id=` on Clone Threads), then either `PATCH` it in place (`with_components=true`, ASCII `voice-message.<ext>` attachment, expandable button for `> 500`-char transcripts, text-only/re-send fallback on upload error) when staying on `S`, or silently `DELETE` it (swallowing `404`) on Strategy Y cross-channel redirects or STT failures. Channels under `403` webhook cooldown emit `typing` only and skip Bot placeholders.
+- **Same-owner federated voice ingress (`src/daemon/federation/`, `src/daemon/gateway_loop.rs`, `src/daemon/ingress/`)**:
+  - Reuse the existing `same_owner` Reverse-WSS control plane with `PATH_CONTROL_INGRESS_FORWARD` (no public spoke exposure, no shared Bot tokens, no new transport layer), raising `TUNNEL_MAX_MESSAGE_BYTES` to `6.5 MiB` with an independent `4 MiB` audio / `6 MiB` RPC body limit and `12s` forward timeout.
+  - Sync `RemoteRouteSummary.channel_name` (discovered asynchronously at startup) and `ingress_routable` (strictly active unrestricted `PrivateSolo` routes) in `TopologySync` snapshots, keeping backward compatibility with older spokes via `#[serde(default)]` and filtering non-routable remote routes out of all ingress resolvers.
+  - Support qualified `ingress.aliases["node_id:actor_key"]`, `screen_header` OCR matching for remote solo channels and active remote Clone Threads (preserving multi-line thread isolation and leading-icon-only stripping), Strategy Y cross-node redirects, and explicit `node_id:target` routing while enforcing `allowed_trust_domains`, `allow_clones`, and `SameOwner` tier fail-closed checks.
+  - Enforce a strict single-hop loop guard (`forwarded: true && hop == 1`), `10`-minute spoke idempotency deduplication, explicit offline/unreachable owner alerts, upfront pre-send payload-size downgrade to text-only (`audio_dropped: true` so oversized audio never disconnects the tunnel), and strict retention isolation (remote-targeted audio is never archived in the Hub's personal `media.retain_dir`, leaving archival solely to the spoke's local retention policy).
+
 ## `v0.24.0`
 
 - **Optional loopback-only External Voice & Text Ingress (`src/daemon/ingress/`, `src/daemon_config.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/watchdog.rs`)**:

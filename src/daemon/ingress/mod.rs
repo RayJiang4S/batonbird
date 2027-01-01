@@ -21,7 +21,10 @@ use auth::{
     extract_bearer_token,
 };
 use dispatch::{IngressAudioInput, IngressDispatchJob, process_ingress_job};
-use router::{RouteResolution, resolve_default_target, resolve_ingress_route};
+use router::{
+    RouteResolution, resolve_default_target, resolve_ingress_route_with_remotes,
+    resolve_screen_header_with_remotes,
+};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -572,7 +575,11 @@ fn read_body(
     Ok(body)
 }
 
-fn safe_temp_audio_path(state_dir: &std::path::Path, req_id: &str, ext: &str) -> Result<PathBuf> {
+pub(crate) fn safe_temp_audio_path(
+    state_dir: &std::path::Path,
+    req_id: &str,
+    ext: &str,
+) -> Result<PathBuf> {
     let tmp_dir = state_dir.join("ingress").join("tmp");
     crate::platform::fs::ensure_private_dir(&tmp_dir)?;
     Ok(tmp_dir.join(format!("{req_id}.{ext}")))
@@ -603,7 +610,7 @@ fn build_accepted_response(
         "accepted": true,
         "id": req_id,
         "target": target.display_name(),
-        "target_id": target.actor_or_clone_id(),
+        "target_id": target.target_id_for_response(),
         "matched_by": route_source,
         "route_source": route_source,
         "in_target_channel": in_target_channel,
@@ -975,9 +982,16 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             .unwrap_or(default_wait)
             .min(crate::daemon_config::MAX_INGRESS_WAIT_ROUTE_MS);
 
-        let resolution = resolve_ingress_route(
+        let remote_nodes = state
+            .ctx
+            .federation
+            .as_deref()
+            .map(|f| f.topology.same_owner_snapshots())
+            .unwrap_or_default();
+        let resolution = resolve_ingress_route_with_remotes(
             &state.ctx.daemon,
             &state.ctx.clones,
+            &remote_nodes,
             &aliases,
             &channel_names,
             &token,
@@ -1055,6 +1069,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             audio: None,
             pre_resolved,
             placeholder_anchor: None,
+            idempotency_key: idem_key.clone(),
             soft_warn,
             started,
         };
@@ -1179,13 +1194,20 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
     // without an explicit target, keep `pre_resolved = None` so `dispatch_with_optional_wait`
     // waits for STT (allowing bare position-0 vocatives to switch channels), while using the
     // matched screen channel as the timeout/deferred fallback with `in_target_channel = true`.
+    let remote_nodes = state
+        .ctx
+        .federation
+        .as_deref()
+        .map(|f| f.topology.same_owner_snapshots())
+        .unwrap_or_default();
     let mut voice_fallback_target = fallback_target;
     let mut voice_fallback_in_target = false;
     let mut placeholder_anchor = None;
     let pre_resolved = if explicit_target.is_some() {
-        match resolve_ingress_route(
+        match resolve_ingress_route_with_remotes(
             &state.ctx.daemon,
             &state.ctx.clones,
+            &remote_nodes,
             &aliases,
             &channel_names,
             &token,
@@ -1214,19 +1236,22 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         }
     } else {
         if let Some(ref header) = screen_header
-            && let Some(screen_target) = router::resolve_screen_header(
+            && let Some(screen_target) = resolve_screen_header_with_remotes(
                 &state.ctx.daemon,
                 &state.ctx.clones,
+                &remote_nodes,
                 &aliases,
                 &channel_names,
                 &token,
                 header,
             )
         {
-            placeholder_anchor = Some(dispatch::VoicePlaceholderAnchor {
-                target: screen_target.clone(),
-                delay: state.placeholder_delay,
-            });
+            if screen_target.remote_node_id().is_none() {
+                placeholder_anchor = Some(dispatch::VoicePlaceholderAnchor {
+                    target: screen_target.clone(),
+                    delay: state.placeholder_delay,
+                });
+            }
             voice_fallback_target = screen_target;
             voice_fallback_in_target = true;
         }
@@ -1308,6 +1333,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         }),
         pre_resolved,
         placeholder_anchor,
+        idempotency_key: idem_key.clone(),
         soft_warn,
         started,
     };

@@ -38,10 +38,14 @@ pub const PATH_CONTROL_QUOTA: &str = "/v1/federation/control/quota";
 pub const PATH_CONTROL_JOBS: &str = "/v1/federation/control/jobs";
 pub const PATH_CONTROL_JOBS_DISPATCH: &str = "/v1/federation/control/jobs_dispatch";
 pub const PATH_CONTROL_COCKPIT_CLEAR_RECENT: &str = "/v1/federation/control/cockpit/clear_recent";
+pub const PATH_CONTROL_INGRESS_FORWARD: &str = "/v1/federation/control/ingress/forward";
+pub const INGRESS_FORWARD_MAX_AUDIO_BYTES: usize = 4 * 1024 * 1024;
+pub const INGRESS_FORWARD_MAX_BODY_BYTES: usize = 6 * 1024 * 1024;
 
 pub(crate) const REMOTE_SLASH_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const REMOTE_AUTOCOMPLETE_TIMEOUT: Duration = Duration::from_millis(2200);
 pub(crate) const REMOTE_FANOUT_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const REMOTE_INGRESS_FORWARD_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RemoteBotSummary {
@@ -68,6 +72,10 @@ pub(crate) struct RemoteRouteSummary {
     pub(crate) stage_note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) badge_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) channel_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) ingress_routable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -601,6 +609,13 @@ pub(crate) fn collect_local_topology_snapshot(
             started_epoch,
             stage_note,
             badge_label,
+            channel_name: fed.local_channel_name(r.spec.channel.get()),
+            ingress_routable: r.spec.mode == crate::daemon_config::LaneMode::Active
+                && matches!(
+                    r.spec.surface,
+                    crate::daemon_config::RouteSurfaceSpec::PrivateSolo
+                )
+                && !crate::collab::is_restricted_shared_domain(&r.spec.trust_domain),
         });
     }
 
@@ -1242,6 +1257,16 @@ pub(crate) fn handle_control_rpc(
         PATH_CONTROL_COCKPIT_CLEAR_RECENT => {
             let cleared = crate::daemon::cockpit::clear_recent_completions();
             (200, json!({"ok": true, "cleared": cleared}))
+        }
+        PATH_CONTROL_INGRESS_FORWARD => {
+            crate::daemon::ingress::dispatch::handle_federated_ingress_forward(
+                ctx,
+                fed,
+                peer_cfg,
+                sender_node,
+                body,
+                locale,
+            )
         }
         PATH_CONTROL_JOBS_DISPATCH => {
             let Some(job_id) = body["job_id"]

@@ -462,6 +462,7 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     let federation = super::federation::FederationManager::open(&daemon)?;
     if let Some(ref fed) = federation {
         fed.set_quota_store(Arc::clone(&quota_store));
+        fed.set_echo_store(Arc::clone(&echo_store));
     }
     let ipc_ctx = Arc::new(super::desktop_ipc::DesktopIpcContext {
         daemon: Arc::clone(&daemon),
@@ -490,6 +491,9 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
         Arc::clone(&ipc_ctx),
         Arc::clone(&ipc_stopping),
     )?;
+    if let Some(ref fed) = ipc_ctx.federation {
+        super::federation::spawn_channel_name_discovery(Arc::clone(&ipc_ctx), Arc::clone(fed));
+    }
     let ingress_server = super::ingress::spawn_ingress_server(
         Arc::clone(&ipc_ctx),
         Arc::clone(&echo_store),

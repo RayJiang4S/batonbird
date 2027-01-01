@@ -100,7 +100,7 @@ Unauthenticated (`401`) and forbidden (`403`) responses never include `deep_link
 
 ## 3. Echo, Original `.m4a`/`.caf` Playback & L1 Mobile Push
 
-- Accepted voice notes post an L3 silent echo (`flags: 4096`, `allowed_mentions: {"parse":[]}`) via a cached per-channel **`BatonBird Voice Echo`** Channel Webhook displaying the owner's avatar and display name (`<OwnerName> · 快捷语音` / `<OwnerName> · Voice`; uses `?thread_id=` for Clone Threads). Native Discord voice transcripts authored by the owner reuse the exact same webhook instance and cache (`<OwnerName> · 语音转写` / `<OwnerName> · Voice Transcript`, preserving `> 500`-char expand buttons), while non-owner senders (`trusted_delegates`, shared rooms) strictly stay on Bot `reply`. If `Manage Webhooks` is missing (`403`) or webhook execution fails, BatonBird caches a short cooldown and degrades seamlessly to Bot `reply` (owner-attributed `-# 🎙️ <OwnerName>（快捷语音）` for External Ingress).
+- Accepted voice notes post an L3 silent echo (`flags: 4096`, `allowed_mentions: {"parse":[]}`) via a cached per-channel **`BatonBird Voice Echo`** Channel Webhook displaying the owner's avatar and display name (`<OwnerName> · 快捷语音` / `<OwnerName> · Voice`; uses `?thread_id=` for Clone Threads). When `/v1/ingress/voice` matches a local `screen_header` anchor `S` without an explicit `target`, BatonBird fires an immediate `0ms` typing indicator and, if STT takes longer than `0.8s` on a webhook-capable channel (not in `403` cooldown), posts a temporary L3 placeholder (`-# 🎙️ Transcribing voice…`) that is patched in place (`with_components=true`) with the final transcript and audio attachment when staying on `S`, or deleted cleanly (swallowing `404`) on Strategy Y redirects or STT failures. Channels under `403` webhook cooldown emit `typing` only and skip Bot placeholders. Native Discord voice transcripts authored by the owner reuse the exact same webhook instance and cache (`<OwnerName> · 语音转写` / `<OwnerName> · Voice Transcript`, preserving `> 500`-char expand buttons), while non-owner senders (`trusted_delegates`, shared rooms) strictly stay on Bot `reply`. If `Manage Webhooks` is missing (`403`) or webhook execution fails, BatonBird caches a short cooldown and degrades seamlessly to Bot `reply` (owner-attributed `-# 🎙️ <OwnerName>（快捷语音）` for External Ingress).
 - Both webhook and bot echo paths keep transcripts (`> 500` chars use the expandable button on webhook echoes), normalize uploaded filenames to strictly ASCII (`voice-message.<ext>`) so localized iOS names never break multipart uploads, and attach audio up to `<= 9.5 MiB` (falling back gracefully to text-only if larger or if upload fails).
 - Bot replies keep `message_reference` pointing at the echo with `replied_user: false` and explicit `allowed_mentions.users: [owner]` (`flags: 0`) so mobile clients still trigger native L1 notifications and badges.
 - Accepts both `Content-Length` and strictly bounded HTTP/1.1 `Transfer-Encoding: chunked` requests (enforcing `max_body` before buffering) and emits sanitized `ingress_rejected` JSONL entries on any `>= 400` response (never logging tokens, headers, or bodies).
@@ -135,3 +135,32 @@ curl -fsS -X POST http://127.0.0.1:18499/v1/ingress/text \
 - Canonical IR lives under `<state_dir>/ir/<actor_id>/` (`batonbird ir search|show|inspect`).
 - When `media.retain_media` or `media.retain_dir` is enabled, voice/image attachments from both Discord and External Ingress are asynchronously retained under `<dir>/YYYY-MM-DD/<ts>-<source>-<actor>-<id>.<ext>` (+ `.transcript.json`). On macOS `/Volumes/*`, unmounted drives fail closed without creating fake folders.
 - BatonBird never uploads archives to cloud drives automatically; upper-layer user assistants decide whether and how to archive or redact per host policy.
+
+## 7. Same-Owner Federated Voice Ingress
+
+When your daemon connects to a secondary `same_owner` node over the existing Reverse-WSS federation tunnel (e.g., a private workstation with no public inbound exposure), the Hub ingress endpoint can route voice and text turns straight to synced remote `PrivateSolo` routes and active remote Clone Threads via `POST /v1/federation/control/ingress/forward` — with zero shared Bot tokens and no extra transport layer:
+
+```json
+{
+  "ingress": {
+    "aliases": {
+      "node-work:workdesk": ["WorkDesk", "Office"]
+    },
+    "tokens": [
+      {
+        "id": "phone-personal",
+        "token_secret": { "service": "batonbird-ingress", "account": "phone" },
+        "default_target": "assistant",
+        "allowed_trust_domains": ["personal", "company"],
+        "allow_clones": true
+      }
+    ]
+  }
+}
+```
+
+Key boundaries:
+- **Topology sync & hot-reloaded aliases**: `TopologySync` carries each remote `PrivateSolo` route's cached `channel_name` and `ingress_routable` flag (filtering out `PrivateCollab`, `SharedLocked`, and `Shadow` routes as well as older spokes that do not advertise `ingress_routable`). Unqualified aliases attach to remote actors only when no local actor shares the same key; qualified `"node_id:actor_key"` aliases always target the named node and hot-reload via `batonbird reload`.
+- **Fail-closed ACLs & single-hop safety**: Tokens must explicitly include the remote trust domain (e.g., `"company"`) in `allowed_trust_domains`; restricted shared domains are always denied. Forwarded RPCs require `SameOwner` peer trust, `forwarded: true && hop == 1`, matching `channel_id`, and `10`-minute idempotency deduplication on the spoke.
+- **Bounded audio & strict retention isolation**: The Hub terminates auth, rate limits, and STT, capping forwarded audio at `4 MiB` (`6 MiB` RPC body limit). Oversized payloads downgrade to text-only (`audio_dropped: true`) before entering the tunnel so active WebSocket sessions never disconnect. Audio targeted at a remote node is **never** written into the Hub's personal `media.retain_dir` (even on STT disabled/failed); only the spoke archives received audio locally when its own `media.retain_media` / `media.retain_dir` is enabled.
+- **Offline alerts**: If the target remote node is offline or unreachable, the Hub returns `matched_by: "remote_offline"` (without queueing blind retries) and emits an L1 alert to the owner in the token's default channel.

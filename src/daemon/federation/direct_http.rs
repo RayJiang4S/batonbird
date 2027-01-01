@@ -215,6 +215,8 @@ fn read_http_request(stream: &mut TcpStream, max_body_bytes: usize) -> ReadReque
     };
     let effective_max_body = if path == crate::daemon::teleport::rpc::PATH_CONTROL_TELEPORT_CHUNK {
         max_body_bytes.max(crate::daemon::teleport::rpc::TELEPORT_CHUNK_MAX_BODY_BYTES)
+    } else if path == super::control::PATH_CONTROL_INGRESS_FORWARD {
+        max_body_bytes.max(super::control::INGRESS_FORWARD_MAX_BODY_BYTES)
     } else {
         max_body_bytes
     };

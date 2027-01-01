@@ -4867,3 +4867,589 @@ fn apple_vision_ocr_fullwidth_hash_separators_glued_solo_dual_icon_and_bullet_el
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_closed() {
+    use crate::daemon::federation::FederationManager;
+    use crate::daemon::federation::control::{
+        NodeTopologySnapshot, RemoteBotSummary, RemoteCloneSummary, RemoteRouteSummary,
+    };
+    use crate::daemon_config::{FederationConfig, FederationNodeConfig, NodeTrustTier};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::path::Path;
+
+    #[derive(Clone)]
+    struct MockReq {
+        method: String,
+        path: String,
+        content_type: String,
+        body: String,
+    }
+    struct MockMw {
+        calls: Arc<Mutex<Vec<MockReq>>>,
+        next_msg_id: Arc<AtomicU64>,
+    }
+    impl ureq::middleware::Middleware for MockMw {
+        fn handle(
+            &self,
+            req: ureq::http::Request<ureq::SendBody>,
+            _: ureq::middleware::MiddlewareNext,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let method = req.method().as_str().to_owned();
+            let path = req
+                .uri()
+                .path_and_query()
+                .map(|pq| pq.as_str().to_owned())
+                .unwrap_or_default();
+            let content_type = req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let mut body_bytes = Vec::new();
+            let _ = req.into_body().into_reader().read_to_end(&mut body_bytes);
+            self.calls.lock().unwrap().push(MockReq {
+                method: method.clone(),
+                path: path.clone(),
+                content_type,
+                body: String::from_utf8_lossy(&body_bytes).into_owned(),
+            });
+            if method == "GET" && path == "/api/v10/users/@me" {
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(r#"{"id":"10","bot":true}"#))
+                    .unwrap());
+            }
+            if method == "GET" && path == "/api/v10/users/1" {
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(
+                        r#"{"id":"1","username":"owner","global_name":"OwnerDisplay","avatar":"av1"}"#,
+                    ))
+                    .unwrap());
+            }
+            if path.ends_with("/webhooks") {
+                if method == "GET" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data("[]"))
+                        .unwrap());
+                }
+                let wid = if path.contains("/200/") {
+                    "7200"
+                } else {
+                    "7100"
+                };
+                return Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(
+                        ureq::Body::builder()
+                            .data(format!(r#"{{"id":"{wid}","token":"tok-{wid}"}}"#)),
+                    )
+                    .unwrap());
+            }
+            let mid = self
+                .next_msg_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(ureq::http::Response::builder()
+                .status(200)
+                .body(ureq::Body::builder().data(format!(r#"{{"id":"{mid}"}}"#)))
+                .unwrap())
+        }
+    }
+
+    fn count_files_recursive(root: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(root) else {
+            return 0;
+        };
+        let mut total = 0usize;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += count_files_recursive(&p);
+            } else if p.is_file() {
+                total += 1;
+            }
+        }
+        total
+    }
+
+    let dir = unique_dir("stt-fail-open");
+    let retain_dir = dir.join("hub-retain");
+    fs::create_dir_all(dir.join("state")).unwrap();
+    fs::create_dir_all(&retain_dir).unwrap();
+
+    let m4a_bytes = b"\x00\x00\x00\x18ftypM4A \x01\x02\x03\x04\x05\x06\x07\x08";
+
+    // Mock OpenAI-compatible STT returning deterministic status queue (120ms delay on 1st call
+    // to exercise 0.8s/60ms placeholder in-place PATCH during local 429 Fail-Open).
+    let stt_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stt_addr = stt_listener.local_addr().unwrap();
+    let stt_plan = Arc::new(Mutex::new(std::collections::VecDeque::from([
+        (429u16, 120u64), // Case 1: local screen_header slow 429 -> Fail-Open + PATCH placeholder
+        (429u16, 0u64),   // Case 2: local default fallback 429 -> Fail-Open
+        (400u16, 0u64),   // Case 3: client 400 -> Fail-Closed
+        (429u16, 0u64),   // Case 4: matched remote clone Thread 429 -> Fail-Closed
+        (429u16, 0u64),   // Case 5: unmatched remote Thread (hdr_remote_hint) 429 -> Fail-Closed
+    ])));
+    let stt_plan_bg = Arc::clone(&stt_plan);
+    let stt_thread = thread::spawn(move || {
+        let mut tmp = [0u8; 8192];
+        while let Some((status, delay_ms)) = stt_plan_bg.lock().unwrap().pop_front() {
+            let (mut sock, _) = stt_listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let header_end = loop {
+                let n = sock.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let cl: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let mut have = buf.len() - (header_end + 4);
+            while have < cl {
+                let n = sock.read(&mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                have += n;
+            }
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            let body = json!({ "error": "rate_limited" }).to_string();
+            let reason = if status == 429 {
+                "Too Many Requests"
+            } else {
+                "Bad Request"
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        }
+    });
+
+    let doc = json!({
+        "version": 1,
+        "locale": "zh-CN",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": dir.join("state"),
+        "desktop_socket": dir.join("desktop.sock"),
+        "bots": [
+            {"actor_key": "coordinator", "bot": 10, "display_name": "👑 Alpha", "keychain_service": "s", "keychain_account": "a"},
+            {"actor_key": "builder", "bot": 20, "display_name": "🔧 Builder", "keychain_service": "s", "keychain_account": "b"}
+        ],
+        "routes": [
+            {
+                "lane_key": "coordinator-solo",
+                "channel": 100,
+                "bot_actor": "coordinator",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-c"), "conversation": "11111111-2222-3333-4444-555555555555"}
+            },
+            {
+                "lane_key": "builder-solo",
+                "channel": 200,
+                "bot_actor": "builder",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-b"), "conversation": "22222222-2222-3333-4444-555555555555"}
+            }
+        ],
+        "media": {
+            "retain_media": true,
+            "retain_dir": retain_dir,
+            "audio": {
+                "enabled": true,
+                "timeout_secs": 1,
+                "providers": [{
+                    "kind": "openai_compatible",
+                    "base_url": format!("http://{stt_addr}/v1"),
+                    "model": "mock-stt",
+                    "timeout_secs": 1
+                }]
+            }
+        },
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18499",
+            "aliases": {"builder": ["工匠"]},
+            "tokens": [{
+                "id": "phone-full",
+                "token_env": "BATONBIRD_TEST_FAIL_OPEN",
+                "default_target": "coordinator",
+                "allowed_trust_domains": ["personal", "company"],
+                "allow_clones": true
+            }]
+        }
+    });
+    let daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let secret = b"super-secret-fail-open-token-at-least-32-bytes-long!!".to_vec();
+    let tok_cfg = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+    let tokens = IngressTokenRegistry::from_fixtures(vec![(tok_cfg, secret.clone())]);
+
+    let q_c = crate::desktop_pull::DesktopQueue::open(&dir.join("q-c")).unwrap();
+    let q_b = crate::desktop_pull::DesktopQueue::open(&dir.join("q-b")).unwrap();
+    let hub = Arc::new(crate::desktop_pull::DesktopHub::new(BTreeMap::from([
+        ("coordinator".to_owned(), q_c),
+        ("builder".to_owned(), q_b),
+    ])));
+
+    let calls = Arc::new(Mutex::new(Vec::<MockReq>::new()));
+    let api = Arc::new(
+        DiscordPreview::connect(
+            PreviewHttp::fixture(MockMw {
+                calls: Arc::clone(&calls),
+                next_msg_id: Arc::new(AtomicU64::new(920_000)),
+            }),
+            Id::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let clones = Arc::new(CloneRegistry::open(&dir.join("state")).unwrap());
+
+    let fed_secret = b"0123456789abcdef0123456789abcdef01234567".to_vec();
+    let work_peer_cfg = FederationNodeConfig {
+        node_id: "node-work".to_owned(),
+        display_name: Some("WorkStation".to_owned()),
+        base_url: "http://127.0.0.1:9".to_owned(),
+        tunnel_url: None,
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["company".to_owned()],
+        keychain_account: None,
+        secret_env: Some("TEST_FO_FED_SECRET".to_owned()),
+        cf_access_client_id_env: None,
+        cf_access_client_secret_env: None,
+        cf_access_client_id_account: None,
+        cf_access_client_secret_account: None,
+        allow_outbound_to: Vec::new(),
+        allow_inbound_from: Vec::new(),
+    };
+    let fed_cfg = FederationConfig {
+        enabled: true,
+        node_id: "node-hub".to_owned(),
+        display_name: None,
+        listen_addr: "127.0.0.1:0".to_owned(),
+        keychain_service: None,
+        max_clock_skew_secs: 60,
+        default_reply_ttl_secs: 3600,
+        max_body_bytes: 131_072,
+        nodes: vec![work_peer_cfg.clone()],
+    };
+    let fed = Arc::new(
+        FederationManager::open_with_config(
+            fed_cfg,
+            &dir.join("state"),
+            BTreeMap::from([("node-work".to_owned(), fed_secret)]),
+        )
+        .unwrap(),
+    );
+    let work_snap = NodeTopologySnapshot {
+        node_id: "node-work".to_owned(),
+        display_name: Some("WorkStation".to_owned()),
+        version: "0.24.2".to_owned(),
+        bots: vec![RemoteBotSummary {
+            actor_key: "workdesk".to_owned(),
+            bot_id: 30,
+            display_name: "🏢 远端工位".to_owned(),
+            online: true,
+        }],
+        routes: vec![RemoteRouteSummary {
+            lane_key: "workdesk-solo".to_owned(),
+            bot_actor: "workdesk".to_owned(),
+            channel_id: 500,
+            trust_domain: "company".to_owned(),
+            is_desktop: true,
+            in_flight: false,
+            queued: 0,
+            model_label: "gemini".to_owned(),
+            display_name: "🏢 远端工位".to_owned(),
+            started_epoch: None,
+            stage_note: None,
+            badge_label: None,
+            channel_name: Some("🏢·远端工位".to_owned()),
+            ingress_routable: true,
+        }],
+        clones: vec![RemoteCloneSummary {
+            clone_id: "clone-work-1".to_owned(),
+            owner_bot: "workdesk".to_owned(),
+            name: "工单排查专项".to_owned(),
+            thread_id: 9501,
+            parent_channel: 500,
+            trust_domain: "company".to_owned(),
+            engine: "agy".to_owned(),
+            is_desktop_proxy: false,
+            in_flight: false,
+            started_epoch: None,
+            stage_note: None,
+            badge_label: None,
+        }],
+        active_routes: 1,
+        active_clones: 1,
+        pending_ask_count: 0,
+        pending_asks: Vec::new(),
+        recent_completions: Vec::new(),
+        offline_waiters_count: 0,
+        degraded_lanes_count: 0,
+        updated_epoch: 1_800_000_000,
+    };
+    fed.topology
+        .register_snapshot(&daemon, &clones, &work_peer_cfg, work_snap)
+        .unwrap();
+
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: Some(Arc::clone(&hub)),
+        telemetry: Arc::new(crate::daemon::telemetry::DaemonTelemetry::new(&daemon)),
+        socket_path: dir.join("d.sock"),
+        clients: BTreeMap::from([
+            ("coordinator".to_owned(), Arc::clone(&api)),
+            ("builder".to_owned(), Arc::clone(&api)),
+        ]),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones,
+        conv_locks: Arc::new(crate::daemon::turn::ConversationLocks::default()),
+        overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+            &dir.join("state"),
+        )),
+        model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        explicit_handbacks: Arc::new(crate::daemon::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(crate::daemon::ask::AskStore::open(&dir.join("state")).unwrap()),
+        session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(crate::daemon::wake::WakeStore::new_in_memory()),
+        image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
+        federation: Some(fed),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+    let mut raw_state =
+        IngressServerState::new(ctx, Arc::new(TranscriptEchoStore::new()), tokens).unwrap();
+    raw_state.placeholder_delay = Duration::from_millis(40);
+    let state = Arc::new(raw_state);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let auth_hdr = format!("Bearer {}", String::from_utf8_lossy(&secret));
+
+    let send_voice = |hdr: Option<&str>, idem: &str| -> (u16, Value) {
+        let mut mp = Vec::new();
+        if let Some(h) = hdr {
+            mp.extend_from_slice(
+                format!(
+                    "--FOBOUND\r\nContent-Disposition: form-data; name=\"screen_header\"\r\n\r\n{h}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        mp.extend_from_slice(
+            format!(
+                "--FOBOUND\r\nContent-Disposition: form-data; name=\"idempotency_key\"\r\n\r\n{idem}\r\n"
+            )
+            .as_bytes(),
+        );
+        mp.extend_from_slice(b"--FOBOUND\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"voice.m4a\"\r\nContent-Type: audio/m4a\r\n\r\n");
+        mp.extend_from_slice(m4a_bytes);
+        mp.extend_from_slice(b"\r\n--FOBOUND--\r\n");
+        let mut raw = format!(
+            "POST /v1/ingress/voice HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: multipart/form-data; boundary=FOBOUND\r\nContent-Length: {}\r\n\r\n",
+            mp.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&mp);
+        let st = Arc::clone(&state);
+        let l = listener.try_clone().unwrap();
+        let h = thread::spawn(move || {
+            let (sock, _) = l.accept().unwrap();
+            handle_connection(sock, st);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(&raw).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        h.join().unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let code: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (code, serde_json::from_str(body).unwrap())
+    };
+    let wait_until = |pred: &dyn Fn(&[MockReq]) -> bool| {
+        let dl = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < dl {
+            let snap = calls.lock().unwrap().clone();
+            if pred(&snap) {
+                return snap;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        calls.lock().unwrap().clone()
+    };
+
+    // Case 1: Local `screen_header` hitting slow `http_429` -> Fail-Open with in-place PATCH,
+    // raw audio persisted under `lanes/builder-solo/attachments/turn-<msg_id>/0-voice-message.m4a`,
+    // `[用户附件]` prompt enqueued to desktop queue, and local `retain_dir` archive written.
+    let (s1, b1) = send_voice(Some("# 🔧·工匠"), "fo-1");
+    assert_eq!(s1, 202);
+    assert_eq!(b1["target_id"], "builder");
+    assert_eq!(b1["matched_by"], "screen_header");
+    assert_eq!(b1["in_target_channel"], true);
+    let c1 = wait_until(&|cs| {
+        cs.iter()
+            .any(|r| r.method == "PATCH" && r.path.contains("/webhooks/7200/"))
+    });
+    let patch1 = c1
+        .iter()
+        .find(|r| r.method == "PATCH" && r.path.contains("/webhooks/7200/"))
+        .expect("placeholder PATCH expected on local Fail-Open");
+    assert!(patch1.content_type.starts_with("multipart/form-data"));
+    assert!(patch1.body.contains("voice-message.m4a"));
+    assert!(patch1.body.contains("语音转写暂不可用（http_429）"));
+
+    let dl = Instant::now() + Duration::from_secs(2);
+    let item1 = loop {
+        let mut q_b_check = crate::desktop_pull::DesktopQueue::open(&dir.join("q-b")).unwrap();
+        if let Some(it) = q_b_check.claim_next("builder").unwrap() {
+            break it;
+        }
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for builder queue item"
+        );
+        thread::sleep(Duration::from_millis(15));
+    };
+    assert!(item1.prompt.contains("[用户附件]"));
+    assert!(item1.prompt.contains("http_429"));
+    let expected_path1 = dir
+        .join("state/lanes/builder-solo/attachments")
+        .join(format!("turn-{}", item1.msg_id))
+        .join("0-voice-message.m4a");
+    assert!(item1.prompt.contains(&expected_path1.display().to_string()));
+    assert_eq!(fs::read(&expected_path1).unwrap(), m4a_bytes);
+    let dl_ret = Instant::now() + Duration::from_secs(2);
+    while count_files_recursive(&retain_dir) < 1 && Instant::now() < dl_ret {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(count_files_recursive(&retain_dir) >= 1);
+
+    // Case 2: No `screen_header` + `http_429` -> Fail-Open to local default route `coordinator`.
+    calls.lock().unwrap().clear();
+    let (s2, b2) = send_voice(None, "fo-2");
+    assert_eq!(s2, 202);
+    assert_eq!(b2["target_id"], "coordinator");
+    assert_eq!(b2["matched_by"], "default");
+    assert_eq!(b2["in_target_channel"], false);
+    let dl = Instant::now() + Duration::from_secs(2);
+    let item2 = loop {
+        let mut q_c_check = crate::desktop_pull::DesktopQueue::open(&dir.join("q-c")).unwrap();
+        if let Some(it) = q_c_check.claim_next("coordinator").unwrap() {
+            break it;
+        }
+        assert!(
+            Instant::now() < dl,
+            "timed out waiting for coordinator queue item"
+        );
+        thread::sleep(Duration::from_millis(15));
+    };
+    let expected_path2 = dir
+        .join("state/lanes/coordinator-solo/attachments")
+        .join(format!("turn-{}", item2.msg_id))
+        .join("0-voice-message.m4a");
+    assert_eq!(fs::read(&expected_path2).unwrap(), m4a_bytes);
+
+    // Case 3: Client `http_400` on local target -> strictly Fail-Closed (no attachment created).
+    calls.lock().unwrap().clear();
+    let builder_files_before = count_files_recursive(&dir.join("state/lanes/builder-solo"));
+    let (s3, b3) = send_voice(Some("# 🔧·工匠"), "fo-3");
+    assert_eq!(s3, 202);
+    assert_eq!(b3["matched_by"], "stt_failed");
+    assert_eq!(
+        count_files_recursive(&dir.join("state/lanes/builder-solo")),
+        builder_files_before
+    );
+
+    // Wait for Case 1–3 background retention & temp cleanup to settle before snapshotting.
+    let tmp_dir = dir.join("state").join("ingress").join("tmp");
+    let dl_settle = Instant::now() + Duration::from_secs(2);
+    while count_files_recursive(&tmp_dir) > 0 && Instant::now() < dl_settle {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(count_files_recursive(&tmp_dir), 0);
+
+    // Reset personal disk counters before verifying remote Fail-Closed privacy boundary.
+    let retain_before_remote = count_files_recursive(&retain_dir);
+    let coord_files_before = count_files_recursive(&dir.join("state/lanes/coordinator-solo"));
+    let builder_files_before_r = count_files_recursive(&dir.join("state/lanes/builder-solo"));
+
+    // Case 4: Matched remote clone Thread + `http_429` -> strictly Fail-Closed & zero personal writes.
+    calls.lock().unwrap().clear();
+    let (s4, b4) = send_voice(Some("工单排查专项\n•远端工位"), "fo-4");
+    assert_eq!(s4, 202);
+    assert_eq!(b4["matched_by"], "stt_failed");
+    let c4 = wait_until(&|cs| {
+        cs.iter()
+            .any(|r| r.method == "POST" && r.path == "/api/v10/channels/100/messages")
+    });
+    assert!(c4.iter().any(|r| r.body.contains("http_429")));
+    assert!(!c4.iter().any(|r| r.body.contains("voice-message.m4a")));
+
+    // Case 5: Unmatched remote Thread (`hdr_remote_hint == true`) + `http_429` -> strictly Fail-Closed
+    // and ZERO writes to personal `retain_dir`, personal lanes, or `ingress/tmp/`.
+    calls.lock().unwrap().clear();
+    let (s5, b5) = send_voice(Some("未知旧子区\n•远端工位"), "fo-5");
+    assert_eq!(s5, 202);
+    assert_eq!(b5["matched_by"], "stt_failed");
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(count_files_recursive(&retain_dir), retain_before_remote);
+    assert_eq!(
+        count_files_recursive(&dir.join("state/lanes/coordinator-solo")),
+        coord_files_before
+    );
+    assert_eq!(
+        count_files_recursive(&dir.join("state/lanes/builder-solo")),
+        builder_files_before_r
+    );
+    let dl_tmp = Instant::now() + Duration::from_secs(2);
+    while count_files_recursive(&tmp_dir) > 0 && Instant::now() < dl_tmp {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(count_files_recursive(&tmp_dir), 0);
+
+    stt_thread.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

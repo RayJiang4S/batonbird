@@ -144,25 +144,35 @@ fn send_gemini_transcribe_once(
     url: &str,
     api_key: &str,
     body_bytes: &[u8],
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, super::SttAttemptError> {
     let mut resp = agent
         .post(url)
         .header("x-goog-api-key", api_key)
         .header("content-type", "application/json")
         .send(body_bytes)
-        .map_err(|_| "network_error".to_owned())?;
+        .map_err(|_| super::SttAttemptError::new("network_error"))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!("http_{status}"));
+        let retry_after = super::parse_retry_after_seconds(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+        );
+        return Err(super::SttAttemptError::with_retry_after(
+            format!("http_{status}"),
+            retry_after,
+        ));
     }
     let raw = resp
         .body_mut()
         .with_config()
         .limit(1024 * 1024)
         .read_to_vec()
-        .map_err(|_| "read_failed".to_owned())?;
-    let val: Value = serde_json::from_slice(&raw).map_err(|_| "invalid_json".to_owned())?;
-    extract_gemini_interaction_text(&val).ok_or_else(|| "empty_transcript".to_owned())
+        .map_err(|_| super::SttAttemptError::new("read_failed"))?;
+    let val: Value =
+        serde_json::from_slice(&raw).map_err(|_| super::SttAttemptError::new("invalid_json"))?;
+    extract_gemini_interaction_text(&val)
+        .ok_or_else(|| super::SttAttemptError::new("empty_transcript"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,7 +201,7 @@ pub fn transcribe_gemini_with_agent(
         word_timestamps,
     );
     let body_bytes = serde_json::to_vec(&payload).map_err(|_| "encode_failed".to_owned())?;
-    send_gemini_transcribe_once(agent, &url, api_key, &body_bytes)
+    send_gemini_transcribe_once(agent, &url, api_key, &body_bytes).map_err(|e| e.code)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,8 +433,8 @@ mod tests {
         assert!(!err.contains("test-secret-key"));
     }
 
-    type MockOutcomeQueue =
-        Arc<Mutex<std::collections::VecDeque<std::result::Result<(u16, String), ()>>>>;
+    type MockOutcome = std::result::Result<(u16, String, Option<String>), ()>;
+    type MockOutcomeQueue = Arc<Mutex<std::collections::VecDeque<MockOutcome>>>;
 
     struct ScriptedGemini {
         outcomes: MockOutcomeQueue,
@@ -437,9 +447,13 @@ mod tests {
             _: MiddlewareNext,
         ) -> std::result::Result<Response<Body>, ureq::Error> {
             match self.outcomes.lock().unwrap().pop_front().unwrap() {
-                Ok((status, body)) => Ok(Response::builder()
-                    .status(status)
-                    .body(Body::builder().data(body.into_bytes()))?),
+                Ok((status, body, retry_after)) => {
+                    let mut b = Response::builder().status(status);
+                    if let Some(ra) = retry_after {
+                        b = b.header("retry-after", ra);
+                    }
+                    Ok(b.body(Body::builder().data(body.into_bytes()))?)
+                }
                 Err(()) => Err(ureq::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
                     "reset",
@@ -450,12 +464,16 @@ mod tests {
 
     #[test]
     fn gemini_retries_transient_errors_with_fresh_agents_and_skips_4xx() {
-        let fast_backoffs = [Duration::from_millis(5), Duration::from_millis(10)];
+        let fast_backoffs = [
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(15),
+        ];
 
         // 1. First `network_error`, second `200` -> succeeds on attempt 2 with 2 fresh agents.
         let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
             Err(()),
-            Ok((200, json!({"output_text": "recovered"}).to_string())),
+            Ok((200, json!({"output_text": "recovered"}).to_string(), None)),
         ])));
         let mut agents_built = 0usize;
         let ok = transcribe_gemini_with_factory(
@@ -486,14 +504,16 @@ mod tests {
         assert_eq!(ok, "recovered");
         assert_eq!(agents_built, 2);
 
-        // 2. `503` -> `429` -> `200` succeeds on 3rd attempt.
+        // 2. `429` (+ Retry-After) -> `429` -> `503` -> `200` succeeds on 4th attempt.
         let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
-            Ok((503, String::new())),
-            Ok((429, String::new())),
-            Ok((200, json!({"output_text": "third-time"}).to_string())),
+            Ok((429, String::new(), Some("1".to_owned()))),
+            Ok((429, String::new(), None)),
+            Ok((503, String::new(), None)),
+            Ok((200, json!({"output_text": "fourth-time"}).to_string(), None)),
         ])));
         let mut agents_built = 0usize;
-        let ok3 = transcribe_gemini_with_factory(
+        let started_4 = std::time::Instant::now();
+        let ok4 = transcribe_gemini_with_factory(
             "https://example.invalid",
             "k",
             DEFAULT_GEMINI_TRANSCRIBE_MODEL,
@@ -518,14 +538,52 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(ok3, "third-time");
-        assert_eq!(agents_built, 3);
+        assert_eq!(ok4, "fourth-time");
+        assert_eq!(agents_built, 4);
+        assert!(started_4.elapsed() >= Duration::from_millis(900));
+
+        // 2b. All 4 attempts return `429` -> preserves exact `"http_429"`.
+        let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            Ok((429, String::new(), None)),
+            Ok((429, String::new(), None)),
+            Ok((429, String::new(), None)),
+            Ok((429, String::new(), None)),
+        ])));
+        let mut agents_built = 0usize;
+        let err_429 = transcribe_gemini_with_factory(
+            "https://example.invalid",
+            "k",
+            DEFAULT_GEMINI_TRANSCRIBE_MODEL,
+            b"OggS",
+            "audio/ogg",
+            GeminiTranscribeMode::Smart,
+            &[],
+            &[],
+            false,
+            false,
+            Duration::from_secs(5),
+            &fast_backoffs,
+            |_| {
+                agents_built += 1;
+                Agent::config_builder()
+                    .http_status_as_error(false)
+                    .middleware(ScriptedGemini {
+                        outcomes: Arc::clone(&outcomes),
+                    })
+                    .build()
+                    .into()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_429, "http_429");
+        assert_eq!(agents_built, 4);
 
         // 3. Non-retryable client 4xx errors fail immediately with 0 retries.
         for status in [400u16, 401, 403, 404, 413, 415] {
             let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([Ok((
                 status,
                 String::new(),
+                None,
             ))])));
             let mut agents_built = 0usize;
             let err = transcribe_gemini_with_factory(

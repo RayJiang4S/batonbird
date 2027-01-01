@@ -244,8 +244,44 @@ pub(crate) fn build_media_http_agent(base_url: &str, timeout: Duration) -> Agent
         .into()
 }
 
-pub(crate) const STT_RETRY_BACKOFFS: &[Duration] =
-    &[Duration::from_millis(500), Duration::from_millis(1500)];
+pub(crate) const STT_RETRY_BACKOFFS: &[Duration] = &[
+    Duration::from_millis(1000),
+    Duration::from_millis(2500),
+    Duration::from_millis(5000),
+];
+pub(crate) const MAX_STT_RETRY_AFTER: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone)]
+pub(crate) struct SttAttemptError {
+    pub(crate) code: String,
+    pub(crate) retry_after: Option<Duration>,
+}
+
+impl SttAttemptError {
+    pub(crate) fn new(code: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            retry_after: None,
+        }
+    }
+
+    pub(crate) fn with_retry_after(code: impl Into<String>, retry_after: Option<Duration>) -> Self {
+        Self {
+            code: code.into(),
+            retry_after,
+        }
+    }
+}
+
+/// Parse a numeric `Retry-After` HTTP header (integer seconds only), ignoring HTTP-dates,
+/// negatives, or zero, and capping at `MAX_STT_RETRY_AFTER`.
+pub(crate) fn parse_retry_after_seconds(raw: Option<&str>) -> Option<Duration> {
+    let secs = raw?.trim().parse::<u64>().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    Some(Duration::from_secs(secs).min(MAX_STT_RETRY_AFTER))
+}
 
 /// Transient transport/server/rate-limit errors safe to retry for idempotent read-only STT.
 /// Client 4xx errors (`400`, `401`, `403`, `404`, `413`, `415`, etc.) are NEVER retried.
@@ -261,50 +297,74 @@ pub(crate) fn is_retryable_stt_error(err: &str) -> bool {
     false
 }
 
-/// Execute an idempotent STT call with bounded retries and strict total `timeout` enforcement.
-/// Never sleeps past `timeout`; callers construct a fresh HTTP `Agent` per attempt so broken
-/// keep-alive/proxy TLS connections are never reused.
+/// Execute an idempotent STT call with bounded retries, optional capped `Retry-After` respect,
+/// and strict total `timeout` enforcement. Never sleeps past `timeout` and preserves the exact
+/// last failure reason if the deadline expires; callers construct a fresh HTTP `Agent` per attempt
+/// so broken keep-alive/proxy TLS connections are never reused.
 pub(crate) fn retry_stt_with_deadline<F>(
     provider_label: &str,
     timeout: Duration,
     backoffs: &[Duration],
+    attempt: F,
+) -> std::result::Result<String, String>
+where
+    F: FnMut(Duration) -> std::result::Result<String, SttAttemptError>,
+{
+    retry_stt_with_deadline_and_cap(
+        provider_label,
+        timeout,
+        backoffs,
+        MAX_STT_RETRY_AFTER,
+        attempt,
+    )
+}
+
+pub(crate) fn retry_stt_with_deadline_and_cap<F>(
+    provider_label: &str,
+    timeout: Duration,
+    backoffs: &[Duration],
+    max_retry_after: Duration,
     mut attempt: F,
 ) -> std::result::Result<String, String>
 where
-    F: FnMut(Duration) -> std::result::Result<String, String>,
+    F: FnMut(Duration) -> std::result::Result<String, SttAttemptError>,
 {
     let deadline = Instant::now() + timeout;
+    let mut last_err: Option<String> = None;
     for idx in 0..=backoffs.len() {
         let rem = match deadline.checked_duration_since(Instant::now()) {
             Some(d) if !d.is_zero() => d,
             _ if idx == 0 => timeout.max(Duration::from_millis(1)),
-            _ => return Err("network_error".to_owned()),
+            _ => return Err(last_err.unwrap_or_else(|| "network_error".to_owned())),
         };
         match attempt(rem) {
             Ok(text) => return Ok(text),
             Err(err) => {
-                if idx == backoffs.len() || !is_retryable_stt_error(&err) {
-                    return Err(err);
+                if idx == backoffs.len() || !is_retryable_stt_error(&err.code) {
+                    return Err(err.code);
                 }
-                let delay = backoffs[idx];
+                let delay = err.retry_after.map_or(backoffs[idx], |ra| {
+                    backoffs[idx].max(ra.min(max_retry_after))
+                });
                 let Some(after_rem) = deadline.checked_duration_since(Instant::now()) else {
-                    return Err(err);
+                    return Err(err.code);
                 };
                 if after_rem <= delay {
-                    return Err(err);
+                    return Err(err.code);
                 }
                 let _ = crate::daemon::emit(json!({
                     "media_stt_retry": true,
                     "provider": provider_label,
                     "attempt": idx + 1,
-                    "reason": err,
+                    "reason": err.code,
                     "backoff_ms": delay.as_millis() as u64,
                 }));
+                last_err = Some(err.code);
                 std::thread::sleep(delay);
             }
         }
     }
-    Err("network_error".to_owned())
+    Err(last_err.unwrap_or_else(|| "network_error".to_owned()))
 }
 
 /// Pure-Rust RFC 4648 standard Base64 encoder (zero extra dependencies).
@@ -1972,5 +2032,106 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn stt_retry_ladder_retry_after_cap_and_last_error_preservation() {
+        assert_eq!(
+            STT_RETRY_BACKOFFS,
+            &[
+                Duration::from_millis(1000),
+                Duration::from_millis(2500),
+                Duration::from_millis(5000),
+            ]
+        );
+        assert_eq!(parse_retry_after_seconds(None), None);
+        assert_eq!(parse_retry_after_seconds(Some("")), None);
+        assert_eq!(parse_retry_after_seconds(Some("0")), None);
+        assert_eq!(parse_retry_after_seconds(Some("-3")), None);
+        assert_eq!(
+            parse_retry_after_seconds(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_seconds(Some(" 3 ")),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            parse_retry_after_seconds(Some("120")),
+            Some(MAX_STT_RETRY_AFTER)
+        );
+
+        // 4-attempt recovery: 429 -> 429 -> 429 -> 200 succeeds on attempt 4.
+        let fast = [
+            Duration::from_millis(2),
+            Duration::from_millis(4),
+            Duration::from_millis(6),
+        ];
+        let mut n = 0usize;
+        let ok = retry_stt_with_deadline("test", Duration::from_secs(5), &fast, |_| {
+            n += 1;
+            if n < 4 {
+                Err(SttAttemptError::new("http_429"))
+            } else {
+                Ok("ok-4th".to_owned())
+            }
+        })
+        .unwrap();
+        assert_eq!(ok, "ok-4th");
+        assert_eq!(n, 4);
+
+        // All 4 attempts return http_429 -> preserves exact "http_429".
+        let mut n = 0usize;
+        let err = retry_stt_with_deadline("test", Duration::from_secs(5), &fast, |_| {
+            n += 1;
+            Err(SttAttemptError::new("http_429"))
+        })
+        .unwrap_err();
+        assert_eq!(err, "http_429");
+        assert_eq!(n, 4);
+
+        // Deadline expiring right after http_429 sleep must preserve "http_429", not "network_error".
+        let mut n = 0usize;
+        let err_dl = retry_stt_with_deadline(
+            "test",
+            Duration::from_millis(40),
+            &[Duration::from_millis(15), Duration::from_millis(15)],
+            |_| {
+                n += 1;
+                if n == 1 {
+                    std::thread::sleep(Duration::from_millis(28));
+                }
+                Err(SttAttemptError::new("http_429"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_dl, "http_429");
+
+        // Retry-After is respected up to max_retry_after cap without exceeding deadline.
+        let started = Instant::now();
+        let mut n = 0usize;
+        let ok_cap = retry_stt_with_deadline_and_cap(
+            "test",
+            Duration::from_secs(2),
+            &[Duration::from_millis(2)],
+            Duration::from_millis(35),
+            |_| {
+                n += 1;
+                if n == 1 {
+                    Err(SttAttemptError::with_retry_after(
+                        "http_429",
+                        Some(Duration::from_secs(30)),
+                    ))
+                } else {
+                    Ok("capped".to_owned())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(ok_cap, "capped");
+        assert_eq!(n, 2);
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(30), "elapsed={elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "elapsed={elapsed:?}");
     }
 }

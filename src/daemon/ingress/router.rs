@@ -592,6 +592,7 @@ pub(crate) struct ScreenHeaderDiag {
     pub(crate) hdr_thread: bool,
     pub(crate) hdr_hit: &'static str,
     pub(crate) remote_clones_seen: usize,
+    pub(crate) hdr_remote_hint: bool,
 }
 
 impl ScreenHeaderDiag {
@@ -602,6 +603,7 @@ impl ScreenHeaderDiag {
             hdr_thread: false,
             hdr_hit: "none",
             remote_clones_seen,
+            hdr_remote_hint: false,
         }
     }
 }
@@ -747,14 +749,14 @@ fn match_solo_targets_for_norms<'a>(
 
 /// Detect either an explicit `#channel` Thread header or an implicit Discord iOS no-`#`
 /// two-line Thread header (`<title>\n<parent channel subtitle>`).
-/// Returns `(is_thread_header, candidate_title_lines, optional_parent_channel_hint)`.
+/// Returns `(is_thread_header, candidate_title_lines, optional_parent_channel_hint, parent_is_remote)`.
 fn detect_thread_header<'a>(
     all_lines: &[&'a str],
     all_solo: &[ResolvedIngressTarget],
     local_actors: &BTreeSet<String>,
     aliases: &BTreeMap<String, Vec<String>>,
     channel_names: &BTreeMap<u64, String>,
-) -> (bool, Vec<&'a str>, Option<u64>) {
+) -> (bool, Vec<&'a str>, Option<u64>, bool) {
     // Layer 1: explicit `#` / `in #` / `在 #` parent channel line.
     if let Some(chan_idx) = all_lines
         .iter()
@@ -776,7 +778,8 @@ fn detect_thread_header<'a>(
                 &sub_norms,
             );
             let parent_hint = (hits.len() == 1).then(|| hits[0].channel_id());
-            return (true, title_lines, parent_hint);
+            let parent_is_remote = hits.iter().any(|t| t.remote_node_id().is_some());
+            return (true, title_lines, parent_hint, parent_is_remote);
         }
     }
 
@@ -807,13 +810,19 @@ fn detect_thread_header<'a>(
                 );
                 if !hits.is_empty() {
                     let parent_hint = (hits.len() == 1).then(|| hits[0].channel_id());
-                    return (true, meaningful[..sub_idx].to_vec(), parent_hint);
+                    let parent_is_remote = hits.iter().any(|t| t.remote_node_id().is_some());
+                    return (
+                        true,
+                        meaningful[..sub_idx].to_vec(),
+                        parent_hint,
+                        parent_is_remote,
+                    );
                 }
             }
         }
     }
 
-    (false, all_lines.to_vec(), None)
+    (false, all_lines.to_vec(), None, false)
 }
 
 /// Strip a single leading `1..=2`-char whitespace-delimited icon OCR token while keeping
@@ -1003,20 +1012,21 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         .collect();
     let hdr_lines = all_lines.len();
     let (all_solo, local_actors) = collect_all_routable_solo_targets(daemon, remote_nodes);
-    let (is_thread_header, seg_lines, parent_channel_hint) =
+    let (is_thread_header, seg_lines, parent_channel_hint, parent_is_remote) =
         detect_thread_header(&all_lines, &all_solo, &local_actors, aliases, channel_names);
-    let make_diag = |hdr_hit: &'static str| ScreenHeaderDiag {
+    let make_diag = |hdr_hit: &'static str, remote_hint: bool| ScreenHeaderDiag {
         hdr_present: true,
         hdr_lines,
         hdr_thread: is_thread_header,
         hdr_hit,
         remote_clones_seen,
+        hdr_remote_hint: parent_is_remote || remote_hint,
     };
 
     let (exact_norms, truncated_prefixes, hash_exact_norms) =
         extract_header_segments_from_lines(&seg_lines, is_thread_header);
     if exact_norms.is_empty() && truncated_prefixes.is_empty() {
-        return (None, make_diag("miss"));
+        return (None, make_diag("miss", false));
     }
 
     // Active clones (local + remote `same_owner`) scoped to this token.
@@ -1049,9 +1059,15 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         }
     }
     if !exact_clone_matches.is_empty() {
+        let any_remote = exact_clone_matches
+            .iter()
+            .any(|t| t.remote_node_id().is_some());
         return match disambiguate_clone_matches(&exact_clone_matches, parent_channel_hint) {
-            Some(hit) => (Some(hit), make_diag("clone_exact")),
-            None => (None, make_diag("miss")),
+            Some(hit) => {
+                let is_remote = hit.remote_node_id().is_some();
+                (Some(hit), make_diag("clone_exact", is_remote))
+            }
+            None => (None, make_diag("miss", any_remote)),
         };
     }
 
@@ -1092,9 +1108,15 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         }
     }
     if !icon_clone_matches.is_empty() {
+        let any_remote = icon_clone_matches
+            .iter()
+            .any(|t| t.remote_node_id().is_some());
         return match disambiguate_clone_matches(&icon_clone_matches, parent_channel_hint) {
-            Some(hit) => (Some(hit), make_diag("clone_icon_strip")),
-            None => (None, make_diag("miss")),
+            Some(hit) => {
+                let is_remote = hit.remote_node_id().is_some();
+                (Some(hit), make_diag("clone_icon_strip", is_remote))
+            }
+            None => (None, make_diag("miss", any_remote)),
         };
     }
 
@@ -1161,9 +1183,15 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
             }
         }
         if !pref_clone_matches.is_empty() {
+            let any_remote = pref_clone_matches
+                .iter()
+                .any(|t| t.remote_node_id().is_some());
             return match disambiguate_clone_matches(&pref_clone_matches, parent_channel_hint) {
-                Some(hit) => (Some(hit), make_diag("clone_prefix")),
-                None => (None, make_diag("miss")),
+                Some(hit) => {
+                    let is_remote = hit.remote_node_id().is_some();
+                    (Some(hit), make_diag("clone_prefix", is_remote))
+                }
+                None => (None, make_diag("miss", any_remote)),
             };
         }
     }
@@ -1171,14 +1199,15 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
     // Thread headers must never fall back to the parent solo route when the clone is
     // archived, renamed, or hosted on another node.
     if is_thread_header {
-        return (None, make_diag("miss"));
+        return (None, make_diag("miss", false));
     }
 
     // Step C: Active unrestricted `PrivateSolo` routes (local + remote) — exact normalized match,
     // plus a strictly unique `1..=2`-char glued icon fallback ONLY on explicit `#`/`＃` lines.
     let solo_targets: Vec<ResolvedIngressTarget> = all_solo
-        .into_iter()
+        .iter()
         .filter(|t| is_target_allowed_for_token(t, token))
+        .cloned()
         .collect();
     let solo_matches = match_solo_targets_for_norms(
         &solo_targets,
@@ -1188,7 +1217,9 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
         &exact_norms,
     );
     if solo_matches.len() == 1 {
-        return (Some(solo_matches[0].clone()), make_diag("solo"));
+        let hit = solo_matches[0].clone();
+        let is_remote = hit.remote_node_id().is_some();
+        return (Some(hit), make_diag("solo", is_remote));
     }
     if solo_matches.is_empty() && !hash_exact_norms.is_empty() {
         let mut best_hash_len = 0usize;
@@ -1209,13 +1240,21 @@ pub(crate) fn resolve_screen_header_with_remotes_diag(
             }
         }
         if hash_icon_matches.len() == 1 {
-            return (
-                Some(hash_icon_matches[0].clone()),
-                make_diag("solo_icon_strip"),
-            );
+            let hit = hash_icon_matches[0].clone();
+            let is_remote = hit.remote_node_id().is_some();
+            return (Some(hit), make_diag("solo_icon_strip", is_remote));
         }
     }
-    (None, make_diag("miss"))
+    let any_unfiltered_remote = match_solo_targets_for_norms(
+        &all_solo,
+        &local_actors,
+        aliases,
+        channel_names,
+        &exact_norms,
+    )
+    .iter()
+    .any(|t| t.remote_node_id().is_some());
+    (None, make_diag("miss", any_unfiltered_remote))
 }
 
 pub(crate) fn resolve_screen_header_with_remotes(

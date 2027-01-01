@@ -100,23 +100,34 @@ fn send_openai_transcribe_once(
     api_key: Option<&str>,
     content_type: &str,
     body: &[u8],
-) -> std::result::Result<String, String> {
+) -> std::result::Result<String, super::SttAttemptError> {
     let mut req = agent.post(url).header("content-type", content_type);
     if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
         req = req.header("authorization", &format!("Bearer {key}"));
     }
-    let mut resp = req.send(body).map_err(|_| "network_error".to_owned())?;
+    let mut resp = req
+        .send(body)
+        .map_err(|_| super::SttAttemptError::new("network_error"))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
-        return Err(format!("http_{status}"));
+        let retry_after = super::parse_retry_after_seconds(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+        );
+        return Err(super::SttAttemptError::with_retry_after(
+            format!("http_{status}"),
+            retry_after,
+        ));
     }
     let raw = resp
         .body_mut()
         .with_config()
         .limit(1024 * 1024)
         .read_to_vec()
-        .map_err(|_| "read_failed".to_owned())?;
-    parse_openai_transcript_body(&raw).ok_or_else(|| "empty_transcript".to_owned())
+        .map_err(|_| super::SttAttemptError::new("read_failed"))?;
+    parse_openai_transcript_body(&raw)
+        .ok_or_else(|| super::SttAttemptError::new("empty_transcript"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -136,7 +147,7 @@ pub fn transcribe_openai_with_agent(
             .ok_or_else(|| "encode_failed".to_owned())?;
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
     let ct = format!("multipart/form-data; boundary={boundary}");
-    send_openai_transcribe_once(agent, &url, api_key, &ct, &body)
+    send_openai_transcribe_once(agent, &url, api_key, &ct, &body).map_err(|e| e.code)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,8 +352,8 @@ mod tests {
         assert!(!err.contains("sk-test"));
     }
 
-    type MockOutcomeQueue =
-        Arc<Mutex<std::collections::VecDeque<std::result::Result<(u16, String), ()>>>>;
+    type MockOutcome = std::result::Result<(u16, String, Option<String>), ()>;
+    type MockOutcomeQueue = Arc<Mutex<std::collections::VecDeque<MockOutcome>>>;
 
     struct ScriptedOpenAi {
         outcomes: MockOutcomeQueue,
@@ -355,9 +366,13 @@ mod tests {
             _: MiddlewareNext,
         ) -> std::result::Result<Response<Body>, ureq::Error> {
             match self.outcomes.lock().unwrap().pop_front().unwrap() {
-                Ok((status, body)) => Ok(Response::builder()
-                    .status(status)
-                    .body(Body::builder().data(body.into_bytes()))?),
+                Ok((status, body, retry_after)) => {
+                    let mut b = Response::builder().status(status);
+                    if let Some(ra) = retry_after {
+                        b = b.header("retry-after", ra);
+                    }
+                    Ok(b.body(Body::builder().data(body.into_bytes()))?)
+                }
                 Err(()) => Err(ureq::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
                     "reset",
@@ -368,12 +383,16 @@ mod tests {
 
     #[test]
     fn openai_retries_transient_errors_with_fresh_agents_and_skips_401() {
-        let fast_backoffs = [Duration::from_millis(5), Duration::from_millis(10)];
+        let fast_backoffs = [
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            Duration::from_millis(15),
+        ];
 
         // 1. First `network_error`, second `200` -> succeeds on attempt 2.
         let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
             Err(()),
-            Ok((200, r#"{"text":"ok-after-net"}"#.to_owned())),
+            Ok((200, r#"{"text":"ok-after-net"}"#.to_owned(), None)),
         ])));
         let mut agents_built = 0usize;
         let ok = transcribe_openai_with_factory(
@@ -406,6 +425,7 @@ mod tests {
         let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([Ok((
             401,
             String::new(),
+            None,
         ))])));
         let mut agents_built = 0usize;
         let err = transcribe_openai_with_factory(
@@ -434,12 +454,15 @@ mod tests {
         assert_eq!(err, "http_401");
         assert_eq!(agents_built, 1);
 
-        // 3. `502` -> `200` retries and succeeds.
+        // 3. `429` (+ Retry-After) -> `429` -> `502` -> `200` retries and succeeds on 4th attempt.
         let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
-            Ok((502, String::new())),
-            Ok((200, r#"{"text":"ok-after-502"}"#.to_owned())),
+            Ok((429, String::new(), Some("1".to_owned()))),
+            Ok((429, String::new(), None)),
+            Ok((502, String::new(), None)),
+            Ok((200, r#"{"text":"ok-4th"}"#.to_owned(), None)),
         ])));
         let mut agents_built = 0usize;
+        let started_4 = std::time::Instant::now();
         let ok2 = transcribe_openai_with_factory(
             "https://api.example.invalid/v1",
             Some("sk-test"),
@@ -463,7 +486,42 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(ok2, "ok-after-502");
-        assert_eq!(agents_built, 2);
+        assert_eq!(ok2, "ok-4th");
+        assert_eq!(agents_built, 4);
+        assert!(started_4.elapsed() >= Duration::from_millis(900));
+
+        // 4. All 4 attempts return `429` -> preserves exact `"http_429"`.
+        let outcomes = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            Ok((429, String::new(), None)),
+            Ok((429, String::new(), None)),
+            Ok((429, String::new(), None)),
+            Ok((429, String::new(), None)),
+        ])));
+        let mut agents_built = 0usize;
+        let err_429 = transcribe_openai_with_factory(
+            "https://api.example.invalid/v1",
+            Some("sk-test"),
+            "gpt-4o-transcribe",
+            "a.ogg",
+            "audio/ogg",
+            b"OggS",
+            None,
+            None,
+            Duration::from_secs(5),
+            &fast_backoffs,
+            |_| {
+                agents_built += 1;
+                Agent::config_builder()
+                    .http_status_as_error(false)
+                    .middleware(ScriptedOpenAi {
+                        outcomes: Arc::clone(&outcomes),
+                    })
+                    .build()
+                    .into()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_429, "http_429");
+        assert_eq!(agents_built, 4);
     }
 }

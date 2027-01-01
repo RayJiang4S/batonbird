@@ -358,6 +358,17 @@ fn build_webhook_echo_payload(
     {
         return pair;
     }
+    if is_audio && audio_transcript.is_none() {
+        let trimmed = text.trim();
+        if is_steer {
+            let hdr = match locale {
+                Locale::ZhCn => "-# 🎙️ 已融入当前回合",
+                Locale::En => "-# 🎙️ Steered into active turn",
+            };
+            return (format!("{hdr}\n{trimmed}"), Vec::new());
+        }
+        return (trimmed.to_owned(), Vec::new());
+    }
     if is_steer {
         let hdr = match (is_audio, locale) {
             (true, Locale::ZhCn) => "-# 🎙️ 已融入当前回合",
@@ -791,6 +802,102 @@ fn forward_ingress_to_remote(
     }
 }
 
+pub(crate) fn is_stt_fail_open_eligible(outcome: &AudioPreprocessOutcome) -> bool {
+    let AudioPreprocessOutcome::Failed { reason } = outcome else {
+        return false;
+    };
+    if matches!(
+        reason.as_str(),
+        "network_error"
+            | "read_failed"
+            | "invalid_json"
+            | "empty_transcript"
+            | "concurrency_timeout"
+            | "no_providers"
+            | "api_key_missing"
+    ) {
+        return true;
+    }
+    if reason.starts_with("cli_") {
+        return true;
+    }
+    reason
+        .strip_prefix("http_")
+        .and_then(|s| s.parse::<u16>().ok())
+        .is_some_and(|code| code == 408 || code == 429 || (500..=599).contains(&code))
+}
+
+fn format_stt_fallback_echo_notice(reason: &str, locale: Locale) -> String {
+    match locale {
+        Locale::ZhCn => {
+            format!("⚠️ 语音转写暂不可用（{reason}），已直传原始音频给助手处理")
+        }
+        Locale::En => {
+            format!(
+                "⚠️ Voice transcription unavailable ({reason}); raw audio forwarded directly to the assistant"
+            )
+        }
+    }
+}
+
+fn resolve_local_target_state_dir(
+    daemon: &crate::daemon_config::ValidatedDaemon,
+    target: &ResolvedIngressTarget,
+) -> Option<PathBuf> {
+    match target {
+        ResolvedIngressTarget::SoloRoute { lane_key, .. } => {
+            Some(daemon.config.state_dir.join("lanes").join(lane_key))
+        }
+        ResolvedIngressTarget::ActiveClone { clone_id, .. } => {
+            Some(crate::daemon::clone::clone_state_dir(daemon, clone_id))
+        }
+        ResolvedIngressTarget::RemoteSoloRoute { .. }
+        | ResolvedIngressTarget::RemoteClone { .. } => None,
+    }
+}
+
+fn save_ingress_fallback_audio(
+    state_dir: &Path,
+    turn_id: u64,
+    audio: &IngressAudioInput,
+) -> std::io::Result<PathBuf> {
+    let turn_dir = state_dir
+        .join("attachments")
+        .join(format!("turn-{turn_id}"));
+    crate::platform::fs::ensure_private_dir(&turn_dir).map_err(std::io::Error::other)?;
+    let filename = format!("0-{}", safe_ascii_audio_filename(audio.ext));
+    let dest = turn_dir.join(filename);
+    crate::platform::fs::write_private_file_atomic(&dest, &audio.bytes)?;
+    Ok(dest)
+}
+
+fn build_ingress_stt_fallback_prompt(
+    audio: &IngressAudioInput,
+    saved_path: PathBuf,
+    turn_id: u64,
+    reason: &str,
+    locale: Locale,
+) -> String {
+    let meta = AttachmentMeta {
+        id: Id::new(turn_id.max(1)).expect("nonzero"),
+        filename: safe_ascii_audio_filename(audio.ext),
+        content_type: Some(audio.content_type.to_owned()),
+        size: audio.size,
+        url: String::new(),
+        duration_secs: None,
+        is_voice_message: true,
+    };
+    let item = media::PreprocessedAttachment {
+        meta,
+        download: Ok(saved_path),
+        audio: Some(AudioPreprocessOutcome::Failed {
+            reason: reason.to_owned(),
+        }),
+        image: None,
+    };
+    crate::lane_runtime::build_prompt_with_media_in("", None, &[item], locale)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_local_ingress_target(
     ctx: &Arc<DesktopIpcContext>,
@@ -801,6 +908,7 @@ fn dispatch_local_ingress_target(
     is_audio: bool,
     audio_att: Option<&CodeAttachment>,
     reusable_placeholder: Option<PostedPlaceholder>,
+    stt_fallback: Option<(&IngressAudioInput, &str)>,
     locale: Locale,
 ) -> Option<Id> {
     let synth_id = next_local_msg_id();
@@ -815,6 +923,23 @@ fn dispatch_local_ingress_target(
             cleanup_placeholder(p);
         }
         return None;
+    };
+    let fallback_state_dir = if stt_fallback.is_some() {
+        let Some(sd) = resolve_local_target_state_dir(&ctx.daemon, target) else {
+            if let Some(p) = reusable_placeholder {
+                cleanup_placeholder(p);
+            }
+            return None;
+        };
+        if crate::platform::fs::ensure_private_dir(&sd.join("attachments")).is_err() {
+            if let Some(p) = reusable_placeholder {
+                cleanup_placeholder(p);
+            }
+            return None;
+        }
+        Some(sd)
+    } else {
+        None
     };
     let owner_id = ctx.daemon.config.owner;
     let parent_channel_id = Id::new(target.webhook_parent_channel_id()).unwrap_or(channel_id);
@@ -834,36 +959,83 @@ fn dispatch_local_ingress_target(
         } => {
             super::super::cockpit::mark_channel_seen(channel_id.get());
             let steer_scope = (!*is_desktop).then_some(actor_key.as_str());
-            let steered = steer_scope.is_some_and(|scope| {
-                ctx.session_pool.has_active_turn(scope)
-                    && matches!(
-                        ctx.session_pool.try_steer(scope, &final_prompt, locale),
-                        SteerOutcome::Steered
-                    )
-            });
-            let echo_msg_id = send_or_patch_echo_message(
-                &api,
-                echo_store,
-                webhook_actor_key,
-                owner_id,
-                parent_channel_id,
-                thread_id,
-                channel_id,
-                &final_prompt,
-                audio_transcript,
-                is_audio,
-                steered,
-                audio_att,
-                reusable_placeholder,
-                locale,
-            );
+            let (echo_msg_id, prompt_to_send, steered) = if let Some((audio, reason)) = stt_fallback
+            {
+                let echo_text = format_stt_fallback_echo_notice(reason, locale);
+                let echo_msg_id = send_or_patch_echo_message(
+                    &api,
+                    echo_store,
+                    webhook_actor_key,
+                    owner_id,
+                    parent_channel_id,
+                    thread_id,
+                    channel_id,
+                    &echo_text,
+                    None,
+                    true,
+                    false,
+                    audio_att,
+                    reusable_placeholder,
+                    locale,
+                );
+                let turn_id = echo_msg_id.map(Id::get).unwrap_or(synth_id);
+                let Some(sd) = fallback_state_dir.as_deref() else {
+                    return echo_msg_id;
+                };
+                let saved_path = match save_ingress_fallback_audio(sd, turn_id, audio) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = crate::daemon::emit(json!({
+                            "ingress_fallback_save_failed": true,
+                            "target": actor_key,
+                            "error": err.kind().to_string(),
+                        }));
+                        return echo_msg_id;
+                    }
+                };
+                let model_prompt =
+                    build_ingress_stt_fallback_prompt(audio, saved_path, turn_id, reason, locale);
+                let steered = steer_scope.is_some_and(|scope| {
+                    ctx.session_pool.has_active_turn(scope)
+                        && matches!(
+                            ctx.session_pool.try_steer(scope, &model_prompt, locale),
+                            SteerOutcome::Steered
+                        )
+                });
+                (echo_msg_id, model_prompt, steered)
+            } else {
+                let steered = steer_scope.is_some_and(|scope| {
+                    ctx.session_pool.has_active_turn(scope)
+                        && matches!(
+                            ctx.session_pool.try_steer(scope, &final_prompt, locale),
+                            SteerOutcome::Steered
+                        )
+                });
+                let echo_msg_id = send_or_patch_echo_message(
+                    &api,
+                    echo_store,
+                    webhook_actor_key,
+                    owner_id,
+                    parent_channel_id,
+                    thread_id,
+                    channel_id,
+                    &final_prompt,
+                    audio_transcript,
+                    is_audio,
+                    steered,
+                    audio_att,
+                    reusable_placeholder,
+                    locale,
+                );
+                (echo_msg_id, final_prompt, steered)
+            };
             if !steered {
                 if *is_desktop {
                     let _ = enqueue_desktop_ingress(
                         ctx,
                         api,
                         target,
-                        &final_prompt,
+                        &prompt_to_send,
                         echo_msg_id.map(Id::get).unwrap_or(synth_id),
                     );
                 } else if let Some(lane_ctx) = ctx.lane_contexts.get(lane_key).cloned() {
@@ -879,7 +1051,7 @@ fn dispatch_local_ingress_target(
                                 Some(guard),
                                 synth_id,
                                 echo_msg_id,
-                                &final_prompt,
+                                &prompt_to_send,
                             );
                             tel.record_turn_result(&lk, res.is_ok());
                         });
@@ -892,35 +1064,81 @@ fn dispatch_local_ingress_target(
             is_desktop_proxy,
             ..
         } => {
-            let steered = !*is_desktop_proxy
-                && ctx.session_pool.has_active_turn(clone_id)
-                && matches!(
-                    ctx.session_pool.try_steer(clone_id, &final_prompt, locale),
-                    SteerOutcome::Steered
+            let (echo_msg_id, prompt_to_send, steered) = if let Some((audio, reason)) = stt_fallback
+            {
+                let echo_text = format_stt_fallback_echo_notice(reason, locale);
+                let echo_msg_id = send_or_patch_echo_message(
+                    &api,
+                    echo_store,
+                    webhook_actor_key,
+                    owner_id,
+                    parent_channel_id,
+                    thread_id,
+                    channel_id,
+                    &echo_text,
+                    None,
+                    true,
+                    false,
+                    audio_att,
+                    reusable_placeholder,
+                    locale,
                 );
-            let echo_msg_id = send_or_patch_echo_message(
-                &api,
-                echo_store,
-                webhook_actor_key,
-                owner_id,
-                parent_channel_id,
-                thread_id,
-                channel_id,
-                &final_prompt,
-                audio_transcript,
-                is_audio,
-                steered,
-                audio_att,
-                reusable_placeholder,
-                locale,
-            );
+                let turn_id = echo_msg_id.map(Id::get).unwrap_or(synth_id);
+                let Some(sd) = fallback_state_dir.as_deref() else {
+                    return echo_msg_id;
+                };
+                let saved_path = match save_ingress_fallback_audio(sd, turn_id, audio) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = crate::daemon::emit(json!({
+                            "ingress_fallback_save_failed": true,
+                            "target": clone_id,
+                            "error": err.kind().to_string(),
+                        }));
+                        return echo_msg_id;
+                    }
+                };
+                let model_prompt =
+                    build_ingress_stt_fallback_prompt(audio, saved_path, turn_id, reason, locale);
+                let steered = !*is_desktop_proxy
+                    && ctx.session_pool.has_active_turn(clone_id)
+                    && matches!(
+                        ctx.session_pool.try_steer(clone_id, &model_prompt, locale),
+                        SteerOutcome::Steered
+                    );
+                (echo_msg_id, model_prompt, steered)
+            } else {
+                let steered = !*is_desktop_proxy
+                    && ctx.session_pool.has_active_turn(clone_id)
+                    && matches!(
+                        ctx.session_pool.try_steer(clone_id, &final_prompt, locale),
+                        SteerOutcome::Steered
+                    );
+                let echo_msg_id = send_or_patch_echo_message(
+                    &api,
+                    echo_store,
+                    webhook_actor_key,
+                    owner_id,
+                    parent_channel_id,
+                    thread_id,
+                    channel_id,
+                    &final_prompt,
+                    audio_transcript,
+                    is_audio,
+                    steered,
+                    audio_att,
+                    reusable_placeholder,
+                    locale,
+                );
+                (echo_msg_id, final_prompt, steered)
+            };
             if !steered {
                 if *is_desktop_proxy {
                     let _ = enqueue_desktop_ingress(
                         ctx,
                         api,
                         target,
-                        &final_prompt,
+                        &prompt_to_send,
                         echo_msg_id.map(Id::get).unwrap_or(synth_id),
                     );
                 } else {
@@ -947,7 +1165,7 @@ fn dispatch_local_ingress_target(
                                 &live,
                                 &cid,
                                 echo_msg_id.map(Id::get).unwrap_or(synth_id),
-                                &final_prompt,
+                                &prompt_to_send,
                                 None,
                                 CloneTurnNotifyMode::ExternalIngress {
                                     reply_to: echo_msg_id,
@@ -1168,6 +1386,7 @@ pub(crate) fn handle_federated_ingress_forward(
         is_audio,
         audio_att.as_ref(),
         None,
+        None,
         locale,
     );
     if let Some((tp, _)) = retained_tmp {
@@ -1380,11 +1599,12 @@ fn enqueue_desktop_ingress(
         .map(|_| ())
 }
 
-pub(crate) fn build_audio_code_attachment(
+fn build_audio_code_attachment_for_echo(
     ctx: &DesktopIpcContext,
     audio: &IngressAudioInput,
+    force_attach_within_limit: bool,
 ) -> Option<CodeAttachment> {
-    if !ctx.daemon.hot_ingress_echo_audio() {
+    if !force_attach_within_limit && !ctx.daemon.hot_ingress_echo_audio() {
         return None;
     }
     let max_bytes = ctx
@@ -1402,6 +1622,13 @@ pub(crate) fn build_audio_code_attachment(
         content_type: audio.content_type,
         bytes: audio.bytes.clone(),
     })
+}
+
+pub(crate) fn build_audio_code_attachment(
+    ctx: &DesktopIpcContext,
+    audio: &IngressAudioInput,
+) -> Option<CodeAttachment> {
+    build_audio_code_attachment_for_echo(ctx, audio, false)
 }
 
 /// Process a single accepted ingress job; invokes `on_route_resolved` as soon as the final
@@ -1444,9 +1671,10 @@ pub(crate) fn process_ingress_job(
         ),
     };
     let screen_is_remote = job.explicit_target.is_none()
-        && screen_target_opt
+        && (screen_target_opt
             .as_ref()
-            .is_some_and(|t| t.remote_node_id().is_some());
+            .is_some_and(|t| t.remote_node_id().is_some())
+            || screen_diag.hdr_remote_hint);
     let target_is_remote = job
         .pre_resolved
         .as_ref()
@@ -1504,8 +1732,94 @@ pub(crate) fn process_ingress_job(
                 audio_transcript = Some(res);
                 text
             }
-            AudioPreprocessOutcome::Failed { reason }
-            | AudioPreprocessOutcome::Skipped { reason } => {
+            stt_outcome @ (AudioPreprocessOutcome::Failed { .. }
+            | AudioPreprocessOutcome::Skipped { .. }) => {
+                let reason = match &stt_outcome {
+                    AudioPreprocessOutcome::Failed { reason }
+                    | AudioPreprocessOutcome::Skipped { reason } => reason.clone(),
+                    AudioPreprocessOutcome::Transcribed(_) => unreachable!(),
+                };
+                if !target_is_remote && is_stt_fail_open_eligible(&stt_outcome) {
+                    let local_target = if let Some((t, src, in_target)) = job.pre_resolved.clone() {
+                        (t.remote_node_id().is_none()).then_some((t, src, in_target))
+                    } else if let Some(t) = screen_target_opt.clone() {
+                        (t.remote_node_id().is_none()).then_some((t, "screen_header", true))
+                    } else if job.explicit_target.is_none() {
+                        resolve_default_target(&ctx.daemon, &job.token)
+                            .filter(|t| t.remote_node_id().is_none())
+                            .map(|t| (t, "default", false))
+                    } else {
+                        None
+                    };
+                    if let Some((target, route_source, in_target_channel)) = local_target
+                        && target.remote_node_id().is_none()
+                        && let Some(target_sd) =
+                            resolve_local_target_state_dir(&ctx.daemon, &target)
+                        && crate::platform::fs::ensure_private_dir(&target_sd.join("attachments"))
+                            .is_ok()
+                    {
+                        let _ = crate::daemon::emit(json!({
+                            "ingress_stt_failed": true,
+                            "request_id": job.request_id,
+                            "reason": reason,
+                            "stt_fallback": true,
+                        }));
+                        on_route_resolved(Some(target.clone()), route_source, in_target_channel);
+                        let posted_placeholder =
+                            placeholder_handle.take().and_then(|ph| ph.take_or_cancel());
+                        let reusable_placeholder = match posted_placeholder {
+                            Some(p) if p.target_channel_id == target.channel_id() => Some(p),
+                            Some(p) => {
+                                cleanup_placeholder(p);
+                                None
+                            }
+                            None => None,
+                        };
+                        let actor_label = target.actor_or_clone_id().to_owned();
+                        let _ = crate::daemon::emit(json!({
+                            "ingress_accepted": true,
+                            "request_id": job.request_id,
+                            "token_id": job.token.id,
+                            "kind": "voice",
+                            "bytes": audio.size,
+                            "route_source": route_source,
+                            "in_target_channel": in_target_channel,
+                            "target": actor_label,
+                            "stt_fallback": true,
+                            "stt_fallback_reason": reason,
+                            "hdr_present": screen_diag.hdr_present,
+                            "hdr_lines": screen_diag.hdr_lines,
+                            "hdr_thread": screen_diag.hdr_thread,
+                            "hdr_hit": screen_diag.hdr_hit,
+                            "remote_clones_seen": screen_diag.remote_clones_seen,
+                            "elapsed_ms": job.started.elapsed().as_millis() as u64,
+                        }));
+                        let audio_att = build_audio_code_attachment_for_echo(ctx, audio, true);
+                        let _ = dispatch_local_ingress_target(
+                            ctx,
+                            echo_store,
+                            &target,
+                            String::new(),
+                            None,
+                            true,
+                            audio_att.as_ref(),
+                            reusable_placeholder,
+                            Some((audio, &reason)),
+                            locale,
+                        );
+                        temp_guard.disarm();
+                        media::retain::retain_and_cleanup_temp_async(
+                            media_cfg,
+                            state_dir,
+                            "ingress",
+                            actor_label,
+                            job.request_id,
+                            audio.temp_path.clone(),
+                            None,
+                        );
+                        return;
+                    }
+                }
                 if let Some(ph) = placeholder_handle.take()
                     && let Some(posted) = ph.take_or_cancel()
                 {
@@ -1515,6 +1829,7 @@ pub(crate) fn process_ingress_job(
                     "ingress_stt_failed": true,
                     "request_id": job.request_id,
                     "reason": reason,
+                    "stt_fallback": false,
                 }));
                 on_route_resolved(None, "stt_failed", false);
                 let notice = match locale {
@@ -1715,6 +2030,7 @@ pub(crate) fn process_ingress_job(
         is_audio,
         audio_att.as_ref(),
         reusable_placeholder,
+        None,
         locale,
     );
 

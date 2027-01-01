@@ -5379,8 +5379,10 @@ fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_close
     };
     assert!(item1.prompt.contains("[用户附件]"));
     assert!(item1.prompt.contains("http_429"));
-    let expected_path1 = dir
-        .join("state/lanes/builder-solo/attachments")
+    let builder_lane_dir = dir.join("state").join("lanes").join("builder-solo");
+    let coord_lane_dir = dir.join("state").join("lanes").join("coordinator-solo");
+    let expected_path1 = builder_lane_dir
+        .join("attachments")
         .join(format!("turn-{}", item1.msg_id))
         .join("0-voice-message.m4a");
     assert!(item1.prompt.contains(&expected_path1.display().to_string()));
@@ -5410,20 +5412,20 @@ fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_close
         );
         thread::sleep(Duration::from_millis(15));
     };
-    let expected_path2 = dir
-        .join("state/lanes/coordinator-solo/attachments")
+    let expected_path2 = coord_lane_dir
+        .join("attachments")
         .join(format!("turn-{}", item2.msg_id))
         .join("0-voice-message.m4a");
     assert_eq!(fs::read(&expected_path2).unwrap(), m4a_bytes);
 
     // Case 3: Client `http_400` on local target -> strictly Fail-Closed (no attachment created).
     calls.lock().unwrap().clear();
-    let builder_files_before = count_files_recursive(&dir.join("state/lanes/builder-solo"));
+    let builder_files_before = count_files_recursive(&builder_lane_dir);
     let (s3, b3) = send_voice(Some("# 🔧·工匠"), "fo-3");
     assert_eq!(s3, 202);
     assert_eq!(b3["matched_by"], "stt_failed");
     assert_eq!(
-        count_files_recursive(&dir.join("state/lanes/builder-solo")),
+        count_files_recursive(&builder_lane_dir),
         builder_files_before
     );
 
@@ -5437,8 +5439,8 @@ fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_close
 
     // Reset personal disk counters before verifying remote Fail-Closed privacy boundary.
     let retain_before_remote = count_files_recursive(&retain_dir);
-    let coord_files_before = count_files_recursive(&dir.join("state/lanes/coordinator-solo"));
-    let builder_files_before_r = count_files_recursive(&dir.join("state/lanes/builder-solo"));
+    let coord_files_before = count_files_recursive(&coord_lane_dir);
+    let builder_files_before_r = count_files_recursive(&builder_lane_dir);
 
     // Case 4: Matched remote clone Thread + `http_429` -> strictly Fail-Closed & zero personal writes.
     calls.lock().unwrap().clear();
@@ -5460,12 +5462,9 @@ fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_close
     assert_eq!(b5["matched_by"], "stt_failed");
     thread::sleep(Duration::from_millis(80));
     assert_eq!(count_files_recursive(&retain_dir), retain_before_remote);
+    assert_eq!(count_files_recursive(&coord_lane_dir), coord_files_before);
     assert_eq!(
-        count_files_recursive(&dir.join("state/lanes/coordinator-solo")),
-        coord_files_before
-    );
-    assert_eq!(
-        count_files_recursive(&dir.join("state/lanes/builder-solo")),
+        count_files_recursive(&builder_lane_dir),
         builder_files_before_r
     );
     let dl_tmp = Instant::now() + Duration::from_secs(2);

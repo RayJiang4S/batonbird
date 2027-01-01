@@ -7,6 +7,7 @@ pub mod gemini;
 pub mod image_meta;
 pub mod openai_compat;
 pub mod retain;
+pub mod webhook_echo;
 
 use crate::{
     daemon_config::{EchoTranscriptMode, MediaAudioProviderSpec, MediaConfig, SecretRefConfig},
@@ -83,11 +84,13 @@ pub struct TranscriptEchoEntry {
 }
 
 /// Bounded in-memory store backing interactive voice transcript expand/collapse
-/// buttons (`bb:stt_toggle:<token>:<expand|collapse>`).
+/// buttons (`bb:stt_toggle:<token>:<expand|collapse>`) plus the shared Owner-branded
+/// Channel Webhook cache (`BatonBird Voice Echo`).
 pub struct TranscriptEchoStore {
     entries: Mutex<std::collections::BTreeMap<String, TranscriptEchoEntry>>,
     next_id: std::sync::atomic::AtomicU64,
     ttl: Duration,
+    webhook_cache: webhook_echo::EchoWebhookCache,
 }
 
 impl Default for TranscriptEchoStore {
@@ -102,7 +105,12 @@ impl TranscriptEchoStore {
             entries: Mutex::new(std::collections::BTreeMap::new()),
             next_id: std::sync::atomic::AtomicU64::new(1),
             ttl: TRANSCRIPT_ECHO_TTL,
+            webhook_cache: webhook_echo::EchoWebhookCache::new(),
         }
+    }
+
+    pub(crate) fn webhook_cache(&self) -> &webhook_echo::EchoWebhookCache {
+        &self.webhook_cache
     }
 
     pub fn insert(
@@ -979,6 +987,10 @@ pub(crate) fn build_transcript_echo_payload(
 /// - `<= 500` chars: 100% full text inline with zero buttons;
 /// - `> 500` chars: 400-char preview + in-place Expand/Collapse button backed by
 ///   `TranscriptEchoStore` (overflowing `> 1750` chars into ephemeral `stt` pages).
+/// - When `webhook_target` is `Some` (strictly Owner-authored voice messages only),
+///   attempts the shared `BatonBird Voice Echo` Channel Webhook first (no reply arrow,
+///   preserving `components` and `flags: 4096`) and falls back silently to Bot `reply`
+///   on `403`/cooldown/failure.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_transcript_echo_if_needed(
     api: &DiscordPreview,
@@ -989,6 +1001,7 @@ pub fn emit_transcript_echo_if_needed(
     audio: Option<&AudioTranscriptResult>,
     is_steer: bool,
     locale: Locale,
+    webhook_target: Option<webhook_echo::OwnerTranscriptWebhookTarget<'_>>,
 ) {
     if mode != EchoTranscriptMode::ReplySubtext {
         return;
@@ -1001,6 +1014,54 @@ pub fn emit_transcript_echo_if_needed(
     else {
         return;
     };
+    if let Some(target) = webhook_target {
+        let profile = echo_store
+            .webhook_cache()
+            .get_or_fetch_owner_profile(api, target.owner_id);
+        let owner_name = profile
+            .as_ref()
+            .map(|p| p.display_name.as_str())
+            .unwrap_or_else(|| locale.pick("Owner", "主人"));
+        let avatar_url = profile.as_ref().and_then(|p| p.avatar_url.as_deref());
+        if let Some(creds) =
+            echo_store
+                .webhook_cache()
+                .resolve_webhook(api, target.actor_key, target.parent_channel)
+        {
+            let username =
+                webhook_echo::format_native_transcript_webhook_username(owner_name, locale);
+            match api.send_webhook_message(
+                &creds,
+                channel,
+                target.thread_id,
+                &username,
+                avatar_url,
+                &content,
+                crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                &components,
+                &[],
+            ) {
+                crate::preview::WebhookSendOutcome::Sent(_) => return,
+                crate::preview::WebhookSendOutcome::NotFoundOrInvalid => {
+                    echo_store
+                        .webhook_cache()
+                        .invalidate_webhook(target.actor_key, target.parent_channel.get());
+                    let _ = crate::daemon::emit(json!({
+                        "transcript_webhook_fallback": true,
+                        "channel": channel.get(),
+                        "reason": "webhook_invalid",
+                    }));
+                }
+                crate::preview::WebhookSendOutcome::Failed => {
+                    let _ = crate::daemon::emit(json!({
+                        "transcript_webhook_fallback": true,
+                        "channel": channel.get(),
+                        "reason": "webhook_send_failed",
+                    }));
+                }
+            }
+        }
+    }
     let _ = api.send_reply_with_components(
         channel,
         reply_to,
@@ -1331,6 +1392,7 @@ mod tests {
             Some(&short_res),
             false,
             Locale::ZhCn,
+            None,
         );
         let p0 = posts.lock().unwrap()[0].clone();
         assert!(p0.contains(&short_res.text));
@@ -1356,6 +1418,7 @@ mod tests {
             Some(&long_res),
             true,
             Locale::ZhCn,
+            None,
         );
         let p1 = posts.lock().unwrap()[1].clone();
         assert!(p1.contains("追加指令"));
@@ -1384,6 +1447,7 @@ mod tests {
             Some(&nl_res),
             false,
             Locale::En,
+            None,
         );
         assert_eq!(posts.lock().unwrap().len(), 3);
 
@@ -1393,5 +1457,434 @@ mod tests {
         );
         assert_eq!(chunks.len(), 2);
         assert!(chunks.iter().all(|c| c.chars().count() <= 1400));
+    }
+
+    #[test]
+    fn native_transcript_webhook_echo_owner_only_shared_cache_thread_fallbacks_and_loop_guard() {
+        use std::io::Read;
+        struct WhRec {
+            method: String,
+            path: String,
+            has_auth: bool,
+            body: String,
+        }
+        struct NativeWhMw {
+            calls: Arc<Mutex<Vec<WhRec>>>,
+            list_status: Arc<Mutex<u16>>,
+            exec_status: Arc<Mutex<u16>>,
+        }
+        impl ureq::middleware::Middleware for NativeWhMw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody<'_>>,
+                _: ureq::middleware::MiddlewareNext<'_>,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path_q = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_else(|| req.uri().path().to_owned());
+                let has_auth = req.headers().contains_key("authorization");
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                let body = String::from_utf8_lossy(&buf).into_owned();
+                self.calls.lock().unwrap().push(WhRec {
+                    method: method.clone(),
+                    path: path_q.clone(),
+                    has_auth,
+                    body,
+                });
+                if path_q == "/api/v10/users/@me" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(r#"{"id":"10","bot":true}"#))?);
+                }
+                if method == "GET" && path_q == "/api/v10/users/1" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(
+                            r#"{"id":"1","username":"owner","global_name":"OwnerDisplay","avatar":"avhash99"}"#,
+                        ))?);
+                }
+                if path_q.ends_with("/webhooks") {
+                    let st = *self.list_status.lock().unwrap();
+                    if st == 403 {
+                        return Ok(ureq::http::Response::builder()
+                            .status(403)
+                            .body(ureq::Body::builder().data(r#"{"code":50013}"#))?);
+                    }
+                    if method == "GET" {
+                        return Ok(ureq::http::Response::builder()
+                            .status(200)
+                            .body(ureq::Body::builder().data("[]"))?);
+                    }
+                    return Ok(ureq::http::Response::builder().status(200).body(
+                        ureq::Body::builder().data(r#"{"id":"8001","token":"native-wh-tok-1"}"#),
+                    )?);
+                }
+                if path_q.starts_with("/api/v10/webhooks/8001/") {
+                    let st = *self.exec_status.lock().unwrap();
+                    if st != 200 {
+                        return Ok(ureq::http::Response::builder()
+                            .status(st)
+                            .body(ureq::Body::builder().data("{}"))?);
+                    }
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(r#"{"id":"999999"}"#))?);
+                }
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(r#"{"id":"888888"}"#))?)
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::<WhRec>::new()));
+        let list_status = Arc::new(Mutex::new(200u16));
+        let exec_status = Arc::new(Mutex::new(200u16));
+        let api = DiscordPreview::connect(
+            crate::preview::PreviewHttp::fixture(NativeWhMw {
+                calls: Arc::clone(&calls),
+                list_status: Arc::clone(&list_status),
+                exec_status: Arc::clone(&exec_status),
+            }),
+            Id::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap();
+        let store = TranscriptEchoStore::new();
+        let owner = Id::new(1).unwrap();
+        let other = Id::new(77).unwrap();
+        let ch = Id::new(200).unwrap();
+        let msg = Id::new(500).unwrap();
+
+        // 0. Strict owner-only origin gate.
+        assert!(webhook_echo::is_owner_inbound_origin(
+            &crate::lane_runtime::InboundOrigin::SoloOwner,
+            owner
+        ));
+        assert!(webhook_echo::is_owner_inbound_origin(
+            &crate::lane_runtime::InboundOrigin::CollabOwner,
+            owner
+        ));
+        assert!(webhook_echo::is_owner_inbound_origin(
+            &crate::lane_runtime::InboundOrigin::SharedHuman {
+                sender_id: owner,
+                require_mention: true,
+            },
+            owner
+        ));
+        assert!(!webhook_echo::is_owner_inbound_origin(
+            &crate::lane_runtime::InboundOrigin::SharedHuman {
+                sender_id: other,
+                require_mention: true,
+            },
+            owner
+        ));
+        assert!(!webhook_echo::is_owner_inbound_origin(
+            &crate::lane_runtime::InboundOrigin::SoloDelegate { sender_id: other },
+            owner
+        ));
+        assert!(!webhook_echo::is_owner_inbound_origin(
+            &crate::lane_runtime::InboundOrigin::CollabPeer {
+                actor_key: "peer".to_owned(),
+                bot_id: Id::new(20).unwrap(),
+                is_notify: false,
+            },
+            owner
+        ));
+
+        let long_tr = AudioTranscriptResult {
+            text: "语".repeat(580),
+            provider_kind: "gemini_interactions".to_owned(),
+            model: "gemini-3.5-transcribe".to_owned(),
+            duration_secs: Some(33),
+            elapsed_ms: 100,
+            cached: false,
+            truncated: false,
+        };
+        let short_tr = AudioTranscriptResult {
+            text: "你好世界".to_owned(),
+            provider_kind: "gemini_interactions".to_owned(),
+            model: "gemini-3.5-transcribe".to_owned(),
+            duration_secs: Some(4),
+            elapsed_ms: 80,
+            cached: false,
+            truncated: false,
+        };
+
+        // 1. Owner solo channel (> 500 chars) uses webhook with `with_components=true`,
+        //    no Bot Authorization header, L3 flags, disabled mentions, and expand button.
+        let solo_target = webhook_echo::OwnerTranscriptWebhookTarget {
+            actor_key: "builder",
+            owner_id: owner,
+            parent_channel: ch,
+            thread_id: None,
+        };
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            ch,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&long_tr),
+            false,
+            Locale::ZhCn,
+            Some(solo_target),
+        );
+        {
+            let rec = calls.lock().unwrap();
+            assert!(
+                rec.iter()
+                    .any(|r| r.method == "GET" && r.path == "/api/v10/users/1")
+            );
+            assert!(
+                rec.iter()
+                    .any(|r| r.method == "GET" && r.path == "/api/v10/channels/200/webhooks")
+            );
+            assert!(
+                rec.iter()
+                    .any(|r| r.method == "POST" && r.path == "/api/v10/channels/200/webhooks")
+            );
+            let exec = rec
+                .iter()
+                .find(|r| r.path.starts_with("/api/v10/webhooks/8001/"))
+                .expect("native transcript sent via webhook");
+            assert!(!exec.has_auth);
+            assert!(exec.path.contains("wait=true"));
+            assert!(exec.path.contains("with_components=true"));
+            assert!(exec.body.contains("OwnerDisplay · 语音转写"));
+            assert!(
+                exec.body
+                    .contains("https://cdn.discordapp.com/avatars/1/avhash99.png")
+            );
+            assert!(exec.body.contains("\"flags\":4096"));
+            assert!(exec.body.contains("\"parse\":[]"));
+            assert!(exec.body.contains("bb:stt_toggle:"));
+            assert!(
+                !rec.iter()
+                    .any(|r| r.path == "/api/v10/channels/200/messages")
+            );
+        }
+
+        // 2. Shared cache: External Voice Ingress immediately reuses the warmed webhook
+        //    on the same channel with ZERO extra `/users` or `/webhooks` calls.
+        calls.lock().unwrap().clear();
+        let _ = crate::daemon::ingress::dispatch::send_echo_message(
+            &api,
+            &store,
+            "builder",
+            owner,
+            ch,
+            None,
+            ch,
+            "快捷语音",
+            Some(&short_tr),
+            true,
+            false,
+            None,
+            Locale::ZhCn,
+        )
+        .unwrap();
+        {
+            let rec = calls.lock().unwrap();
+            assert!(
+                !rec.iter()
+                    .any(|r| r.path == "/api/v10/users/1" || r.path.ends_with("/webhooks"))
+            );
+            assert!(
+                rec.iter()
+                    .any(|r| r.path.starts_with("/api/v10/webhooks/8001/")
+                        && r.body.contains("OwnerDisplay · 快捷语音"))
+            );
+        }
+
+        // 3. Owner Clone Thread resolves webhook on `parent_channel` and sends `?thread_id=`.
+        calls.lock().unwrap().clear();
+        let tid = Id::new(9100).unwrap();
+        let thread_target = webhook_echo::OwnerTranscriptWebhookTarget {
+            actor_key: "coordinator",
+            owner_id: owner,
+            parent_channel: Id::new(100).unwrap(),
+            thread_id: Some(tid),
+        };
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            tid,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&short_tr),
+            false,
+            Locale::En,
+            Some(thread_target),
+        );
+        {
+            let rec = calls.lock().unwrap();
+            assert!(
+                rec.iter()
+                    .any(|r| r.method == "GET" && r.path == "/api/v10/channels/100/webhooks")
+            );
+            let exec = rec
+                .iter()
+                .find(|r| r.path.starts_with("/api/v10/webhooks/8001/"))
+                .expect("thread transcript sent via webhook");
+            assert!(exec.path.contains("thread_id=9100"));
+            assert!(exec.body.contains("OwnerDisplay · Voice Transcript"));
+        }
+
+        // 4. Non-owner sender (`webhook_target = None`) NEVER touches `/users` or `/webhooks`
+        //    and stays strictly on Bot `reply` with `message_reference`.
+        calls.lock().unwrap().clear();
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            ch,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&short_tr),
+            false,
+            Locale::ZhCn,
+            None,
+        );
+        {
+            let rec = calls.lock().unwrap();
+            assert!(
+                !rec.iter()
+                    .any(|r| r.path == "/api/v10/users/1" || r.path.contains("/webhooks"))
+            );
+            let bot_reply = rec
+                .iter()
+                .find(|r| r.path == "/api/v10/channels/200/messages")
+                .expect("non-owner stays on bot reply");
+            assert!(bot_reply.body.contains("\"message_reference\""));
+        }
+
+        // 5. 404 stale webhook invalidates cache and falls back cleanly to Bot `reply`.
+        calls.lock().unwrap().clear();
+        *exec_status.lock().unwrap() = 404;
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            ch,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&short_tr),
+            false,
+            Locale::ZhCn,
+            Some(solo_target),
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/api/v10/channels/200/messages"
+                    && r.body.contains("\"message_reference\""))
+        );
+
+        // 6. 403 Missing `Manage Webhooks` caches 15m cooldown and falls back to Bot `reply`.
+        calls.lock().unwrap().clear();
+        *list_status.lock().unwrap() = 403;
+        let ch_403 = Id::new(300).unwrap();
+        let target_403 = webhook_echo::OwnerTranscriptWebhookTarget {
+            actor_key: "builder",
+            owner_id: owner,
+            parent_channel: ch_403,
+            thread_id: None,
+        };
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            ch_403,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&short_tr),
+            false,
+            Locale::ZhCn,
+            Some(target_403),
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/api/v10/channels/300/webhooks")
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/api/v10/channels/300/messages")
+        );
+
+        calls.lock().unwrap().clear();
+        emit_transcript_echo_if_needed(
+            &api,
+            &store,
+            ch_403,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            Some(&short_tr),
+            false,
+            Locale::ZhCn,
+            Some(target_403),
+        );
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.path.ends_with("/webhooks"))
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.path == "/api/v10/channels/300/messages")
+        );
+
+        // 7. Loop prevention: webhook-authored transcript frames are ignored by all inbound filters.
+        let wh_frame = json!({
+            "t": "MESSAGE_CREATE",
+            "d": {
+                "id": "9999999999",
+                "guild_id": "3",
+                "channel_id": "200",
+                "webhook_id": "8001",
+                "author": {"id": "8001", "bot": true, "username": "OwnerDisplay · 语音转写"},
+                "content": "> 你好世界",
+                "attachments": [],
+                "mentions": [],
+                "edited_timestamp": null
+            }
+        });
+        assert!(
+            crate::lane_runtime::select_solo_or_delegate_inbound(
+                &wh_frame,
+                Id::new(3).unwrap(),
+                ch,
+                owner,
+                Id::new(10).unwrap(),
+                &std::collections::BTreeSet::new(),
+                0,
+            )
+            .is_none()
+        );
+        assert!(
+            crate::lane_runtime::select_shared_inbound(
+                &wh_frame,
+                Id::new(3).unwrap(),
+                ch,
+                Id::new(10).unwrap(),
+                &[owner],
+                true,
+                0,
+            )
+            .is_none()
+        );
     }
 }

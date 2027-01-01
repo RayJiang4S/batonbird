@@ -2007,6 +2007,18 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
                 tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus { text: status_text });
         }
         if msg.recovery_replay_attempt == 0 {
+            let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
+                &msg.origin,
+                ctx.daemon.config.owner,
+            )
+            .then(
+                || super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                    actor_key: &ctx.route.bot.actor_key,
+                    owner_id: ctx.daemon.config.owner,
+                    parent_channel: msg.channel,
+                    thread_id: None,
+                },
+            );
             super::media::emit_transcript_echo_if_needed(
                 &ctx.api,
                 &ctx.echo_store,
@@ -2016,6 +2028,7 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
                 media_batch.primary_audio.as_ref(),
                 false,
                 ctx.daemon.default_locale,
+                wh_target,
             );
         }
     }
@@ -2602,6 +2615,18 @@ fn enqueue_desktop_pull_turn(
             },
         );
         if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
+            let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
+                &msg.origin,
+                ctx.daemon.config.owner,
+            )
+            .then(
+                || super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                    actor_key: &ctx.route.bot.actor_key,
+                    owner_id: ctx.daemon.config.owner,
+                    parent_channel: msg.channel,
+                    thread_id: None,
+                },
+            );
             super::media::emit_transcript_echo_if_needed(
                 &ctx.api,
                 &ctx.echo_store,
@@ -2611,6 +2636,7 @@ fn enqueue_desktop_pull_turn(
                 media_batch.primary_audio.as_ref(),
                 false,
                 ctx.daemon.default_locale,
+                wh_target,
             );
         }
         super::media::retain::retain_batch_async(

@@ -20,7 +20,7 @@ use auth::{
     AuthBurstTracker, IdempotencyCache, IngressLimiter, IngressTokenRegistry, LimitDecision,
     extract_bearer_token,
 };
-use dispatch::{IngressAudioInput, IngressDispatchJob, IngressEchoCache, process_ingress_job};
+use dispatch::{IngressAudioInput, IngressDispatchJob, process_ingress_job};
 use router::{RouteResolution, resolve_default_target, resolve_ingress_route};
 use serde_json::{Value, json};
 use std::{
@@ -194,7 +194,6 @@ pub(crate) fn parse_multipart_form(content_type: &str, body: &[u8]) -> Result<Pa
 pub(crate) struct IngressServerState {
     pub(crate) ctx: Arc<DesktopIpcContext>,
     pub(crate) echo_store: Arc<TranscriptEchoStore>,
-    pub(crate) echo_cache: Arc<IngressEchoCache>,
     pub(crate) tokens: IngressTokenRegistry,
     pub(crate) limiter: IngressLimiter,
     pub(crate) idempotency: IdempotencyCache,
@@ -214,7 +213,6 @@ impl IngressServerState {
         Ok(Self {
             ctx,
             echo_store,
-            echo_cache: Arc::new(IngressEchoCache::new()),
             tokens,
             limiter,
             idempotency: IdempotencyCache::default(),
@@ -626,11 +624,10 @@ fn dispatch_with_optional_wait(
         let resp = build_accepted_response(&req_id, &target, route_source, guild_id);
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
-        let cache_bg = Arc::clone(&state.echo_cache);
         let _ = thread::Builder::new()
             .name(format!("ingress-worker-{req_id}"))
             .spawn(move || {
-                process_ingress_job(&ctx_bg, &echo_bg, &cache_bg, job, |_, _| {});
+                process_ingress_job(&ctx_bg, &echo_bg, job, |_, _| {});
             });
         return resp;
     }
@@ -639,11 +636,10 @@ fn dispatch_with_optional_wait(
         let resp = build_accepted_response(&req_id, &fallback_target, "deferred", guild_id);
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
-        let cache_bg = Arc::clone(&state.echo_cache);
         let _ = thread::Builder::new()
             .name(format!("ingress-worker-{req_id}"))
             .spawn(move || {
-                process_ingress_job(&ctx_bg, &echo_bg, &cache_bg, job, |_, _| {});
+                process_ingress_job(&ctx_bg, &echo_bg, job, |_, _| {});
             });
         return resp;
     }
@@ -655,11 +651,10 @@ fn dispatch_with_optional_wait(
     let pair_bg = Arc::clone(&pair);
     let ctx_bg = Arc::clone(&state.ctx);
     let echo_bg = Arc::clone(&state.echo_store);
-    let cache_bg = Arc::clone(&state.echo_cache);
     let _ = thread::Builder::new()
         .name(format!("ingress-worker-{req_id}"))
         .spawn(move || {
-            process_ingress_job(&ctx_bg, &echo_bg, &cache_bg, job, move |resolved, src| {
+            process_ingress_job(&ctx_bg, &echo_bg, job, move |resolved, src| {
                 let (lock, cvar) = &*pair_bg;
                 if let Ok(mut g) = lock.lock() {
                     *g = Some((resolved, src));

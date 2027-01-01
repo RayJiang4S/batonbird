@@ -1002,6 +1002,19 @@ fn dispatch_inbound_message(
                                     == super::persistent_watchdog::SteerOutcome::Steered
                             {
                                 if media_batch.any_audio_attempted {
+                                    let wh_target =
+                                        super::media::webhook_echo::is_owner_inbound_origin(
+                                            &event.origin,
+                                            owner_bg,
+                                        )
+                                        .then(|| {
+                                            super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                                                actor_key: &actor_bg,
+                                                owner_id: owner_bg,
+                                                parent_channel: event.channel,
+                                                thread_id: None,
+                                            }
+                                        });
                                     super::media::emit_transcript_echo_if_needed(
                                         &api_bg,
                                         &echo_bg,
@@ -1011,6 +1024,7 @@ fn dispatch_inbound_message(
                                         media_batch.primary_audio.as_ref(),
                                         true,
                                         d_bg.default_locale,
+                                        wh_target,
                                     );
                                 }
                                 if let Some(dir) = lane_dir_bg {

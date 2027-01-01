@@ -25,123 +25,15 @@ use crate::{
     lane_runtime::AttachmentMeta,
     live_trace::now_epoch_secs,
     presentation::CodeAttachment,
-    preview::{
-        ChannelWebhookCreds, DiscordPreview, DiscordUserProfile, VOICE_ECHO_WEBHOOK_NAME,
-        WebhookResolveOutcome, WebhookSendOutcome,
-    },
+    preview::{DiscordPreview, WebhookSendOutcome},
 };
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
     num::NonZeroU64 as Id,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
-
-const OWNER_PROFILE_HIT_TTL: Duration = Duration::from_secs(3600);
-const OWNER_PROFILE_MISS_TTL: Duration = Duration::from_secs(300);
-const WEBHOOK_FORBIDDEN_COOLDOWN: Duration = Duration::from_secs(15 * 60);
-const WEBHOOK_TRANSIENT_COOLDOWN: Duration = Duration::from_secs(30);
-
-enum CachedWebhookEntry {
-    Ready(ChannelWebhookCreds),
-    DeniedUntil(Instant),
-}
-
-/// In-memory cache for the owner's Discord profile and per-channel echo webhook credentials.
-#[derive(Default)]
-pub(crate) struct IngressEchoCache {
-    owner_profile: Mutex<Option<(Instant, Option<DiscordUserProfile>)>>,
-    webhooks: Mutex<BTreeMap<(String, u64), CachedWebhookEntry>>,
-}
-
-impl IngressEchoCache {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn get_or_fetch_owner_profile(
-        &self,
-        api: &DiscordPreview,
-        owner_id: Id,
-    ) -> Option<DiscordUserProfile> {
-        let now = Instant::now();
-        if let Ok(g) = self.owner_profile.lock()
-            && let Some((expires_at, ref prof)) = *g
-            && expires_at > now
-        {
-            return prof.clone();
-        }
-        let fetched = api.fetch_user_profile(owner_id);
-        let ttl = if fetched.is_some() {
-            OWNER_PROFILE_HIT_TTL
-        } else {
-            OWNER_PROFILE_MISS_TTL
-        };
-        if let Ok(mut g) = self.owner_profile.lock() {
-            *g = Some((now + ttl, fetched.clone()));
-        }
-        fetched
-    }
-
-    pub(crate) fn resolve_webhook(
-        &self,
-        api: &DiscordPreview,
-        actor_key: &str,
-        parent_channel: Id,
-    ) -> Option<ChannelWebhookCreds> {
-        let key = (actor_key.to_owned(), parent_channel.get());
-        let now = Instant::now();
-        if let Ok(mut g) = self.webhooks.lock()
-            && let Some(entry) = g.get(&key)
-        {
-            match entry {
-                CachedWebhookEntry::Ready(creds) => return Some(creds.clone()),
-                CachedWebhookEntry::DeniedUntil(until) if *until > now => return None,
-                CachedWebhookEntry::DeniedUntil(_) => {
-                    g.remove(&key);
-                }
-            }
-        }
-        match api.resolve_or_create_channel_webhook(parent_channel, VOICE_ECHO_WEBHOOK_NAME) {
-            WebhookResolveOutcome::Ready(creds) => {
-                if let Ok(mut g) = self.webhooks.lock() {
-                    g.insert(key, CachedWebhookEntry::Ready(creds.clone()));
-                }
-                Some(creds)
-            }
-            WebhookResolveOutcome::Forbidden => {
-                if let Ok(mut g) = self.webhooks.lock() {
-                    g.insert(
-                        key,
-                        CachedWebhookEntry::DeniedUntil(now + WEBHOOK_FORBIDDEN_COOLDOWN),
-                    );
-                }
-                let _ = crate::daemon::emit(json!({
-                    "ingress_webhook_forbidden": true,
-                    "channel": parent_channel.get(),
-                }));
-                None
-            }
-            WebhookResolveOutcome::Transient => {
-                if let Ok(mut g) = self.webhooks.lock() {
-                    g.insert(
-                        key,
-                        CachedWebhookEntry::DeniedUntil(now + WEBHOOK_TRANSIENT_COOLDOWN),
-                    );
-                }
-                None
-            }
-        }
-    }
-
-    pub(crate) fn invalidate_webhook(&self, actor_key: &str, parent_channel: u64) {
-        if let Ok(mut g) = self.webhooks.lock() {
-            g.remove(&(actor_key.to_owned(), parent_channel));
-        }
-    }
-}
 
 /// Produce a strictly ASCII-safe multipart filename matching native Discord voice messages
 /// (`voice-message.<ext>`) so localized mobile filenames never trip `build_multipart_body`.
@@ -253,7 +145,6 @@ fn format_webhook_echo_username(owner_name: &str, is_audio: bool, locale: Locale
 pub(crate) fn send_echo_message(
     api: &DiscordPreview,
     echo_store: &TranscriptEchoStore,
-    echo_cache: &IngressEchoCache,
     actor_key: &str,
     owner_id: Id,
     parent_channel: Id,
@@ -266,6 +157,7 @@ pub(crate) fn send_echo_message(
     attachment: Option<&CodeAttachment>,
     locale: Locale,
 ) -> Option<Id> {
+    let echo_cache = echo_store.webhook_cache();
     let profile = echo_cache.get_or_fetch_owner_profile(api, owner_id);
     let owner_name = profile
         .as_ref()
@@ -618,7 +510,6 @@ pub(crate) fn build_audio_code_attachment(
 pub(crate) fn process_ingress_job(
     ctx: &Arc<DesktopIpcContext>,
     echo_store: &Arc<TranscriptEchoStore>,
-    echo_cache: &Arc<IngressEchoCache>,
     job: IngressDispatchJob,
     on_route_resolved: impl FnOnce(Option<ResolvedIngressTarget>, &'static str),
 ) {
@@ -847,7 +738,6 @@ pub(crate) fn process_ingress_job(
             let echo_msg_id = send_echo_message(
                 &api,
                 echo_store,
-                echo_cache,
                 webhook_actor_key,
                 owner_id,
                 parent_channel_id,
@@ -903,7 +793,6 @@ pub(crate) fn process_ingress_job(
             let echo_msg_id = send_echo_message(
                 &api,
                 echo_store,
-                echo_cache,
                 webhook_actor_key,
                 owner_id,
                 parent_channel_id,

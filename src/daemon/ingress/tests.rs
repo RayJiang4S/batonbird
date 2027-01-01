@@ -720,7 +720,6 @@ fn echo_uploads_m4a_falls_back_on_failure_and_collapses_over_500_chars() {
     });
     let api = DiscordPreview::connect(http, Id::new(10).unwrap(), |_| false).unwrap();
     let echo_store = TranscriptEchoStore::new();
-    let echo_cache = dispatch::IngressEchoCache::new();
     let long_text = "测试语音内容。".repeat(90); // > 500 chars
     let tr = AudioTranscriptResult {
         text: long_text,
@@ -739,7 +738,6 @@ fn echo_uploads_m4a_falls_back_on_failure_and_collapses_over_500_chars() {
     let mid = send_echo_message(
         &api,
         &echo_store,
-        &echo_cache,
         "coordinator",
         Id::new(1).unwrap(),
         Id::new(100).unwrap(),
@@ -1632,7 +1630,6 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     )
     .unwrap();
     let echo_store = TranscriptEchoStore::new();
-    let echo_cache = dispatch::IngressEchoCache::new();
     let att = CodeAttachment {
         filename: dispatch::safe_ascii_audio_filename("m4a"),
         content_type: "audio/m4a",
@@ -1652,7 +1649,6 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     let id1 = send_echo_message(
         &api,
         &echo_store,
-        &echo_cache,
         "builder",
         Id::new(1).unwrap(),
         Id::new(200).unwrap(),
@@ -1691,7 +1687,6 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     let _ = send_echo_message(
         &api,
         &echo_store,
-        &echo_cache,
         "builder",
         Id::new(1).unwrap(),
         Id::new(200).unwrap(),
@@ -1718,7 +1713,6 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     let _ = send_echo_message(
         &api,
         &echo_store,
-        &echo_cache,
         "coordinator",
         Id::new(1).unwrap(),
         Id::new(100).unwrap(),
@@ -1754,7 +1748,6 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     let id_retry = send_echo_message(
         &api,
         &echo_store,
-        &echo_cache,
         "builder",
         Id::new(1).unwrap(),
         Id::new(200).unwrap(),
@@ -1786,7 +1779,6 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     let id_404 = send_echo_message(
         &api,
         &echo_store,
-        &echo_cache,
         "builder",
         Id::new(1).unwrap(),
         Id::new(200).unwrap(),
@@ -1817,7 +1809,6 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     let id_403a = send_echo_message(
         &api,
         &echo_store,
-        &echo_cache,
         "builder",
         Id::new(1).unwrap(),
         Id::new(300).unwrap(),
@@ -1844,7 +1835,6 @@ fn webhook_echo_caches_supports_threads_falls_back_gracefully_and_blocks_gateway
     let id_403b = send_echo_message(
         &api,
         &echo_store,
-        &echo_cache,
         "builder",
         Id::new(1).unwrap(),
         Id::new(300).unwrap(),

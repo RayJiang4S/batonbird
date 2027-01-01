@@ -2928,6 +2928,18 @@ pub(crate) fn spawn_owner_clone_turn(
                     == super::persistent_watchdog::SteerOutcome::Steered
             {
                 if media_batch.any_audio_attempted {
+                    let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
+                        &msg.origin,
+                        daemon.config.owner,
+                    )
+                    .then(|| {
+                        super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                            actor_key: &rec.owner_bot,
+                            owner_id: daemon.config.owner,
+                            parent_channel: Id::new(rec.parent_channel).unwrap_or(msg.channel),
+                            thread_id: Some(msg.channel),
+                        }
+                    });
                     super::media::emit_transcript_echo_if_needed(
                         &api,
                         &echo_store,
@@ -2937,6 +2949,7 @@ pub(crate) fn spawn_owner_clone_turn(
                         media_batch.primary_audio.as_ref(),
                         true,
                         daemon.default_locale,
+                        wh_target,
                     );
                 }
                 clones.update_watermark(&cid, msg.id.get());
@@ -2948,6 +2961,18 @@ pub(crate) fn spawn_owner_clone_turn(
                 return;
             }
             if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
+                let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
+                    &msg.origin,
+                    daemon.config.owner,
+                )
+                .then(|| {
+                    super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                        actor_key: &rec.owner_bot,
+                        owner_id: daemon.config.owner,
+                        parent_channel: Id::new(rec.parent_channel).unwrap_or(msg.channel),
+                        thread_id: Some(msg.channel),
+                    }
+                });
                 super::media::emit_transcript_echo_if_needed(
                     &api,
                     &echo_store,
@@ -2957,6 +2982,7 @@ pub(crate) fn spawn_owner_clone_turn(
                     media_batch.primary_audio.as_ref(),
                     false,
                     daemon.default_locale,
+                    wh_target,
                 );
             }
             clones.update_watermark(&cid, msg.id.get());
@@ -3120,6 +3146,18 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 },
             );
             if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
+                let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
+                    &msg.origin,
+                    daemon.config.owner,
+                )
+                .then(|| {
+                    super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                        actor_key: &rec.owner_bot,
+                        owner_id: daemon.config.owner,
+                        parent_channel: Id::new(rec.parent_channel).unwrap_or(msg.channel),
+                        thread_id: Some(msg.channel),
+                    }
+                });
                 super::media::emit_transcript_echo_if_needed(
                     &api,
                     &echo_store,
@@ -3129,6 +3167,7 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                     media_batch.primary_audio.as_ref(),
                     false,
                     daemon.default_locale,
+                    wh_target,
                 );
             }
             super::media::retain::retain_batch_async(

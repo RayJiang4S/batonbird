@@ -2500,6 +2500,23 @@ impl DiscordPreview {
         Err(ScopeFetchError::RateLimited)
     }
 
+    /// Best-effort single non-retried read of a Discord channel's display name
+    /// (`GET /channels/{channel}`). Returns `None` on any error or rate limit.
+    pub(crate) fn fetch_channel_name(&self, channel: NonZeroU64) -> Option<String> {
+        let path = format!("/channels/{channel}");
+        let resp = self.http.send_list_get(&path)?;
+        if resp["status"].as_u64() != Some(200) {
+            return None;
+        }
+        let body = resp["body"].as_str()?;
+        let parsed = crate::turn_stream::decode_json(body.as_bytes()).ok()?;
+        parsed["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
     /// Fetch an owner message authoritatively with structured error reporting
     /// (plain or reply, with optional attachments).
     pub(crate) fn fetch_verified_message_diagnosed(

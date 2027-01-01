@@ -1,6 +1,6 @@
 # Recipe: External Voice & Text Ingress (Apple Shortcuts, Raycast, Tasker)
 
-Send voice notes or quick text from a hardware button (such as iPhone Action Button), Raycast, or Android Tasker straight into your BatonBird Discord channels and active Clone Threads — **zero new dependencies, loopback-only core, strict Blind Drop (`202 Accepted` + `open_url`), and optional side-channel local media retention**.
+Send voice notes or quick text from a hardware button (such as iPhone Action Button), Raycast, or Android Tasker straight into your BatonBird Discord channels and active Clone Threads — **zero new dependencies, loopback-only core, strict Blind Drop (`202 Accepted` + `matched_by` / `in_target_channel` / `deep_link` / `open_url`), and optional side-channel local media retention**.
 
 BatonBird intentionally keeps TLS, public ingress, and identity-aware proxying **outside** the daemon (pair with Cloudflare Tunnel + Cloudflare Access Service Token or your preferred reverse proxy).
 
@@ -39,10 +39,10 @@ Add the optional `ingress` block (and optional `media.retain_media` / `media.ret
     "default_wait_route_ms": 4000,
     "echo_audio_attachment": true,
     "limits": {
-      "max_requests_per_minute": 6,
-      "max_requests_per_hour": 30,
-      "max_turns_per_day": 100,
-      "max_audio_bytes_per_day": 52428800,
+      "max_requests_per_minute": 20,
+      "max_requests_per_hour": 150,
+      "max_turns_per_day": 600,
+      "max_audio_bytes_per_day": 314572800,
       "soft_warn_percent": 50
     },
     "aliases": {
@@ -65,12 +65,15 @@ Add the optional `ingress` block (and optional `media.retain_media` / `media.ret
 Notes:
 - `listen_addr` is **enforced loopback-only** (`127.0.0.1` or `[::1]`) by both `--offline-check` and startup.
 - `ingress.aliases`, `ingress.limits`, `echo_audio_attachment`, `default_wait_route_ms`, and `media.retain_*` hot-reload via `batonbird reload`.
-- Each token is strictly scoped to its `allowed_trust_domains` (restricted/shared domains are always rejected) and cannot reach disallowed domains via `target`, `screen_hint`, or `voice_prefix`.
+- Each token is strictly scoped to its `allowed_trust_domains` (restricted/shared domains are always rejected) and cannot reach disallowed domains via `target`, `screen_header`, or `voice_prefix`.
 
 ## 2. Routing Order (Zero Extra LLM Calls)
 
 1. **Explicit `target`** — actor key or active clone ID (`403` if unknown or forbidden).
-2. **`screen_hint`** — read-only title hint (e.g., local top-12% OCR of the Discord app header; never injected into prompts; ambiguous matches fall through).
+2. **`screen_header`** *(legacy alias: `screen_hint`)* — optional read-only Discord top-bar OCR text (`<= 256` chars; never injected into prompts). Strips leading `#`, emojis, and UI chrome separators (`·`, `•`, `|`, `‹`), then checks:
+   - Active unrestricted Clone Threads: exact normalized title match first, then unique mobile ellipsis-truncated prefix match (`...` / `…`, minimum effective prefix length `>= 4` chars);
+   - Active unrestricted `private_solo` routes: exact normalized match against `display_name`, `actor_key`, `lane_key`, cached Discord channel display name, and hot-reloaded `aliases` (no loose substring matching, so server names on the channel list fall through safely).
+   - A unique hit locks routing directly to that current session (not stolen by transcript nicknames) and returns `in_target_channel: true` so clients skip `discord://` redirect flicker. Misses or ambiguities fall through safely to steps 3–4 with `in_target_channel: false`.
 3. **`voice_prefix`** — position-0 deterministic match after optional filler words: supports imperative verbs (`tell`/`ask`/`message`/`ping` or Chinese equivalents) or bare alias vocatives; ignores possessive/third-person prose (e.g., `"Builder's..."` stays on default). Cross-domain prefixes are blocked with an owner notice instead of silently misrouting.
 4. **`default_target`** — fallback channel validated inside the token's ACL.
 
@@ -81,12 +84,16 @@ Authenticated `202 Accepted` responses return:
   "accepted": true,
   "id": "ing-1800000000-1",
   "target": "Builder",
-  "route_source": "voice_prefix",
+  "target_id": "builder",
+  "matched_by": "screen_header",
+  "route_source": "screen_header",
+  "in_target_channel": true,
+  "deep_link": "discord://discord.com/channels/<guild_id>/<channel_or_thread_id>",
   "open_url": "discord://discord.com/channels/<guild_id>/<channel_or_thread_id>"
 }
 ```
 
-Unauthenticated (`401`) and forbidden (`403`) responses never include `open_url` or target metadata.
+Unauthenticated (`401`) and forbidden (`403`) responses never include `deep_link`, `open_url`, `matched_by`, `in_target_channel`, or target metadata.
 
 ## 3. Echo, Original `.m4a` Playback & L1 Mobile Push
 
@@ -103,11 +110,11 @@ Unauthenticated (`401`) and forbidden (`403`) responses never include `open_url`
 
 ### Apple Shortcuts (iPhone Action Button)
 1. **Record Audio** (finish on tap, AAC `.m4a`).
-2. *(Optional)* If frontmost app is Discord: Take Screenshot → Crop top 12% → Extract Text → pass as `screen_hint` (stays on device).
+2. *(Optional)* If frontmost app is Discord: Take Screenshot → Crop top 12% → Extract Text → pass as `screen_header` (stays on device).
 3. **Get Contents of URL**: `POST https://ingress.example.com/v1/ingress/voice`
    - Headers: `Authorization: Bearer <TOKEN>`, `CF-Access-Client-Id: ...`, `CF-Access-Client-Secret: ...`
-   - Request Body: **Form** (`audio` = Recorded Audio, `screen_hint` = OCR text, `wait_route_ms` = `4000`)
-4. **Open URL** using dictionary value `open_url` (skip if device is locked).
+   - Request Body: **Form** (`audio` = Recorded Audio, `screen_header` = OCR text, `wait_route_ms` = `4000`)
+4. **If** `in_target_channel` is `false` (and device is unlocked), **Open URL** using `deep_link` (or `open_url`). Skip when `in_target_channel` is `true` to avoid redirect flicker.
 
 ### `curl` / Raycast / Tasker
 

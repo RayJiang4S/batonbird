@@ -6,7 +6,8 @@ use super::{
     },
     dispatch::send_echo_message,
     router::{
-        RouteResolution, is_target_allowed_for_token, resolve_ingress_route, resolve_voice_prefix,
+        RouteResolution, is_target_allowed_for_token, resolve_ingress_route, resolve_screen_header,
+        resolve_voice_prefix, sanitize_screen_header,
     },
     *,
 };
@@ -326,10 +327,10 @@ fn loopback_only_validation_and_reload_hot_vs_restart_required() {
     let mut reloaded_doc = base_doc("127.0.0.1:18499");
     reloaded_doc["ingress"]["aliases"] = json!({"coordinator": ["Alpha", "小阿"]});
     reloaded_doc["ingress"]["limits"] = json!({
-        "max_requests_per_minute": 20,
-        "max_requests_per_hour": 150,
-        "max_turns_per_day": 600,
-        "max_audio_bytes_per_day": 314572800,
+        "max_requests_per_minute": 25,
+        "max_requests_per_hour": 180,
+        "max_turns_per_day": 700,
+        "max_audio_bytes_per_day": 367001600,
         "soft_warn_percent": 50
     });
     reloaded_doc["media"] = json!({"retain_media": true});
@@ -356,7 +357,18 @@ fn loopback_only_validation_and_reload_hot_vs_restart_required() {
     assert!(report.reloaded_fields.contains(&"media".to_owned()));
     assert_eq!(
         ok_v4.hot_ingress_limits_for_token("tok1").max_turns_per_day,
-        600
+        700
+    );
+    // Verify generous high-frequency personal-use defaults & 9.5 MiB echo cap.
+    let def_lim = IngressRateLimitConfig::default();
+    assert_eq!(def_lim.max_requests_per_minute, 20);
+    assert_eq!(def_lim.max_requests_per_hour, 150);
+    assert_eq!(def_lim.max_turns_per_day, 600);
+    assert_eq!(def_lim.max_audio_bytes_per_day, 300 * 1024 * 1024);
+    assert_eq!(def_lim.soft_warn_percent, 50);
+    assert_eq!(
+        crate::daemon_config::DEFAULT_INGRESS_DISCORD_ATTACH_MAX_BYTES,
+        9_961_472
     );
     assert_eq!(
         ok_v4.hot_ingress_aliases()["coordinator"],
@@ -521,12 +533,14 @@ fn four_tier_routing_aliases_homophones_anti_false_trigger_and_domain_isolation(
         Some(RouteResolution::DomainDenied { target_domain, .. }) if target_domain == "work"
     ));
 
+    let empty_channels = BTreeMap::new();
     // 4. Explicit target enforces ACL fail-closed.
     assert_eq!(
         resolve_ingress_route(
             &daemon,
             &clones,
             &aliases,
+            &empty_channels,
             &token,
             Some("workbot"),
             None,
@@ -539,6 +553,7 @@ fn four_tier_routing_aliases_homophones_anti_false_trigger_and_domain_isolation(
             &daemon,
             &clones,
             &aliases,
+            &empty_channels,
             &token,
             Some("familybot"),
             None,
@@ -547,11 +562,12 @@ fn four_tier_routing_aliases_homophones_anti_false_trigger_and_domain_isolation(
         Some(RouteResolution::ExplicitForbidden)
     );
 
-    // 5. `screen_hint` matches active personal clone and ignores forbidden work clone.
+    // 5. `screen_header` matches active personal clone and ignores forbidden work clone.
     match resolve_ingress_route(
         &daemon,
         &clones,
         &aliases,
+        &empty_channels,
         &token,
         None,
         Some("‹ 路由器排障方案 · 活跃"),
@@ -564,7 +580,7 @@ fn four_tier_routing_aliases_homophones_anti_false_trigger_and_domain_isolation(
             route_source,
             ..
         } => {
-            assert_eq!(route_source, "screen_hint");
+            assert_eq!(route_source, "screen_header");
             assert_eq!(target.actor_or_clone_id(), "clone-personal-1");
             assert_eq!(target.open_url(3), "discord://discord.com/channels/3/9001");
         }
@@ -574,6 +590,7 @@ fn four_tier_routing_aliases_homophones_anti_false_trigger_and_domain_isolation(
         &daemon,
         &clones,
         &aliases,
+        &empty_channels,
         &token,
         None,
         Some("‹ 生产告警排查"),
@@ -765,6 +782,7 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
         session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
         lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
         wakes: Arc::new(crate::daemon::wake::WakeStore::open(&dir.join("state")).unwrap()),
+        image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
         federation: None,
         live: Arc::new(AtomicBool::new(true)),
         stopping: Arc::new(AtomicBool::new(false)),
@@ -834,8 +852,78 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
     assert_eq!(s202, 202);
     assert_eq!(b202["accepted"], true);
     assert_eq!(b202["target"], "🔧 Builder");
+    assert_eq!(b202["target_id"], "builder");
+    assert_eq!(b202["matched_by"], "voice_prefix");
     assert_eq!(b202["route_source"], "voice_prefix");
+    assert_eq!(b202["in_target_channel"], false);
+    assert_eq!(b202["deep_link"], "discord://discord.com/channels/3/200");
     assert_eq!(b202["open_url"], "discord://discord.com/channels/3/200");
+
+    // 3b. JSON `screen_header` hit locks to current channel with `in_target_channel: true`
+    //     even when text starts with another assistant's alias.
+    let hdr_hit = r##"{"text":"Alpha帮我看看配置","screen_header":"# 🔧·工匠","idempotency_key":"idem-hdr-1"}"##;
+    let raw_hdr_hit = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hdr_hit}",
+        hdr_hit.len()
+    );
+    let (sh1, bh1) = send_raw(raw_hdr_hit.as_bytes());
+    assert_eq!(sh1, 202);
+    assert_eq!(bh1["target_id"], "builder");
+    assert_eq!(bh1["matched_by"], "screen_header");
+    assert_eq!(bh1["route_source"], "screen_header");
+    assert_eq!(bh1["in_target_channel"], true);
+    assert_eq!(bh1["deep_link"], "discord://discord.com/channels/3/200");
+
+    // 3c. JSON `screen_header` miss (server name on channel list) falls back smoothly with `in_target_channel: false`.
+    let hdr_miss = r#"{"text":"帮我总结今天安排","screen_header":"My Personal AI Server","idempotency_key":"idem-hdr-2"}"#;
+    let raw_hdr_miss = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{hdr_miss}",
+        hdr_miss.len()
+    );
+    let (sh2, bh2) = send_raw(raw_hdr_miss.as_bytes());
+    assert_eq!(sh2, 202);
+    assert_eq!(bh2["target_id"], "coordinator");
+    assert_eq!(bh2["matched_by"], "default");
+    assert_eq!(bh2["in_target_channel"], false);
+    assert_eq!(bh2["deep_link"], "discord://discord.com/channels/3/100");
+
+    // 3d. Multipart `/v1/ingress/voice` with `screen_header` (and legacy `screen_hint` alias)
+    //     hits `< 50ms` fast path and returns `in_target_channel: true`.
+    let mp_ct = "multipart/form-data; boundary=HDRBOUND";
+    for field_name in ["screen_header", "screen_hint"] {
+        let mut mp = Vec::new();
+        mp.extend_from_slice(
+            format!("--HDRBOUND\r\nContent-Disposition: form-data; name=\"{field_name}\"\r\n\r\n# \u{269b}\u{fe0f}\u{00b7}工匠\r\n").as_bytes(),
+        );
+        mp.extend_from_slice(
+            b"--HDRBOUND\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"voice.m4a\"\r\nContent-Type: audio/m4a\r\n\r\n\x00\x00\x00\x18ftypM4A \x01\x02\x03\x04\r\n--HDRBOUND--\r\n",
+        );
+        let mut raw_mp = format!(
+            "POST /v1/ingress/voice HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: {mp_ct}\r\nContent-Length: {}\r\n\r\n",
+            mp.len()
+        )
+        .into_bytes();
+        raw_mp.extend_from_slice(&mp);
+        let (smp, bmp) = send_raw(&raw_mp);
+        assert_eq!(smp, 202);
+        assert_eq!(bmp["target_id"], "builder");
+        assert_eq!(bmp["matched_by"], "screen_header");
+        assert_eq!(bmp["in_target_channel"], true);
+        assert_eq!(bmp["deep_link"], "discord://discord.com/channels/3/200");
+        assert_eq!(bmp["open_url"], "discord://discord.com/channels/3/200");
+    }
+
+    // 3e. Oversized > 256-char `screen_header` clips cleanly without error or panic.
+    let long_hdr = "x".repeat(400);
+    let long_body = json!({"text": "hello", "screen_header": long_hdr}).to_string();
+    let raw_long = format!(
+        "POST /v1/ingress/text HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{long_body}",
+        long_body.len()
+    );
+    let (slong, blong) = send_raw(raw_long.as_bytes());
+    assert_eq!(slong, 202);
+    assert_eq!(blong["matched_by"], "default");
+    assert_eq!(blong["in_target_channel"], false);
 
     // 4. Replaying same `idempotency_key` returns cached `202` response.
     let (s_dup, b_dup) = send_raw(raw_202.as_bytes());
@@ -851,6 +939,9 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
     let (s403, b403) = send_raw(raw_403.as_bytes());
     assert_eq!(s403, 403);
     assert!(b403.get("open_url").is_none());
+    assert!(b403.get("deep_link").is_none());
+    assert!(b403.get("matched_by").is_none());
+    assert!(b403.get("in_target_channel").is_none());
 
     // 6. Verify > 9.5 MiB attachment skipped and <= 9.5 MiB attached.
     let small_audio = dispatch::IngressAudioInput {
@@ -938,6 +1029,244 @@ fn http_endpoint_enforces_401_zero_leak_415_magic_and_authenticated_202_open_url
     qmap.insert("coordinator".to_owned(), q);
     let hub = crate::desktop_pull::DesktopHub::new(qmap);
     assert!(hub.should_ping_owner_on_reply("coordinator", 888));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn screen_header_exact_emoji_clone_truncation_ambiguity_and_domain_guards() {
+    let dir = unique_dir("screen-hdr");
+    let daemon = build_fixture_daemon(&dir);
+    let clones = CloneRegistry::open(&dir.join("state")).unwrap();
+
+    // Two active personal clones sharing a 4-char prefix ("组织权限") to verify ambiguity guard,
+    // plus one uniquely prefixed active clone and one disallowed work clone.
+    clones
+        .insert(mk_headless_clone(
+            "clone-perm-a",
+            "coordinator",
+            100,
+            9101,
+            "组织权限视图优化",
+            "personal",
+            dir.clone(),
+        ))
+        .unwrap();
+    clones
+        .insert(mk_headless_clone(
+            "clone-perm-b",
+            "coordinator",
+            100,
+            9102,
+            "组织权限审批流改造",
+            "personal",
+            dir.clone(),
+        ))
+        .unwrap();
+    clones
+        .insert(mk_headless_clone(
+            "clone-router",
+            "coordinator",
+            100,
+            9103,
+            "路由器排障专项方案",
+            "personal",
+            dir.clone(),
+        ))
+        .unwrap();
+    clones
+        .insert(mk_headless_clone(
+            "clone-work-priv",
+            "workbot",
+            300,
+            9104,
+            "生产告警排查专项",
+            "work",
+            dir.clone(),
+        ))
+        .unwrap();
+
+    let aliases = daemon.hot_ingress_aliases();
+    let mut channel_names = BTreeMap::new();
+    channel_names.insert(200, "家庭工坊频道".to_owned());
+    let token = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+
+    // 1. Solo route exact matches: display name, actor_key, configured alias, cached channel name,
+    //    leading `#`/Emoji/variation selector/`·`/chevron, and multi-line status bar OCR.
+    for hdr in [
+        "# Builder",
+        "builder",
+        "# \u{269b}\u{fe0f}\u{00b7}工匠",
+        "17:32\n# 🔧·工匠",
+        "‹ # 家庭工坊频道 >",
+        "‹ builder-solo",
+    ] {
+        let hit = resolve_screen_header(&daemon, &clones, &aliases, &channel_names, &token, hdr)
+            .unwrap_or_else(|| panic!("expected solo hit for {hdr:?}"));
+        assert_eq!(hit.actor_or_clone_id(), "builder", "hdr={hdr:?}");
+    }
+
+    // 2. Locking priority: hitting `builder` via `screen_header` MUST NOT be stolen by `voice_prefix`.
+    match resolve_ingress_route(
+        &daemon,
+        &clones,
+        &aliases,
+        &channel_names,
+        &token,
+        None,
+        Some("# 🔧·工匠"),
+        Some("Alpha帮我看看日志"),
+    )
+    .unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            route_source,
+            ..
+        } => {
+            assert_eq!(route_source, "screen_header");
+            assert_eq!(target.actor_or_clone_id(), "builder");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 3. Active clone exact title and mobile ellipsis-truncated prefix hits (`...` / `…`),
+    //    including thread header with parent channel subtitle.
+    for hdr in [
+        "路由器排障专项方案",
+        "‹ 路由器排障专项方案 · 活跃",
+        "路由器排障...",
+        "‹ 路由器排障…",
+        "路由器排障...\n# 👑·Alpha",
+        "组织权限视图...",
+    ] {
+        let expected = if hdr.starts_with("组织权限") {
+            "clone-perm-a"
+        } else {
+            "clone-router"
+        };
+        let hit = resolve_screen_header(&daemon, &clones, &aliases, &channel_names, &token, hdr)
+            .unwrap_or_else(|| panic!("expected clone hit for {hdr:?}"));
+        assert_eq!(hit.actor_or_clone_id(), expected, "hdr={hdr:?}");
+    }
+
+    // 4. Short truncated prefix (`< 4` chars) is safely rejected.
+    assert_eq!(
+        resolve_screen_header(
+            &daemon,
+            &clones,
+            &aliases,
+            &channel_names,
+            &token,
+            "路由器..."
+        ),
+        None
+    );
+
+    // 5. Ambiguous truncated clone prefix (`>= 2` clones share "组织权限") safely falls back.
+    assert_eq!(
+        resolve_screen_header(
+            &daemon,
+            &clones,
+            &aliases,
+            &channel_names,
+            &token,
+            "组织权限..."
+        ),
+        None
+    );
+
+    // 6. Ambiguous solo alias safely falls back (no misroute).
+    let mut ambig_aliases = aliases.clone();
+    ambig_aliases
+        .entry("coordinator".to_owned())
+        .or_default()
+        .push("共用别名".to_owned());
+    ambig_aliases
+        .entry("builder".to_owned())
+        .or_default()
+        .push("共用别名".to_owned());
+    assert_eq!(
+        resolve_screen_header(
+            &daemon,
+            &clones,
+            &ambig_aliases,
+            &channel_names,
+            &token,
+            "# 共用别名"
+        ),
+        None
+    );
+
+    // 7. Channel-list server name misses `screen_header` (even if it contains a bot name!)
+    //    and falls back to `voice_prefix` or `default`.
+    for server_hdr in ["Alpha Server", "我的AI总控服务器"] {
+        assert_eq!(
+            resolve_screen_header(
+                &daemon,
+                &clones,
+                &aliases,
+                &channel_names,
+                &token,
+                server_hdr
+            ),
+            None,
+            "server header must not match: {server_hdr}"
+        );
+    }
+    match resolve_ingress_route(
+        &daemon,
+        &clones,
+        &aliases,
+        &channel_names,
+        &token,
+        None,
+        Some("Alpha Server"),
+        Some("老工帮我查一下路由器"),
+    )
+    .unwrap()
+    {
+        RouteResolution::Matched {
+            target,
+            route_source,
+            ..
+        } => {
+            assert_eq!(route_source, "voice_prefix");
+            assert_eq!(target.actor_or_clone_id(), "builder");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 8. Restricted / forbidden routes and clones are NEVER reachable via `screen_header`.
+    for forbidden_hdr in [
+        "# 🏠·FamilyBot",
+        "familybot",
+        "# 💼·WorkBot",
+        "workbot",
+        "生产告警排查专项",
+        "生产告警...",
+    ] {
+        assert_eq!(
+            resolve_screen_header(
+                &daemon,
+                &clones,
+                &aliases,
+                &channel_names,
+                &token,
+                forbidden_hdr
+            ),
+            None,
+            "forbidden header must return None: {forbidden_hdr}"
+        );
+    }
+
+    // 9. `sanitize_screen_header` strips control chars (keeping `\n`) and caps at 256 chars.
+    let raw = format!("\x07  line1\r\nline2 {}  ", "a".repeat(300));
+    let sanitized = sanitize_screen_header(&raw).unwrap();
+    assert_eq!(sanitized.chars().count(), 256);
+    assert!(sanitized.starts_with("line1\nline2 "));
+    assert!(!sanitized.contains('\x07'));
+    assert!(!sanitized.contains('\r'));
 
     let _ = fs::remove_dir_all(&dir);
 }

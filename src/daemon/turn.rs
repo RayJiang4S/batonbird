@@ -1580,7 +1580,7 @@ pub(crate) fn execute_ingress_headless_turn(
             let _ = super::emit(json!({"ingress_first_step": synth_msg_id, "lane": lane_key}));
         },
     );
-    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _)| {
+    let is_silent_no_reply = run_result.as_ref().is_ok_and(|(out, _, _)| {
         let t = out.text.trim();
         t.is_empty() || t.eq_ignore_ascii_case("NO_REPLY") || t.eq_ignore_ascii_case("SILENT")
     });
@@ -1598,7 +1598,7 @@ pub(crate) fn execute_ingress_headless_turn(
             let _ = ctx.api.trace_finalize_v2(channel, anchor_id, card, v2);
         }
     }
-    let (out, render_engine) = run_result?;
+    let (out, render_engine, model_meta) = run_result?;
     let trimmed = out.text.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("NO_REPLY")
@@ -1607,6 +1607,33 @@ pub(crate) fn execute_ingress_headless_turn(
         super::cockpit::clear_stale_failure_for_channel(channel.get());
         return Ok((trimmed.to_owned(), None));
     }
+    let badge_dec = super::model_badge::BadgeDecoration::with_footer_notice(
+        model_meta.evaluate_badge(
+            &format!("route:{}", ctx.route.spec.lane_key),
+            ctx.daemon
+                .effective_route_model_badge(&ctx.route.spec.lane_key),
+            ctx.daemon.default_locale,
+        ),
+        {
+            let scope_key = format!("route:{}", ctx.route.spec.lane_key);
+            let now = crate::live_trace::now_epoch_secs();
+            ctx.image_guard.record_activity(&scope_key, now);
+            let ov = ctx.overrides.get(&ctx.route.spec.lane_key);
+            super::image_guard::resolve_agy_transcript_for_route(&ctx.route, ov.as_ref()).and_then(
+                |(tp, is_desk)| {
+                    ctx.image_guard.evaluate_reply_footer(
+                        &scope_key,
+                        &tp,
+                        is_desk,
+                        !is_desk && model_meta.engine == ActiveEngine::Agy,
+                        &ctx.daemon.hot_media().image_guard,
+                        ctx.daemon.default_locale,
+                        now,
+                    )
+                },
+            )
+        },
+    );
     let home_dir = crate::platform::paths::user_home_dir();
     let plan = render_for_discord_delivery_with_options(
         trimmed,
@@ -1620,7 +1647,7 @@ pub(crate) fn execute_ingress_headless_turn(
         ctx.daemon.config.delivery.render_diagrams,
     );
     let reply_anchor = echo_msg_id.map(|id| (id, false));
-    let sent_ids = send_standalone_with_options(
+    let sent_ids = send_standalone_with_options_and_decoration(
         &ctx.api,
         channel,
         &plan,
@@ -1628,6 +1655,7 @@ pub(crate) fn execute_ingress_headless_turn(
         None,
         Some(owner.get()),
         reply_anchor,
+        badge_dec.as_ref(),
     )?;
     let first_sent_id = sent_ids.first().copied();
     if let Some(last) = sent_ids.last() {

@@ -1,6 +1,6 @@
 //! Deterministic 0-token 4-tier routing for External Voice Ingress:
 //! 1. Explicit `target` (fail-closed `403` when unknown or outside token ACL)
-//! 2. `screen_hint` (read-only top-bar OCR index, never injected into prompts; ambiguity falls through)
+//! 2. `screen_header` (read-only top-bar OCR index, never injected into prompts; legacy alias `screen_hint`; ambiguity falls through)
 //! 3. `voice_prefix` (position-0 imperative verb or bare vocative alias, blocking `的` & third-person prose)
 //! 4. `default_target` (verified inside token ACL)
 use crate::{
@@ -12,7 +12,8 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-const MAX_SCREEN_HINT_CHARS: usize = 128;
+pub const MAX_SCREEN_HEADER_CHARS: usize = 256;
+pub const MIN_TRUNCATED_CLONE_PREFIX_CHARS: usize = 4;
 
 const FILLER_PREFIXES: &[&str] = &["喂", "哎", "诶", "嗯", "啊", "那个", "请", "麻烦"];
 const ZH_COMMAND_VERBS: &[&str] = &[
@@ -189,22 +190,262 @@ pub fn normalize_match_key(raw: &str) -> String {
         .collect()
 }
 
-fn is_cjk_char(c: char) -> bool {
-    ('\u{4e00}'..='\u{9fff}').contains(&c)
-        || ('\u{3400}'..='\u{4dbf}').contains(&c)
-        || ('\u{3040}'..='\u{30ff}').contains(&c)
+/// Trim, replace non-newline ASCII control chars with spaces, and cap to `MAX_SCREEN_HEADER_CHARS`.
+pub fn sanitize_screen_header(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| {
+            if c == '\r' {
+                None
+            } else if c == '\n' {
+                Some('\n')
+            } else if c.is_control() {
+                Some(' ')
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_SCREEN_HEADER_CHARS).collect())
 }
 
-fn meets_hint_min_length(norm: &str, is_clone: bool) -> bool {
-    let has_cjk = norm.chars().any(is_cjk_char);
-    let len = norm.chars().count();
-    if is_clone {
-        if has_cjk { len >= 3 } else { len >= 4 }
-    } else if has_cjk {
-        len >= 2
-    } else {
-        len >= 3
+fn is_header_chrome_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '#' | '<'
+                | '‹'
+                | '«'
+                | '←'
+                | '>'
+                | '›'
+                | '»'
+                | '|'
+                | '·'
+                | '•'
+                | '・'
+                | '-'
+                | '_'
+                | ':'
+                | '：'
+                | '/'
+                | '—'
+                | '–'
+        )
+}
+
+fn strip_header_chrome(raw: &str) -> &str {
+    raw.trim_matches(is_header_chrome_char)
+}
+
+fn extract_truncated_prefix(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '>' | '›' | '»'));
+    let has_ellipsis = trimmed.ends_with("...")
+        || trimmed.ends_with('…')
+        || trimmed.ends_with('⋯')
+        || trimmed.ends_with("..");
+    if !has_ellipsis {
+        return None;
     }
+    let without_dots = trimmed.trim_end_matches(['.', '…', '⋯']);
+    let core = strip_header_chrome(without_dots);
+    let norm = normalize_match_key(core);
+    (norm.chars().count() >= MIN_TRUNCATED_CLONE_PREFIX_CHARS).then_some(norm)
+}
+
+fn push_unique(out: &mut Vec<String>, val: String) {
+    if !val.is_empty() && !out.contains(&val) {
+        out.push(val);
+    }
+}
+
+fn split_ui_separator_segments(line: &str) -> Vec<&str> {
+    let mut parts = vec![line];
+    for sep in [" · ", " • ", " | ", " — ", "  "] {
+        let mut next = Vec::new();
+        for p in parts {
+            for piece in p.split(sep) {
+                let t = piece.trim();
+                if !t.is_empty() {
+                    next.push(t);
+                }
+            }
+        }
+        parts = next;
+    }
+    parts
+}
+
+fn extract_header_segments(cleaned: &str) -> (Vec<String>, Vec<String>) {
+    let mut exact_norms = Vec::new();
+    let mut truncated_prefixes = Vec::new();
+    let mut push_candidate = |frag: &str| {
+        let norm = normalize_match_key(strip_header_chrome(frag));
+        if norm.chars().count() >= 2 {
+            push_unique(&mut exact_norms, norm);
+        }
+        if let Some(pref) = extract_truncated_prefix(frag) {
+            push_unique(&mut truncated_prefixes, pref);
+        }
+    };
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        push_candidate(line);
+        if let Some((_, after_hash)) = line.split_once('#') {
+            push_candidate(after_hash);
+            for seg in split_ui_separator_segments(after_hash) {
+                push_candidate(seg);
+            }
+        }
+        for seg in split_ui_separator_segments(line) {
+            push_candidate(seg);
+        }
+    }
+    (exact_norms, truncated_prefixes)
+}
+
+fn target_dedupe_key(t: &ResolvedIngressTarget) -> &str {
+    match t {
+        ResolvedIngressTarget::SoloRoute { lane_key, .. } => lane_key,
+        ResolvedIngressTarget::ActiveClone { clone_id, .. } => clone_id,
+    }
+}
+
+fn push_ranked_match<'a>(
+    best_len: &mut usize,
+    matches: &mut Vec<&'a ResolvedIngressTarget>,
+    cand: &'a ResolvedIngressTarget,
+    match_len: usize,
+) {
+    let key = target_dedupe_key(cand);
+    if match_len > *best_len {
+        *best_len = match_len;
+        matches.clear();
+        matches.push(cand);
+    } else if match_len == *best_len && !matches.iter().any(|m| target_dedupe_key(m) == key) {
+        matches.push(cand);
+    }
+}
+
+/// Resolve a sanitized read-only Discord top-bar OCR `screen_header` against:
+/// 1. Active unrestricted Clone Threads (exact title match, then unique `>= 4`-char truncated prefix);
+/// 2. Active unrestricted `PrivateSolo` routes (exact normalized match on `display_name`,
+///    `actor_key`, `lane_key`, cached Discord channel display name, and hot-reloaded `aliases`).
+///
+/// Strictly avoids loose substring matching on solo routes so server names on Discord's channel
+/// list screen never falsely match. Returns `None` on zero matches or ambiguity.
+pub fn resolve_screen_header(
+    daemon: &ValidatedDaemon,
+    clones: &CloneRegistry,
+    aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
+    token: &IngressTokenConfig,
+    raw_header: &str,
+) -> Option<ResolvedIngressTarget> {
+    let cleaned = sanitize_screen_header(raw_header)?;
+    let (exact_norms, truncated_prefixes) = extract_header_segments(&cleaned);
+    if exact_norms.is_empty() && truncated_prefixes.is_empty() {
+        return None;
+    }
+
+    // Step A: Active clones — exact normalized title match.
+    let active_clones: Vec<ResolvedIngressTarget> = collect_active_clone_targets(clones)
+        .into_iter()
+        .filter(|t| is_target_allowed_for_token(t, token))
+        .collect();
+    let mut best_exact_len = 0usize;
+    let mut exact_clone_matches: Vec<&ResolvedIngressTarget> = Vec::new();
+    for t in &active_clones {
+        let tn = normalize_match_key(t.display_name());
+        if tn.chars().count() < 2 {
+            continue;
+        }
+        if exact_norms.iter().any(|seg| seg == &tn) {
+            push_ranked_match(
+                &mut best_exact_len,
+                &mut exact_clone_matches,
+                t,
+                tn.chars().count(),
+            );
+        }
+    }
+    if exact_clone_matches.len() == 1 {
+        return Some(exact_clone_matches[0].clone());
+    }
+    if exact_clone_matches.len() >= 2 {
+        return None;
+    }
+
+    // Step B: Active clones — unique mobile ellipsis-truncated prefix match (`>= 4` chars).
+    if !truncated_prefixes.is_empty() {
+        let mut best_pref_len = 0usize;
+        let mut pref_clone_matches: Vec<&ResolvedIngressTarget> = Vec::new();
+        for t in &active_clones {
+            let tn = normalize_match_key(t.display_name());
+            if tn.chars().count() < MIN_TRUNCATED_CLONE_PREFIX_CHARS {
+                continue;
+            }
+            for pref in &truncated_prefixes {
+                if pref.chars().count() >= MIN_TRUNCATED_CLONE_PREFIX_CHARS && tn.starts_with(pref)
+                {
+                    push_ranked_match(
+                        &mut best_pref_len,
+                        &mut pref_clone_matches,
+                        t,
+                        pref.chars().count(),
+                    );
+                }
+            }
+        }
+        if pref_clone_matches.len() == 1 {
+            return Some(pref_clone_matches[0].clone());
+        }
+        if pref_clone_matches.len() >= 2 {
+            return None;
+        }
+    }
+
+    // Step C: Active unrestricted `PrivateSolo` routes — exact normalized match only.
+    let solo_targets: Vec<ResolvedIngressTarget> = collect_active_solo_targets(daemon)
+        .into_iter()
+        .filter(|t| is_target_allowed_for_token(t, token))
+        .collect();
+    let mut best_solo_len = 0usize;
+    let mut solo_matches: Vec<&ResolvedIngressTarget> = Vec::new();
+    for t in &solo_targets {
+        let mut candidates = vec![
+            t.display_name().to_owned(),
+            t.actor_or_clone_id().to_owned(),
+        ];
+        if let ResolvedIngressTarget::SoloRoute { lane_key, .. } = t {
+            candidates.push(lane_key.clone());
+        }
+        if let Some(ch_name) = channel_names.get(&t.channel_id()) {
+            candidates.push(ch_name.clone());
+        }
+        if let Some(extra) = aliases.get(t.actor_or_clone_id()) {
+            candidates.extend(extra.iter().cloned());
+        }
+        for cand in candidates {
+            let cn = normalize_match_key(&cand);
+            if cn.chars().count() < 2 {
+                continue;
+            }
+            if exact_norms.iter().any(|seg| seg == &cn) {
+                push_ranked_match(&mut best_solo_len, &mut solo_matches, t, cn.chars().count());
+            }
+        }
+    }
+    (solo_matches.len() == 1).then(|| solo_matches[0].clone())
 }
 
 fn collect_active_solo_targets(daemon: &ValidatedDaemon) -> Vec<ResolvedIngressTarget> {
@@ -273,93 +514,6 @@ pub fn resolve_explicit_target(
                 .map(|c| clone_to_target(&c))
         })?;
     is_target_allowed_for_token(&found, token).then_some(found)
-}
-
-/// Resolve a sanitized read-only OCR `screen_hint` against active clones (preferred) and solo routes.
-/// Returns `None` on zero matches or ambiguity (`>= 2` equally ranked distinct targets).
-pub fn resolve_screen_hint(
-    daemon: &ValidatedDaemon,
-    clones: &CloneRegistry,
-    aliases: &BTreeMap<String, Vec<String>>,
-    token: &IngressTokenConfig,
-    raw_hint: &str,
-) -> Option<ResolvedIngressTarget> {
-    let clipped: String = raw_hint
-        .trim()
-        .chars()
-        .take(MAX_SCREEN_HINT_CHARS)
-        .collect();
-    let hint_norm = normalize_match_key(&clipped);
-    if hint_norm.chars().count() < 2 {
-        return None;
-    }
-
-    // 1. Active clones first (exact or longest unambiguous substring).
-    let active_clones: Vec<ResolvedIngressTarget> = collect_active_clone_targets(clones)
-        .into_iter()
-        .filter(|t| is_target_allowed_for_token(t, token))
-        .collect();
-    let mut best_clone_len = 0usize;
-    let mut clone_matches: Vec<&ResolvedIngressTarget> = Vec::new();
-    for t in &active_clones {
-        let tn = normalize_match_key(t.display_name());
-        if !meets_hint_min_length(&tn, true) {
-            continue;
-        }
-        if hint_norm == tn || hint_norm.contains(&tn) {
-            let l = tn.chars().count();
-            if l > best_clone_len {
-                best_clone_len = l;
-                clone_matches.clear();
-                clone_matches.push(t);
-            } else if l == best_clone_len {
-                clone_matches.push(t);
-            }
-        }
-    }
-    if clone_matches.len() == 1 {
-        return Some(clone_matches[0].clone());
-    }
-    if clone_matches.len() >= 2 {
-        return None;
-    }
-
-    // 2. Solo routes (display name + actor key + hot-reloaded aliases).
-    let solo_targets: Vec<ResolvedIngressTarget> = collect_active_solo_targets(daemon)
-        .into_iter()
-        .filter(|t| is_target_allowed_for_token(t, token))
-        .collect();
-    let mut best_solo_len = 0usize;
-    let mut solo_matches: Vec<&ResolvedIngressTarget> = Vec::new();
-    for t in &solo_targets {
-        let mut candidates = vec![
-            t.display_name().to_owned(),
-            t.actor_or_clone_id().to_owned(),
-        ];
-        if let Some(extra) = aliases.get(t.actor_or_clone_id()) {
-            candidates.extend(extra.iter().cloned());
-        }
-        let mut longest_for_target = 0usize;
-        for cand in candidates {
-            let cn = normalize_match_key(&cand);
-            if !meets_hint_min_length(&cn, false) {
-                continue;
-            }
-            if hint_norm == cn || hint_norm.contains(&cn) {
-                longest_for_target = longest_for_target.max(cn.chars().count());
-            }
-        }
-        if longest_for_target > 0 {
-            if longest_for_target > best_solo_len {
-                best_solo_len = longest_for_target;
-                solo_matches.clear();
-                solo_matches.push(t);
-            } else if longest_for_target == best_solo_len {
-                solo_matches.push(t);
-            }
-        }
-    }
-    (solo_matches.len() == 1).then(|| solo_matches[0].clone())
 }
 
 fn strip_leading_fillers(raw: &str) -> &str {
@@ -532,9 +686,10 @@ pub fn resolve_ingress_route(
     daemon: &ValidatedDaemon,
     clones: &CloneRegistry,
     aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
     token: &IngressTokenConfig,
     explicit_target: Option<&str>,
-    screen_hint: Option<&str>,
+    screen_header: Option<&str>,
     transcript: Option<&str>,
 ) -> Option<RouteResolution> {
     if let Some(raw_target) = explicit_target.map(str::trim).filter(|s| !s.is_empty()) {
@@ -547,12 +702,13 @@ pub fn resolve_ingress_route(
             None => Some(RouteResolution::ExplicitForbidden),
         };
     }
-    if let Some(hint) = screen_hint.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(target) = resolve_screen_hint(daemon, clones, aliases, token, hint)
+    if let Some(header) = screen_header.and_then(sanitize_screen_header)
+        && let Some(target) =
+            resolve_screen_header(daemon, clones, aliases, channel_names, token, &header)
     {
         return Some(RouteResolution::Matched {
             target,
-            route_source: "screen_hint",
+            route_source: "screen_header",
             stripped_text: None,
         });
     }

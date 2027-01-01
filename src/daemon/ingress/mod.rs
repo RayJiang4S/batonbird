@@ -1,8 +1,9 @@
 //! Optional loopback-only External Voice & Text Ingress (`POST /v1/ingress/voice`, `/v1/ingress/text`).
 //!
 //! Zero new Rust crates, zero Cloudflare coupling, strict Blind Drop (`202 Accepted` with
-//! `open_url` only after Bearer authentication), container magic-byte sniffing, persistent
-//! daily budget / 50% soft warning / 100% circuit breaker, and full `trust_domain` isolation.
+//! `deep_link`/`open_url`, `matched_by`, and `in_target_channel` only after Bearer authentication),
+//! container magic-byte sniffing, persistent daily budget / 50% soft warning / 100% circuit breaker,
+//! and full `trust_domain` isolation.
 pub(crate) mod auth;
 pub(crate) mod dispatch;
 pub(crate) mod router;
@@ -123,7 +124,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Pure-Rust bounded `multipart/form-data` parser preserving UTF-8 fields (e.g. `screen_hint`).
+/// Pure-Rust bounded `multipart/form-data` parser preserving UTF-8 fields (e.g. `screen_header`).
 pub(crate) fn parse_multipart_form(content_type: &str, body: &[u8]) -> Result<ParsedMultipart> {
     let boundary = extract_multipart_boundary(content_type).ok_or("bad_multipart_boundary")?;
     let delim = format!("--{boundary}");
@@ -194,6 +195,7 @@ pub(crate) struct IngressServerState {
     pub(crate) limiter: IngressLimiter,
     pub(crate) idempotency: IdempotencyCache,
     pub(crate) auth_burst: AuthBurstTracker,
+    pub(crate) channel_names: Arc<std::sync::RwLock<BTreeMap<u64, String>>>,
     pub(crate) active_conns: Arc<AtomicUsize>,
     pub(crate) next_req_id: AtomicU64,
 }
@@ -212,9 +214,17 @@ impl IngressServerState {
             limiter,
             idempotency: IdempotencyCache::default(),
             auth_burst: AuthBurstTracker::new(),
+            channel_names: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             active_conns: Arc::new(AtomicUsize::new(0)),
             next_req_id: AtomicU64::new(1),
         })
+    }
+
+    pub(crate) fn channel_names_snapshot(&self) -> BTreeMap<u64, String> {
+        self.channel_names
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     fn alloc_request_id(&self) -> String {
@@ -381,6 +391,27 @@ fn header_ascii_opt(headers: &BTreeMap<String, String>, key: &str) -> Option<Str
         .map(str::to_owned)
 }
 
+fn build_accepted_response(
+    req_id: &str,
+    target: &router::ResolvedIngressTarget,
+    route_source: &str,
+    guild_id: u64,
+) -> Value {
+    let url = target.open_url(guild_id);
+    let in_target_channel = route_source == "screen_header";
+    json!({
+        "accepted": true,
+        "id": req_id,
+        "target": target.display_name(),
+        "target_id": target.actor_or_clone_id(),
+        "matched_by": route_source,
+        "route_source": route_source,
+        "in_target_channel": in_target_channel,
+        "deep_link": url,
+        "open_url": url,
+    })
+}
+
 fn dispatch_with_optional_wait(
     state: Arc<IngressServerState>,
     job: IngressDispatchJob,
@@ -392,13 +423,7 @@ fn dispatch_with_optional_wait(
     let immediate_known = job.pre_resolved.as_ref().map(|(t, src)| (t.clone(), *src));
 
     if let Some((target, route_source)) = immediate_known {
-        let resp = json!({
-            "accepted": true,
-            "id": req_id,
-            "target": target.display_name(),
-            "route_source": route_source,
-            "open_url": target.open_url(guild_id),
-        });
+        let resp = build_accepted_response(&req_id, &target, route_source, guild_id);
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
         let _ = thread::Builder::new()
@@ -410,13 +435,7 @@ fn dispatch_with_optional_wait(
     }
 
     if wait_route_ms == 0 {
-        let resp = json!({
-            "accepted": true,
-            "id": req_id,
-            "target": fallback_target.display_name(),
-            "route_source": "deferred",
-            "open_url": fallback_target.open_url(guild_id),
-        });
+        let resp = build_accepted_response(&req_id, &fallback_target, "deferred", guild_id);
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
         let _ = thread::Builder::new()
@@ -465,27 +484,13 @@ fn dispatch_with_optional_wait(
     };
 
     match outcome {
-        Some((Some(target), route_source)) => json!({
-            "accepted": true,
-            "id": req_id,
-            "target": target.display_name(),
-            "route_source": route_source,
-            "open_url": target.open_url(guild_id),
-        }),
-        Some((None, reason)) => json!({
-            "accepted": true,
-            "id": req_id,
-            "target": fallback_target.display_name(),
-            "route_source": reason,
-            "open_url": fallback_target.open_url(guild_id),
-        }),
-        None => json!({
-            "accepted": true,
-            "id": req_id,
-            "target": fallback_target.display_name(),
-            "route_source": "timeout_fallback",
-            "open_url": fallback_target.open_url(guild_id),
-        }),
+        Some((Some(target), route_source)) => {
+            build_accepted_response(&req_id, &target, route_source, guild_id)
+        }
+        Some((None, reason)) => {
+            build_accepted_response(&req_id, &fallback_target, reason, guild_id)
+        }
+        None => build_accepted_response(&req_id, &fallback_target, "timeout_fallback", guild_id),
     }
 }
 
@@ -597,6 +602,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         return;
     };
     let aliases = state.ctx.daemon.hot_ingress_aliases();
+    let channel_names = state.channel_names_snapshot();
     let limits = state.ctx.daemon.hot_ingress_limits_for_token(&token.id);
     let hdr_idem = header_ascii_opt(&headers, "idempotency-key");
     let hdr_target = header_ascii_opt(&headers, "x-batonbird-target");
@@ -649,11 +655,14 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or(hdr_target);
-        let screen_hint = payload["screen_hint"]
+        let screen_header = payload["screen_header"]
             .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .and_then(router::sanitize_screen_header)
+            .or_else(|| {
+                payload["screen_hint"]
+                    .as_str()
+                    .and_then(router::sanitize_screen_header)
+            });
         let wait_ms = payload["wait_route_ms"]
             .as_u64()
             .or(hdr_wait)
@@ -664,9 +673,10 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             &state.ctx.daemon,
             &state.ctx.clones,
             &aliases,
+            &channel_names,
             &token,
             explicit_target.as_deref(),
-            screen_hint.as_deref(),
+            screen_header.as_deref(),
             Some(text),
         );
         let (pre_resolved, route_source, eff_text) = match resolution {
@@ -715,7 +725,8 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             request_id: req_id,
             token: token.clone(),
             explicit_target,
-            screen_hint,
+            screen_header,
+            channel_names,
             direct_text: Some(eff_text),
             audio: None,
             pre_resolved,
@@ -734,7 +745,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
 
     // `POST /v1/ingress/voice` (`multipart/form-data` or raw `audio/*`).
     let lower_ct = content_type.to_ascii_lowercase();
-    let (audio_bytes, raw_filename, explicit_target, screen_hint, idem_key, wait_ms) =
+    let (audio_bytes, raw_filename, explicit_target, screen_header, idem_key, wait_ms) =
         if lower_ct.trim_start().starts_with("multipart/form-data") {
             let Ok(form) = parse_multipart_form(content_type, &body) else {
                 write_json_response(&mut stream, 400, None, &json!({"error": "bad_multipart"}));
@@ -750,11 +761,15 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                 .filter(|s| !s.is_empty())
                 .cloned()
                 .or(hdr_target);
-            let hint = form
+            let header = form
                 .fields
-                .get("screen_hint")
-                .filter(|s| !s.is_empty())
-                .cloned();
+                .get("screen_header")
+                .and_then(|s| router::sanitize_screen_header(s))
+                .or_else(|| {
+                    form.fields
+                        .get("screen_hint")
+                        .and_then(|s| router::sanitize_screen_header(s))
+                });
             let idem = form
                 .fields
                 .get("idempotency_key")
@@ -768,7 +783,7 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                 .or(hdr_wait)
                 .unwrap_or(default_wait)
                 .min(crate::daemon_config::MAX_INGRESS_WAIT_ROUTE_MS);
-            (ab, form.audio_filename, tgt, hint, idem, wait)
+            (ab, form.audio_filename, tgt, header, idem, wait)
         } else if lower_ct.trim_start().starts_with("audio/") {
             let wait = hdr_wait
                 .unwrap_or(default_wait)
@@ -809,12 +824,13 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         return;
     }
 
-    // Fast pre-check explicit target / screen_hint before consuming budget.
+    // Fast pre-check explicit target / screen_header before consuming budget.
     let pre_resolved = if explicit_target.is_some() {
         match resolve_ingress_route(
             &state.ctx.daemon,
             &state.ctx.clones,
             &aliases,
+            &channel_names,
             &token,
             explicit_target.as_deref(),
             None,
@@ -830,9 +846,16 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                 return;
             }
         }
-    } else if let Some(ref hint) = screen_hint {
-        router::resolve_screen_hint(&state.ctx.daemon, &state.ctx.clones, &aliases, &token, hint)
-            .map(|t| (t, "screen_hint"))
+    } else if let Some(ref header) = screen_header {
+        router::resolve_screen_header(
+            &state.ctx.daemon,
+            &state.ctx.clones,
+            &aliases,
+            &channel_names,
+            &token,
+            header,
+        )
+        .map(|t| (t, "screen_header"))
     } else {
         None
     };
@@ -890,7 +913,8 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         request_id: req_id,
         token: token.clone(),
         explicit_target,
-        screen_hint,
+        screen_header,
+        channel_names,
         direct_text: None,
         audio: Some(IngressAudioInput {
             temp_path,
@@ -938,6 +962,35 @@ pub(crate) fn spawn_ingress_server(
     let _ = crate::daemon::emit(json!({
         "ingress_listening": bound_addr.to_string(),
     }));
+    // Best-effort non-blocking discovery of Discord channel display names for `screen_header`.
+    let names_ctx = Arc::clone(&state.ctx);
+    let names_map = Arc::clone(&state.channel_names);
+    let _ = thread::Builder::new()
+        .name("ingress-chan-names".to_owned())
+        .spawn(move || {
+            let mut fetched = BTreeMap::new();
+            for route in &names_ctx.daemon.routes {
+                if route.spec.mode != crate::daemon_config::LaneMode::Active
+                    || !matches!(
+                        route.spec.surface,
+                        crate::daemon_config::RouteSurfaceSpec::PrivateSolo
+                    )
+                    || crate::collab::is_restricted_shared_domain(&route.spec.trust_domain)
+                {
+                    continue;
+                }
+                if let Some(api) = names_ctx.clients.get(&route.bot.actor_key)
+                    && let Some(name) = api.fetch_channel_name(route.spec.channel)
+                {
+                    fetched.insert(route.spec.channel.get(), name);
+                }
+            }
+            if !fetched.is_empty()
+                && let Ok(mut g) = names_map.write()
+            {
+                g.extend(fetched);
+            }
+        });
     let stop_bg = Arc::clone(&stopping);
     let handle = thread::Builder::new()
         .name("ingress-http".to_owned())

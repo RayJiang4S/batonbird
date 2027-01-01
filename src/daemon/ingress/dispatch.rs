@@ -46,7 +46,8 @@ pub(crate) struct IngressDispatchJob {
     pub(crate) request_id: String,
     pub(crate) token: IngressTokenConfig,
     pub(crate) explicit_target: Option<String>,
-    pub(crate) screen_hint: Option<String>,
+    pub(crate) screen_header: Option<String>,
+    pub(crate) channel_names: std::collections::BTreeMap<u64, String>,
     pub(crate) direct_text: Option<String>,
     pub(crate) audio: Option<IngressAudioInput>,
     pub(crate) pre_resolved: Option<(ResolvedIngressTarget, &'static str)>,
@@ -424,9 +425,10 @@ pub(crate) fn process_ingress_job(
             &ctx.daemon,
             &ctx.clones,
             &aliases,
+            &job.channel_names,
             &job.token,
             job.explicit_target.as_deref(),
-            job.screen_hint.as_deref(),
+            job.screen_header.as_deref(),
             Some(&raw_text),
         ) {
             Some(RouteResolution::Matched {

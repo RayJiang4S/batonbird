@@ -166,3 +166,17 @@ Key boundaries:
 - **Fail-closed ACLs & single-hop safety**: Tokens must explicitly include the remote trust domain (e.g., `"company"`) in `allowed_trust_domains`; restricted shared domains are always denied. Forwarded RPCs require `SameOwner` peer trust, `forwarded: true && hop == 1`, matching `channel_id`, and `10`-minute idempotency deduplication on the spoke.
 - **Bounded audio & strict retention isolation**: The Hub terminates auth, rate limits, and STT, capping forwarded audio at `4 MiB` (`6 MiB` RPC body limit). Oversized payloads downgrade to text-only (`audio_dropped: true`) before entering the tunnel so active WebSocket sessions never disconnect. Audio targeted at a remote node is **never** written into the Hub's personal `media.retain_dir` (even on STT disabled/failed); only the spoke archives received audio locally when its own `media.retain_media` / `media.retain_dir` is enabled.
 - **Offline alerts**: If the target remote node is offline or unreachable, the Hub returns `matched_by: "remote_offline"` (without queueing blind retries) and emits an L1 alert to the owner in the token's default channel.
+
+## 8. Naming Fitness Lint & Dry-Run Header Probing (`v0.24.3`)
+
+Naming convention: **Solo bots keep `#emoji·name` and are never warned for a single leading emoji.** Clone Threads prefer plain-text start, `>=4` normalized chars, distinctive prefix first, and no duplicates.
+
+- **Non-blocking `name_warnings[]`**: returned on `batonbird clone spawn`, `batonbird clone rename`, `batonbird reload`, `--offline-check`, and `--check` (omitted when empty; never blocks operator actions).
+  - Clone Thread codes: `duplicate_active_clone_name`, `too_short_for_ocr`, `leading_emoji_or_symbol`, `truncated_prefix_collision` (first ~22 display columns / ~11 fullwidth chars on the same parent channel), `solo_or_alias_collision`.
+  - Alias-only codes: `alias_empty_or_too_short` (`<2` normalized chars), `duplicate_ingress_alias` (cross-target conflict).
+- **Single-source-of-truth dry-run CLI**:
+  ```sh
+  batonbird ingress test-header "CloneTitle"$'\n'"#parent-channel" --json
+  printf '%s\n' "CloneTitle" "#parent-channel" | batonbird ingress test-header --stdin --token phone-personal --json
+  ```
+  Runs over local IPC (`<5ms`, zero Discord calls, zero LLM tokens) directly against the live daemon's `resolve_screen_header_with_remotes_diag` (including synced `TopologySync` remote routes/clones, hot-reloaded `ingress.aliases`, and discovered `channel_names`). Returns `ok`, `token_id`, `matched`, `target_id`, `target_kind` (`solo|clone|remote_solo|remote_clone`), `channel_id`, `hdr_present`, `hdr_lines`, `hdr_thread`, `hdr_hit`, `hdr_remote_hint`, and `remote_clones_seen`. When `--token` is omitted, defaults to the first configured token.

@@ -2923,6 +2923,7 @@ mod tests {
             ingress_token_limits: std::collections::BTreeMap::new(),
             ingress_echo_audio: true,
             ingress_wait_route_ms: crate::daemon_config::DEFAULT_INGRESS_WAIT_ROUTE_MS,
+            ingress_channel_names: std::collections::BTreeMap::new(),
         };
         hot_state.disabled_quota_pools.clear();
         let hot = Arc::new(RwLock::new(hot_state));

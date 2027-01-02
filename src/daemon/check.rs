@@ -311,6 +311,14 @@ pub(crate) fn offline_check(config_path: &Path) -> Result<Value> {
     }
     let mut summary = summarize_counts(&daemon, probes.len());
     summary["daemon_offline_check"] = json!(true);
+    let active_clones = super::clone::load_active_clones_readonly(&daemon.config.state_dir);
+    let aliases = daemon.hot_ingress_aliases();
+    let empty_names = std::collections::BTreeMap::new();
+    let name_warnings =
+        super::ingress::lint::lint_all_names(&daemon, &active_clones, &[], &aliases, &empty_names);
+    if !name_warnings.is_empty() {
+        summary["name_warnings"] = json!(name_warnings);
+    }
     Ok(summary)
 }
 
@@ -367,6 +375,14 @@ pub(crate) fn live_check(config_path: &Path) -> Result<Value> {
     summary["daemon_check"] = json!(true);
     summary["identity"] = json!(true);
     summary["scope"] = json!(true);
+    let active_clones = super::clone::load_active_clones_readonly(&daemon.config.state_dir);
+    let aliases = daemon.hot_ingress_aliases();
+    let empty_names = std::collections::BTreeMap::new();
+    let name_warnings =
+        super::ingress::lint::lint_all_names(&daemon, &active_clones, &[], &aliases, &empty_names);
+    if !name_warnings.is_empty() {
+        summary["name_warnings"] = json!(name_warnings);
+    }
     Ok(summary)
 }
 

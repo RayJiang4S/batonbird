@@ -392,6 +392,11 @@ pub enum DesktopIpcRequest {
         headless_only: bool,
     },
     Reload,
+    IngressTestHeader {
+        header: String,
+        #[serde(default)]
+        token_id: Option<String>,
+    },
     Shutdown {
         #[serde(default)]
         grace_secs: Option<u64>,

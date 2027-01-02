@@ -446,6 +446,23 @@ fn start() -> Result<()> {
                 Err("members_failed")
             }
         }
+        "ingress" => {
+            let (socket, req, as_json) = cli::parse_cli_ingress_command(&args)?;
+            let resp = ipc_call(&socket, &req)?;
+            if as_json {
+                emit(resp.clone())?;
+            } else {
+                let mut out = io::stdout().lock();
+                writeln!(out, "{}", cli::format_ingress_test_header_human(&resp))
+                    .and_then(|_| out.flush())
+                    .map_err(|_| "operator")?;
+            }
+            if resp["ok"] == true {
+                Ok(())
+            } else {
+                Err("ingress_failed")
+            }
+        }
         "cockpit" => {
             let (socket, target, all, as_json) = cli::parse_cli_cockpit_args(&args)?;
             let resp = ipc_call(&socket, &DesktopIpcRequest::CockpitSeen { target, all })?;

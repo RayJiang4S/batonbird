@@ -1801,6 +1801,7 @@ pub(crate) struct HotDaemonState {
     pub(crate) ingress_token_limits: BTreeMap<String, Option<IngressRateLimitConfig>>,
     pub(crate) ingress_echo_audio: bool,
     pub(crate) ingress_wait_route_ms: u64,
+    pub(crate) ingress_channel_names: BTreeMap<u64, String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -2608,6 +2609,7 @@ impl ValidatedDaemon {
             ingress_token_limits,
             ingress_echo_audio,
             ingress_wait_route_ms,
+            ingress_channel_names: BTreeMap::new(),
         }));
         let compiled = Self {
             config: cfg,
@@ -2921,6 +2923,22 @@ impl ValidatedDaemon {
                     .map(|c| c.default_wait_route_ms)
                     .unwrap_or(DEFAULT_INGRESS_WAIT_ROUTE_MS)
             })
+    }
+
+    pub(crate) fn update_ingress_channel_names(&self, names: BTreeMap<u64, String>) {
+        if names.is_empty() {
+            return;
+        }
+        if let Ok(mut h) = self.hot.write() {
+            h.ingress_channel_names.extend(names);
+        }
+    }
+
+    pub(crate) fn ingress_channel_names_snapshot(&self) -> BTreeMap<u64, String> {
+        self.hot
+            .read()
+            .map(|h| h.ingress_channel_names.clone())
+            .unwrap_or_default()
     }
 
     /// Sanitized audit summary of optional `ingress` configuration (zero secrets or tokens).

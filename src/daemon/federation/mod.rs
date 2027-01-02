@@ -266,6 +266,13 @@ impl FederationManager {
         }
     }
 
+    pub(crate) fn local_channel_names_snapshot(&self) -> BTreeMap<u64, String> {
+        self.local_channel_names
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn local_channel_name(&self, channel_id: u64) -> Option<String> {
         self.local_channel_names
             .read()
@@ -1325,6 +1332,7 @@ pub(crate) fn spawn_channel_name_discovery(
                 }
             }
             if !fetched.is_empty() {
+                ctx.daemon.update_ingress_channel_names(fetched.clone());
                 fed.update_local_channel_names(fetched);
             }
         });

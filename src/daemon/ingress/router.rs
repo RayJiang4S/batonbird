@@ -624,7 +624,7 @@ pub(crate) fn count_allowed_remote_clones(
     count
 }
 
-fn collect_all_routable_solo_targets(
+pub(super) fn collect_all_routable_solo_targets(
     daemon: &ValidatedDaemon,
     remote_nodes: &[SameOwnerNodeProjection],
 ) -> (Vec<ResolvedIngressTarget>, BTreeSet<String>) {
@@ -905,7 +905,7 @@ fn extract_header_segments_from_lines(
     (exact_norms, truncated_prefixes, hash_exact_norms)
 }
 
-fn solo_target_candidates(
+pub(super) fn solo_target_candidates(
     t: &ResolvedIngressTarget,
     local_actors: &BTreeSet<String>,
     aliases: &BTreeMap<String, Vec<String>>,

@@ -2,6 +2,17 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.24.3`
+
+- **Non-blocking 0-token naming fitness lint (`src/daemon/ingress/lint.rs`, `src/daemon/clone.rs`, `src/daemon/check.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/cli.rs`)**:
+  - Emit structured `name_warnings[]` (omitted when empty via `skip_serializing_if` semantics) on `clone spawn`, `clone rename`, `reload`, `--offline-check`, and `--check` without ever blocking operator actions.
+  - Clone Thread checks: `duplicate_active_clone_name` (same `owner_bot` or same `parent_channel`, including synced `same_owner` remote clones), `too_short_for_ocr` (`< 4` normalized chars), `leading_emoji_or_symbol` (non-alphanumeric leading char), `truncated_prefix_collision` (first `~22` display columns / `~11` fullwidth chars colliding on the same parent channel), and `solo_or_alias_collision` (matching a routable solo bot/channel/alias).
+  - Solo bots keep `#emoji·name` and are NEVER warned for single leading emojis; `ingress.aliases` is checked solely for `alias_empty_or_too_short` (`< 2` normalized chars) and cross-target `duplicate_ingress_alias`.
+  - Add read-only `load_active_clones_readonly` for `--offline-check` and `--check` so disk state is never mutated.
+- **Single-source-of-truth dry-run CLI `batonbird ingress test-header` (`src/desktop_pull/ipc.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/cli.rs`, `src/daemon/mod.rs`, `src/daemon_config.rs`, `src/daemon/federation/mod.rs`, `src/daemon/ingress/mod.rs`)**:
+  - Persist discovered Discord channel display names inside `HotDaemonState.ingress_channel_names` (preserved across `reload`).
+  - Add `batonbird ingress test-header [<ocr_text>] [--stdin] [--token <id>] [--socket <path>] [--json]` running over local IPC (`<5ms`, zero Discord calls, zero LLM tokens) directly against live `resolve_screen_header_with_remotes_diag`, returning `ok`, `matched`, `target_id`, `target_kind` (`solo|clone|remote_solo|remote_clone`), `channel_id`, `hdr_present`, `hdr_lines`, `hdr_thread`, `hdr_hit`, `hdr_remote_hint`, and `remote_clones_seen` (defaulting to the first configured token when `--token` is omitted, returning structured errors when ingress is disabled or `--token` is missing).
+
 ## `v0.24.2`
 
 - **Mobile no-`#` Thread header isolation, active-clone icon OCR stripping & safe diagnostics (`src/daemon/ingress/router.rs`, `src/daemon/ingress/dispatch.rs`, `docs/recipes/external-voice-ingress.md`)**:

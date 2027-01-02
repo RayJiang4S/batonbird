@@ -173,6 +173,11 @@ pub(crate) fn format_reload_human(resp: &Value) -> String {
     if !restart.is_empty() {
         msg.push_str(&format!(" restart_required=[{restart}]"));
     }
+    if let Some(warns) = resp["name_warnings"].as_array()
+        && !warns.is_empty()
+    {
+        msg.push_str(&format!(" name_warnings={}", warns.len()));
+    }
     msg
 }
 
@@ -2305,6 +2310,95 @@ pub(crate) fn format_teleport_human(resp: &Value) -> String {
         append_verify(&mut lines, vr);
     }
     lines.join("\n")
+}
+
+pub(crate) fn parse_cli_ingress_command(
+    args: &[String],
+) -> Result<(PathBuf, DesktopIpcRequest, bool)> {
+    parse_cli_ingress_command_with_stdin(args, || {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin()
+            .lock()
+            .read_to_string(&mut buf)
+            .map_err(|_| "stdin_read")?;
+        Ok(buf)
+    })
+}
+
+pub(crate) fn parse_cli_ingress_command_with_stdin<F>(
+    args: &[String],
+    read_stdin: F,
+) -> Result<(PathBuf, DesktopIpcRequest, bool)>
+where
+    F: FnOnce() -> Result<String>,
+{
+    if args.get(1).map(String::as_str) != Some("test-header") {
+        return Err("usage");
+    }
+    let mut socket = default_desktop_socket_path();
+    let mut token_id: Option<String> = None;
+    let mut positional_header: Option<String> = None;
+    let mut use_stdin = false;
+    let mut as_json = false;
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stdin" => use_stdin = true,
+            "--json" => as_json = true,
+            "--token" => {
+                i += 1;
+                let tid = args.get(i).ok_or("bad_arg")?.trim();
+                if tid.is_empty() {
+                    return Err("bad_arg");
+                }
+                token_id = Some(tid.to_owned());
+            }
+            "--socket" => {
+                i += 1;
+                socket = PathBuf::from(args.get(i).ok_or("bad_arg")?);
+            }
+            s if s.starts_with('-') => return Err("unknown_flag"),
+            s => {
+                if positional_header.is_some() {
+                    return Err("bad_arg");
+                }
+                positional_header = Some(s.to_owned());
+            }
+        }
+        i += 1;
+    }
+    let header = match (positional_header, use_stdin) {
+        (Some(_), true) => return Err("bad_arg"),
+        (None, false) => return Err("missing_header"),
+        (Some(h), false) => h,
+        (None, true) => read_stdin()?,
+    };
+    Ok((
+        socket,
+        DesktopIpcRequest::IngressTestHeader { header, token_id },
+        as_json,
+    ))
+}
+
+pub(crate) fn format_ingress_test_header_human(resp: &Value) -> String {
+    if resp["ok"] != true {
+        return format!(
+            "ingress test-header: error ({})",
+            resp["error"].as_str().unwrap_or("unknown")
+        );
+    }
+    let matched = resp["matched"].as_bool().unwrap_or(false);
+    let target_id = resp["target_id"].as_str().unwrap_or("-");
+    let target_kind = resp["target_kind"].as_str().unwrap_or("-");
+    let channel_id = resp["channel_id"].as_str().unwrap_or("-");
+    let hdr_hit = resp["hdr_hit"].as_str().unwrap_or("-");
+    let hdr_thread = resp["hdr_thread"].as_bool().unwrap_or(false);
+    let hdr_remote_hint = resp["hdr_remote_hint"].as_bool().unwrap_or(false);
+    let remote_clones_seen = resp["remote_clones_seen"].as_u64().unwrap_or(0);
+    format!(
+        "ingress test-header: matched={matched} target_id={target_id} target_kind={target_kind} channel_id={channel_id} hdr_hit={hdr_hit} hdr_thread={hdr_thread} hdr_remote_hint={hdr_remote_hint} remote_clones_seen={remote_clones_seen}"
+    )
 }
 
 pub(crate) fn parse_cli_members_args(
@@ -4762,5 +4856,85 @@ mod tests {
         }));
         assert!(msg.contains("source=personal, target=work"));
         assert!(msg.contains("[work]"));
+    }
+
+    #[test]
+    fn parse_cli_ingress_test_header_supports_positional_stdin_token_and_rejects_conflicts() {
+        let a = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (sock, req, as_json) = parse_cli_ingress_command_with_stdin(
+            &a(&[
+                "ingress",
+                "test-header",
+                "#alpha",
+                "--token",
+                "phone-main",
+                "--json",
+                "--socket",
+                "/tmp/bb.sock",
+            ]),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(sock, PathBuf::from("/tmp/bb.sock"));
+        assert!(as_json);
+        assert!(matches!(
+            req,
+            DesktopIpcRequest::IngressTestHeader {
+                ref header,
+                ref token_id,
+            } if header == "#alpha" && token_id.as_deref() == Some("phone-main")
+        ));
+
+        let (_, req_stdin, as_json_stdin) = parse_cli_ingress_command_with_stdin(
+            &a(&["ingress", "test-header", "--stdin"]),
+            || Ok("line1\n#parent".to_owned()),
+        )
+        .unwrap();
+        assert!(!as_json_stdin);
+        assert!(matches!(
+            req_stdin,
+            DesktopIpcRequest::IngressTestHeader {
+                ref header,
+                token_id: None,
+            } if header == "line1\n#parent"
+        ));
+
+        assert_eq!(
+            parse_cli_ingress_command_with_stdin(
+                &a(&["ingress", "test-header", "hdr", "--stdin"]),
+                || Ok("x".to_owned()),
+            )
+            .unwrap_err(),
+            "bad_arg"
+        );
+        assert_eq!(
+            parse_cli_ingress_command_with_stdin(&a(&["ingress", "test-header"]), || {
+                unreachable!()
+            })
+            .unwrap_err(),
+            "missing_header"
+        );
+        assert_eq!(
+            parse_cli_ingress_command_with_stdin(
+                &a(&["ingress", "test-header", "hdr", "--bogus"]),
+                || unreachable!()
+            )
+            .unwrap_err(),
+            "unknown_flag"
+        );
+        let human = format_ingress_test_header_human(&serde_json::json!({
+            "ok": true,
+            "matched": true,
+            "target_id": "node-b:c1",
+            "target_kind": "remote_clone",
+            "channel_id": "9501",
+            "hdr_hit": "clone_exact",
+            "hdr_thread": true,
+            "hdr_remote_hint": true,
+            "remote_clones_seen": 3,
+        }));
+        assert!(human.contains("matched=true"));
+        assert!(human.contains("target_kind=remote_clone"));
+        assert!(human.contains("hdr_hit=clone_exact"));
     }
 }

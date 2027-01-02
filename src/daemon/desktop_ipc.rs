@@ -180,6 +180,9 @@ pub(crate) fn handle_desktop_ipc(ctx: &Arc<DesktopIpcContext>, req: DesktopIpcRe
             headless_only,
         } => handle_drain(ctx, timeout_secs, wait_idle_secs, cancel, headless_only),
         DesktopIpcRequest::Reload => handle_reload(ctx),
+        DesktopIpcRequest::IngressTestHeader { header, token_id } => {
+            handle_ingress_test_header(ctx, &header, token_id.as_deref())
+        }
         DesktopIpcRequest::Shutdown { grace_secs } => handle_shutdown(ctx, grace_secs),
         DesktopIpcRequest::DeliverySet { target, delivery } => {
             handle_delivery_set(ctx, &target, &delivery)
@@ -3048,7 +3051,25 @@ fn handle_reload(ctx: &Arc<DesktopIpcContext>) -> Value {
         .as_ref()
         .map(|h| h.sidecar_status_json()["push_actors"].clone())
         .unwrap_or_else(|| json!([]));
-    json!({
+    let active_local = ctx.clones.list(None, false);
+    let remote_nodes = ctx
+        .federation
+        .as_deref()
+        .map(|f| f.topology.same_owner_snapshots())
+        .unwrap_or_default();
+    let aliases = ctx.daemon.hot_ingress_aliases();
+    let mut channel_names = ctx.daemon.ingress_channel_names_snapshot();
+    if let Some(fed) = ctx.federation.as_deref() {
+        channel_names.extend(fed.local_channel_names_snapshot());
+    }
+    let name_warnings = super::ingress::lint::lint_all_names(
+        &ctx.daemon,
+        &active_local,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+    );
+    let mut resp = json!({
         "ok": true,
         "reloaded": true,
         "config_path": path,
@@ -3056,6 +3077,76 @@ fn handle_reload(ctx: &Arc<DesktopIpcContext>) -> Value {
         "restart_required": report.restart_required,
         "cleared_ephemeral_count": report.cleared_ephemeral_count,
         "push_actors": push_actors,
+    });
+    if !name_warnings.is_empty() {
+        resp["name_warnings"] = json!(name_warnings);
+    }
+    resp
+}
+
+pub(crate) fn handle_ingress_test_header(
+    ctx: &DesktopIpcContext,
+    header: &str,
+    token_id_opt: Option<&str>,
+) -> Value {
+    use super::ingress::router::{ResolvedIngressTarget, resolve_screen_header_with_remotes_diag};
+    let Some(ingress_cfg) = ctx.daemon.config.ingress.as_ref().filter(|c| c.enabled) else {
+        return json!({"ok": false, "error": "ingress_disabled"});
+    };
+    let token = match token_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tid) => match ingress_cfg.tokens.iter().find(|t| t.id == tid) {
+            Some(t) => t,
+            None => {
+                return json!({
+                    "ok": false,
+                    "error": "ingress_token_not_found",
+                    "token_id": tid,
+                });
+            }
+        },
+        None => match ingress_cfg.tokens.first() {
+            Some(t) => t,
+            None => return json!({"ok": false, "error": "ingress_tokens_empty"}),
+        },
+    };
+    let remote_nodes = ctx
+        .federation
+        .as_deref()
+        .map(|f| f.topology.same_owner_snapshots())
+        .unwrap_or_default();
+    let aliases = ctx.daemon.hot_ingress_aliases();
+    let mut channel_names = ctx.daemon.ingress_channel_names_snapshot();
+    if let Some(fed) = ctx.federation.as_deref() {
+        channel_names.extend(fed.local_channel_names_snapshot());
+    }
+    let (hit, diag) = resolve_screen_header_with_remotes_diag(
+        &ctx.daemon,
+        &ctx.clones,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+        token,
+        header,
+    );
+    let target_kind = hit.as_ref().map(|t| match t {
+        ResolvedIngressTarget::SoloRoute { .. } => "solo",
+        ResolvedIngressTarget::ActiveClone { .. } => "clone",
+        ResolvedIngressTarget::RemoteSoloRoute { .. } => "remote_solo",
+        ResolvedIngressTarget::RemoteClone { .. } => "remote_clone",
+    });
+    json!({
+        "ok": true,
+        "token_id": token.id,
+        "matched": hit.is_some(),
+        "target_id": hit.as_ref().map(|t| t.target_id_for_response()),
+        "target_kind": target_kind,
+        "channel_id": hit.as_ref().map(|t| t.channel_id().to_string()),
+        "hdr_present": diag.hdr_present,
+        "hdr_lines": diag.hdr_lines,
+        "hdr_thread": diag.hdr_thread,
+        "hdr_hit": diag.hdr_hit,
+        "hdr_remote_hint": diag.hdr_remote_hint,
+        "remote_clones_seen": diag.remote_clones_seen,
     })
 }
 

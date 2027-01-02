@@ -212,6 +212,9 @@ fn unix_socket_ipc_wait_replace_and_progress_work_offline() {
             | DesktopIpcRequest::Shutdown { .. }
             | DesktopIpcRequest::TeleportStatus { .. } => json!({"ok": true}),
             DesktopIpcRequest::Members { .. } => json!({"ok": true, "members": []}),
+            DesktopIpcRequest::IngressTestHeader { .. } => {
+                json!({"ok": true, "matched": false})
+            }
         }),
     )
     .unwrap();

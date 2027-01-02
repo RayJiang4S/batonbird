@@ -6,6 +6,7 @@
 //! and full `trust_domain` isolation.
 pub(crate) mod auth;
 pub(crate) mod dispatch;
+pub(crate) mod lint;
 pub(crate) mod router;
 
 #[cfg(test)]
@@ -1401,10 +1402,13 @@ pub(crate) fn spawn_ingress_server(
                     fetched.insert(route.spec.channel.get(), name);
                 }
             }
-            if !fetched.is_empty()
-                && let Ok(mut g) = names_map.write()
-            {
-                g.extend(fetched);
+            if !fetched.is_empty() {
+                names_ctx
+                    .daemon
+                    .update_ingress_channel_names(fetched.clone());
+                if let Ok(mut g) = names_map.write() {
+                    g.extend(fetched);
+                }
             }
         });
     let stop_bg = Arc::clone(&stopping);

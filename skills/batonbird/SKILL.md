@@ -81,6 +81,7 @@ When asked to set up or initialize BatonBird:
     - `batonbird ir search|show|inspect <target> [--refresh]` (0-token private archive under `<state_dir>/ir/`; supports `desktop_proxy` & `local_peers` read-only). `clone switch` persists IR and discloses `L1`/`L2`/`L3` fidelity.
     - `batonbird teleport plan|run|verify|cutover|rollback|commit|status` (`same_owner` only, Zero-Secret `.batonbird/teleport.json` with optional `scripts[]`/`max_hydration_tokens`, cross-OS Preflight + Gate 4 zero-write `PYTHONUTF8=1`/import/budget smoke checks, `--allow-degraded` for `L3`, `fencing_epoch` `Standby` rollback), `backfill <src> --to <node> --target-clone <dst>` (unidirectional `desktop_proxy` or archived source -> existing active headless clone, idempotent), and offline `export|import [--attach <dst>]` (`BATONBIRD_TELEPORT_PASSPHRASE` env). See `docs/recipes/teleport-and-ir.md`.
   - Discord Thread sync: `Close Thread` = cold standby `Active`; `Lock Thread` = archive + 0-token L3 receipt; `Unlock` = lossless revive.
+  - Naming fitness (`v0.24.3`): Solo bots keep `#emoji·name`; Clone Threads prefer plain-text start, `>=4` chars, distinctive prefix first, no duplicates — inspect `name_warnings` on spawn/rename and `batonbird ingress test-header` on manual renames.
 - **Permissions**: `batonbird permissions check|warmup [--shim <path>] [--apps <csv|all>] [--open-fda] [--json]`.
 
 ## 3. Safety & Authority Rules

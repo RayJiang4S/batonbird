@@ -222,6 +222,54 @@ struct CloneRegistryState {
     clones: BTreeMap<String, CloneRecord>,
 }
 
+/// Read active Clone Thread records from `<state_dir>/clones.json` without creating or modifying
+/// any files (used by read-only `--offline-check` and `--check` naming lint).
+pub(crate) fn load_active_clones_readonly(state_dir: &Path) -> Vec<CloneRecord> {
+    let path = state_dir.join(CLONES_FILE);
+    let Ok(raw) = fs::read(&path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<CloneRegistryState>(&raw) else {
+        return Vec::new();
+    };
+    if parsed.version != 1 {
+        return Vec::new();
+    }
+    parsed
+        .clones
+        .into_values()
+        .filter(|c| c.status == CloneStatus::Active)
+        .collect()
+}
+
+fn clone_name_warnings_for(
+    ctx: &DesktopIpcContext,
+    rec: &CloneRecord,
+) -> Vec<super::ingress::lint::NamingWarning> {
+    let active_local = ctx.clones.list(None, false);
+    let remote_nodes = ctx
+        .federation
+        .as_deref()
+        .map(|f| f.topology.same_owner_snapshots())
+        .unwrap_or_default();
+    let aliases = ctx.daemon.hot_ingress_aliases();
+    let mut channel_names = ctx.daemon.ingress_channel_names_snapshot();
+    if let Some(fed) = ctx.federation.as_deref() {
+        channel_names.extend(fed.local_channel_names_snapshot());
+    }
+    super::ingress::lint::lint_clone_name(
+        &ctx.daemon,
+        &rec.clone_id,
+        &rec.name,
+        &rec.owner_bot,
+        rec.parent_channel,
+        &active_local,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+    )
+}
+
 /// Persistent `0600` registry for active and archived Clone Threads.
 pub struct CloneRegistry {
     path: PathBuf,
@@ -3528,14 +3576,19 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
             ctx.clones.insert(rec.clone())?;
             sync_push_actor_state(ctx, &clone_id);
             hub.notify_sidecar();
-            return Ok(json!({
+            let name_warnings = clone_name_warnings_for(ctx, &rec);
+            let mut resp = json!({
                 "ok": true,
                 "mode": "desktop_push",
                 "clone": rec,
                 "conversation_id": conv_id,
                 "project_id": resolved_project_id,
                 "thread_url": crate::lane_runtime::discord_jump_url(ctx.daemon.config.guild, thread_id, thread_id),
-            }));
+            });
+            if !name_warnings.is_empty() {
+                resp["name_warnings"] = json!(name_warnings);
+            }
+            return Ok(resp);
         }
         let explicit_transport = match transport_opt {
             Some(raw) => {
@@ -3722,11 +3775,16 @@ Delivery mode is `desktop_push`: reply via `batonbird send {clone_id} --stdin` o
                 );
             });
 
-        Ok(json!({
+        let name_warnings = clone_name_warnings_for(ctx, &rec);
+        let mut resp = json!({
             "ok": true,
             "clone": rec,
             "thread_url": crate::lane_runtime::discord_jump_url(ctx.daemon.config.guild, thread_id, thread_id),
-        }))
+        });
+        if !name_warnings.is_empty() {
+            resp["name_warnings"] = json!(name_warnings);
+        }
+        Ok(resp)
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
 }
@@ -4278,14 +4336,19 @@ pub(crate) fn handle_clone_rename(
             Some(updated.name.clone()),
             None,
         );
-        Ok(json!({
+        let name_warnings = clone_name_warnings_for(ctx, &updated);
+        let mut resp = json!({
             "ok": true,
             "clone_id": updated.clone_id,
             "thread_id": updated.thread_id,
             "old_name": old_name,
             "new_name": updated.name,
             "thread_renamed": true,
-        }))
+        });
+        if !name_warnings.is_empty() {
+            resp["name_warnings"] = json!(name_warnings);
+        }
+        Ok(resp)
     })();
     res.unwrap_or_else(|e| json!({"ok": false, "error": e}))
 }

@@ -4,6 +4,16 @@ Send voice notes or quick text from a hardware button (such as iPhone Action But
 
 BatonBird intentionally keeps TLS, public ingress, and identity-aware proxying **outside** the daemon (pair with Cloudflare Tunnel + Cloudflare Access Service Token or your preferred reverse proxy).
 
+## Quick Navigation: Progressive Setup Ladder (Start Small)
+
+Stop at **Level 1** if you just want a fast voice/text drop; add **Level 2** or **Level 3** anytime without breaking existing clients.
+
+| Level | Setup Time & Prerequisites | What you get | Jump to |
+| :--- | :--- | :--- | :--- |
+| **Level 1 · Minimal Quick Voice & Text** | `~5 min` · `media.audio` STT + loopback `ingress` (+ Cloudflare Tunnel/proxy if mobile) | Action Button / Raycast / `curl` → default channel or spoken `voice_prefix` → silent L3 Owner Webhook echo + L1 Bot push reply (zero screenshots, OCR, or federation) | Sections [1](#1-enable-ingress-and-optional-mediaretain_media-in-daemonjson), [3](#3-echo-original-m4acaf-playback--l1-mobile-push), [4](#4-public-exposure-via-cloudflare-tunnel--access-service-token), [5](#5-client-examples) |
+| **Level 2 · Mobile Context-Aware OCR & Live Rename Guard** | `+5 min` · Level 1 + optional Apple Shortcuts top-12% Vision OCR (`screen_header`) | Automatic channel & Clone Thread detection, Strategy Y cross-channel redirects, zero-config `THREAD_UPDATE` / `CHANNEL_UPDATE` live rename sync & silent L3 `-# ⚠️` alerts, `batonbird ingress test-header` dry-run checks, and optional local `media.retain_media` | Sections [2](#2-routing-order-zero-extra-llm-calls), [5](#5-client-examples), [6](#6-local-only-trace--media-retention-mechanism-not-policy), [8](#8-naming-fitness-lint-live-rename-sync--dry-run-header-probing-v0243v0244) |
+| **Level 3 · Multi-Host Federated Voice** | `+5 min` · Level 1/2 + `same_owner` Reverse-WSS federation ([guide](multi-node-federation.md)) | One phone button routing straight to remote `PrivateSolo` channels & active remote Clone Threads (`<1s` remote rename sync, `4 MiB` audio cap, strict retention isolation, zero inbound spoke ports) | Section [7](#7-same-owner-federated-voice-ingress) |
+
 ## 1. Enable `ingress` and Optional `media.retain_media` in `daemon.json`
 
 Store a random `>= 32`-byte Bearer token in macOS Keychain / Windows Credential Manager (never paste it into chat):

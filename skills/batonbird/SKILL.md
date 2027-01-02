@@ -19,15 +19,18 @@ When asked to set up or initialize BatonBird:
    - **Edit `daemon.json`**: fill `guild`, `owner`, `bot`, `channel`, and optional `conversation` UUID / `cwd` / `quota.jobs_dir`.
    - **Validate fail-closed**: run `batonbird --offline-check <cfg>` then `batonbird --check <cfg>`.
    - **Start & verify**: run `batonbird --serve <cfg>` (on macOS, wrap LaunchAgent with the frozen `batonbird-shim` so upgrades preserve TCC grants). Test `/status`, `/quota`, `/model`, `/jobs`, `/compact`, and `/cmd`.
-4. **Post-init optional recipes menu** — after first startup succeeds, offer these 8 optional extensions briefly without blocking setup:
-   - Emoji reaction hooks (+ `examples/hooks/apple-reminders.py`): `docs/recipes/reaction-hooks.md`
-   - Voice STT & `[heavy_image]` metadata: `docs/recipes/voice-transcription.md`
-   - Zero-noise Live Cockpit status card: `docs/recipes/live-cockpit.md`
-   - Scheduled `/jobs` dashboard & `batonbird wake`: `docs/recipes/scheduled-jobs.md`
-   - Multi-node federation (`same_owner` Reverse-WSS / `cross_owner_peer`): `docs/recipes/multi-node-federation.md`
-   - Trusted human delegates (`@Bot` co-operators): `docs/recipes/trusted-delegates.md`
-   - Assistant Teleport & Canonical IR (cross-engine/cross-node migration & lossless cold-IR backfill): `docs/recipes/teleport-and-ir.md`
-   - External Voice & Text Ingress (Action Button / Raycast / Tasker loopback webhook + optional local media retention): `docs/recipes/external-voice-ingress.md`
+4. **Post-init optional recipes menu (all OFF by default — mention `⚡ Easy` items first unless the user asks for advanced multi-host or voice workflows)**:
+   - `⚡ Easy` (**2 min**):
+     - Emoji reaction hooks (+ `examples/hooks/apple-reminders.py`): `docs/recipes/reaction-hooks.md`
+     - Zero-noise Live Cockpit status card: `docs/recipes/live-cockpit.md`
+     - Trusted human delegates (`@Bot` co-operators): `docs/recipes/trusted-delegates.md`
+   - `🔧 Medium` (**5–10 min**):
+     - Voice STT & `[heavy_image]` / idle auto-`/compact`: `docs/recipes/voice-transcription.md`
+     - Scheduled `/jobs` dashboard & `batonbird wake`: `docs/recipes/scheduled-jobs.md`
+     - Multi-node federation (`same_owner` Reverse-WSS / `cross_owner_peer`): `docs/recipes/multi-node-federation.md`
+   - `🚀 Advanced` (**on-demand / progressive**):
+     - Assistant Teleport & Canonical IR (cross-engine/cross-node migration & lossless cold-IR backfill): `docs/recipes/teleport-and-ir.md`
+     - External Voice & Text Ingress (progressive L1→L3 Action Button / Raycast / Tasker loopback webhook + optional local media retention): `docs/recipes/external-voice-ingress.md`
 5. **Tiered macOS permissions**: run `batonbird permissions check` (Tier 1; never overwrite `batonbird-shim`; `--open-fda` copies its path). Only run `batonbird permissions warmup --apps <csv|all>` while at the screen if automations drive Apple apps.
 
 ## 2. Everyday Operations

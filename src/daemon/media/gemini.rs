@@ -257,6 +257,7 @@ pub(crate) fn transcribe_gemini_with_opts(
     timeout: Duration,
     retry_429_backoffs: Option<&[Duration]>,
     sem: Option<(&super::MediaSemaphore, usize, Duration)>,
+    on_retry: Option<&mut dyn FnMut(&str)>,
 ) -> std::result::Result<String, String> {
     let url = format!("{}/v1beta/interactions", base_url.trim_end_matches('/'));
     let payload = build_gemini_transcribe_payload(
@@ -270,13 +271,15 @@ pub(crate) fn transcribe_gemini_with_opts(
         word_timestamps,
     );
     let body_bytes = serde_json::to_vec(&payload).map_err(|_| "encode_failed".to_owned())?;
-    super::retry_stt_with_deadline_and_sem(
+    super::retry_stt_with_budget_and_hooks(
         "gemini_interactions",
         timeout,
         super::STT_RETRY_BACKOFFS,
         retry_429_backoffs,
         super::MAX_STT_RETRY_AFTER,
+        super::MAX_STT_RETRY_BUDGET,
         sem,
+        on_retry,
         |rem| {
             let agent = super::build_media_http_agent(base_url, rem);
             send_gemini_transcribe_once(&agent, &url, api_key, &body_bytes)
@@ -310,6 +313,7 @@ pub fn transcribe_gemini(
         diarization,
         word_timestamps,
         timeout,
+        None,
         None,
         None,
     )

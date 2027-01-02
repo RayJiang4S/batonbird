@@ -59,9 +59,15 @@ Then add the optional `media` block to `~/.config/batonbird/daemon.json` (provid
 
 ### `echo_transcript` Modes
 
-- `"reply_subtext"` *(default)*: posts a quiet L3 (`flags: 4096`) reply anchored under the voice message across new turns, queued turns, Clone Threads, and mid-turn `Steer`. Transcripts `<= 500` chars render inline; longer transcripts fold with an interactive Expand/Collapse button backed by a 24h channel-isolated cache (opening ephemeral pagination above `1750` chars / `1950` UTF-16 units).
-- `"trace"`: shows a transcript preview inside the Live Trace card only.
+- `"reply_subtext"` *(default)*: posts a quiet L3 (`flags: 4096`) reply anchored under the voice message across new turns, queued turns, Clone Threads, and mid-turn `Steer`. Transcripts `<= 500` chars render inline; longer transcripts fold with an interactive Expand/Collapse button backed by a 24h channel-isolated cache (opening ephemeral pagination above `1750` chars / `1950` UTF-16 units). For owner-authored voice notes, BatonBird shares a progressive placeholder state machine with External Voice Ingress: `0ms + 8s` typing keepalive, zero webhook overhead when STT completes within `800ms`, one L3 placeholder (`-# 🎙️ Transcribing voice…`) updated at most once on retry (`-# ⏳ STT rate-limited (429), retrying…`), and in-place `PATCH` to the final transcript or bilingual Fail-Open raw-audio notice. Non-owner senders, webhook `403` cooldowns, `"off"`, and recovery replays keep typing keepalive only and fall back cleanly to Bot replies.
+- `"trace"`: shows a transcript preview (and a single `⏳` retrying indicator) inside the Live Trace card only.
 - `"off"`: injects the transcript into the model prompt without posting a Discord echo.
+
+### Retry Budget, Daily Quota Circuit Breaker & Stats (`v0.24.6`)
+
+- Transient read-only STT errors retry up to 3 times (`[1s, 2.5s, 5s]`) with numeric `Retry-After` capped at `8s` and a cumulative `15s` retry sleep budget (`MAX_STT_RETRY_BUDGET`), keeping worst-case waits bounded while letting normal short jitter finish all 4 attempts.
+- If an HTTP `429` includes `Retry-After > 60s` (for example an exhausted daily quota), BatonBird trips the circuit breaker immediately with zero retries (`http_429_quota:<secs>`), fails open to raw audio (or fails over to the next provider), reports the approximate reset window in hours/minutes, and places that provider in a bounded `min(retry_after, 3600s)` hard-skip cooldown with automatic hourly re-probing.
+- `batonbird status --stats` exposes all four STT counters consistently across native Discord voice and External Voice Ingress: `stt_ok` (uncached successes), `stt_retries`, `stt_429`, and `stt_fail_open`.
 
 ## 3. Image Metadata (Always On, Zero Tokens)
 

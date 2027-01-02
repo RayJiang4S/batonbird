@@ -1980,44 +1980,97 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
     } else {
         msg.channel
     };
-    let progress = if route_to_home {
-        let note = format!("-# 📥 来自 {sender_label} 协作派单 · [桥接原帖]({bridge_url})");
-        ProgressHandle::start_standalone_with_stop(
-            Arc::clone(&ctx.api),
-            trace_channel,
-            msg.id,
-            Some(cwd.to_path_buf()),
-            Some(note),
-            Some(ctx.route.spec.lane_key.clone()),
-        )
-    } else {
-        ProgressHandle::start_with_stop(
-            Arc::clone(&ctx.api),
-            trace_channel,
-            msg.id,
-            Some(cwd.to_path_buf()),
-            Some(ctx.route.spec.lane_key.clone()),
-        )
-    };
     let media_cfg = ctx.daemon.hot_media();
-    let media_batch = super::media::preprocess_downloaded_attachments(
-        &media_cfg,
-        &ctx.state_dir,
-        &downloaded,
-        || {
-            let _ = ctx.api.trigger_typing(trace_channel);
-            if let Some(tx) = progress.sender() {
-                let _ = tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus {
-                    text: Some(super::media::transcribing_status_text(
-                        ctx.daemon.default_locale,
-                    )),
-                });
-            }
-        },
-    );
+    let echo_mode = media_cfg.audio.echo_transcript;
+    let is_trace_mode = echo_mode == crate::daemon_config::EchoTranscriptMode::Trace;
+    let make_progress = || {
+        if route_to_home {
+            let note = format!("-# 📥 来自 {sender_label} 协作派单 · [桥接原帖]({bridge_url})");
+            ProgressHandle::start_standalone_with_stop(
+                Arc::clone(&ctx.api),
+                trace_channel,
+                msg.id,
+                Some(cwd.to_path_buf()),
+                Some(note),
+                Some(ctx.route.spec.lane_key.clone()),
+            )
+        } else {
+            ProgressHandle::start_with_stop(
+                Arc::clone(&ctx.api),
+                trace_channel,
+                msg.id,
+                Some(cwd.to_path_buf()),
+                Some(ctx.route.spec.lane_key.clone()),
+            )
+        }
+    };
+    let wh_target =
+        super::media::webhook_echo::is_owner_inbound_origin(&msg.origin, ctx.daemon.config.owner)
+            .then(
+                || super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                    actor_key: &ctx.route.bot.actor_key,
+                    owner_id: ctx.daemon.config.owner,
+                    parent_channel: msg.channel,
+                    thread_id: None,
+                },
+            );
+    let (progress, media_batch, voice_placeholder) = if is_trace_mode {
+        let progress = make_progress();
+        let mut retry_shown = false;
+        let (media_batch, ph) = super::media::preprocess_downloaded_attachments_with_voice_ui(
+            &media_cfg,
+            &ctx.state_dir,
+            &downloaded,
+            None,
+            || {
+                let _ = ctx.api.trigger_typing(trace_channel);
+                if let Some(tx) = progress.sender() {
+                    let _ = tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus {
+                        text: Some(super::media::transcribing_status_text(
+                            ctx.daemon.default_locale,
+                        )),
+                    });
+                }
+            },
+            |reason| {
+                if !retry_shown {
+                    retry_shown = true;
+                    if let Some(tx) = progress.sender() {
+                        let _ = tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus {
+                            text: Some(crate::i18n::stt_retrying_ephemeral_status(
+                                reason,
+                                ctx.daemon.default_locale,
+                            )),
+                        });
+                    }
+                }
+            },
+        );
+        (progress, media_batch, ph)
+    } else {
+        let voice_ui = super::media::NativeVoiceProgressContext::new(
+            Arc::clone(&ctx.api),
+            Arc::clone(&ctx.echo_store),
+            msg.channel,
+            echo_mode,
+            msg.recovery_replay_attempt,
+            wh_target,
+            ctx.daemon.default_locale,
+        );
+        let (media_batch, ph) = super::media::preprocess_downloaded_attachments_with_voice_ui(
+            &media_cfg,
+            &ctx.state_dir,
+            &downloaded,
+            Some(voice_ui),
+            || {},
+            |_| {},
+        );
+        let progress = make_progress();
+        (progress, media_batch, ph)
+    };
     if media_batch.any_audio_attempted {
         if let Some(tx) = progress.sender() {
-            let status_text = match media_cfg.audio.echo_transcript {
+            let status_text = match echo_mode {
                 crate::daemon_config::EchoTranscriptMode::Trace => {
                     media_batch.primary_transcript.as_deref().map(|t| {
                         super::media::format_trace_transcript_preview(t, ctx.daemon.default_locale)
@@ -2029,30 +2082,24 @@ fn execute_lane_turn_inner(ctx: &LaneContext, msg: InboundMessage) -> Result<()>
                 tx.try_send(crate::live_trace::LiveEvent::EphemeralStatus { text: status_text });
         }
         if msg.recovery_replay_attempt == 0 {
-            let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
-                &msg.origin,
-                ctx.daemon.config.owner,
-            )
-            .then(
-                || super::media::webhook_echo::OwnerTranscriptWebhookTarget {
-                    actor_key: &ctx.route.bot.actor_key,
-                    owner_id: ctx.daemon.config.owner,
-                    parent_channel: msg.channel,
-                    thread_id: None,
-                },
-            );
-            super::media::emit_transcript_echo_if_needed(
+            super::media::emit_native_voice_echo_or_fail_open_if_needed(
                 &ctx.api,
                 &ctx.echo_store,
                 msg.channel,
                 msg.id,
-                media_cfg.audio.echo_transcript,
+                echo_mode,
                 media_batch.primary_audio.as_ref(),
+                media_batch.primary_audio_error.as_deref(),
                 false,
                 ctx.daemon.default_locale,
                 wh_target,
+                voice_placeholder,
             );
+        } else if let Some(ph) = voice_placeholder {
+            super::media::placeholder::cleanup_placeholder(ph);
         }
+    } else if let Some(ph) = voice_placeholder {
+        super::media::placeholder::cleanup_placeholder(ph);
     }
     super::media::retain::retain_batch_async(
         &media_cfg,
@@ -2628,38 +2675,52 @@ fn enqueue_desktop_pull_turn(
             return Ok(());
         }
         let media_cfg = ctx.daemon.hot_media();
-        let media_batch = super::media::preprocess_downloaded_attachments(
-            &media_cfg,
-            &ctx.state_dir,
-            &downloaded,
-            || {
-                let _ = ctx.api.trigger_typing(msg.channel);
+        let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
+            &msg.origin,
+            ctx.daemon.config.owner,
+        )
+        .then(
+            || super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                actor_key: &ctx.route.bot.actor_key,
+                owner_id: ctx.daemon.config.owner,
+                parent_channel: msg.channel,
+                thread_id: None,
             },
         );
-        if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
-            let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
-                &msg.origin,
-                ctx.daemon.config.owner,
-            )
-            .then(
-                || super::media::webhook_echo::OwnerTranscriptWebhookTarget {
-                    actor_key: &ctx.route.bot.actor_key,
-                    owner_id: ctx.daemon.config.owner,
-                    parent_channel: msg.channel,
-                    thread_id: None,
-                },
+        let voice_ui = super::media::NativeVoiceProgressContext::new(
+            Arc::clone(&ctx.api),
+            Arc::clone(&ctx.echo_store),
+            msg.channel,
+            media_cfg.audio.echo_transcript,
+            msg.recovery_replay_attempt,
+            wh_target,
+            ctx.daemon.default_locale,
+        );
+        let (media_batch, voice_placeholder) =
+            super::media::preprocess_downloaded_attachments_with_voice_ui(
+                &media_cfg,
+                &ctx.state_dir,
+                &downloaded,
+                Some(voice_ui),
+                || {},
+                |_| {},
             );
-            super::media::emit_transcript_echo_if_needed(
+        if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
+            super::media::emit_native_voice_echo_or_fail_open_if_needed(
                 &ctx.api,
                 &ctx.echo_store,
                 msg.channel,
                 msg.id,
                 media_cfg.audio.echo_transcript,
                 media_batch.primary_audio.as_ref(),
+                media_batch.primary_audio_error.as_deref(),
                 false,
                 ctx.daemon.default_locale,
                 wh_target,
+                voice_placeholder,
             );
+        } else if let Some(ph) = voice_placeholder {
+            super::media::placeholder::cleanup_placeholder(ph);
         }
         super::media::retain::retain_batch_async(
             &media_cfg,

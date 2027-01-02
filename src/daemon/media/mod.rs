@@ -6,6 +6,7 @@ pub mod cli_hook;
 pub mod gemini;
 pub mod image_meta;
 pub mod openai_compat;
+pub mod placeholder;
 pub mod retain;
 pub mod webhook_echo;
 
@@ -70,6 +71,7 @@ pub struct MediaPreprocessBatch {
     pub items: Vec<PreprocessedAttachment>,
     pub primary_transcript: Option<String>,
     pub primary_audio: Option<AudioTranscriptResult>,
+    pub primary_audio_error: Option<String>,
     pub any_audio_attempted: bool,
 }
 
@@ -253,10 +255,20 @@ pub(crate) const STT_MULTI_PROVIDER_429_BACKOFFS: &[Duration] = &[Duration::from
 pub(crate) const STT_PROVIDER_429_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_PROVIDER_COOLDOWN_ENTRIES: usize = 64;
 pub(crate) const MAX_STT_RETRY_AFTER: Duration = Duration::from_secs(8);
+pub(crate) const MAX_STT_RETRY_BUDGET: Duration = Duration::from_secs(15);
+pub(crate) const STT_QUOTA_BREAKER_THRESHOLD: Duration = Duration::from_secs(60);
+pub(crate) const MAX_STT_QUOTA_COOLDOWN: Duration = Duration::from_secs(3600);
+const MAX_PARSED_RETRY_AFTER_SECS: u64 = 7 * 24 * 3600;
+
+struct CooldownEntry {
+    until: Instant,
+    hard_skip: bool,
+    reset_at: Option<Instant>,
+}
 
 #[derive(Default)]
 pub(crate) struct ProviderCooldownMap {
-    until: Mutex<std::collections::BTreeMap<String, Instant>>,
+    until: Mutex<std::collections::BTreeMap<String, CooldownEntry>>,
 }
 
 impl ProviderCooldownMap {
@@ -266,17 +278,32 @@ impl ProviderCooldownMap {
 
     pub(crate) fn is_cooling(&self, key: &str, now: Instant) -> bool {
         let mut map = self.until.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, exp| *exp > now);
+        map.retain(|_, e| e.until > now);
         map.contains_key(key)
     }
 
-    pub(crate) fn mark_cooldown(&self, key: &str, dur: Duration, now: Instant) {
+    pub(crate) fn hard_skip_reset_remaining_secs(&self, key: &str, now: Instant) -> Option<u64> {
         let mut map = self.until.lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, exp| *exp > now);
+        map.retain(|_, e| e.until > now);
+        let entry = map.get(key)?;
+        if !entry.hard_skip {
+            return None;
+        }
+        let rem = entry
+            .reset_at
+            .map_or(entry.until.saturating_duration_since(now), |r| {
+                r.saturating_duration_since(now)
+            });
+        Some(rem.as_secs())
+    }
+
+    fn insert_entry(&self, key: &str, entry: CooldownEntry, now: Instant) {
+        let mut map = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, e| e.until > now);
         while map.len() >= MAX_PROVIDER_COOLDOWN_ENTRIES && !map.contains_key(key) {
             let earliest = map
                 .iter()
-                .min_by_key(|(_, exp)| *exp)
+                .min_by_key(|(_, e)| e.until)
                 .map(|(k, _)| k.clone());
             if let Some(k) = earliest {
                 map.remove(&k);
@@ -284,7 +311,34 @@ impl ProviderCooldownMap {
                 break;
             }
         }
-        map.insert(key.to_owned(), now + dur);
+        map.insert(key.to_owned(), entry);
+    }
+
+    pub(crate) fn mark_cooldown(&self, key: &str, dur: Duration, now: Instant) {
+        self.insert_entry(
+            key,
+            CooldownEntry {
+                until: now + dur,
+                hard_skip: false,
+                reset_at: None,
+            },
+            now,
+        );
+    }
+
+    pub(crate) fn mark_quota_cooldown(&self, key: &str, raw_retry_after: Duration, now: Instant) {
+        let bounded = raw_retry_after
+            .max(STT_QUOTA_BREAKER_THRESHOLD)
+            .min(MAX_STT_QUOTA_COOLDOWN);
+        self.insert_entry(
+            key,
+            CooldownEntry {
+                until: now + bounded,
+                hard_skip: true,
+                reset_at: Some(now + raw_retry_after),
+            },
+            now,
+        );
     }
 
     pub(crate) fn clear(&self, key: &str) {
@@ -343,13 +397,15 @@ impl SttAttemptError {
 }
 
 /// Parse a numeric `Retry-After` HTTP header (integer seconds only), ignoring HTTP-dates,
-/// negatives, or zero, and capping at `MAX_STT_RETRY_AFTER`.
+/// negatives, or zero. Values are NOT clamped to `MAX_STT_RETRY_AFTER` here so the daily-quota
+/// circuit breaker (`> 60s`) can inspect the full server reset window; callers clamp sleep
+/// delays to `MAX_STT_RETRY_AFTER`.
 pub(crate) fn parse_retry_after_seconds(raw: Option<&str>) -> Option<Duration> {
     let secs = raw?.trim().parse::<u64>().ok()?;
     if secs == 0 {
         return None;
     }
-    Some(Duration::from_secs(secs).min(MAX_STT_RETRY_AFTER))
+    Some(Duration::from_secs(secs.min(MAX_PARSED_RETRY_AFTER_SECS)))
 }
 
 /// Transient transport/server/rate-limit errors safe to retry for idempotent read-only STT.
@@ -412,8 +468,12 @@ where
 }
 
 /// Execute an idempotent STT call with bounded retries, optional capped `Retry-After` respect,
-/// optional shorter `http_429` backoff cap when failover providers remain, and per-attempt
-/// semaphore acquisition (slot is released BEFORE sleeping between retries).
+/// optional shorter `http_429` backoff cap when failover providers remain, per-attempt
+/// semaphore acquisition (slot is released BEFORE sleeping between retries), daily-quota
+/// circuit breaking (`Retry-After > 60s` -> instant `http_429_quota:<secs>`), and a cumulative
+/// sleep budget (`MAX_STT_RETRY_BUDGET = 15s`).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn retry_stt_with_deadline_and_sem<F>(
     provider_label: &str,
     timeout: Duration,
@@ -421,12 +481,41 @@ pub(crate) fn retry_stt_with_deadline_and_sem<F>(
     retry_429_backoffs: Option<&[Duration]>,
     max_retry_after: Duration,
     sem: Option<(&MediaSemaphore, usize, Duration)>,
+    attempt: F,
+) -> std::result::Result<String, String>
+where
+    F: FnMut(Duration) -> std::result::Result<String, SttAttemptError>,
+{
+    retry_stt_with_budget_and_hooks(
+        provider_label,
+        timeout,
+        backoffs,
+        retry_429_backoffs,
+        max_retry_after,
+        MAX_STT_RETRY_BUDGET,
+        sem,
+        None,
+        attempt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn retry_stt_with_budget_and_hooks<F>(
+    provider_label: &str,
+    timeout: Duration,
+    backoffs: &[Duration],
+    retry_429_backoffs: Option<&[Duration]>,
+    max_retry_after: Duration,
+    max_retry_budget: Duration,
+    sem: Option<(&MediaSemaphore, usize, Duration)>,
+    mut on_retry: Option<&mut dyn FnMut(&str)>,
     mut attempt: F,
 ) -> std::result::Result<String, String>
 where
     F: FnMut(Duration) -> std::result::Result<String, SttAttemptError>,
 {
     let deadline = Instant::now() + timeout;
+    let mut slept_budget = Duration::ZERO;
     let mut last_err: Option<String> = None;
     for idx in 0..=backoffs.len() {
         let rem = match deadline.checked_duration_since(Instant::now()) {
@@ -453,6 +542,21 @@ where
         match outcome {
             Ok(text) => return Ok(text),
             Err(err) => {
+                if err.code == "http_429" {
+                    crate::daemon::telemetry::record_stt_429();
+                    if let Some(ra) = err.retry_after
+                        && ra > STT_QUOTA_BREAKER_THRESHOLD
+                    {
+                        let cooldown_secs = ra.min(MAX_STT_QUOTA_COOLDOWN).as_secs();
+                        let _ = crate::daemon::emit(json!({
+                            "media_stt_quota_breaker": true,
+                            "provider": provider_label,
+                            "retry_after_secs": ra.as_secs(),
+                            "cooldown_secs": cooldown_secs,
+                        }));
+                        return Err(format!("http_429_quota:{}", ra.as_secs()));
+                    }
+                }
                 let effective_backoffs = if err.code == "http_429" {
                     retry_429_backoffs.unwrap_or(backoffs)
                 } else {
@@ -467,8 +571,11 @@ where
                 let Some(after_rem) = deadline.checked_duration_since(Instant::now()) else {
                     return Err(err.code);
                 };
-                if after_rem <= delay {
+                if after_rem <= delay || slept_budget.saturating_add(delay) > max_retry_budget {
                     return Err(err.code);
+                }
+                if let Some(cb) = on_retry.as_deref_mut() {
+                    cb(&err.code);
                 }
                 crate::daemon::telemetry::record_stt_retry();
                 let _ = crate::daemon::emit(json!({
@@ -479,6 +586,7 @@ where
                     "backoff_ms": delay.as_millis() as u64,
                     "retry_after_ms": err.retry_after.map(|d| d.as_millis() as u64),
                 }));
+                slept_budget = slept_budget.saturating_add(delay);
                 last_err = Some(err.code);
                 std::thread::sleep(delay);
             }
@@ -672,6 +780,7 @@ fn run_provider_once<FSecret>(
     state_dir: &Path,
     retry_429_backoffs: Option<&[Duration]>,
     sem: Option<(&MediaSemaphore, usize, Duration)>,
+    on_retry: Option<&mut dyn FnMut(&str)>,
     resolve_secret: &FSecret,
 ) -> std::result::Result<(String, &'static str, String), String>
 where
@@ -711,6 +820,7 @@ where
                 timeout,
                 retry_429_backoffs,
                 sem,
+                on_retry,
             )?;
             Ok((text, "gemini_interactions", model.clone()))
         }
@@ -739,6 +849,7 @@ where
                 timeout,
                 retry_429_backoffs,
                 sem,
+                on_retry,
             )?;
             Ok((text, "openai_compatible", model.clone()))
         }
@@ -850,6 +961,15 @@ where
     for (pos, provider) in ordered.iter().enumerate() {
         let pkey = provider_cooldown_key(provider);
         let has_more_providers = pos + 1 < ordered.len();
+        if let Some(rem_secs) = cooldowns.hard_skip_reset_remaining_secs(&pkey, Instant::now()) {
+            let _ = crate::daemon::emit(json!({
+                "media_stt_quota_breaker_skip": true,
+                "provider": provider_short_label(provider),
+                "reset_remaining_secs": rem_secs,
+            }));
+            last_err = format!("http_429_quota:{rem_secs}");
+            continue;
+        }
         let retry_429_backoffs = has_more_providers.then_some(STT_MULTI_PROVIDER_429_BACKOFFS);
         match run_provider(provider, &audio_bytes, retry_429_backoffs) {
             Ok((raw_text, kind, model)) => {
@@ -868,6 +988,7 @@ where
                     }
                     continue;
                 }
+                crate::daemon::telemetry::record_stt_ok();
                 let res = AudioTranscriptResult {
                     text,
                     provider_kind: kind.to_owned(),
@@ -883,17 +1004,25 @@ where
                 return AudioPreprocessOutcome::Transcribed(res);
             }
             Err(err) => {
-                let cooled = err == "http_429" && has_multiple_providers;
-                if cooled {
+                let quota_secs = crate::i18n::parse_stt_quota_reset_secs(&err);
+                let cooled_secs = if let Some(raw_secs) = quota_secs {
+                    let dur =
+                        Duration::from_secs(raw_secs.max(STT_QUOTA_BREAKER_THRESHOLD.as_secs()));
+                    cooldowns.mark_quota_cooldown(&pkey, dur, Instant::now());
+                    dur.min(MAX_STT_QUOTA_COOLDOWN).as_secs()
+                } else if err == "http_429" && has_multiple_providers {
                     cooldowns.mark_cooldown(&pkey, STT_PROVIDER_429_COOLDOWN, Instant::now());
-                }
+                    STT_PROVIDER_429_COOLDOWN.as_secs()
+                } else {
+                    0
+                };
                 if has_more_providers {
                     let _ = crate::daemon::emit(json!({
                         "media_stt_provider_fallback": true,
                         "from_provider": provider_short_label(provider),
                         "to_provider": provider_short_label(ordered[pos + 1]),
                         "reason": err,
-                        "cooled_secs": if cooled { STT_PROVIDER_429_COOLDOWN.as_secs() } else { 0 },
+                        "cooled_secs": cooled_secs,
                     }));
                 }
                 last_err = err;
@@ -930,11 +1059,12 @@ where
 /// Run ordered STT providers on a local audio file (used by External Voice Ingress).
 /// Skips writing `<audio>.transcript.json` sidecar caches so ephemeral ingress transcripts
 /// (especially remote/company turns) never linger in `ingress/tmp/`.
-pub(crate) fn transcribe_audio_file(
+pub(crate) fn transcribe_audio_file_with_retry_hook(
     cfg: &MediaConfig,
     state_dir: &Path,
     audio_path: &Path,
     meta: &AttachmentMeta,
+    mut on_retry: Option<&mut dyn FnMut(&str)>,
 ) -> AudioPreprocessOutcome {
     let default_timeout = Duration::from_secs(cfg.audio.timeout_secs);
     let sem = global_media_semaphore();
@@ -945,6 +1075,12 @@ pub(crate) fn transcribe_audio_file(
         global_provider_cooldowns(),
         false,
         |provider, bytes, retry_429_backoffs| {
+            let has_hook = on_retry.is_some();
+            let mut relay = |reason: &str| {
+                if let Some(cb) = on_retry.as_deref_mut() {
+                    cb(reason);
+                }
+            };
             run_provider_once(
                 provider,
                 audio_path,
@@ -955,39 +1091,100 @@ pub(crate) fn transcribe_audio_file(
                 state_dir,
                 retry_429_backoffs,
                 Some((sem, cfg.concurrency, DEFAULT_SEMAPHORE_WAIT)),
+                has_hook.then_some(&mut relay as &mut dyn FnMut(&str)),
                 &resolve_provider_api_key,
             )
         },
     )
 }
 
-/// Preprocess downloaded turn attachments:
-/// - Always computes zero-token pure-Rust image metadata (`WxH` + `[heavy_image]`).
-/// - Optionally runs ordered audio STT providers when `cfg.audio.enabled` is true.
-/// - Emits sanitized JSONL audit events (`media_audio_transcribed` / `media_preprocess_failed`).
-pub fn preprocess_downloaded_attachments(
+pub(crate) struct NativeVoiceProgressContext {
+    pub(crate) api: std::sync::Arc<DiscordPreview>,
+    pub(crate) echo_store: std::sync::Arc<TranscriptEchoStore>,
+    pub(crate) channel_id: Id,
+    pub(crate) webhook: Option<placeholder::VoicePlaceholderWebhookSpec>,
+    pub(crate) locale: Locale,
+}
+
+impl NativeVoiceProgressContext {
+    pub(crate) fn new(
+        api: std::sync::Arc<DiscordPreview>,
+        echo_store: std::sync::Arc<TranscriptEchoStore>,
+        channel_id: Id,
+        mode: EchoTranscriptMode,
+        recovery_replay_attempt: u8,
+        webhook_target: Option<webhook_echo::OwnerTranscriptWebhookTarget<'_>>,
+        locale: Locale,
+    ) -> Self {
+        let webhook = (mode == EchoTranscriptMode::ReplySubtext && recovery_replay_attempt == 0)
+            .then_some(webhook_target)
+            .flatten()
+            .map(|wt| placeholder::VoicePlaceholderWebhookSpec {
+                actor_key: wt.actor_key.to_owned(),
+                owner_id: wt.owner_id,
+                parent_channel: wt.parent_channel,
+                thread_id: wt.thread_id,
+                is_ingress: false,
+            });
+        Self {
+            api,
+            echo_store,
+            channel_id,
+            webhook,
+            locale,
+        }
+    }
+}
+
+/// Preprocess downloaded turn attachments while driving unified progressive voice UX
+/// (`0ms + 8s` typing keepalive, optional `0.8s` Owner Webhook placeholder, and single
+/// retry-state `PATCH`). Returns any posted placeholder handle for in-place settlement.
+pub(crate) fn preprocess_downloaded_attachments_with_voice_ui(
     cfg: &MediaConfig,
     state_dir: &Path,
     downloaded: &[(
         AttachmentMeta,
         std::result::Result<PathBuf, AttachmentError>,
     )],
+    voice_ui: Option<NativeVoiceProgressContext>,
     mut on_audio_start: impl FnMut(),
-) -> MediaPreprocessBatch {
+    mut on_audio_retry: impl FnMut(&str),
+) -> (
+    MediaPreprocessBatch,
+    Option<placeholder::PostedVoicePlaceholder>,
+) {
     let total_images_in_turn = downloaded
         .iter()
         .filter(|(m, r)| r.is_ok() && m.is_image())
         .count();
     let has_audio_to_transcribe =
         cfg.audio.enabled && downloaded.iter().any(|(m, r)| r.is_ok() && m.is_audio());
-    if has_audio_to_transcribe {
+    let placeholder_handle = if has_audio_to_transcribe {
         on_audio_start();
-    }
+        voice_ui.map(|ui| {
+            let tag = format!("ch{}", ui.channel_id.get());
+            placeholder::VoicePlaceholderHandle::spawn(
+                &tag,
+                placeholder::VoicePlaceholderSpec {
+                    api: ui.api,
+                    echo_store: ui.echo_store,
+                    channel_id: ui.channel_id,
+                    webhook: ui.webhook,
+                    delay: placeholder::VOICE_PLACEHOLDER_DELAY,
+                    typing_interval: crate::lane_runtime::TYPING_INTERVAL,
+                    locale: ui.locale,
+                },
+            )
+        })
+    } else {
+        None
+    };
 
     let default_timeout = Duration::from_secs(cfg.audio.timeout_secs);
     let mut items = Vec::with_capacity(downloaded.len());
     let mut primary_transcript: Option<String> = None;
     let mut primary_audio: Option<AudioTranscriptResult> = None;
+    let mut primary_audio_error: Option<String> = None;
 
     for (meta, res) in downloaded {
         let image = match res {
@@ -1008,6 +1205,12 @@ pub fn preprocess_downloaded_attachments(
                     global_provider_cooldowns(),
                     true,
                     |provider, bytes, retry_429_backoffs| {
+                        let mut retry_cb = |reason: &str| {
+                            if let Some(ref ph) = placeholder_handle {
+                                ph.notify_retry(reason);
+                            }
+                            on_audio_retry(reason);
+                        };
                         run_provider_once(
                             provider,
                             path,
@@ -1018,6 +1221,7 @@ pub fn preprocess_downloaded_attachments(
                             state_dir,
                             retry_429_backoffs,
                             Some((sem, cfg.concurrency, DEFAULT_SEMAPHORE_WAIT)),
+                            Some(&mut retry_cb),
                             &resolve_provider_api_key,
                         )
                     },
@@ -1040,6 +1244,10 @@ pub fn preprocess_downloaded_attachments(
                         }));
                     }
                     AudioPreprocessOutcome::Failed { reason } => {
+                        crate::daemon::telemetry::record_stt_fail_open();
+                        if primary_audio_error.is_none() {
+                            primary_audio_error = Some(reason.clone());
+                        }
                         let _ = super::emit(json!({
                             "media_preprocess_failed": true,
                             "kind": "audio",
@@ -1060,12 +1268,42 @@ pub fn preprocess_downloaded_attachments(
         });
     }
 
-    MediaPreprocessBatch {
-        items,
-        primary_transcript,
-        primary_audio,
-        any_audio_attempted: has_audio_to_transcribe,
-    }
+    let posted_placeholder = placeholder_handle.and_then(|ph| ph.take_or_cancel());
+    (
+        MediaPreprocessBatch {
+            items,
+            primary_transcript,
+            primary_audio,
+            primary_audio_error,
+            any_audio_attempted: has_audio_to_transcribe,
+        },
+        posted_placeholder,
+    )
+}
+
+/// Preprocess downloaded turn attachments:
+/// - Always computes zero-token pure-Rust image metadata (`WxH` + `[heavy_image]`).
+/// - Optionally runs ordered audio STT providers when `cfg.audio.enabled` is true.
+/// - Emits sanitized JSONL audit events (`media_audio_transcribed` / `media_preprocess_failed`).
+#[cfg(test)]
+pub fn preprocess_downloaded_attachments(
+    cfg: &MediaConfig,
+    state_dir: &Path,
+    downloaded: &[(
+        AttachmentMeta,
+        std::result::Result<PathBuf, AttachmentError>,
+    )],
+    on_audio_start: impl FnMut(),
+) -> MediaPreprocessBatch {
+    preprocess_downloaded_attachments_with_voice_ui(
+        cfg,
+        state_dir,
+        downloaded,
+        None,
+        on_audio_start,
+        |_| {},
+    )
+    .0
 }
 
 fn collapse_and_clip(raw: &str, max_chars: usize) -> String {
@@ -1399,6 +1637,135 @@ pub fn emit_transcript_echo_if_needed(
         crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
         false,
         &components,
+    );
+}
+
+/// Settle a native Discord voice message placeholder (if posted) or emit a fresh L3 silent
+/// echo / Fail-Open bilingual subtext notice. Preserves strict owner-only webhook isolation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_native_voice_echo_or_fail_open_if_needed(
+    api: &DiscordPreview,
+    echo_store: &TranscriptEchoStore,
+    channel: Id,
+    reply_to: Id,
+    mode: EchoTranscriptMode,
+    audio: Option<&AudioTranscriptResult>,
+    audio_error: Option<&str>,
+    is_steer: bool,
+    locale: Locale,
+    webhook_target: Option<webhook_echo::OwnerTranscriptWebhookTarget<'_>>,
+    placeholder: Option<placeholder::PostedVoicePlaceholder>,
+) {
+    if mode != EchoTranscriptMode::ReplySubtext {
+        if let Some(ph) = placeholder {
+            placeholder::cleanup_placeholder(ph);
+        }
+        return;
+    }
+    if let Some(res) = audio {
+        if let Some(ph) = placeholder {
+            if let Some((content, components)) =
+                build_transcript_echo_payload(echo_store, channel.get(), res, is_steer, locale)
+            {
+                match api.edit_webhook_message(
+                    &ph.creds,
+                    ph.message_id,
+                    ph.thread_id,
+                    &content,
+                    &components,
+                    &[],
+                ) {
+                    crate::preview::WebhookSendOutcome::Sent(_) => return,
+                    crate::preview::WebhookSendOutcome::NotFoundOrInvalid => {
+                        echo_store
+                            .webhook_cache()
+                            .invalidate_webhook(&ph.actor_key, ph.parent_channel.get());
+                    }
+                    crate::preview::WebhookSendOutcome::Failed => {
+                        placeholder::cleanup_placeholder(ph);
+                    }
+                }
+            } else {
+                placeholder::cleanup_placeholder(ph);
+            }
+        }
+        emit_transcript_echo_if_needed(
+            api,
+            echo_store,
+            channel,
+            reply_to,
+            mode,
+            Some(res),
+            is_steer,
+            locale,
+            webhook_target,
+        );
+        return;
+    }
+    let Some(reason) = audio_error else {
+        if let Some(ph) = placeholder {
+            placeholder::cleanup_placeholder(ph);
+        }
+        return;
+    };
+    let notice = crate::i18n::stt_fail_open_echo_subtext(reason, locale);
+    if let Some(ph) = placeholder {
+        match api.edit_webhook_message(&ph.creds, ph.message_id, ph.thread_id, &notice, &[], &[]) {
+            crate::preview::WebhookSendOutcome::Sent(_) => return,
+            crate::preview::WebhookSendOutcome::NotFoundOrInvalid => {
+                echo_store
+                    .webhook_cache()
+                    .invalidate_webhook(&ph.actor_key, ph.parent_channel.get());
+            }
+            crate::preview::WebhookSendOutcome::Failed => {
+                placeholder::cleanup_placeholder(ph);
+            }
+        }
+    }
+    if let Some(target) = webhook_target {
+        let profile = echo_store
+            .webhook_cache()
+            .get_or_fetch_owner_profile(api, target.owner_id);
+        let owner_name = profile
+            .as_ref()
+            .map(|p| p.display_name.as_str())
+            .unwrap_or_else(|| locale.pick("Owner", "主人"));
+        let avatar_url = profile.as_ref().and_then(|p| p.avatar_url.as_deref());
+        if let Some(creds) =
+            echo_store
+                .webhook_cache()
+                .resolve_webhook(api, target.actor_key, target.parent_channel)
+        {
+            let username =
+                webhook_echo::format_native_transcript_webhook_username(owner_name, locale);
+            match api.send_webhook_message(
+                &creds,
+                channel,
+                target.thread_id,
+                &username,
+                avatar_url,
+                &notice,
+                crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+                &[],
+                &[],
+            ) {
+                crate::preview::WebhookSendOutcome::Sent(_) => return,
+                crate::preview::WebhookSendOutcome::NotFoundOrInvalid => {
+                    echo_store
+                        .webhook_cache()
+                        .invalidate_webhook(target.actor_key, target.parent_channel.get());
+                }
+                crate::preview::WebhookSendOutcome::Failed => {}
+            }
+        }
+    }
+    let _ = api.send_reply_with_components(
+        channel,
+        reply_to,
+        &notice,
+        crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
+        false,
+        &[],
     );
 }
 
@@ -2242,7 +2609,11 @@ mod tests {
         );
         assert_eq!(
             parse_retry_after_seconds(Some("120")),
-            Some(MAX_STT_RETRY_AFTER)
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after_seconds(Some("18580")),
+            Some(Duration::from_secs(18580))
         );
 
         // 4-attempt recovery: 429 -> 429 -> 429 -> 200 succeeds on attempt 4.
@@ -2503,5 +2874,308 @@ mod tests {
         assert_eq!(multi_attempts, 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stt_daily_quota_breaker_retry_budget_and_red_counters() {
+        let before = crate::daemon::telemetry::runtime_counters_snapshot();
+        // 1. Daily quota circuit breaker (Retry-After > 60s) fails immediately with 0 retries.
+        let mut attempts = 0usize;
+        let mut retry_hooks = 0usize;
+        let mut cb = |_: &str| retry_hooks += 1;
+        let err = retry_stt_with_budget_and_hooks(
+            "gemini_interactions",
+            Duration::from_secs(30),
+            STT_RETRY_BACKOFFS,
+            None,
+            MAX_STT_RETRY_AFTER,
+            MAX_STT_RETRY_BUDGET,
+            None,
+            Some(&mut cb),
+            |_| {
+                attempts += 1;
+                Err(SttAttemptError::with_retry_after(
+                    "http_429",
+                    Some(Duration::from_secs(18580)),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "http_429_quota:18580");
+        assert_eq!(attempts, 1);
+        assert_eq!(retry_hooks, 0);
+
+        // 2. Cumulative sleep budget stops repeated 8s Retry-After after 1 full sleep (2 attempts).
+        let mut budget_attempts = 0usize;
+        let mut budget_hooks = 0usize;
+        let mut bcb = |_: &str| budget_hooks += 1;
+        let budget_err = retry_stt_with_budget_and_hooks(
+            "gemini_interactions",
+            Duration::from_secs(30),
+            &[
+                Duration::from_millis(2),
+                Duration::from_millis(2),
+                Duration::from_millis(2),
+            ],
+            None,
+            Duration::from_millis(40),
+            Duration::from_millis(60),
+            None,
+            Some(&mut bcb),
+            |_| {
+                budget_attempts += 1;
+                Err(SttAttemptError::with_retry_after(
+                    "http_429",
+                    Some(Duration::from_millis(40)),
+                ))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(budget_err, "http_429");
+        assert_eq!(budget_attempts, 2);
+        assert_eq!(budget_hooks, 1);
+
+        // 3. Single-provider quota cooldown skips HTTP calls for up to 1h and auto-reprobes after.
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-stt-quota-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let audio = dir.join("voice.ogg");
+        fs::write(&audio, b"OggS123456").unwrap();
+
+        let mut cfg = MediaConfig::default();
+        cfg.audio.enabled = true;
+        cfg.audio.providers = vec![MediaAudioProviderSpec::GeminiInteractions {
+            base_url: "https://quota.invalid".to_owned(),
+            model: "gemini-quota".to_owned(),
+            api_key_secret: None,
+            api_key_env: Some("DUMMY_Q".to_owned()),
+            mode: crate::daemon_config::GeminiTranscribeMode::default(),
+            language_codes: Vec::new(),
+            custom_vocabulary: Vec::new(),
+            diarization: false,
+            word_timestamps: false,
+            timeout_secs: None,
+        }];
+        let cooldowns = ProviderCooldownMap::new();
+        let mut hits = 0usize;
+        let out1 = transcribe_audio_with_runner_detailed(
+            &cfg,
+            &audio,
+            &mk_audio_meta("voice.ogg", 10, Some(5)),
+            &cooldowns,
+            false,
+            |_, _, _| {
+                hits += 1;
+                Err("http_429_quota:18580".to_owned())
+            },
+        );
+        assert!(matches!(
+            out1,
+            AudioPreprocessOutcome::Failed { ref reason } if reason == "http_429_quota:18580"
+        ));
+        assert_eq!(hits, 1);
+
+        let out2 = transcribe_audio_with_runner_detailed(
+            &cfg,
+            &audio,
+            &mk_audio_meta("voice.ogg", 10, Some(5)),
+            &cooldowns,
+            false,
+            |_, _, _| {
+                hits += 1;
+                Ok((
+                    "unexpected".to_owned(),
+                    "gemini_interactions",
+                    "m".to_owned(),
+                ))
+            },
+        );
+        assert!(matches!(
+            out2,
+            AudioPreprocessOutcome::Failed { ref reason }
+                if crate::i18n::parse_stt_quota_reset_secs(reason).is_some_and(|s| s > 18000)
+        ));
+        assert_eq!(hits, 1, "provider in quota cooldown must not be called");
+
+        // Cooldown is capped at MAX_STT_QUOTA_COOLDOWN (1h) for automatic re-probe.
+        let pkey = provider_cooldown_key(&cfg.audio.providers[0]);
+        let after_1h = Instant::now() + MAX_STT_QUOTA_COOLDOWN + Duration::from_secs(1);
+        assert_eq!(
+            cooldowns.hard_skip_reset_remaining_secs(&pkey, after_1h),
+            None
+        );
+        cooldowns.clear(&pkey);
+        let out3 = transcribe_audio_with_runner_detailed(
+            &cfg,
+            &audio,
+            &mk_audio_meta("voice.ogg", 10, Some(5)),
+            &cooldowns,
+            false,
+            |_, _, _| {
+                hits += 1;
+                Ok(("ok!".to_owned(), "gemini_interactions", "m".to_owned()))
+            },
+        );
+        assert!(matches!(out3, AudioPreprocessOutcome::Transcribed(_)));
+        assert_eq!(hits, 2);
+
+        // Native preprocess_downloaded_attachments records stt_fail_open on Failed.
+        let mut fail_cfg = MediaConfig::default();
+        fail_cfg.audio.enabled = true;
+        fail_cfg.audio.providers = Vec::new();
+        let batch = preprocess_downloaded_attachments(
+            &fail_cfg,
+            &dir,
+            &[(mk_audio_meta("voice.ogg", 10, Some(5)), Ok(audio.clone()))],
+            || {},
+        );
+        assert_eq!(batch.primary_audio_error.as_deref(), Some("no_providers"));
+
+        let after = crate::daemon::telemetry::runtime_counters_snapshot();
+        assert!(after["stt_ok"].as_u64().unwrap() > before["stt_ok"].as_u64().unwrap());
+        assert!(after["stt_429"].as_u64().unwrap() > before["stt_429"].as_u64().unwrap());
+        assert!(after["stt_retries"].as_u64().unwrap() > before["stt_retries"].as_u64().unwrap());
+        assert!(
+            after["stt_fail_open"].as_u64().unwrap() > before["stt_fail_open"].as_u64().unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_voice_fail_open_patches_placeholder_and_isolates_non_owner() {
+        use std::io::Read;
+        #[derive(Clone, Debug)]
+        struct Rec {
+            method: String,
+            path: String,
+            body: String,
+        }
+        struct Mw {
+            calls: Arc<Mutex<Vec<Rec>>>,
+        }
+        impl ureq::middleware::Middleware for Mw {
+            fn handle(
+                &self,
+                req: ureq::http::Request<ureq::SendBody<'_>>,
+                _next: ureq::middleware::MiddlewareNext<'_>,
+            ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+                let method = req.method().as_str().to_owned();
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|p| p.as_str().to_owned())
+                    .unwrap_or_else(|| req.uri().path().to_owned());
+                let mut buf = Vec::new();
+                let _ = req.into_body().into_reader().read_to_end(&mut buf);
+                self.calls.lock().unwrap().push(Rec {
+                    method: method.clone(),
+                    path: path.clone(),
+                    body: String::from_utf8_lossy(&buf).into_owned(),
+                });
+                if path == "/api/v10/users/@me" {
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(r#"{"id":"10","bot":true}"#))?);
+                }
+                if method == "GET" && path == "/api/v10/users/1" {
+                    return Ok(ureq::http::Response::builder().status(200).body(
+                        ureq::Body::builder().data(
+                            r#"{"id":"1","username":"owner","global_name":"Owner","avatar":null}"#,
+                        ),
+                    )?);
+                }
+                if path.ends_with("/webhooks") {
+                    if method == "GET" {
+                        return Ok(ureq::http::Response::builder()
+                            .status(200)
+                            .body(ureq::Body::builder().data("[]"))?);
+                    }
+                    return Ok(ureq::http::Response::builder()
+                        .status(200)
+                        .body(ureq::Body::builder().data(r#"{"id":"9001","token":"tok9"}"#))?);
+                }
+                Ok(ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(r#"{"id":"6001"}"#))?)
+            }
+        }
+        let calls = Arc::new(Mutex::new(Vec::<Rec>::new()));
+        let api = Arc::new(
+            DiscordPreview::connect(
+                crate::preview::PreviewHttp::fixture(Mw {
+                    calls: Arc::clone(&calls),
+                }),
+                Id::new(10).unwrap(),
+                |_| false,
+            )
+            .unwrap(),
+        );
+        let store = TranscriptEchoStore::new();
+        let ch = Id::new(200).unwrap();
+        let msg = Id::new(500).unwrap();
+        let owner = Id::new(1).unwrap();
+        let wh_target = webhook_echo::OwnerTranscriptWebhookTarget {
+            actor_key: "bot",
+            owner_id: owner,
+            parent_channel: ch,
+            thread_id: None,
+        };
+        let ph = placeholder::PostedVoicePlaceholder {
+            api: Arc::clone(&api),
+            creds: crate::preview::ChannelWebhookCreds {
+                id: "9001".to_owned(),
+                token: "tok9".to_owned(),
+            },
+            message_id: Id::new(6001).unwrap(),
+            parent_channel: ch,
+            thread_id: None,
+            actor_key: "bot".to_owned(),
+            target_channel_id: 200,
+        };
+        // 1. Fail-Open patches posted Owner Webhook placeholder in place.
+        emit_native_voice_echo_or_fail_open_if_needed(
+            &api,
+            &store,
+            ch,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            None,
+            Some("http_429_quota:18580"),
+            false,
+            Locale::ZhCn,
+            Some(wh_target),
+            Some(ph),
+        );
+        // 2. Non-owner fast Fail-Open skips webhook and sends silent Bot reply.
+        emit_native_voice_echo_or_fail_open_if_needed(
+            &api,
+            &store,
+            ch,
+            msg,
+            EchoTranscriptMode::ReplySubtext,
+            None,
+            Some("http_429"),
+            false,
+            Locale::ZhCn,
+            None,
+            None,
+        );
+        let snap = calls.lock().unwrap();
+        assert!(snap.iter().any(|r| r.method == "PATCH"
+            && r.path.starts_with("/api/v10/webhooks/9001/")
+            && r.body.contains("语音转写今日额度已用完（约 5 小时后重置）")));
+        assert!(snap.iter().any(|r| {
+            r.method == "POST"
+                && r.path == "/api/v10/channels/200/messages"
+                && r.body
+                    .contains("语音接口限流繁忙（429），已直传原声给助手处理")
+                && r.body.contains("4096")
+        }));
     }
 }

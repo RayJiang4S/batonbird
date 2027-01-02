@@ -994,14 +994,36 @@ fn dispatch_inbound_message(
                                 return;
                             }
                             let media_cfg = d_bg.hot_media();
-                            let media_batch = super::media::preprocess_downloaded_attachments(
-                                &media_cfg,
-                                &attach_dir_bg,
-                                &saved,
-                                || {
-                                    let _ = api_bg.trigger_typing(event.channel);
-                                },
+                            let wh_target = super::media::webhook_echo::is_owner_inbound_origin(
+                                &event.origin,
+                                owner_bg,
+                            )
+                            .then(|| {
+                                super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                                    actor_key: &actor_bg,
+                                    owner_id: owner_bg,
+                                    parent_channel: event.channel,
+                                    thread_id: None,
+                                }
+                            });
+                            let voice_ui = super::media::NativeVoiceProgressContext::new(
+                                Arc::clone(&api_bg),
+                                Arc::clone(&echo_bg),
+                                event.channel,
+                                media_cfg.audio.echo_transcript,
+                                0,
+                                wh_target,
+                                d_bg.default_locale,
                             );
+                            let (media_batch, voice_placeholder) =
+                                super::media::preprocess_downloaded_attachments_with_voice_ui(
+                                    &media_cfg,
+                                    &attach_dir_bg,
+                                    &saved,
+                                    Some(voice_ui),
+                                    || {},
+                                    |_| {},
+                                );
                             let prompt = compose_solo_steer_prompt_with_media_in(
                                 &event,
                                 &authoritative,
@@ -1018,30 +1040,21 @@ fn dispatch_inbound_message(
                                     == super::persistent_watchdog::SteerOutcome::Steered
                             {
                                 if media_batch.any_audio_attempted {
-                                    let wh_target =
-                                        super::media::webhook_echo::is_owner_inbound_origin(
-                                            &event.origin,
-                                            owner_bg,
-                                        )
-                                        .then(|| {
-                                            super::media::webhook_echo::OwnerTranscriptWebhookTarget {
-                                                actor_key: &actor_bg,
-                                                owner_id: owner_bg,
-                                                parent_channel: event.channel,
-                                                thread_id: None,
-                                            }
-                                        });
-                                    super::media::emit_transcript_echo_if_needed(
+                                    super::media::emit_native_voice_echo_or_fail_open_if_needed(
                                         &api_bg,
                                         &echo_bg,
                                         event.channel,
                                         event.id,
                                         media_cfg.audio.echo_transcript,
                                         media_batch.primary_audio.as_ref(),
+                                        media_batch.primary_audio_error.as_deref(),
                                         true,
                                         d_bg.default_locale,
                                         wh_target,
+                                        voice_placeholder,
                                     );
+                                } else if let Some(ph) = voice_placeholder {
+                                    super::media::placeholder::cleanup_placeholder(ph);
                                 }
                                 if let Some(dir) = lane_dir_bg {
                                     super::turn::bump_watermark(&wm_bg, &dir, event.id);
@@ -1057,6 +1070,9 @@ fn dispatch_inbound_message(
                                     "bot": actor_bg,
                                 }));
                                 return;
+                            }
+                            if let Some(ph) = voice_placeholder {
+                                super::media::placeholder::cleanup_placeholder(ph);
                             }
                             tel_bg.inc_lane_queued(&lane_key_bg);
                             if pool_bg.dispatch(&lane_key_bg, event).is_err() {

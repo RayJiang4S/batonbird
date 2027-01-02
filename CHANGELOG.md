@@ -2,6 +2,24 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.24.6`
+
+- **Unified progressive voice UX across native Discord voice & External Voice Ingress (`src/daemon/media/placeholder.rs`, `src/daemon/media/webhook_echo.rs`, `src/daemon/media/mod.rs`, `src/daemon/ingress/dispatch.rs`, `src/daemon/turn.rs`, `src/daemon/clone/turn_exec.rs`, `src/daemon/gateway_loop.rs`, `src/i18n.rs`)**:
+  - Extract `VoicePlaceholderHandle` into the shared `media::placeholder` state machine (`Pending -> Posting -> Posted <-> Patching -> Settled`) used by both External Voice Ingress and all 5 native Discord voice paths (headless solo, desktop solo, headless clone, desktop clone, and solo/clone mid-turn `Steer`).
+  - Renew `trigger_typing` immediately at `0ms` and every `TYPING_INTERVAL` (`8s`) so long STT retries never go silent after Discord's 10s typing TTL.
+  - Keep fast paths (`< 800ms`) at zero extra webhook calls; on slow STT under `echo_transcript: "reply_subtext"` for owner-authored voice messages, post one silent L3 Owner Webhook placeholder (`-# 🎙️ Transcribing voice…`) and update it at most once via `on_retry` (`-# ⏳ STT rate-limited (429), retrying…` / `-# ⏳ Voice transcription busy, retrying…`). When a retry begins before `800ms`, the initial placeholder `POST` renders the retry notice directly (saving a `PATCH`).
+  - Settle completed turns in place via `edit_webhook_message` with the final transcript (preserving `> 500`-char expand buttons) or the bilingual Fail-Open raw-audio notice (sending a single silent fallback echo on fast failures or quota trips). Non-owner senders, webhook `403` cooldowns, `off`, and recovery replays preserve strict identity isolation (`typing` keepalive only during STT, Bot silent fallback at settlement).
+  - Avoid duplicate `ProgressHandle` transcribing notices on headless solo turns when the Owner Webhook placeholder is active; in `"trace"` mode, emit the single `⏳` retry transition inside `LiveEvent::EphemeralStatus`.
+- **Daily STT quota circuit breaker & cumulative retry sleep budget (`src/daemon/media/mod.rs`, `src/daemon/media/gemini.rs`, `src/daemon/media/openai_compat.rs`, `src/i18n.rs`)**:
+  - Parse full positive integer `Retry-After` seconds before clamping retry sleep delays (`<= 8s`). When `http_429` arrives with `Retry-After > 60s` (such as exhausted daily quotas returning hours-long windows), immediately trip the circuit breaker with `http_429_quota:<secs>` (zero wasted retries), enter instant Fail-Open (or failover to the next configured provider), emit `media_stt_quota_breaker` JSONL, and place the provider into a bounded hard-skip cooldown (`min(retry_after, 3600s)`) so subsequent voice notes skip immediately while auto-reprobing hourly.
+  - Format quota-trip notices bilingually with rounded hours or minutes (`-# ⚠️ Daily STT quota reached (resets in ~Xh); raw audio forwarded to assistant` / Chinese equivalent).
+  - Enforce a cumulative `MAX_STT_RETRY_BUDGET` (`15s`) inside `retry_stt_with_budget_and_hooks`: normal backoff schedules (`1s + 2.5s + 5s = 8.5s`) still complete all 4 attempts, while repeated `8s` `Retry-After` throttles stop after one full `8s` sleep to keep worst-case waits under `~18s`.
+- **Consistent STT telemetry & RED 4-tuple (`src/daemon/telemetry.rs`, `src/daemon/media/mod.rs`, `src/daemon/cli.rs`)**:
+  - Fix native Discord voice preprocessing so `AudioPreprocessOutcome::Failed` calls `record_stt_fail_open()` alongside External Voice Ingress.
+  - Add lock-free `stt_ok` (uncached successful transcriptions) and `stt_429` (HTTP 429 encounters) counters, expanding `runtime_stats` to 18 counters and rendering `stt(ok=... retry=... 429=... fail_open=...)` in `batonbird status --stats`.
+- **Zero-regression modular splits (Waves 1–3)**:
+  - Complete pure mechanical splits of the 5 largest monolithic source files (`src/daemon/ingress/tests/`, `src/daemon/slash/`, `src/daemon/cockpit/`, `src/daemon/clone/`, and `src/daemon/desktop_ipc/`) into cohesive submodules with zero external API, behavior, or dependency changes.
+
 ## `v0.24.5`
 
 - **Hardening for concurrent voice ingress, STT failover, bounded maps & topology propagation (`src/daemon/ingress/auth.rs`, `src/daemon/ingress/mod.rs`, `src/daemon/ingress/dispatch.rs`, `src/daemon/media/`, `src/daemon/turn.rs`, `src/daemon/clone.rs`, `src/daemon/image_guard.rs`, `src/daemon/watchdog.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/desktop_ipc.rs`)**:

@@ -355,10 +355,48 @@ pub(crate) fn clone_live_rename_warning_subtext(
     }
 }
 
+/// Parse a quota circuit-breaker error code (`http_429_quota` or `http_429_quota:<secs>`)
+/// and return the estimated reset delay in seconds (`0` when no reset hint was supplied).
+pub fn parse_stt_quota_reset_secs(reason: &str) -> Option<u64> {
+    let trimmed = reason.trim();
+    if trimmed == "http_429_quota" {
+        return Some(0);
+    }
+    trimmed
+        .strip_prefix("http_429_quota:")
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
+fn format_quota_reset_hint(secs: u64, locale: Locale) -> Option<String> {
+    if secs == 0 {
+        return None;
+    }
+    if secs >= 3600 {
+        let hours = ((secs + 1800) / 3600).max(1);
+        return Some(match locale {
+            Locale::ZhCn => format!("约 {hours} 小时后重置"),
+            Locale::En => format!("resets in ~{hours}h"),
+        });
+    }
+    let mins = secs.div_ceil(60).max(1);
+    Some(match locale {
+        Locale::ZhCn => format!("约 {mins} 分钟后重置"),
+        Locale::En => format!("resets in ~{mins}m"),
+    })
+}
+
 /// Map internal STT error codes to concise, human-readable bilingual labels while preserving
 /// compact diagnostic error codes so operators can still spot the root cause quickly.
 pub fn human_stt_error_label(reason: &str, locale: Locale) -> String {
     let trimmed = reason.trim();
+    if let Some(secs) = parse_stt_quota_reset_secs(trimmed) {
+        return match (locale, format_quota_reset_hint(secs, locale)) {
+            (Locale::ZhCn, Some(hint)) => format!("语音转写今日额度已用完（{hint}）"),
+            (Locale::En, Some(hint)) => format!("Daily STT quota reached ({hint})"),
+            (Locale::ZhCn, None) => "语音转写今日额度已用完".to_owned(),
+            (Locale::En, None) => "Daily STT quota reached".to_owned(),
+        };
+    }
     match (locale, trimmed) {
         (Locale::ZhCn, "http_429") => "语音接口限流繁忙（429）".to_owned(),
         (Locale::En, "http_429") => "STT rate-limited (429)".to_owned(),
@@ -403,6 +441,19 @@ pub fn stt_fail_closed_owner_alert(reason: &str, locale: Locale) -> String {
         Locale::ZhCn => format!("⚠️ {label}，未派发任务。"),
         Locale::En => format!("⚠️ {label}; turn skipped."),
     }
+}
+
+pub fn stt_retrying_ephemeral_status(reason: &str, locale: Locale) -> String {
+    match (locale, reason.trim() == "http_429") {
+        (Locale::ZhCn, true) => "⏳ 语音接口限流繁忙（429），正在重试…".to_owned(),
+        (Locale::En, true) => "⏳ STT rate-limited (429), retrying…".to_owned(),
+        (Locale::ZhCn, false) => "⏳ 语音转写繁忙，正在重试…".to_owned(),
+        (Locale::En, false) => "⏳ Voice transcription busy, retrying…".to_owned(),
+    }
+}
+
+pub fn stt_retrying_placeholder_subtext(reason: &str, locale: Locale) -> String {
+    format!("-# {}", stt_retrying_ephemeral_status(reason, locale))
 }
 
 pub(crate) fn channel_live_rename_warning_subtext(
@@ -1601,6 +1652,56 @@ mod tests {
         assert_eq!(
             stt_fail_closed_owner_alert("weird_err", Locale::En),
             "⚠️ STT error (weird_err); turn skipped."
+        );
+        assert_eq!(parse_stt_quota_reset_secs("http_429"), None);
+        assert_eq!(parse_stt_quota_reset_secs("http_429_quota"), Some(0));
+        assert_eq!(
+            parse_stt_quota_reset_secs("http_429_quota:18580"),
+            Some(18580)
+        );
+        assert_eq!(
+            stt_fail_open_echo_subtext("http_429_quota:18580", Locale::ZhCn),
+            "-# ⚠️ 语音转写今日额度已用完（约 5 小时后重置），已直传原声给助手处理"
+        );
+        assert_eq!(
+            stt_fail_open_echo_subtext("http_429_quota:1800", Locale::ZhCn),
+            "-# ⚠️ 语音转写今日额度已用完（约 30 分钟后重置），已直传原声给助手处理"
+        );
+        assert_eq!(
+            stt_fail_open_echo_subtext("http_429_quota:18580", Locale::En),
+            "-# ⚠️ Daily STT quota reached (resets in ~5h); raw audio forwarded to assistant"
+        );
+        assert_eq!(
+            stt_fail_open_echo_subtext("http_429_quota:1800", Locale::En),
+            "-# ⚠️ Daily STT quota reached (resets in ~30m); raw audio forwarded to assistant"
+        );
+        assert_eq!(
+            stt_fail_open_echo_subtext("http_429_quota", Locale::ZhCn),
+            "-# ⚠️ 语音转写今日额度已用完，已直传原声给助手处理"
+        );
+        assert_eq!(
+            stt_fail_open_echo_subtext("http_429_quota", Locale::En),
+            "-# ⚠️ Daily STT quota reached; raw audio forwarded to assistant"
+        );
+        assert_eq!(
+            stt_retrying_placeholder_subtext("http_429", Locale::ZhCn),
+            "-# ⏳ 语音接口限流繁忙（429），正在重试…"
+        );
+        assert_eq!(
+            stt_retrying_placeholder_subtext("http_429", Locale::En),
+            "-# ⏳ STT rate-limited (429), retrying…"
+        );
+        assert_eq!(
+            stt_retrying_placeholder_subtext("network_error", Locale::ZhCn),
+            "-# ⏳ 语音转写繁忙，正在重试…"
+        );
+        assert_eq!(
+            stt_retrying_placeholder_subtext("network_error", Locale::En),
+            "-# ⏳ Voice transcription busy, retrying…"
+        );
+        assert_eq!(
+            stt_retrying_ephemeral_status("http_429", Locale::ZhCn),
+            "⏳ 语音接口限流繁忙（429），正在重试…"
         );
     }
 }

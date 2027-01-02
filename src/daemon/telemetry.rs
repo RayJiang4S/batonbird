@@ -58,7 +58,9 @@ struct RuntimeEventCounters {
     mirror_skipped: AtomicU64,
     stdout_rotations: AtomicU64,
     ingress_accepted: AtomicU64,
+    stt_ok: AtomicU64,
     stt_retries: AtomicU64,
+    stt_429: AtomicU64,
     stt_fail_open: AtomicU64,
     live_renames: AtomicU64,
 }
@@ -77,7 +79,9 @@ static RUNTIME_COUNTERS: RuntimeEventCounters = RuntimeEventCounters {
     mirror_skipped: AtomicU64::new(0),
     stdout_rotations: AtomicU64::new(0),
     ingress_accepted: AtomicU64::new(0),
+    stt_ok: AtomicU64::new(0),
     stt_retries: AtomicU64::new(0),
+    stt_429: AtomicU64::new(0),
     stt_fail_open: AtomicU64::new(0),
     live_renames: AtomicU64::new(0),
 };
@@ -156,8 +160,16 @@ pub(crate) fn record_ingress_accepted() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+pub(crate) fn record_stt_ok() {
+    RUNTIME_COUNTERS.stt_ok.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn record_stt_retry() {
     RUNTIME_COUNTERS.stt_retries.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_stt_429() {
+    RUNTIME_COUNTERS.stt_429.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) fn record_stt_fail_open() {
@@ -187,7 +199,9 @@ pub(crate) fn runtime_counters_snapshot() -> Value {
         "mirror_skipped": RUNTIME_COUNTERS.mirror_skipped.load(Ordering::Relaxed),
         "stdout_rotations": RUNTIME_COUNTERS.stdout_rotations.load(Ordering::Relaxed),
         "ingress_accepted": RUNTIME_COUNTERS.ingress_accepted.load(Ordering::Relaxed),
+        "stt_ok": RUNTIME_COUNTERS.stt_ok.load(Ordering::Relaxed),
         "stt_retries": RUNTIME_COUNTERS.stt_retries.load(Ordering::Relaxed),
+        "stt_429": RUNTIME_COUNTERS.stt_429.load(Ordering::Relaxed),
         "stt_fail_open": RUNTIME_COUNTERS.stt_fail_open.load(Ordering::Relaxed),
         "live_renames": RUNTIME_COUNTERS.live_renames.load(Ordering::Relaxed),
     })
@@ -871,7 +885,9 @@ mod tests {
         record_mirror_skipped();
         record_stdout_rotation();
         record_ingress_accepted();
+        record_stt_ok();
         record_stt_retry();
+        record_stt_429();
         record_stt_fail_open();
         record_live_rename();
         let after = runtime_counters_snapshot();
@@ -889,7 +905,9 @@ mod tests {
             "mirror_skipped",
             "stdout_rotations",
             "ingress_accepted",
+            "stt_ok",
             "stt_retries",
+            "stt_429",
             "stt_fail_open",
             "live_renames",
         ] {

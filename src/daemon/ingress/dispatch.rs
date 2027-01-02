@@ -25,7 +25,13 @@ use crate::{
             },
             transport,
         },
-        media::{self, AudioPreprocessOutcome, AudioTranscriptResult, TranscriptEchoStore},
+        media::{
+            self, AudioPreprocessOutcome, AudioTranscriptResult, TranscriptEchoStore,
+            placeholder::{
+                PostedVoicePlaceholder, VoicePlaceholderHandle, VoicePlaceholderSpec,
+                VoicePlaceholderWebhookSpec, cleanup_placeholder,
+            },
+        },
         peer_bus::next_local_msg_id,
         persistent_watchdog::SteerOutcome,
         turn::execute_ingress_headless_turn,
@@ -39,199 +45,22 @@ use crate::{
     lane_runtime::AttachmentMeta,
     live_trace::now_epoch_secs,
     presentation::CodeAttachment,
-    preview::{ChannelWebhookCreds, DiscordPreview, WebhookSendOutcome},
+    preview::{DiscordPreview, WebhookSendOutcome},
 };
 use serde_json::json;
 use std::{
     num::NonZeroU64 as Id,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-pub(crate) const VOICE_PLACEHOLDER_DELAY: Duration = Duration::from_millis(800);
+pub(crate) use crate::daemon::media::placeholder::VOICE_PLACEHOLDER_DELAY;
 
 #[derive(Clone, Debug)]
 pub(crate) struct VoicePlaceholderAnchor {
     pub(crate) target: ResolvedIngressTarget,
     pub(crate) delay: Duration,
-}
-
-#[derive(Clone)]
-struct PostedPlaceholder {
-    api: Arc<DiscordPreview>,
-    creds: ChannelWebhookCreds,
-    message_id: Id,
-    parent_channel: Id,
-    thread_id: Option<Id>,
-    actor_key: String,
-    target_channel_id: u64,
-}
-
-enum PlaceholderPhase {
-    Pending,
-    Posting,
-    Posted(PostedPlaceholder),
-    Settled,
-}
-
-/// Race-free coordinator between the 0.8s L3 webhook placeholder timer and STT completion.
-/// Transitions strictly follow `Pending -> Posting -> Posted | Settled` so STT finishing
-/// before or during a placeholder POST can never leave an orphaned message behind.
-struct VoicePlaceholderHandle {
-    shared: Arc<(Mutex<PlaceholderPhase>, Condvar)>,
-}
-
-impl VoicePlaceholderHandle {
-    fn spawn(
-        req_id: &str,
-        ctx: &DesktopIpcContext,
-        echo_store: &Arc<TranscriptEchoStore>,
-        anchor: VoicePlaceholderAnchor,
-        locale: Locale,
-    ) -> Option<Self> {
-        let api = find_client_for_target(ctx, &anchor.target)?;
-        let channel_id = Id::new(anchor.target.channel_id())?;
-        let parent_channel =
-            Id::new(anchor.target.webhook_parent_channel_id()).unwrap_or(channel_id);
-        let thread_id = anchor.target.webhook_thread_id().and_then(Id::new);
-        let actor_key = match &anchor.target {
-            ResolvedIngressTarget::SoloRoute { actor_key, .. } => actor_key.clone(),
-            ResolvedIngressTarget::ActiveClone { owner_bot, .. } => owner_bot.clone(),
-            ResolvedIngressTarget::RemoteSoloRoute { .. }
-            | ResolvedIngressTarget::RemoteClone { .. } => return None,
-        };
-        let owner_id = ctx.daemon.config.owner;
-        let delay = anchor.delay;
-        let shared = Arc::new((Mutex::new(PlaceholderPhase::Pending), Condvar::new()));
-        let shared_bg = Arc::clone(&shared);
-        let echo_bg = Arc::clone(echo_store);
-        let _ = std::thread::Builder::new()
-            .name(format!("ingress-ph-{req_id}"))
-            .spawn(move || {
-                let fire_at = Instant::now() + delay;
-                // 0ms immediate typing indicator (skipped only if already settled).
-                let still_pending = shared_bg
-                    .0
-                    .lock()
-                    .ok()
-                    .is_some_and(|g| matches!(*g, PlaceholderPhase::Pending));
-                if still_pending {
-                    let _ = api.trigger_typing(channel_id);
-                }
-                let proceed = {
-                    let (lock, cvar) = &*shared_bg;
-                    let Ok(mut g) = lock.lock() else {
-                        return;
-                    };
-                    loop {
-                        if !matches!(*g, PlaceholderPhase::Pending) {
-                            return;
-                        }
-                        let Some(rem) = fire_at.checked_duration_since(Instant::now()) else {
-                            break;
-                        };
-                        let (next, res) =
-                            cvar.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
-                        g = next;
-                        if !matches!(*g, PlaceholderPhase::Pending) {
-                            return;
-                        }
-                        if res.timed_out() {
-                            break;
-                        }
-                    }
-                    *g = PlaceholderPhase::Posting;
-                    true
-                };
-                if !proceed {
-                    return;
-                }
-                let echo_cache = echo_bg.webhook_cache();
-                let Some(creds) = echo_cache.resolve_webhook(&api, &actor_key, parent_channel)
-                else {
-                    // 403 cooldown or webhook unavailable: keep 0ms typing only, no Bot placeholder.
-                    if let Ok(mut g) = shared_bg.0.lock() {
-                        *g = PlaceholderPhase::Settled;
-                        shared_bg.1.notify_all();
-                    }
-                    return;
-                };
-                let profile = echo_cache.get_or_fetch_owner_profile(&api, owner_id);
-                let owner_name = profile
-                    .as_ref()
-                    .map(|p| p.display_name.as_str())
-                    .unwrap_or_else(|| locale.pick("Owner", "主人"));
-                let avatar_url = profile.as_ref().and_then(|p| p.avatar_url.as_deref());
-                let username = format_webhook_echo_username(owner_name, true, locale);
-                let content = locale.pick("-# 🎙️ Transcribing voice…", "-# 🎙️ 正在转写语音…");
-                let outcome = api.send_webhook_message(
-                    &creds,
-                    channel_id,
-                    thread_id,
-                    &username,
-                    avatar_url,
-                    content,
-                    FLAG_SUPPRESS_NOTIFICATIONS,
-                    &[],
-                    &[],
-                );
-                if let Ok(mut g) = shared_bg.0.lock() {
-                    *g = match outcome {
-                        WebhookSendOutcome::Sent(mid) => {
-                            PlaceholderPhase::Posted(PostedPlaceholder {
-                                api,
-                                creds,
-                                message_id: mid,
-                                parent_channel,
-                                thread_id,
-                                actor_key,
-                                target_channel_id: channel_id.get(),
-                            })
-                        }
-                        WebhookSendOutcome::NotFoundOrInvalid => {
-                            echo_cache.invalidate_webhook(&actor_key, parent_channel.get());
-                            PlaceholderPhase::Settled
-                        }
-                        WebhookSendOutcome::Failed => PlaceholderPhase::Settled,
-                    };
-                    shared_bg.1.notify_all();
-                }
-            });
-        Some(Self { shared })
-    }
-
-    fn finish(&self) -> Option<PostedPlaceholder> {
-        let (lock, cvar) = &*self.shared;
-        let mut g = lock.lock().ok()?;
-        while matches!(*g, PlaceholderPhase::Posting) {
-            g = cvar.wait(g).ok()?;
-        }
-        let prev = std::mem::replace(&mut *g, PlaceholderPhase::Settled);
-        cvar.notify_all();
-        match prev {
-            PlaceholderPhase::Posted(posted) => Some(posted),
-            _ => None,
-        }
-    }
-
-    fn take_or_cancel(self) -> Option<PostedPlaceholder> {
-        self.finish()
-    }
-}
-
-impl Drop for VoicePlaceholderHandle {
-    fn drop(&mut self) {
-        if let Some(posted) = self.finish() {
-            cleanup_placeholder(posted);
-        }
-    }
-}
-
-fn cleanup_placeholder(posted: PostedPlaceholder) {
-    let _ = posted
-        .api
-        .delete_webhook_message(&posted.creds, posted.message_id, posted.thread_id);
 }
 
 /// Produce a strictly ASCII-safe multipart filename matching native Discord voice messages
@@ -404,7 +233,7 @@ fn send_or_patch_echo_message(
     is_audio: bool,
     is_steer: bool,
     attachment: Option<&CodeAttachment>,
-    placeholder: Option<PostedPlaceholder>,
+    placeholder: Option<PostedVoicePlaceholder>,
     locale: Locale,
 ) -> Option<Id> {
     if let Some(ph) = placeholder {
@@ -825,7 +654,7 @@ pub(crate) fn is_stt_fail_open_eligible(outcome: &AudioPreprocessOutcome) -> boo
     ) {
         return true;
     }
-    if reason.starts_with("cli_") {
+    if reason.starts_with("cli_") || crate::i18n::parse_stt_quota_reset_secs(reason).is_some() {
         return true;
     }
     reason
@@ -905,7 +734,7 @@ fn dispatch_local_ingress_target(
     audio_transcript: Option<&AudioTranscriptResult>,
     is_audio: bool,
     audio_att: Option<&CodeAttachment>,
-    reusable_placeholder: Option<PostedPlaceholder>,
+    reusable_placeholder: Option<PostedVoicePlaceholder>,
     stt_fallback: Option<(&IngressAudioInput, &str)>,
     locale: Locale,
 ) -> Option<Id> {
@@ -1724,9 +1553,39 @@ pub(crate) fn process_ingress_job(
             }
             return;
         }
-        if let Some(anchor) = job.placeholder_anchor.clone() {
-            placeholder_handle =
-                VoicePlaceholderHandle::spawn(&job.request_id, ctx, echo_store, anchor, locale);
+        if let Some(anchor) = job.placeholder_anchor.clone()
+            && let Some(api) = find_client_for_target(ctx, &anchor.target)
+            && let Some(channel_id) = Id::new(anchor.target.channel_id())
+        {
+            let parent_channel =
+                Id::new(anchor.target.webhook_parent_channel_id()).unwrap_or(channel_id);
+            let thread_id = anchor.target.webhook_thread_id().and_then(Id::new);
+            let actor_key = match &anchor.target {
+                ResolvedIngressTarget::SoloRoute { actor_key, .. } => Some(actor_key.clone()),
+                ResolvedIngressTarget::ActiveClone { owner_bot, .. } => Some(owner_bot.clone()),
+                ResolvedIngressTarget::RemoteSoloRoute { .. }
+                | ResolvedIngressTarget::RemoteClone { .. } => None,
+            };
+            if let Some(actor_key) = actor_key {
+                placeholder_handle = Some(VoicePlaceholderHandle::spawn(
+                    &job.request_id,
+                    VoicePlaceholderSpec {
+                        api,
+                        echo_store: Arc::clone(echo_store),
+                        channel_id,
+                        webhook: Some(VoicePlaceholderWebhookSpec {
+                            actor_key,
+                            owner_id: ctx.daemon.config.owner,
+                            parent_channel,
+                            thread_id,
+                            is_ingress: true,
+                        }),
+                        delay: anchor.delay,
+                        typing_interval: crate::lane_runtime::TYPING_INTERVAL,
+                        locale,
+                    },
+                ));
+            }
         }
         let meta = AttachmentMeta {
             id: Id::new(next_local_msg_id().max(1)).expect("nonzero"),
@@ -1737,7 +1596,18 @@ pub(crate) fn process_ingress_job(
             duration_secs: None,
             is_voice_message: true,
         };
-        match media::transcribe_audio_file(&media_cfg, &state_dir, &audio.temp_path, &meta) {
+        let mut on_retry = |reason: &str| {
+            if let Some(ref ph) = placeholder_handle {
+                ph.notify_retry(reason);
+            }
+        };
+        match media::transcribe_audio_file_with_retry_hook(
+            &media_cfg,
+            &state_dir,
+            &audio.temp_path,
+            &meta,
+            Some(&mut on_retry),
+        ) {
             AudioPreprocessOutcome::Transcribed(res) => {
                 let text = res.text.clone();
                 audio_transcript = Some(res);

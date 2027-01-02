@@ -2913,7 +2913,7 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
     if show_stats && let Some(rs) = resp.get("runtime_stats").and_then(Value::as_object) {
         let g = |k: &str| rs.get(k).and_then(Value::as_u64).unwrap_or(0);
         lines.push(format!(
-            "stats: trace(post={}/{} edit={}/{} del={}/{} stale={} orphan={}) mirror(sent={} fail={} skip={}) rotations={} ingress={} stt(retry={} fail_open={}) live_renames={}",
+            "stats: trace(post={}/{} edit={}/{} del={}/{} stale={} orphan={}) mirror(sent={} fail={} skip={}) rotations={} ingress={} stt(ok={} retry={} 429={} fail_open={}) live_renames={}",
             g("trace_post_ok"),
             g("trace_post_fail"),
             g("trace_edit_ok"),
@@ -2927,7 +2927,9 @@ pub(crate) fn format_status_human_ext(resp: &Value, show_stats: bool) -> String 
             g("mirror_skipped"),
             g("stdout_rotations"),
             g("ingress_accepted"),
+            g("stt_ok"),
             g("stt_retries"),
+            g("stt_429"),
             g("stt_fail_open"),
             g("live_renames"),
         ));
@@ -4406,7 +4408,9 @@ mod tests {
                     "mirror_skipped": 7,
                     "stdout_rotations": 2,
                     "ingress_accepted": 14,
+                    "stt_ok": 12,
                     "stt_retries": 3,
+                    "stt_429": 2,
                     "stt_fail_open": 1,
                     "live_renames": 4
                 }
@@ -4414,7 +4418,7 @@ mod tests {
             true,
         );
         assert!(rendered.contains(
-            "stats: trace(post=10/1 edit=20/2 del=8/0 stale=1 orphan=3) mirror(sent=5 fail=1 skip=7) rotations=2 ingress=14 stt(retry=3 fail_open=1) live_renames=4"
+            "stats: trace(post=10/1 edit=20/2 del=8/0 stale=1 orphan=3) mirror(sent=5 fail=1 skip=7) rotations=2 ingress=14 stt(ok=12 retry=3 429=2 fail_open=1) live_renames=4"
         ));
         let compact = format_status_human_ext(
             &json!({

@@ -192,19 +192,22 @@ pub(crate) fn transcribe_openai_with_opts(
     timeout: Duration,
     retry_429_backoffs: Option<&[Duration]>,
     sem: Option<(&super::MediaSemaphore, usize, Duration)>,
+    on_retry: Option<&mut dyn FnMut(&str)>,
 ) -> std::result::Result<String, String> {
     let (boundary, body) =
         build_audio_multipart_body(filename, mime_type, audio_bytes, model, language, prompt)
             .ok_or_else(|| "encode_failed".to_owned())?;
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
     let ct = format!("multipart/form-data; boundary={boundary}");
-    super::retry_stt_with_deadline_and_sem(
+    super::retry_stt_with_budget_and_hooks(
         "openai_compatible",
         timeout,
         super::STT_RETRY_BACKOFFS,
         retry_429_backoffs,
         super::MAX_STT_RETRY_AFTER,
+        super::MAX_STT_RETRY_BUDGET,
         sem,
+        on_retry,
         |rem| {
             let agent = super::build_media_http_agent(base_url, rem);
             send_openai_transcribe_once(&agent, &url, api_key, &ct, &body)
@@ -234,6 +237,7 @@ pub fn transcribe_openai(
         language,
         prompt,
         timeout,
+        None,
         None,
         None,
     )

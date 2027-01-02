@@ -61,6 +61,21 @@ pub(crate) fn format_native_transcript_webhook_username(
     }
 }
 
+pub(crate) fn format_voice_placeholder_username(
+    owner_name: &str,
+    is_ingress: bool,
+    locale: Locale,
+) -> String {
+    if is_ingress {
+        match locale {
+            Locale::ZhCn => format!("{owner_name} · 快捷语音"),
+            Locale::En => format!("{owner_name} · Voice"),
+        }
+    } else {
+        format_native_transcript_webhook_username(owner_name, locale)
+    }
+}
+
 /// Shared in-memory cache for the owner's Discord profile and per-channel echo webhook
 /// credentials (`BatonBird Voice Echo`). Never logs webhook tokens.
 #[derive(Default)]

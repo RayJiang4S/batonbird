@@ -1150,16 +1150,36 @@ pub(crate) fn spawn_owner_clone_turn(
                 ))
             });
             let media_cfg = daemon.hot_media();
-            let media_batch = super::super::media::preprocess_downloaded_attachments(
-                &media_cfg,
-                &state_dir,
-                &saved,
-                || {
-                    if let Some(tid) = Id::new(rec.thread_id) {
-                        let _ = api.trigger_typing(tid);
-                    }
+            let wh_target = super::super::media::webhook_echo::is_owner_inbound_origin(
+                &msg.origin,
+                daemon.config.owner,
+            )
+            .then(
+                || super::super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                    actor_key: &rec.owner_bot,
+                    owner_id: daemon.config.owner,
+                    parent_channel: Id::new(rec.parent_channel).unwrap_or(msg.channel),
+                    thread_id: Some(msg.channel),
                 },
             );
+            let voice_ui = super::super::media::NativeVoiceProgressContext::new(
+                Arc::clone(&api),
+                Arc::clone(&echo_store),
+                msg.channel,
+                media_cfg.audio.echo_transcript,
+                msg.recovery_replay_attempt,
+                wh_target,
+                daemon.default_locale,
+            );
+            let (media_batch, mut voice_placeholder) =
+                super::super::media::preprocess_downloaded_attachments_with_voice_ui(
+                    &media_cfg,
+                    &state_dir,
+                    &saved,
+                    Some(voice_ui),
+                    || {},
+                    |_| {},
+                );
             super::super::media::retain::retain_batch_async(
                 &media_cfg,
                 &daemon.config.state_dir,
@@ -1224,29 +1244,21 @@ pub(crate) fn spawn_owner_clone_turn(
                     == super::super::persistent_watchdog::SteerOutcome::Steered
             {
                 if media_batch.any_audio_attempted {
-                    let wh_target = super::super::media::webhook_echo::is_owner_inbound_origin(
-                        &msg.origin,
-                        daemon.config.owner,
-                    )
-                    .then(|| {
-                        super::super::media::webhook_echo::OwnerTranscriptWebhookTarget {
-                            actor_key: &rec.owner_bot,
-                            owner_id: daemon.config.owner,
-                            parent_channel: Id::new(rec.parent_channel).unwrap_or(msg.channel),
-                            thread_id: Some(msg.channel),
-                        }
-                    });
-                    super::super::media::emit_transcript_echo_if_needed(
+                    super::super::media::emit_native_voice_echo_or_fail_open_if_needed(
                         &api,
                         &echo_store,
                         msg.channel,
                         msg.id,
                         media_cfg.audio.echo_transcript,
                         media_batch.primary_audio.as_ref(),
+                        media_batch.primary_audio_error.as_deref(),
                         true,
                         daemon.default_locale,
                         wh_target,
+                        voice_placeholder.take(),
                     );
+                } else if let Some(ph) = voice_placeholder.take() {
+                    super::super::media::placeholder::cleanup_placeholder(ph);
                 }
                 clones.update_watermark(&cid, msg.id.get());
                 if let Some(tid) = Id::new(rec.thread_id) {
@@ -1260,29 +1272,21 @@ pub(crate) fn spawn_owner_clone_turn(
                 return;
             }
             if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
-                let wh_target = super::super::media::webhook_echo::is_owner_inbound_origin(
-                    &msg.origin,
-                    daemon.config.owner,
-                )
-                .then(|| {
-                    super::super::media::webhook_echo::OwnerTranscriptWebhookTarget {
-                        actor_key: &rec.owner_bot,
-                        owner_id: daemon.config.owner,
-                        parent_channel: Id::new(rec.parent_channel).unwrap_or(msg.channel),
-                        thread_id: Some(msg.channel),
-                    }
-                });
-                super::super::media::emit_transcript_echo_if_needed(
+                super::super::media::emit_native_voice_echo_or_fail_open_if_needed(
                     &api,
                     &echo_store,
                     msg.channel,
                     msg.id,
                     media_cfg.audio.echo_transcript,
                     media_batch.primary_audio.as_ref(),
+                    media_batch.primary_audio_error.as_deref(),
                     false,
                     daemon.default_locale,
                     wh_target,
+                    voice_placeholder.take(),
                 );
+            } else if let Some(ph) = voice_placeholder.take() {
+                super::super::media::placeholder::cleanup_placeholder(ph);
             }
             clones.update_watermark(&cid, msg.id.get());
             let notify_mode = if is_delegate {
@@ -1434,40 +1438,52 @@ pub(crate) fn spawn_owner_clone_desktop_proxy_turn(
                 ))
             });
             let media_cfg = daemon.hot_media();
-            let media_batch = super::super::media::preprocess_downloaded_attachments(
-                &media_cfg,
-                &state_dir,
-                &saved,
-                || {
-                    if let Some(tid) = Id::new(rec.thread_id) {
-                        let _ = api.trigger_typing(tid);
-                    }
+            let wh_target = super::super::media::webhook_echo::is_owner_inbound_origin(
+                &msg.origin,
+                daemon.config.owner,
+            )
+            .then(
+                || super::super::media::webhook_echo::OwnerTranscriptWebhookTarget {
+                    actor_key: &rec.owner_bot,
+                    owner_id: daemon.config.owner,
+                    parent_channel: Id::new(rec.parent_channel).unwrap_or(msg.channel),
+                    thread_id: Some(msg.channel),
                 },
             );
+            let voice_ui = super::super::media::NativeVoiceProgressContext::new(
+                Arc::clone(&api),
+                Arc::clone(&echo_store),
+                msg.channel,
+                media_cfg.audio.echo_transcript,
+                msg.recovery_replay_attempt,
+                wh_target,
+                daemon.default_locale,
+            );
+            let (media_batch, voice_placeholder) =
+                super::super::media::preprocess_downloaded_attachments_with_voice_ui(
+                    &media_cfg,
+                    &state_dir,
+                    &saved,
+                    Some(voice_ui),
+                    || {},
+                    |_| {},
+                );
             if media_batch.any_audio_attempted && msg.recovery_replay_attempt == 0 {
-                let wh_target = super::super::media::webhook_echo::is_owner_inbound_origin(
-                    &msg.origin,
-                    daemon.config.owner,
-                )
-                .then(|| {
-                    super::super::media::webhook_echo::OwnerTranscriptWebhookTarget {
-                        actor_key: &rec.owner_bot,
-                        owner_id: daemon.config.owner,
-                        parent_channel: Id::new(rec.parent_channel).unwrap_or(msg.channel),
-                        thread_id: Some(msg.channel),
-                    }
-                });
-                super::super::media::emit_transcript_echo_if_needed(
+                super::super::media::emit_native_voice_echo_or_fail_open_if_needed(
                     &api,
                     &echo_store,
                     msg.channel,
                     msg.id,
                     media_cfg.audio.echo_transcript,
                     media_batch.primary_audio.as_ref(),
+                    media_batch.primary_audio_error.as_deref(),
                     false,
                     daemon.default_locale,
                     wh_target,
+                    voice_placeholder,
                 );
+            } else if let Some(ph) = voice_placeholder {
+                super::super::media::placeholder::cleanup_placeholder(ph);
             }
             super::super::media::retain::retain_batch_async(
                 &media_cfg,

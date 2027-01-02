@@ -57,6 +57,10 @@ struct RuntimeEventCounters {
     mirror_fail: AtomicU64,
     mirror_skipped: AtomicU64,
     stdout_rotations: AtomicU64,
+    ingress_accepted: AtomicU64,
+    stt_retries: AtomicU64,
+    stt_fail_open: AtomicU64,
+    live_renames: AtomicU64,
 }
 
 static RUNTIME_COUNTERS: RuntimeEventCounters = RuntimeEventCounters {
@@ -72,6 +76,10 @@ static RUNTIME_COUNTERS: RuntimeEventCounters = RuntimeEventCounters {
     mirror_fail: AtomicU64::new(0),
     mirror_skipped: AtomicU64::new(0),
     stdout_rotations: AtomicU64::new(0),
+    ingress_accepted: AtomicU64::new(0),
+    stt_retries: AtomicU64::new(0),
+    stt_fail_open: AtomicU64::new(0),
+    live_renames: AtomicU64::new(0),
 };
 
 pub(crate) fn record_trace_post(ok: bool) {
@@ -142,6 +150,28 @@ pub(crate) fn record_stdout_rotation() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+pub(crate) fn record_ingress_accepted() {
+    RUNTIME_COUNTERS
+        .ingress_accepted
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_stt_retry() {
+    RUNTIME_COUNTERS.stt_retries.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_stt_fail_open() {
+    RUNTIME_COUNTERS
+        .stt_fail_open
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn record_live_rename() {
+    RUNTIME_COUNTERS
+        .live_renames
+        .fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) fn runtime_counters_snapshot() -> Value {
     json!({
         "trace_post_ok": RUNTIME_COUNTERS.trace_post_ok.load(Ordering::Relaxed),
@@ -156,6 +186,10 @@ pub(crate) fn runtime_counters_snapshot() -> Value {
         "mirror_fail": RUNTIME_COUNTERS.mirror_fail.load(Ordering::Relaxed),
         "mirror_skipped": RUNTIME_COUNTERS.mirror_skipped.load(Ordering::Relaxed),
         "stdout_rotations": RUNTIME_COUNTERS.stdout_rotations.load(Ordering::Relaxed),
+        "ingress_accepted": RUNTIME_COUNTERS.ingress_accepted.load(Ordering::Relaxed),
+        "stt_retries": RUNTIME_COUNTERS.stt_retries.load(Ordering::Relaxed),
+        "stt_fail_open": RUNTIME_COUNTERS.stt_fail_open.load(Ordering::Relaxed),
+        "live_renames": RUNTIME_COUNTERS.live_renames.load(Ordering::Relaxed),
     })
 }
 
@@ -836,6 +870,10 @@ mod tests {
         record_mirror_fail();
         record_mirror_skipped();
         record_stdout_rotation();
+        record_ingress_accepted();
+        record_stt_retry();
+        record_stt_fail_open();
+        record_live_rename();
         let after = runtime_counters_snapshot();
         for key in [
             "trace_post_ok",
@@ -850,6 +888,10 @@ mod tests {
             "mirror_fail",
             "mirror_skipped",
             "stdout_rotations",
+            "ingress_accepted",
+            "stt_retries",
+            "stt_fail_open",
+            "live_renames",
         ] {
             let b = before[key].as_u64().unwrap();
             let a = after[key].as_u64().unwrap();

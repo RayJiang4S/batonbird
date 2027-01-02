@@ -695,46 +695,7 @@ fn match_solo_targets_for_norms<'a>(
     let mut best_solo_len = 0usize;
     let mut solo_matches: Vec<&'a ResolvedIngressTarget> = Vec::new();
     for t in solo_targets {
-        let mut candidates = vec![
-            t.display_name().to_owned(),
-            t.actor_or_clone_id().to_owned(),
-        ];
-        match t {
-            ResolvedIngressTarget::SoloRoute { lane_key, .. } => {
-                candidates.push(lane_key.clone());
-                if let Some(ch_name) = channel_names.get(&t.channel_id()) {
-                    candidates.push(ch_name.clone());
-                }
-                if let Some(extra) = aliases.get(t.actor_or_clone_id()) {
-                    candidates.extend(extra.iter().cloned());
-                }
-            }
-            ResolvedIngressTarget::RemoteSoloRoute {
-                node_id,
-                lane_key,
-                actor_key,
-                channel_name,
-                ..
-            } => {
-                candidates.push(lane_key.clone());
-                if let Some(ch_name) = channel_name {
-                    candidates.push(ch_name.clone());
-                } else if let Some(ch_name) = channel_names.get(&t.channel_id()) {
-                    candidates.push(ch_name.clone());
-                }
-                let q_key = format!("{node_id}:{actor_key}");
-                if let Some(extra) = aliases.get(&q_key) {
-                    candidates.extend(extra.iter().cloned());
-                }
-                if !local_actors.contains(actor_key)
-                    && let Some(extra) = aliases.get(actor_key)
-                {
-                    candidates.extend(extra.iter().cloned());
-                }
-            }
-            _ => {}
-        }
-        for cand in candidates {
+        for cand in solo_target_candidates(t, local_actors, aliases, channel_names) {
             let cn = normalize_match_key(&cand);
             if cn.chars().count() < 2 {
                 continue;

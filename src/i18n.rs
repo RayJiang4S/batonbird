@@ -355,6 +355,56 @@ pub(crate) fn clone_live_rename_warning_subtext(
     }
 }
 
+/// Map internal STT error codes to concise, human-readable bilingual labels while preserving
+/// compact diagnostic error codes so operators can still spot the root cause quickly.
+pub fn human_stt_error_label(reason: &str, locale: Locale) -> String {
+    let trimmed = reason.trim();
+    match (locale, trimmed) {
+        (Locale::ZhCn, "http_429") => "语音接口限流繁忙（429）".to_owned(),
+        (Locale::En, "http_429") => "STT rate-limited (429)".to_owned(),
+        (Locale::ZhCn, "network_error" | "read_failed" | "http_408") => "网络波动或超时".to_owned(),
+        (Locale::En, "network_error" | "read_failed" | "http_408") => "network timeout".to_owned(),
+        (Locale::ZhCn, "empty_transcript") => "未识别到清晰人声".to_owned(),
+        (Locale::En, "empty_transcript") => "no speech detected".to_owned(),
+        (Locale::ZhCn, "concurrency_timeout") => "语音转写排队超时".to_owned(),
+        (Locale::En, "concurrency_timeout") => "STT queue timeout".to_owned(),
+        (Locale::ZhCn, "api_key_missing" | "secret_missing") => "语音密钥未配置".to_owned(),
+        (Locale::En, "api_key_missing" | "secret_missing") => "STT API key missing".to_owned(),
+        (Locale::ZhCn, "no_providers") => "未配置语音转写服务".to_owned(),
+        (Locale::En, "no_providers") => "no STT provider configured".to_owned(),
+        _ if trimmed
+            .strip_prefix("http_")
+            .and_then(|s| s.parse::<u16>().ok())
+            .is_some_and(|c| (500..=599).contains(&c)) =>
+        {
+            match locale {
+                Locale::ZhCn => "语音服务暂时异常（5xx）".to_owned(),
+                Locale::En => "STT service error (5xx)".to_owned(),
+            }
+        }
+        _ => match locale {
+            Locale::ZhCn => format!("语音服务异常（{trimmed}）"),
+            Locale::En => format!("STT error ({trimmed})"),
+        },
+    }
+}
+
+pub fn stt_fail_open_echo_subtext(reason: &str, locale: Locale) -> String {
+    let label = human_stt_error_label(reason, locale);
+    match locale {
+        Locale::ZhCn => format!("-# ⚠️ {label}，已直传原声给助手处理"),
+        Locale::En => format!("-# ⚠️ {label}; raw audio forwarded to assistant"),
+    }
+}
+
+pub fn stt_fail_closed_owner_alert(reason: &str, locale: Locale) -> String {
+    let label = human_stt_error_label(reason, locale);
+    match locale {
+        Locale::ZhCn => format!("⚠️ {label}，未派发任务。"),
+        Locale::En => format!("⚠️ {label}; turn skipped."),
+    }
+}
+
 pub(crate) fn channel_live_rename_warning_subtext(
     locale: Locale,
     warnings: &[crate::daemon::ingress::lint::NamingWarning],
@@ -1504,5 +1554,53 @@ mod tests {
                 "unexpected CJK in en passive trigger header: {en_h}"
             );
         }
+    }
+
+    #[test]
+    fn human_stt_notices_map_known_and_unknown_codes_bilingually() {
+        assert_eq!(
+            stt_fail_open_echo_subtext("http_429", Locale::ZhCn),
+            "-# ⚠️ 语音接口限流繁忙（429），已直传原声给助手处理"
+        );
+        assert_eq!(
+            stt_fail_open_echo_subtext("http_429", Locale::En),
+            "-# ⚠️ STT rate-limited (429); raw audio forwarded to assistant"
+        );
+        assert_eq!(
+            human_stt_error_label("network_error", Locale::ZhCn),
+            "网络波动或超时"
+        );
+        assert_eq!(
+            human_stt_error_label("read_failed", Locale::En),
+            "network timeout"
+        );
+        assert_eq!(
+            human_stt_error_label("http_408", Locale::En),
+            "network timeout"
+        );
+        assert_eq!(
+            human_stt_error_label("http_503", Locale::ZhCn),
+            "语音服务暂时异常（5xx）"
+        );
+        assert_eq!(
+            human_stt_error_label("http_502", Locale::En),
+            "STT service error (5xx)"
+        );
+        assert_eq!(
+            human_stt_error_label("empty_transcript", Locale::ZhCn),
+            "未识别到清晰人声"
+        );
+        assert_eq!(
+            human_stt_error_label("empty_transcript", Locale::En),
+            "no speech detected"
+        );
+        assert_eq!(
+            stt_fail_closed_owner_alert("weird_err", Locale::ZhCn),
+            "⚠️ 语音服务异常（weird_err），未派发任务。"
+        );
+        assert_eq!(
+            stt_fail_closed_owner_alert("weird_err", Locale::En),
+            "⚠️ STT error (weird_err); turn skipped."
+        );
     }
 }

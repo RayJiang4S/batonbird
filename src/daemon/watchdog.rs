@@ -552,13 +552,21 @@ fn run_watchdog_loop(ctx: WatchdogContext) {
             );
             let mut archived_ids = std::collections::BTreeSet::new();
             let mut active_actors = std::collections::BTreeSet::new();
+            let mut active_clone_ids = std::collections::BTreeSet::new();
             if let Ok(clones) = super::clone::CloneRegistry::open(&ctx.daemon.config.state_dir) {
                 for c in clones.list(None, true) {
                     if c.status == super::clone::CloneStatus::Archived {
                         archived_ids.insert(c.clone_id);
                     } else {
+                        active_clone_ids.insert(c.clone_id.clone());
                         active_actors.insert(c.clone_id);
                     }
+                }
+            }
+            if let Some(ig_store) = super::image_guard::global_store() {
+                let ig_pruned = ig_store.prune_stale(&active_clone_ids);
+                if ig_pruned > 0 {
+                    let _ = super::emit(serde_json::json!({"image_guard_stale_pruned": ig_pruned}));
                 }
             }
             for k in ctx.daemon.bots.keys() {

@@ -2,6 +2,20 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.24.5`
+
+- **Hardening for concurrent voice ingress, STT failover, bounded maps & topology propagation (`src/daemon/ingress/auth.rs`, `src/daemon/ingress/mod.rs`, `src/daemon/ingress/dispatch.rs`, `src/daemon/media/`, `src/daemon/turn.rs`, `src/daemon/clone.rs`, `src/daemon/image_guard.rs`, `src/daemon/watchdog.rs`, `src/daemon/gateway_loop.rs`, `src/daemon/desktop_ipc.rs`)**:
+  - Replace `IdempotencyCache` check-then-insert with atomic two-state `claim_or_get()` (`InProgress` + `Condvar` + RAII abort-on-drop guard), returning `409 Conflict` (`Retry-After: 2`) only on wait timeout and preventing concurrent mobile retries or Hub-to-Spoke forwards from double-dispatching.
+  - Scope `MediaSemaphore` strictly around individual HTTP/CLI attempts (releasing slots before retry backoff sleeps). In multi-provider chains, cap `http_429` retries to one `1s` retry before failing over with a 60s per-provider cooldown (`media_stt_provider_fallback`), while single-provider setups keep the full 4-attempt schedule (`[1s, 2.5s, 5s]`).
+  - Bound long-lived runtime maps: `ConversationLocks` evicts idle entries on guard drop; `CloneRegistry` prunes idle `cancellers`/`in_flight`/`in_flight_started` entries on archive; `ImageGuardStore::prune_stale` removes archived `clone:*` scopes at startup and during watchdog maintenance (writing disk only when shrunk).
+  - Propagate `notify_topology_dirty()` from `handle_reload`, `handle_delivery_set`, and all `CloneRegistry` lifecycle mutators, and guard temp audio paths with `TempAudioCleanupGuard` on spawn failure and spoke retention handoff.
+  - Deduplicate `merged_channel_names_snapshot()` onto `DesktopIpcContext`, drop redundant `IngressServerState.channel_names`, simplify `match_solo_targets_for_norms` to reuse `solo_target_candidates`, and report distinct `ingress.echo_audio_attachment` / `ingress.default_wait_route_ms` fields during `batonbird reload`.
+- **Human-readable bilingual STT notices, 4 new runtime counters & macOS CI trigger (`src/i18n.rs`, `src/daemon/telemetry.rs`, `src/daemon/cli.rs`, `.github/workflows/macos.yml`)**:
+  - Map internal STT codes (`http_429`, `network_error`/`read_failed`/`http_408`, `http_5xx`, `empty_transcript`, etc.) to concise bilingual labels in Fail-Open echo subtexts and fail-closed owner alerts while preserving raw codes in JSONL logs.
+  - Extend `runtime_stats` from 12 to 16 lock-free atomic counters (`ingress_accepted`, `stt_retries`, `stt_fail_open`, `live_renames`) across `status --json` and `status --stats`.
+  - Enable automatic `macos.yml` CI runs on `push` to `main` (ignoring `**.md` and `docs/**`).
+  - Refresh `docs/architecture.md`, `docs/federation.md`, and `docs/daemon.md` to evergreen module layouts and current feature coverage.
+
 ## `v0.24.4`
 
 - **Event-driven Gateway rename sync & 0-token live warnings (`src/daemon/clone.rs`, `src/daemon/ingress/lint.rs`, `src/daemon/gateway_loop.rs`, `src/i18n.rs`, `src/daemon_config.rs`, `src/daemon/ingress/mod.rs`)**:

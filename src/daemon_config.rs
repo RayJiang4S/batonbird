@@ -3348,10 +3348,14 @@ impl ValidatedDaemon {
             }
             if hot.ingress_limits != fresh_ingress_limits
                 || hot.ingress_token_limits != fresh_ingress_token_limits
-                || hot.ingress_echo_audio != fresh_ingress_echo_audio
-                || hot.ingress_wait_route_ms != fresh_ingress_wait_route_ms
             {
                 reloaded_fields.push("ingress.limits".to_owned());
+            }
+            if hot.ingress_echo_audio != fresh_ingress_echo_audio {
+                reloaded_fields.push("ingress.echo_audio_attachment".to_owned());
+            }
+            if hot.ingress_wait_route_ms != fresh_ingress_wait_route_ms {
+                reloaded_fields.push("ingress.default_wait_route_ms".to_owned());
             }
             hot.route_deliveries = fresh_route_deliveries;
             hot.route_reply_modes = fresh_route_reply_modes;
@@ -6299,6 +6303,78 @@ mod tests {
             validate_ingress_config(&cfg_over, &[]),
             Err("daemon_ingress_config")
         );
+    }
+
+    #[test]
+    fn ingress_reload_reports_echo_audio_and_wait_route_distinctly() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-ing-reload-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let base_doc = json!({
+            "version": 1,
+            "guild": 3,
+            "owner": 1,
+            "state_dir": dir.join("state"),
+            "bots": [{"actor_key": "lead", "bot": 20, "keychain_service": "s", "keychain_account": "a"}],
+            "routes": [{
+                "lane_key": "lead-solo",
+                "channel": 200,
+                "bot_actor": "lead",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {
+                    "kind": "desktop_pull",
+                    "queue_dir": dir.join("q"),
+                    "conversation": "11111111-2222-3333-4444-555555555555"
+                }
+            }],
+            "ingress": {
+                "enabled": true,
+                "listen_addr": "127.0.0.1:18799",
+                "echo_audio_attachment": true,
+                "default_wait_route_ms": 4000,
+                "tokens": [{
+                    "id": "phone",
+                    "token_env": "TEST_ING_TOKEN",
+                    "default_target": "lead",
+                    "allowed_trust_domains": ["personal"]
+                }]
+            }
+        });
+        let daemon = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&base_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut next_doc = base_doc.clone();
+        next_doc["ingress"]["echo_audio_attachment"] = json!(false);
+        next_doc["ingress"]["default_wait_route_ms"] = json!(6500);
+        let next = ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&next_doc).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let report = daemon.apply_hot_reload(&next);
+        assert!(
+            report
+                .reloaded_fields
+                .contains(&"ingress.echo_audio_attachment".to_owned())
+        );
+        assert!(
+            report
+                .reloaded_fields
+                .contains(&"ingress.default_wait_route_ms".to_owned())
+        );
+        assert!(
+            !report
+                .reloaded_fields
+                .contains(&"ingress.limits".to_owned())
+        );
+        assert!(report.restart_required.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

@@ -905,3 +905,12 @@ annotation inside `[User Attachments]`).
     enforcement), and `fencing_epoch` single-writer `Standby`
     cutover/soak/rollback.
   - Full guide: [`docs/recipes/teleport-and-ir.md`](recipes/teleport-and-ir.md).
+
+## Optional Voice Ingress, Media Retention, Image Guard & Runtime Counters
+
+- **External Voice Ingress (`src/daemon/ingress/`)**: Opt-in loopback-only HTTP ingress (`POST /v1/ingress/voice` and `/v1/ingress/text`) with two-state `IdempotencyCache` reservation (`InProgress` + `Condvar`), `screen_header` OCR routing (Strategy Y), Owner Webhook echo with 0.8s in-place placeholder updates, `same_owner` forwarding (`PATH_CONTROL_INGRESS_FORWARD`), and `THREAD_UPDATE` / `CHANNEL_UPDATE` live rename sync pushing `TOPOLOGY_DIRTY_GEN` in under 1 second.
+  - Hot-reloadable fields report distinct keys: `ingress.aliases`, `ingress.limits`, `ingress.echo_audio_attachment`, and `ingress.default_wait_route_ms`.
+- **Media Retention (`media.retain_dir` / `media.retain_days`)**: Optional local archival of raw inbound voice files and sidecar transcripts strictly on the owning node (zero Hub retention for remote/company turns).
+- **STT Resilience & Human-Readable Notices**: `MediaSemaphore` slots are held strictly per HTTP/CLI attempt (released during retry sleeps). Multi-provider chains apply a 1× `1s` retry on `http_429` before failing over with a 60s per-provider cooldown (`media_stt_provider_fallback`), while single-provider setups keep the full 4-attempt schedule. Fail-Open subtexts and fail-closed owner alerts map internal codes to concise bilingual labels (`src/i18n.rs`), while JSONL logs preserve raw codes.
+- **0-Token Image Guard (`src/daemon/image_guard.rs`)**: Reverse-chunked tail scanner and 5-gate idle auto-`/compact` sentinel for headless lanes/clones, with automatic `prune_stale` cleanup for archived clones at startup and during watchdog maintenance.
+- **Node Display Names & Runtime Stats**: Hot-reloadable `federation.display_name` (and per-peer `display_name`) feeds `#cockpit` and `/jobs`. `runtime_stats` exposes 16 lock-free atomic counters (adding `ingress_accepted`, `stt_retries`, `stt_fail_open`, and `live_renames`) in `status --json` and `status --stats`.

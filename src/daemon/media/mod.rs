@@ -249,7 +249,76 @@ pub(crate) const STT_RETRY_BACKOFFS: &[Duration] = &[
     Duration::from_millis(2500),
     Duration::from_millis(5000),
 ];
+pub(crate) const STT_MULTI_PROVIDER_429_BACKOFFS: &[Duration] = &[Duration::from_millis(1000)];
+pub(crate) const STT_PROVIDER_429_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_PROVIDER_COOLDOWN_ENTRIES: usize = 64;
 pub(crate) const MAX_STT_RETRY_AFTER: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+pub(crate) struct ProviderCooldownMap {
+    until: Mutex<std::collections::BTreeMap<String, Instant>>,
+}
+
+impl ProviderCooldownMap {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn is_cooling(&self, key: &str, now: Instant) -> bool {
+        let mut map = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp > now);
+        map.contains_key(key)
+    }
+
+    pub(crate) fn mark_cooldown(&self, key: &str, dur: Duration, now: Instant) {
+        let mut map = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp > now);
+        while map.len() >= MAX_PROVIDER_COOLDOWN_ENTRIES && !map.contains_key(key) {
+            let earliest = map
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = earliest {
+                map.remove(&k);
+            } else {
+                break;
+            }
+        }
+        map.insert(key.to_owned(), now + dur);
+    }
+
+    pub(crate) fn clear(&self, key: &str) {
+        let mut map = self.until.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(key);
+    }
+}
+
+fn global_provider_cooldowns() -> &'static ProviderCooldownMap {
+    static MAP: OnceLock<ProviderCooldownMap> = OnceLock::new();
+    MAP.get_or_init(ProviderCooldownMap::new)
+}
+
+fn provider_cooldown_key(provider: &MediaAudioProviderSpec) -> String {
+    match provider {
+        MediaAudioProviderSpec::GeminiInteractions {
+            base_url, model, ..
+        } => format!("gemini_interactions|{base_url}|{model}"),
+        MediaAudioProviderSpec::OpenaiCompatible {
+            base_url, model, ..
+        } => format!("openai_compatible|{base_url}|{model}"),
+        MediaAudioProviderSpec::Cli { command, .. } => {
+            format!("cli|{}", command.display())
+        }
+    }
+}
+
+fn provider_short_label(provider: &MediaAudioProviderSpec) -> &'static str {
+    match provider {
+        MediaAudioProviderSpec::GeminiInteractions { .. } => "gemini_interactions",
+        MediaAudioProviderSpec::OpenaiCompatible { .. } => "openai_compatible",
+        MediaAudioProviderSpec::Cli { .. } => "cli",
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct SttAttemptError {
@@ -301,6 +370,7 @@ pub(crate) fn is_retryable_stt_error(err: &str) -> bool {
 /// and strict total `timeout` enforcement. Never sleeps past `timeout` and preserves the exact
 /// last failure reason if the deadline expires; callers construct a fresh HTTP `Agent` per attempt
 /// so broken keep-alive/proxy TLS connections are never reused.
+#[cfg(test)]
 pub(crate) fn retry_stt_with_deadline<F>(
     provider_label: &str,
     timeout: Duration,
@@ -319,11 +389,38 @@ where
     )
 }
 
+#[cfg(test)]
 pub(crate) fn retry_stt_with_deadline_and_cap<F>(
     provider_label: &str,
     timeout: Duration,
     backoffs: &[Duration],
     max_retry_after: Duration,
+    attempt: F,
+) -> std::result::Result<String, String>
+where
+    F: FnMut(Duration) -> std::result::Result<String, SttAttemptError>,
+{
+    retry_stt_with_deadline_and_sem(
+        provider_label,
+        timeout,
+        backoffs,
+        None,
+        max_retry_after,
+        None,
+        attempt,
+    )
+}
+
+/// Execute an idempotent STT call with bounded retries, optional capped `Retry-After` respect,
+/// optional shorter `http_429` backoff cap when failover providers remain, and per-attempt
+/// semaphore acquisition (slot is released BEFORE sleeping between retries).
+pub(crate) fn retry_stt_with_deadline_and_sem<F>(
+    provider_label: &str,
+    timeout: Duration,
+    backoffs: &[Duration],
+    retry_429_backoffs: Option<&[Duration]>,
+    max_retry_after: Duration,
+    sem: Option<(&MediaSemaphore, usize, Duration)>,
     mut attempt: F,
 ) -> std::result::Result<String, String>
 where
@@ -337,14 +434,35 @@ where
             _ if idx == 0 => timeout.max(Duration::from_millis(1)),
             _ => return Err(last_err.unwrap_or_else(|| "network_error".to_owned())),
         };
-        match attempt(rem) {
+        let slot = if let Some((s, limit, wait)) = sem {
+            let Some(g) = s.acquire(limit, wait.min(rem)) else {
+                return Err("concurrency_timeout".to_owned());
+            };
+            Some(g)
+        } else {
+            None
+        };
+        let call_rem = match deadline.checked_duration_since(Instant::now()) {
+            Some(d) if !d.is_zero() => d,
+            _ if idx == 0 && sem.is_none() => timeout.max(Duration::from_millis(1)),
+            _ if sem.is_some() => return Err("concurrency_timeout".to_owned()),
+            _ => return Err(last_err.unwrap_or_else(|| "network_error".to_owned())),
+        };
+        let outcome = attempt(call_rem);
+        drop(slot);
+        match outcome {
             Ok(text) => return Ok(text),
             Err(err) => {
-                if idx == backoffs.len() || !is_retryable_stt_error(&err.code) {
+                let effective_backoffs = if err.code == "http_429" {
+                    retry_429_backoffs.unwrap_or(backoffs)
+                } else {
+                    backoffs
+                };
+                if idx >= effective_backoffs.len() || !is_retryable_stt_error(&err.code) {
                     return Err(err.code);
                 }
-                let delay = err.retry_after.map_or(backoffs[idx], |ra| {
-                    backoffs[idx].max(ra.min(max_retry_after))
+                let delay = err.retry_after.map_or(effective_backoffs[idx], |ra| {
+                    effective_backoffs[idx].max(ra.min(max_retry_after))
                 });
                 let Some(after_rem) = deadline.checked_duration_since(Instant::now()) else {
                     return Err(err.code);
@@ -352,12 +470,14 @@ where
                 if after_rem <= delay {
                     return Err(err.code);
                 }
+                crate::daemon::telemetry::record_stt_retry();
                 let _ = crate::daemon::emit(json!({
                     "media_stt_retry": true,
                     "provider": provider_label,
                     "attempt": idx + 1,
                     "reason": err.code,
                     "backoff_ms": delay.as_millis() as u64,
+                    "retry_after_ms": err.retry_after.map(|d| d.as_millis() as u64),
                 }));
                 last_err = Some(err.code);
                 std::thread::sleep(delay);
@@ -550,6 +670,8 @@ fn run_provider_once<FSecret>(
     default_timeout: Duration,
     max_transcript_chars: usize,
     state_dir: &Path,
+    retry_429_backoffs: Option<&[Duration]>,
+    sem: Option<(&MediaSemaphore, usize, Duration)>,
     resolve_secret: &FSecret,
 ) -> std::result::Result<(String, &'static str, String), String>
 where
@@ -575,7 +697,7 @@ where
             let timeout = timeout_secs
                 .map(Duration::from_secs)
                 .unwrap_or(default_timeout);
-            let text = gemini::transcribe_gemini(
+            let text = gemini::transcribe_gemini_with_opts(
                 base_url,
                 &api_key,
                 model,
@@ -587,6 +709,8 @@ where
                 *diarization,
                 *word_timestamps,
                 timeout,
+                retry_429_backoffs,
+                sem,
             )?;
             Ok((text, "gemini_interactions", model.clone()))
         }
@@ -603,7 +727,7 @@ where
             let timeout = timeout_secs
                 .map(Duration::from_secs)
                 .unwrap_or(default_timeout);
-            let text = openai_compat::transcribe_openai(
+            let text = openai_compat::transcribe_openai_with_opts(
                 base_url,
                 api_key.as_deref(),
                 model,
@@ -613,6 +737,8 @@ where
                 language.as_deref(),
                 prompt.as_deref(),
                 timeout,
+                retry_429_backoffs,
+                sem,
             )?;
             Ok((text, "openai_compatible", model.clone()))
         }
@@ -624,6 +750,14 @@ where
             let timeout = timeout_secs
                 .map(Duration::from_secs)
                 .unwrap_or(default_timeout);
+            let _slot = if let Some((s, limit, wait)) = sem {
+                let Some(g) = s.acquire(limit, wait.min(timeout)) else {
+                    return Err("concurrency_timeout".to_owned());
+                };
+                Some(g)
+            } else {
+                None
+            };
             let text = cli_hook::transcribe_cli(
                 command,
                 args,
@@ -643,12 +777,12 @@ where
     }
 }
 
-fn transcribe_audio_with_runner_opts<FRun>(
+#[allow(clippy::too_many_arguments)]
+fn transcribe_audio_with_runner_detailed<FRun>(
     cfg: &MediaConfig,
     audio_path: &Path,
     meta: &AttachmentMeta,
-    sem: &MediaSemaphore,
-    wait_timeout: Duration,
+    cooldowns: &ProviderCooldownMap,
     cache_sidecar: bool,
     mut run_provider: FRun,
 ) -> AudioPreprocessOutcome
@@ -656,6 +790,7 @@ where
     FRun: FnMut(
         &MediaAudioProviderSpec,
         &[u8],
+        Option<&[Duration]>,
     ) -> std::result::Result<(String, &'static str, String), String>,
 {
     if !cfg.audio.enabled {
@@ -678,11 +813,6 @@ where
             reason: "exceeds_max_duration".to_owned(),
         };
     }
-    let Some(_slot) = sem.acquire(cfg.concurrency, wait_timeout) else {
-        return AudioPreprocessOutcome::Failed {
-            reason: "concurrency_timeout".to_owned(),
-        };
-    };
     let Ok(audio_bytes) = fs::read(audio_path) else {
         return AudioPreprocessOutcome::Failed {
             reason: "audio_read_failed".to_owned(),
@@ -699,14 +829,43 @@ where
         };
     }
     let started = Instant::now();
+    let has_multiple_providers = cfg.audio.providers.len() > 1;
+    let now = Instant::now();
+    let ordered: Vec<&MediaAudioProviderSpec> = if has_multiple_providers {
+        let mut ready = Vec::with_capacity(cfg.audio.providers.len());
+        let mut cooled = Vec::new();
+        for p in &cfg.audio.providers {
+            if cooldowns.is_cooling(&provider_cooldown_key(p), now) {
+                cooled.push(p);
+            } else {
+                ready.push(p);
+            }
+        }
+        ready.extend(cooled);
+        ready
+    } else {
+        cfg.audio.providers.iter().collect()
+    };
     let mut last_err = "no_providers".to_owned();
-    for provider in &cfg.audio.providers {
-        match run_provider(provider, &audio_bytes) {
+    for (pos, provider) in ordered.iter().enumerate() {
+        let pkey = provider_cooldown_key(provider);
+        let has_more_providers = pos + 1 < ordered.len();
+        let retry_429_backoffs = has_more_providers.then_some(STT_MULTI_PROVIDER_429_BACKOFFS);
+        match run_provider(provider, &audio_bytes, retry_429_backoffs) {
             Ok((raw_text, kind, model)) => {
+                cooldowns.clear(&pkey);
                 let (text, truncated) =
                     sanitize_and_clip_transcript(&raw_text, cfg.audio.max_transcript_chars);
                 if text.is_empty() {
                     last_err = "empty_transcript".to_owned();
+                    if has_more_providers {
+                        let _ = crate::daemon::emit(json!({
+                            "media_stt_provider_fallback": true,
+                            "from_provider": provider_short_label(provider),
+                            "to_provider": provider_short_label(ordered[pos + 1]),
+                            "reason": "empty_transcript",
+                        }));
+                    }
                     continue;
                 }
                 let res = AudioTranscriptResult {
@@ -724,6 +883,19 @@ where
                 return AudioPreprocessOutcome::Transcribed(res);
             }
             Err(err) => {
+                let cooled = err == "http_429" && has_multiple_providers;
+                if cooled {
+                    cooldowns.mark_cooldown(&pkey, STT_PROVIDER_429_COOLDOWN, Instant::now());
+                }
+                if has_more_providers {
+                    let _ = crate::daemon::emit(json!({
+                        "media_stt_provider_fallback": true,
+                        "from_provider": provider_short_label(provider),
+                        "to_provider": provider_short_label(ordered[pos + 1]),
+                        "reason": err,
+                        "cooled_secs": if cooled { STT_PROVIDER_429_COOLDOWN.as_secs() } else { 0 },
+                    }));
+                }
                 last_err = err;
             }
         }
@@ -731,13 +903,14 @@ where
     AudioPreprocessOutcome::Failed { reason: last_err }
 }
 
+#[cfg(test)]
 pub(crate) fn transcribe_audio_with_runner<FRun>(
     cfg: &MediaConfig,
     audio_path: &Path,
     meta: &AttachmentMeta,
     sem: &MediaSemaphore,
     wait_timeout: Duration,
-    run_provider: FRun,
+    mut run_provider: FRun,
 ) -> AudioPreprocessOutcome
 where
     FRun: FnMut(
@@ -745,7 +918,13 @@ where
         &[u8],
     ) -> std::result::Result<(String, &'static str, String), String>,
 {
-    transcribe_audio_with_runner_opts(cfg, audio_path, meta, sem, wait_timeout, true, run_provider)
+    let cooldowns = ProviderCooldownMap::new();
+    transcribe_audio_with_runner_detailed(cfg, audio_path, meta, &cooldowns, true, |p, b, _| {
+        let Some(_slot) = sem.acquire(cfg.concurrency, wait_timeout) else {
+            return Err("concurrency_timeout".to_owned());
+        };
+        run_provider(p, b)
+    })
 }
 
 /// Run ordered STT providers on a local audio file (used by External Voice Ingress).
@@ -758,14 +937,14 @@ pub(crate) fn transcribe_audio_file(
     meta: &AttachmentMeta,
 ) -> AudioPreprocessOutcome {
     let default_timeout = Duration::from_secs(cfg.audio.timeout_secs);
-    transcribe_audio_with_runner_opts(
+    let sem = global_media_semaphore();
+    transcribe_audio_with_runner_detailed(
         cfg,
         audio_path,
         meta,
-        global_media_semaphore(),
-        DEFAULT_SEMAPHORE_WAIT,
+        global_provider_cooldowns(),
         false,
-        |provider, bytes| {
+        |provider, bytes, retry_429_backoffs| {
             run_provider_once(
                 provider,
                 audio_path,
@@ -774,6 +953,8 @@ pub(crate) fn transcribe_audio_file(
                 default_timeout,
                 cfg.audio.max_transcript_chars,
                 state_dir,
+                retry_429_backoffs,
+                Some((sem, cfg.concurrency, DEFAULT_SEMAPHORE_WAIT)),
                 &resolve_provider_api_key,
             )
         },
@@ -819,13 +1000,14 @@ pub fn preprocess_downloaded_attachments(
         };
         let audio = match res {
             Ok(path) if meta.is_audio() && cfg.audio.enabled => {
-                let outcome = transcribe_audio_with_runner(
+                let sem = global_media_semaphore();
+                let outcome = transcribe_audio_with_runner_detailed(
                     cfg,
                     path,
                     meta,
-                    global_media_semaphore(),
-                    DEFAULT_SEMAPHORE_WAIT,
-                    |provider, bytes| {
+                    global_provider_cooldowns(),
+                    true,
+                    |provider, bytes, retry_429_backoffs| {
                         run_provider_once(
                             provider,
                             path,
@@ -834,6 +1016,8 @@ pub fn preprocess_downloaded_attachments(
                             default_timeout,
                             cfg.audio.max_transcript_chars,
                             state_dir,
+                            retry_429_backoffs,
+                            Some((sem, cfg.concurrency, DEFAULT_SEMAPHORE_WAIT)),
                             &resolve_provider_api_key,
                         )
                     },
@@ -2133,5 +2317,191 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_millis(30), "elapsed={elapsed:?}");
         assert!(elapsed < Duration::from_millis(500), "elapsed={elapsed:?}");
+    }
+
+    #[test]
+    fn stt_retry_releases_media_semaphore_slot_during_backoff_sleep() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let sem = Arc::new(MediaSemaphore::new());
+        let entered_sleep = Arc::new(AtomicBool::new(false));
+        let waiter_acquired = Arc::new(AtomicBool::new(false));
+        let sem_bg = Arc::clone(&sem);
+        let sleep_flag = Arc::clone(&entered_sleep);
+        let waiter_flag = Arc::clone(&waiter_acquired);
+
+        let handle = std::thread::spawn(move || {
+            let mut n = 0usize;
+            retry_stt_with_deadline_and_sem(
+                "test",
+                Duration::from_secs(2),
+                &[Duration::from_millis(120)],
+                None,
+                MAX_STT_RETRY_AFTER,
+                Some((&sem_bg, 1, Duration::from_secs(1))),
+                |_| {
+                    n += 1;
+                    if n == 1 {
+                        sleep_flag.store(true, std::sync::atomic::Ordering::Release);
+                        Err(SttAttemptError::new("http_429"))
+                    } else {
+                        Ok("recovered".to_owned())
+                    }
+                },
+            )
+            .unwrap()
+        });
+
+        let wait_dl = Instant::now() + Duration::from_secs(1);
+        while !entered_sleep.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < wait_dl
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(_g) = sem.acquire(1, Duration::from_millis(40)) {
+            waiter_flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        assert!(
+            waiter_acquired.load(std::sync::atomic::Ordering::Acquire),
+            "semaphore slot must be free during retry backoff sleep"
+        );
+        assert_eq!(handle.join().unwrap(), "recovered");
+    }
+
+    #[test]
+    fn stt_multi_provider_429_fast_failover_and_cooldown_reordering() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-stt-cooldn-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let audio = dir.join("voice.ogg");
+        fs::write(&audio, b"OggS123456").unwrap();
+
+        let mut cfg = MediaConfig::default();
+        cfg.audio.enabled = true;
+        cfg.audio.providers = vec![
+            MediaAudioProviderSpec::GeminiInteractions {
+                base_url: "https://example.invalid".to_owned(),
+                model: "gemini-primary".to_owned(),
+                api_key_secret: None,
+                api_key_env: Some("DUMMY_G".to_owned()),
+                mode: crate::daemon_config::GeminiTranscribeMode::default(),
+                language_codes: Vec::new(),
+                custom_vocabulary: Vec::new(),
+                diarization: false,
+                word_timestamps: false,
+                timeout_secs: None,
+            },
+            MediaAudioProviderSpec::OpenaiCompatible {
+                base_url: "https://backup.invalid".to_owned(),
+                model: "backup-stt".to_owned(),
+                api_key_secret: None,
+                api_key_env: Some("DUMMY_O".to_owned()),
+                language: None,
+                prompt: None,
+                timeout_secs: None,
+            },
+        ];
+
+        let cooldowns = ProviderCooldownMap::new();
+        let mut seen_order = Vec::new();
+        let mut saw_fast_429_cap = false;
+        let out1 = transcribe_audio_with_runner_detailed(
+            &cfg,
+            &audio,
+            &mk_audio_meta("voice.ogg", 10, Some(5)),
+            &cooldowns,
+            false,
+            |p, _, retry_429| {
+                seen_order.push(provider_short_label(p));
+                match p {
+                    MediaAudioProviderSpec::GeminiInteractions { .. } => {
+                        saw_fast_429_cap = retry_429 == Some(STT_MULTI_PROVIDER_429_BACKOFFS);
+                        Err("http_429".to_owned())
+                    }
+                    MediaAudioProviderSpec::OpenaiCompatible { .. } => {
+                        assert!(retry_429.is_none());
+                        Ok((
+                            "backup ok".to_owned(),
+                            "openai_compatible",
+                            "backup-stt".to_owned(),
+                        ))
+                    }
+                    MediaAudioProviderSpec::Cli { .. } => unreachable!(),
+                }
+            },
+        );
+        assert!(matches!(out1, AudioPreprocessOutcome::Transcribed(_)));
+        assert!(saw_fast_429_cap);
+        assert_eq!(seen_order, vec!["gemini_interactions", "openai_compatible"]);
+
+        // On next call within cooldown window, backup is tried FIRST and primary is demoted.
+        let mut order2 = Vec::new();
+        let out2 = transcribe_audio_with_runner_detailed(
+            &cfg,
+            &audio,
+            &mk_audio_meta("voice.ogg", 10, Some(5)),
+            &cooldowns,
+            false,
+            |p, _, _| {
+                order2.push(provider_short_label(p));
+                Ok((
+                    "from backup".to_owned(),
+                    "openai_compatible",
+                    "backup-stt".to_owned(),
+                ))
+            },
+        );
+        assert!(matches!(out2, AudioPreprocessOutcome::Transcribed(_)));
+        assert_eq!(order2, vec!["openai_compatible"]);
+
+        // Verify single-provider keeps full retry schedule (4 attempts on persistent 429).
+        let mut single_attempts = 0usize;
+        let err = retry_stt_with_deadline_and_sem(
+            "gemini_interactions",
+            Duration::from_secs(2),
+            &[
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            ],
+            None,
+            MAX_STT_RETRY_AFTER,
+            None,
+            |_| {
+                single_attempts += 1;
+                Err(SttAttemptError::new("http_429"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "http_429");
+        assert_eq!(single_attempts, 4);
+
+        // And multi-provider cap stops after 2 attempts (initial + 1 short retry) on http_429.
+        let mut multi_attempts = 0usize;
+        let err_m = retry_stt_with_deadline_and_sem(
+            "gemini_interactions",
+            Duration::from_secs(2),
+            &[
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            ],
+            Some(&[Duration::from_millis(1)]),
+            MAX_STT_RETRY_AFTER,
+            None,
+            |_| {
+                multi_attempts += 1;
+                Err(SttAttemptError::new("http_429"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_m, "http_429");
+        assert_eq!(multi_attempts, 2);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

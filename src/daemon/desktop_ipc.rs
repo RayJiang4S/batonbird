@@ -59,6 +59,16 @@ pub(crate) struct DesktopIpcContext {
     pub(crate) stopping: Arc<AtomicBool>,
 }
 
+impl DesktopIpcContext {
+    pub(crate) fn merged_channel_names_snapshot(&self) -> BTreeMap<u64, String> {
+        let mut names = self.daemon.ingress_channel_names_snapshot();
+        if let Some(fed) = self.federation.as_deref() {
+            names.extend(fed.local_channel_names_snapshot());
+        }
+        names
+    }
+}
+
 pub(crate) fn resolve_desktop_target_route<'a>(
     daemon: &'a ValidatedDaemon,
     bot: &str,
@@ -3046,6 +3056,7 @@ fn handle_reload(ctx: &Arc<DesktopIpcContext>) -> Value {
         "cleared_ephemeral_count": report.cleared_ephemeral_count,
     }));
     super::cockpit::notify_cockpit_dirty();
+    super::federation::notify_topology_dirty();
     let push_actors = ctx
         .hub
         .as_ref()
@@ -3058,10 +3069,7 @@ fn handle_reload(ctx: &Arc<DesktopIpcContext>) -> Value {
         .map(|f| f.topology.same_owner_snapshots())
         .unwrap_or_default();
     let aliases = ctx.daemon.hot_ingress_aliases();
-    let mut channel_names = ctx.daemon.ingress_channel_names_snapshot();
-    if let Some(fed) = ctx.federation.as_deref() {
-        channel_names.extend(fed.local_channel_names_snapshot());
-    }
+    let channel_names = ctx.merged_channel_names_snapshot();
     let name_warnings = super::ingress::lint::lint_all_names(
         &ctx.daemon,
         &active_local,
@@ -3115,10 +3123,7 @@ pub(crate) fn handle_ingress_test_header(
         .map(|f| f.topology.same_owner_snapshots())
         .unwrap_or_default();
     let aliases = ctx.daemon.hot_ingress_aliases();
-    let mut channel_names = ctx.daemon.ingress_channel_names_snapshot();
-    if let Some(fed) = ctx.federation.as_deref() {
-        channel_names.extend(fed.local_channel_names_snapshot());
-    }
+    let channel_names = ctx.merged_channel_names_snapshot();
     let (hit, diag) = resolve_screen_header_with_remotes_diag(
         &ctx.daemon,
         &ctx.clones,
@@ -3215,6 +3220,7 @@ fn handle_delivery_set(
         hub.notify_sidecar();
     }
     super::cockpit::notify_cockpit_dirty();
+    super::federation::notify_topology_dirty();
     let push_actors = ctx
         .hub
         .as_ref()

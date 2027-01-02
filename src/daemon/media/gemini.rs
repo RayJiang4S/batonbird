@@ -204,6 +204,7 @@ pub fn transcribe_gemini_with_agent(
     send_gemini_transcribe_once(agent, &url, api_key, &body_bytes).map_err(|e| e.code)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn transcribe_gemini_with_factory<F>(
     base_url: &str,
@@ -242,6 +243,48 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn transcribe_gemini_with_opts(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    audio_bytes: &[u8],
+    mime_type: &str,
+    mode: GeminiTranscribeMode,
+    language_codes: &[String],
+    custom_vocabulary: &[String],
+    diarization: bool,
+    word_timestamps: bool,
+    timeout: Duration,
+    retry_429_backoffs: Option<&[Duration]>,
+    sem: Option<(&super::MediaSemaphore, usize, Duration)>,
+) -> std::result::Result<String, String> {
+    let url = format!("{}/v1beta/interactions", base_url.trim_end_matches('/'));
+    let payload = build_gemini_transcribe_payload(
+        audio_bytes,
+        mime_type,
+        model,
+        mode,
+        language_codes,
+        custom_vocabulary,
+        diarization,
+        word_timestamps,
+    );
+    let body_bytes = serde_json::to_vec(&payload).map_err(|_| "encode_failed".to_owned())?;
+    super::retry_stt_with_deadline_and_sem(
+        "gemini_interactions",
+        timeout,
+        super::STT_RETRY_BACKOFFS,
+        retry_429_backoffs,
+        super::MAX_STT_RETRY_AFTER,
+        sem,
+        |rem| {
+            let agent = super::build_media_http_agent(base_url, rem);
+            send_gemini_transcribe_once(&agent, &url, api_key, &body_bytes)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn transcribe_gemini(
     base_url: &str,
     api_key: &str,
@@ -255,7 +298,7 @@ pub fn transcribe_gemini(
     word_timestamps: bool,
     timeout: Duration,
 ) -> std::result::Result<String, String> {
-    transcribe_gemini_with_factory(
+    transcribe_gemini_with_opts(
         base_url,
         api_key,
         model,
@@ -267,8 +310,8 @@ pub fn transcribe_gemini(
         diarization,
         word_timestamps,
         timeout,
-        super::STT_RETRY_BACKOFFS,
-        |rem| super::build_media_http_agent(base_url, rem),
+        None,
+        None,
     )
 }
 

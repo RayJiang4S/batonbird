@@ -238,6 +238,29 @@ impl ImageGuardStore {
         }
     }
 
+    /// Prune persisted and in-memory `clone:<id>` entries whose clone ID is no longer active.
+    /// Solo-route keys (without `clone:` prefix) are preserved; disk writes occur only when
+    /// `persisted.scopes` actually shrinks.
+    pub fn prune_stale(&self, active_clone_ids: &std::collections::BTreeSet<String>) -> usize {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        let before_persisted = guard.persisted.scopes.len();
+        guard.persisted.scopes.retain(|k, _| {
+            k.strip_prefix("clone:")
+                .is_none_or(|cid| active_clone_ids.contains(cid))
+        });
+        let removed_persisted = before_persisted.saturating_sub(guard.persisted.scopes.len());
+        guard.last_activity_epoch.retain(|k, _| {
+            k.strip_prefix("clone:")
+                .is_none_or(|cid| active_clone_ids.contains(cid))
+        });
+        if removed_persisted > 0 {
+            self.persist_locked(&guard.persisted);
+        }
+        removed_persisted
+    }
+
     /// Evaluate the optional reply footer notice for one outbound turn.
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_reply_footer(
@@ -1353,5 +1376,41 @@ mod tests {
             rcpt,
             "🗜️ 空闲自动轻装完成：已卸掉 208 张历史图片（245K → 16K），文字记忆完好"
         );
+    }
+
+    #[test]
+    fn prune_stale_removes_only_archived_clone_scopes_and_persists_when_shrunk() {
+        let dir = std::env::temp_dir().join(format!(
+            "batonbird-ig-prune-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let store = ImageGuardStore::open(&dir);
+        store.record_activity("clone:active-1", 100);
+        store.record_activity("clone:gone-1", 100);
+        store.record_activity("solo-lane", 100);
+        store.record_auto_compact_success("clone:active-1", 10, 100);
+        store.record_auto_compact_success("clone:gone-1", 11, 100);
+        store.record_auto_compact_success("solo-lane", 12, 100);
+
+        let mut active = std::collections::BTreeSet::new();
+        active.insert("active-1".to_owned());
+        let removed = store.prune_stale(&active);
+        assert_eq!(removed, 1);
+        assert_eq!(store.last_activity_epoch("clone:active-1"), 100);
+        assert_eq!(store.last_activity_epoch("clone:gone-1"), 0);
+        assert_eq!(store.last_activity_epoch("solo-lane"), 100);
+
+        let reloaded = ImageGuardStore::open(&dir);
+        let g = reloaded.inner.lock().unwrap();
+        assert!(g.persisted.scopes.contains_key("clone:active-1"));
+        assert!(!g.persisted.scopes.contains_key("clone:gone-1"));
+        assert!(g.persisted.scopes.contains_key("solo-lane"));
+        drop(g);
+        assert_eq!(reloaded.prune_stale(&active), 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

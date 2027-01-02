@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -340,10 +340,105 @@ impl IngressLimiter {
     }
 }
 
+#[derive(Debug, Clone)]
+enum IdemSlotState {
+    Pending,
+    Ready(serde_json::Value),
+    Aborted,
+}
+
+type InFlightSlot = Arc<(Mutex<IdemSlotState>, Condvar)>;
+
+#[derive(Debug, Clone)]
+enum IdempotencyEntry {
+    InProgress(Instant, InFlightSlot),
+    Completed(Instant, serde_json::Value),
+}
+
+type IdempotencyMap = BTreeMap<(String, String), IdempotencyEntry>;
+
+/// Result of atomically claiming or waiting on an idempotency key.
+pub enum IdempotencyClaim {
+    Acquired(IdempotencyGuard),
+    Hit(serde_json::Value),
+    InFlightTimeout,
+}
+
+/// RAII ownership handle for an in-progress idempotency key.
+/// Dropping without calling [`Self::complete`] removes the slot (only if still owned)
+/// and wakes waiting callers so they can retry cleanly.
+pub struct IdempotencyGuard {
+    entries: Arc<Mutex<IdempotencyMap>>,
+    key: (String, String),
+    slot: InFlightSlot,
+    finished: bool,
+}
+
+impl IdempotencyGuard {
+    pub fn complete(mut self, response: serde_json::Value, now: Instant) {
+        if let Ok(mut map) = self.entries.lock() {
+            while map.len() >= MAX_IDEMPOTENCY_ENTRIES && !map.contains_key(&self.key) {
+                let oldest = evict_candidate_key(&map);
+                if let Some(k) = oldest {
+                    map.remove(&k);
+                } else {
+                    break;
+                }
+            }
+            map.insert(
+                self.key.clone(),
+                IdempotencyEntry::Completed(now, response.clone()),
+            );
+        }
+        let (lock, cvar) = &*self.slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *st = IdemSlotState::Ready(response);
+        cvar.notify_all();
+        self.finished = true;
+    }
+}
+
+impl Drop for IdempotencyGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Ok(mut map) = self.entries.lock()
+            && matches!(
+                map.get(&self.key),
+                Some(IdempotencyEntry::InProgress(_, existing)) if Arc::ptr_eq(existing, &self.slot)
+            )
+        {
+            map.remove(&self.key);
+        }
+        let (lock, cvar) = &*self.slot;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*st, IdemSlotState::Pending) {
+            *st = IdemSlotState::Aborted;
+            cvar.notify_all();
+        }
+    }
+}
+
+fn entry_ts(entry: &IdempotencyEntry) -> Instant {
+    match entry {
+        IdempotencyEntry::InProgress(ts, _) | IdempotencyEntry::Completed(ts, _) => *ts,
+    }
+}
+
+fn evict_candidate_key(map: &IdempotencyMap) -> Option<(String, String)> {
+    map.iter()
+        .filter(|(_, e)| matches!(e, IdempotencyEntry::Completed(..)))
+        .min_by_key(|(_, e)| entry_ts(e))
+        .or_else(|| map.iter().min_by_key(|(_, e)| entry_ts(e)))
+        .map(|(k, _)| k.clone())
+}
+
 /// 10-minute idempotency cache keyed by `(token_id, idempotency_key)` to prevent mobile retries
-/// from double-posting or double-consuming quota.
+/// from double-posting or double-consuming quota. Uses two-state `InProgress` + `Condvar`
+/// reservation to eliminate TOCTOU races across concurrent retries.
 pub struct IdempotencyCache {
-    entries: Mutex<BTreeMap<(String, String), (Instant, serde_json::Value)>>,
+    entries: Arc<Mutex<IdempotencyMap>>,
     ttl: Duration,
 }
 
@@ -356,35 +451,111 @@ impl Default for IdempotencyCache {
 impl IdempotencyCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            entries: Arc::new(Mutex::new(BTreeMap::new())),
             ttl,
         }
     }
 
-    pub fn get(&self, token_id: &str, key: &str, now: Instant) -> Option<serde_json::Value> {
-        let mut map = self.entries.lock().ok()?;
-        map.retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= self.ttl);
-        map.get(&(token_id.to_owned(), key.to_owned()))
-            .map(|(_, val)| val.clone())
+    pub fn claim_or_get(
+        &self,
+        token_id: &str,
+        key: &str,
+        now: Instant,
+        wait_timeout: Duration,
+    ) -> IdempotencyClaim {
+        let map_key = (token_id.to_owned(), key.to_owned());
+        let deadline = Instant::now() + wait_timeout;
+        loop {
+            let wait_slot = {
+                let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+                map.retain(|_, entry| now.saturating_duration_since(entry_ts(entry)) <= self.ttl);
+                match map.get(&map_key) {
+                    Some(IdempotencyEntry::Completed(_, val)) => {
+                        return IdempotencyClaim::Hit(val.clone());
+                    }
+                    Some(IdempotencyEntry::InProgress(_, slot)) => Arc::clone(slot),
+                    None => {
+                        while map.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                            if let Some(k) = evict_candidate_key(&map) {
+                                map.remove(&k);
+                            } else {
+                                break;
+                            }
+                        }
+                        let slot: InFlightSlot =
+                            Arc::new((Mutex::new(IdemSlotState::Pending), Condvar::new()));
+                        map.insert(
+                            map_key.clone(),
+                            IdempotencyEntry::InProgress(now, Arc::clone(&slot)),
+                        );
+                        return IdempotencyClaim::Acquired(IdempotencyGuard {
+                            entries: Arc::clone(&self.entries),
+                            key: map_key,
+                            slot,
+                            finished: false,
+                        });
+                    }
+                }
+            };
+            let (lock, cvar) = &*wait_slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match &*st {
+                    IdemSlotState::Ready(val) => return IdempotencyClaim::Hit(val.clone()),
+                    IdemSlotState::Aborted => break,
+                    IdemSlotState::Pending => {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            return IdempotencyClaim::InFlightTimeout;
+                        };
+                        let (next, res) = cvar
+                            .wait_timeout(st, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = next;
+                        if res.timed_out() && matches!(*st, IdemSlotState::Pending) {
+                            return IdempotencyClaim::InFlightTimeout;
+                        }
+                    }
+                }
+            }
+            drop(st);
+            if deadline.checked_duration_since(Instant::now()).is_none() {
+                return IdempotencyClaim::InFlightTimeout;
+            }
+        }
     }
 
+    #[cfg(test)]
+    pub fn get(&self, token_id: &str, key: &str, now: Instant) -> Option<serde_json::Value> {
+        let mut map = self.entries.lock().ok()?;
+        map.retain(|_, entry| now.saturating_duration_since(entry_ts(entry)) <= self.ttl);
+        match map.get(&(token_id.to_owned(), key.to_owned())) {
+            Some(IdempotencyEntry::Completed(_, val)) => Some(val.clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub fn insert(&self, token_id: &str, key: &str, response: serde_json::Value, now: Instant) {
         let Ok(mut map) = self.entries.lock() else {
             return;
         };
-        map.retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= self.ttl);
+        map.retain(|_, entry| now.saturating_duration_since(entry_ts(entry)) <= self.ttl);
         while map.len() >= MAX_IDEMPOTENCY_ENTRIES {
-            let oldest = map
-                .iter()
-                .min_by_key(|(_, (ts, _))| *ts)
-                .map(|(k, _)| k.clone());
-            if let Some(k) = oldest {
+            if let Some(k) = evict_candidate_key(&map) {
                 map.remove(&k);
             } else {
                 break;
             }
         }
-        map.insert((token_id.to_owned(), key.to_owned()), (now, response));
+        let map_key = (token_id.to_owned(), key.to_owned());
+        let prev = map.insert(map_key, IdempotencyEntry::Completed(now, response.clone()));
+        drop(map);
+        if let Some(IdempotencyEntry::InProgress(_, slot)) = prev {
+            let (lock, cvar) = &*slot;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *st = IdemSlotState::Ready(response);
+            cvar.notify_all();
+        }
     }
 }
 
@@ -455,4 +626,71 @@ pub fn extract_bearer_token(headers: &BTreeMap<String, String>) -> Option<&str> 
         return None;
     }
     Some(tok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn idempotency_claim_or_get_waits_for_inflight_and_hits_completed() {
+        let cache = Arc::new(IdempotencyCache::new(Duration::from_secs(60)));
+        let now = Instant::now();
+        let guard = match cache.claim_or_get("tok-1", "k-1", now, Duration::from_secs(2)) {
+            IdempotencyClaim::Acquired(g) => g,
+            _ => panic!("expected Acquired"),
+        };
+        let c2 = Arc::clone(&cache);
+        let h = thread::spawn(move || {
+            c2.claim_or_get("tok-1", "k-1", Instant::now(), Duration::from_secs(2))
+        });
+        thread::sleep(Duration::from_millis(40));
+        guard.complete(json!({"ok": true, "request_id": "r1"}), Instant::now());
+        match h.join().unwrap() {
+            IdempotencyClaim::Hit(v) => assert_eq!(v["request_id"], "r1"),
+            _ => panic!("expected Hit"),
+        }
+    }
+
+    #[test]
+    fn idempotency_drop_without_complete_aborts_and_wakes_waiter_to_acquire() {
+        let cache = Arc::new(IdempotencyCache::new(Duration::from_secs(60)));
+        let guard = match cache.claim_or_get("tok-1", "k-2", Instant::now(), Duration::from_secs(2))
+        {
+            IdempotencyClaim::Acquired(g) => g,
+            _ => panic!("expected Acquired"),
+        };
+        let c2 = Arc::clone(&cache);
+        let h = thread::spawn(move || {
+            c2.claim_or_get("tok-1", "k-2", Instant::now(), Duration::from_secs(2))
+        });
+        thread::sleep(Duration::from_millis(40));
+        drop(guard);
+        match h.join().unwrap() {
+            IdempotencyClaim::Acquired(g2) => {
+                g2.complete(json!({"ok": true, "attempt": 2}), Instant::now());
+                assert_eq!(
+                    cache.get("tok-1", "k-2", Instant::now()).unwrap()["attempt"],
+                    2
+                );
+            }
+            _ => panic!("expected Acquired after drop abort"),
+        }
+    }
+
+    #[test]
+    fn idempotency_waiter_times_out_with_inflight_timeout() {
+        let cache = IdempotencyCache::new(Duration::from_secs(60));
+        let guard = match cache.claim_or_get("tok-1", "k-3", Instant::now(), Duration::from_secs(1))
+        {
+            IdempotencyClaim::Acquired(g) => g,
+            _ => panic!("expected Acquired"),
+        };
+        assert!(matches!(
+            cache.claim_or_get("tok-1", "k-3", Instant::now(), Duration::from_millis(50)),
+            IdempotencyClaim::InFlightTimeout
+        ));
+        drop(guard);
+    }
 }

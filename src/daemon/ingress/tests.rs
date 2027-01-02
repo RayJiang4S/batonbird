@@ -5342,7 +5342,7 @@ fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_close
     assert!(
         patch1
             .body
-            .contains("-# ⚠️ 语音转写暂不可用（http_429），已直传原声给助手处理")
+            .contains("-# ⚠️ 语音接口限流繁忙（429），已直传原声给助手处理")
     );
     assert!(!patch1.body.contains("> -#"));
 
@@ -5350,11 +5350,11 @@ fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_close
     let en_notice = dispatch::format_stt_fallback_echo_notice("http_429", Locale::En);
     assert_eq!(
         zh_notice,
-        "-# ⚠️ 语音转写暂不可用（http_429），已直传原声给助手处理"
+        "-# ⚠️ 语音接口限流繁忙（429），已直传原声给助手处理"
     );
     assert_eq!(
         en_notice,
-        "-# ⚠️ Voice transcription unavailable (http_429); raw audio forwarded to assistant"
+        "-# ⚠️ STT rate-limited (429); raw audio forwarded to assistant"
     );
     let bot_fb_zh =
         dispatch::format_owner_fallback_echo("Owner", &zh_notice, None, true, false, Locale::ZhCn);
@@ -5451,7 +5451,10 @@ fn local_voice_ingress_stt_429_fails_open_with_attachment_and_remote_fails_close
         cs.iter()
             .any(|r| r.method == "POST" && r.path == "/api/v10/channels/100/messages")
     });
-    assert!(c4.iter().any(|r| r.body.contains("http_429")));
+    assert!(
+        c4.iter()
+            .any(|r| r.body.contains("语音接口限流繁忙（429），未派发任务。"))
+    );
     assert!(!c4.iter().any(|r| r.body.contains("voice-message.m4a")));
 
     // Case 5: Unmatched remote Thread (`hdr_remote_hint == true`) + `http_429` -> strictly Fail-Closed

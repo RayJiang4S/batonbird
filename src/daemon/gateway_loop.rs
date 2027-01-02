@@ -385,6 +385,18 @@ pub(crate) fn serve(config_path: &Path) -> Result<()> {
     let image_guard = Arc::new(super::image_guard::ImageGuardStore::open(
         &daemon.config.state_dir,
     ));
+    if let Ok(clones) = super::clone::CloneRegistry::open(&daemon.config.state_dir) {
+        let active_clone_ids: std::collections::BTreeSet<String> = clones
+            .list(None, true)
+            .into_iter()
+            .filter(|c| c.status != super::clone::CloneStatus::Archived)
+            .map(|c| c.clone_id)
+            .collect();
+        let ig_pruned = image_guard.prune_stale(&active_clone_ids);
+        if ig_pruned > 0 {
+            let _ = super::emit(json!({"image_guard_stale_pruned": ig_pruned}));
+        }
+    }
     super::image_guard::install_global_store(Arc::clone(&image_guard));
     let mut lane_contexts: BTreeMap<String, Arc<super::turn::LaneContext>> = BTreeMap::new();
     for route in &daemon.routes {

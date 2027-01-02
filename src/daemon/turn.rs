@@ -55,15 +55,19 @@ use std::{
 
 type ConvSlot = Arc<(Mutex<bool>, Condvar)>;
 
+type ConvLocksTable = Arc<Mutex<BTreeMap<(String, String), ConvSlot>>>;
+
 /// Global per-`(runtime_kind, conversation_id)` mutex table preventing two lanes
 /// that share one conversation UUID (e.g. `batonbird-solo` + `batonbird-collab`)
 /// from launching overlapping CLI processes that deadlock on session locks.
 #[derive(Default)]
 pub struct ConversationLocks {
-    locks: Mutex<BTreeMap<(String, String), ConvSlot>>,
+    locks: ConvLocksTable,
 }
 
 pub struct ConversationLockGuard {
+    table: ConvLocksTable,
+    key: (String, String),
     slot: ConvSlot,
 }
 
@@ -74,6 +78,16 @@ impl Drop for ConversationLockGuard {
             *held = false;
             cvar.notify_one();
         }
+        // Evict idle entry only when the map and this guard are the sole strong owners
+        // and no waiter has acquired the slot in the meantime.
+        let mut map = self.table.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&self.key)
+            && Arc::ptr_eq(existing, &self.slot)
+            && Arc::strong_count(existing) == 2
+            && existing.0.try_lock().is_ok_and(|g| !*g)
+        {
+            map.remove(&self.key);
+        }
     }
 }
 
@@ -83,7 +97,7 @@ impl ConversationLocks {
         let slot = {
             let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
-                map.entry(key)
+                map.entry(key.clone())
                     .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))),
             )
         };
@@ -94,7 +108,11 @@ impl ConversationLocks {
         }
         *held = true;
         drop(held);
-        ConversationLockGuard { slot }
+        ConversationLockGuard {
+            table: Arc::clone(&self.locks),
+            key,
+            slot,
+        }
     }
 
     pub fn try_lock(
@@ -106,7 +124,7 @@ impl ConversationLocks {
         let slot = {
             let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
             Arc::clone(
-                map.entry(key)
+                map.entry(key.clone())
                     .or_insert_with(|| Arc::new((Mutex::new(false), Condvar::new()))),
             )
         };
@@ -117,7 +135,11 @@ impl ConversationLocks {
         }
         *held = true;
         drop(held);
-        Some(ConversationLockGuard { slot })
+        Some(ConversationLockGuard {
+            table: Arc::clone(&self.locks),
+            key,
+            slot,
+        })
     }
 }
 
@@ -5317,5 +5339,27 @@ for raw in sys.stdin:
         assert!(
             split_error_fallback_notice(SplitReplyError::Oversize, Locale::ZhCn).contains("过长")
         );
+    }
+
+    #[test]
+    fn conversation_locks_evicts_idle_entry_without_dropping_contended_slot() {
+        use std::sync::Arc;
+        use std::thread;
+        let table = Arc::new(ConversationLocks::default());
+        let g = table.lock("codex", "conv-evict");
+        assert_eq!(table.locks.lock().unwrap().len(), 1);
+        drop(g);
+        assert_eq!(table.locks.lock().unwrap().len(), 0);
+
+        let g1 = table.lock("codex", "conv-contend");
+        let t2 = Arc::clone(&table);
+        let h = thread::spawn(move || {
+            let _g2 = t2.lock("codex", "conv-contend");
+            assert_eq!(t2.locks.lock().unwrap().len(), 1);
+        });
+        thread::sleep(Duration::from_millis(30));
+        drop(g1);
+        h.join().unwrap();
+        assert_eq!(table.locks.lock().unwrap().len(), 0);
     }
 }

@@ -538,10 +538,7 @@ pub(crate) fn handle_channel_update_sync(
         .unwrap_or_default();
     let local_node_id = ctx.federation.as_deref().map(|f| f.config.node_id.as_str());
     let aliases = ctx.daemon.hot_ingress_aliases();
-    let mut channel_names = ctx.daemon.ingress_channel_names_snapshot();
-    if let Some(fed) = ctx.federation.as_deref() {
-        channel_names.extend(fed.local_channel_names_snapshot());
-    }
+    let channel_names = ctx.merged_channel_names_snapshot();
     let warnings = lint_solo_channel_name(
         &ctx.daemon,
         ev.channel_id,
@@ -572,6 +569,7 @@ pub(crate) fn handle_channel_update_sync(
                 });
         }
     }
+    crate::daemon::telemetry::record_live_rename();
     let _ = crate::daemon::emit(json!({
         "channel_renamed_sync": ev.channel_id,
         "bot": bot_actor_key,

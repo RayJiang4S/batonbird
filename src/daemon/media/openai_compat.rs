@@ -150,6 +150,7 @@ pub fn transcribe_openai_with_agent(
     send_openai_transcribe_once(agent, &url, api_key, &ct, &body).map_err(|e| e.code)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn transcribe_openai_with_factory<F>(
     base_url: &str,
@@ -179,6 +180,39 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn transcribe_openai_with_opts(
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    filename: &str,
+    mime_type: &str,
+    audio_bytes: &[u8],
+    language: Option<&str>,
+    prompt: Option<&str>,
+    timeout: Duration,
+    retry_429_backoffs: Option<&[Duration]>,
+    sem: Option<(&super::MediaSemaphore, usize, Duration)>,
+) -> std::result::Result<String, String> {
+    let (boundary, body) =
+        build_audio_multipart_body(filename, mime_type, audio_bytes, model, language, prompt)
+            .ok_or_else(|| "encode_failed".to_owned())?;
+    let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
+    let ct = format!("multipart/form-data; boundary={boundary}");
+    super::retry_stt_with_deadline_and_sem(
+        "openai_compatible",
+        timeout,
+        super::STT_RETRY_BACKOFFS,
+        retry_429_backoffs,
+        super::MAX_STT_RETRY_AFTER,
+        sem,
+        |rem| {
+            let agent = super::build_media_http_agent(base_url, rem);
+            send_openai_transcribe_once(&agent, &url, api_key, &ct, &body)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn transcribe_openai(
     base_url: &str,
     api_key: Option<&str>,
@@ -190,7 +224,7 @@ pub fn transcribe_openai(
     prompt: Option<&str>,
     timeout: Duration,
 ) -> std::result::Result<String, String> {
-    transcribe_openai_with_factory(
+    transcribe_openai_with_opts(
         base_url,
         api_key,
         model,
@@ -200,8 +234,8 @@ pub fn transcribe_openai(
         language,
         prompt,
         timeout,
-        super::STT_RETRY_BACKOFFS,
-        |rem| super::build_media_http_agent(base_url, rem),
+        None,
+        None,
     )
 }
 

@@ -638,10 +638,14 @@ fn cleanup_temp_audio_only(audio: Option<&IngressAudioInput>) {
     }
 }
 
-struct TempAudioCleanupGuard(Option<PathBuf>);
+pub(super) struct TempAudioCleanupGuard(Option<PathBuf>);
 
 impl TempAudioCleanupGuard {
-    fn disarm(&mut self) {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    pub(super) fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -831,16 +835,7 @@ pub(crate) fn is_stt_fail_open_eligible(outcome: &AudioPreprocessOutcome) -> boo
 }
 
 pub(super) fn format_stt_fallback_echo_notice(reason: &str, locale: Locale) -> String {
-    match locale {
-        Locale::ZhCn => {
-            format!("-# ⚠️ 语音转写暂不可用（{reason}），已直传原声给助手处理")
-        }
-        Locale::En => {
-            format!(
-                "-# ⚠️ Voice transcription unavailable ({reason}); raw audio forwarded to assistant"
-            )
-        }
-    }
+    crate::i18n::stt_fail_open_echo_subtext(reason, locale)
 }
 
 fn resolve_local_target_state_dir(
@@ -1231,13 +1226,24 @@ pub(crate) fn handle_federated_ingress_forward(
         return (400, json!({"ok": false, "error": "bad_payload"}));
     };
 
-    if let Some(mut cached) =
-        fed.ingress_forward_idempotency
-            .get(sender_node, idem_key, Instant::now())
-    {
-        cached["deduped"] = json!(true);
-        return (200, cached);
-    }
+    let idem_guard = match fed.ingress_forward_idempotency.claim_or_get(
+        sender_node,
+        idem_key,
+        Instant::now(),
+        Duration::from_secs(10),
+    ) {
+        super::auth::IdempotencyClaim::Hit(mut cached) => {
+            cached["deduped"] = json!(true);
+            return (200, cached);
+        }
+        super::auth::IdempotencyClaim::InFlightTimeout => {
+            return (
+                409,
+                json!({"ok": false, "error": "idempotency_in_progress"}),
+            );
+        }
+        super::auth::IdempotencyClaim::Acquired(guard) => guard,
+    };
 
     let requested_channel_id = body["channel_id"].as_u64();
     let local_target = match target_kind {
@@ -1326,6 +1332,7 @@ pub(crate) fn handle_federated_ingress_forward(
     });
 
     let mut audio_att: Option<CodeAttachment> = None;
+    let mut retained_tmp_guard = TempAudioCleanupGuard(None);
     let mut retained_tmp: Option<(std::path::PathBuf, &'static str)> = None;
     if let Some(av) = body.get("audio").filter(|v| v.is_object()) {
         let Some(b64) = av["data_b64"].as_str().filter(|s| !s.is_empty()) else {
@@ -1373,6 +1380,7 @@ pub(crate) fn handle_federated_ingress_forward(
             if let Ok(tp) = super::safe_temp_audio_path(&state_dir, &file_id, ext)
                 && crate::platform::fs::write_private_file_atomic(&tp, &bytes).is_ok()
             {
+                retained_tmp_guard = TempAudioCleanupGuard::new(tp.clone());
                 retained_tmp = Some((tp, ext));
             }
         }
@@ -1393,6 +1401,7 @@ pub(crate) fn handle_federated_ingress_forward(
         locale,
     );
     if let Some((tp, _)) = retained_tmp {
+        retained_tmp_guard.disarm();
         media::retain::retain_and_cleanup_temp_async(
             ctx.daemon.hot_media(),
             ctx.daemon.config.state_dir.clone(),
@@ -1410,8 +1419,7 @@ pub(crate) fn handle_federated_ingress_forward(
         "echo_message_id": echo_msg_id.map(|id| id.get().to_string()),
         "deduped": false,
     });
-    fed.ingress_forward_idempotency
-        .insert(sender_node, idem_key, resp.clone(), Instant::now());
+    idem_guard.complete(resp.clone(), Instant::now());
     let _ = crate::daemon::emit(json!({
         "ingress_forwarded_received": true,
         "request_id": req_id,
@@ -1779,6 +1787,8 @@ pub(crate) fn process_ingress_job(
                             None => None,
                         };
                         let actor_label = target.actor_or_clone_id().to_owned();
+                        crate::daemon::telemetry::record_ingress_accepted();
+                        crate::daemon::telemetry::record_stt_fail_open();
                         let _ = crate::daemon::emit(json!({
                             "ingress_accepted": true,
                             "request_id": job.request_id,
@@ -1835,12 +1845,7 @@ pub(crate) fn process_ingress_job(
                     "stt_fallback": false,
                 }));
                 on_route_resolved(None, "stt_failed", false);
-                let notice = match locale {
-                    Locale::ZhCn => format!("⚠️ 快捷语音转写失败（`{reason}`），未派发任务。"),
-                    Locale::En => {
-                        format!("⚠️ Voice ingress transcription failed (`{reason}`); turn skipped.")
-                    }
-                };
+                let notice = crate::i18n::stt_fail_closed_owner_alert(&reason, locale);
                 emit_owner_alert(ctx, &job.token, &notice);
                 if target_is_remote {
                     cleanup_temp_audio_only(job.audio.as_ref());
@@ -1951,6 +1956,7 @@ pub(crate) fn process_ingress_job(
         on_route_resolved(Some(target.clone()), route_source, in_target_channel);
         let is_audio = job.audio.is_some();
         let audio_bytes_len = job.audio.as_ref().map(|a| a.size).unwrap_or(0);
+        crate::daemon::telemetry::record_ingress_accepted();
         let _ = crate::daemon::emit(json!({
             "ingress_accepted": true,
             "request_id": job.request_id,
@@ -2002,6 +2008,7 @@ pub(crate) fn process_ingress_job(
     let is_audio = job.audio.is_some();
     let audio_bytes_len = job.audio.as_ref().map(|a| a.size).unwrap_or(0);
     let actor_label = target.actor_or_clone_id().to_owned();
+    crate::daemon::telemetry::record_ingress_accepted();
     let _ = crate::daemon::emit(json!({
         "ingress_accepted": true,
         "request_id": job.request_id,

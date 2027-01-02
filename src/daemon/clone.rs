@@ -259,10 +259,7 @@ fn clone_name_warnings_for(
         .map(|f| f.topology.same_owner_snapshots())
         .unwrap_or_default();
     let aliases = ctx.daemon.hot_ingress_aliases();
-    let mut channel_names = ctx.daemon.ingress_channel_names_snapshot();
-    if let Some(fed) = ctx.federation.as_deref() {
-        channel_names.extend(fed.local_channel_names_snapshot());
-    }
+    let channel_names = ctx.merged_channel_names_snapshot();
     super::ingress::lint::lint_clone_name(
         &ctx.daemon,
         &rec.clone_id,
@@ -410,7 +407,10 @@ impl CloneRegistry {
     pub fn insert(&self, record: CloneRecord) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| "clones_lock")?;
         state.clones.insert(record.clone_id.clone(), record);
-        self.persist_locked(&state)
+        self.persist_locked(&state)?;
+        drop(state);
+        super::federation::notify_topology_dirty();
+        Ok(())
     }
 
     pub fn get(&self, clone_id: &str) -> Option<CloneRecord> {
@@ -756,6 +756,29 @@ impl CloneRegistry {
         Ok(changed)
     }
 
+    fn prune_idle_clone_runtime_entries(&self, clone_id: &str) {
+        if let Ok(mut map) = self.cancellers.lock()
+            && let Some(flag) = map.get(clone_id)
+            && !flag.load(Ordering::Acquire)
+            && Arc::strong_count(flag) == 1
+        {
+            map.remove(clone_id);
+        }
+        if let Ok(mut map) = self.in_flight.lock()
+            && let Some(flag) = map.get(clone_id)
+            && !flag.load(Ordering::Acquire)
+            && Arc::strong_count(flag) == 1
+        {
+            map.remove(clone_id);
+        }
+        if let Ok(mut map) = self.in_flight_started.lock()
+            && let Some(ts) = map.get(clone_id)
+            && Arc::strong_count(ts) == 1
+        {
+            map.remove(clone_id);
+        }
+    }
+
     pub fn archive(&self, clone_id: &str) -> Result<CloneRecord> {
         let mut state = self.state.lock().map_err(|_| "clones_lock")?;
         if !state.clones.contains_key(clone_id) {
@@ -788,6 +811,9 @@ impl CloneRegistry {
             .cloned()
             .ok_or("clone_not_found")?;
         self.persist_locked(&state)?;
+        drop(state);
+        self.prune_idle_clone_runtime_entries(clone_id);
+        super::federation::notify_topology_dirty();
         Ok(out)
     }
 
@@ -826,6 +852,9 @@ impl CloneRegistry {
             .cloned()
             .ok_or("clone_not_found")?;
         self.persist_locked(&state)?;
+        drop(state);
+        self.prune_idle_clone_runtime_entries(clone_id);
+        super::federation::notify_topology_dirty();
         Ok(Some(out))
     }
 
@@ -838,6 +867,8 @@ impl CloneRegistry {
         rec.archived_epoch = None;
         let out = rec.clone();
         self.persist_locked(&state)?;
+        drop(state);
+        super::federation::notify_topology_dirty();
         Ok(out)
     }
 
@@ -853,6 +884,8 @@ impl CloneRegistry {
         rec.archived_epoch = None;
         let out = rec.clone();
         self.persist_locked(&state)?;
+        drop(state);
+        super::federation::notify_topology_dirty();
         Ok(Some(out))
     }
 
@@ -877,6 +910,8 @@ impl CloneRegistry {
         rec.fencing_epoch = fencing_epoch.max(rec.fencing_epoch);
         let out = rec.clone();
         self.persist_locked(&state)?;
+        drop(state);
+        super::federation::notify_topology_dirty();
         Ok(out)
     }
 
@@ -899,6 +934,8 @@ impl CloneRegistry {
         rec.fencing_epoch = new_fencing_epoch;
         let out = rec.clone();
         self.persist_locked(&state)?;
+        drop(state);
+        super::federation::notify_topology_dirty();
         Ok(out)
     }
 
@@ -930,6 +967,8 @@ impl CloneRegistry {
         rec.fencing_epoch = fencing_epoch;
         let out = rec.clone();
         self.persist_locked(&state)?;
+        drop(state);
+        super::federation::notify_topology_dirty();
         Ok(out)
     }
 
@@ -951,6 +990,8 @@ impl CloneRegistry {
         rec.fencing_epoch = fencing_epoch;
         let out = rec.clone();
         self.persist_locked(&state)?;
+        drop(state);
+        super::federation::notify_topology_dirty();
         Ok(out)
     }
 
@@ -966,6 +1007,9 @@ impl CloneRegistry {
         rec.archived_epoch = Some(now_epoch_secs());
         let out = rec.clone();
         self.persist_locked(&state)?;
+        drop(state);
+        self.prune_idle_clone_runtime_entries(clone_id);
+        super::federation::notify_topology_dirty();
         Ok(out)
     }
 
@@ -4227,6 +4271,7 @@ pub(crate) fn handle_thread_update_sync(
                             });
                     }
                 }
+                super::telemetry::record_live_rename();
                 let _ = super::emit(json!({
                     "clone_thread_renamed_sync": updated.clone_id,
                     "thread_id": updated.thread_id,

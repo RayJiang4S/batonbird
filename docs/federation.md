@@ -1,4 +1,4 @@
-# Zero-Trust Cross-Host Federation (`v0.6.0`–`v0.23.0`)
+# Zero-Trust Cross-Host Federation
 
 BatonBird supports optional, fail-closed, unidirectional cross-host federation
 between independent `batonbird-daemon` nodes over private networks (loopback,
@@ -153,17 +153,19 @@ Upgrading multiple federated hosts without cutting off in-flight work:
 > existed), wait for `batonbird status --json` to show `idle: true` before the
 > first restart. Every subsequent upgrade uses `batonbird drain`.
 
-## Same-Owner Multi-Node & Reverse-WSS (`v0.18.0`–`v0.22.0`)
+## Same-Owner Multi-Node & Reverse-WSS
 
 Beyond cross-owner peering (`trust_tier: "cross_owner_peer"`, default), nodes owned by the same operator can set `"trust_tier": "same_owner"` to share one unified Discord control plane across macOS and Windows hosts:
 
-- **Modular layout**: `src/daemon/federation/{mod,auth,leases,transport,direct_http,reverse_tunnel,control}.rs` reuses the exact same `canonical_signing_string`, HMAC-SHA256, nonce cache, and SHA-256-hashed one-shot `reply_token` model across both transports.
+- **Modular layout & friendly node names**: `src/daemon/federation/{mod,auth,leases,transport,direct_http,reverse_tunnel,control}.rs` reuses the exact same `canonical_signing_string`, HMAC-SHA256, nonce cache, and SHA-256-hashed one-shot `reply_token` model across both transports. Optional hot-reloadable `federation.display_name` (and per-peer `display_name`) gives unified `/jobs` and `#cockpit` views friendly labels.
+- **Event-driven topology sync (`TOPOLOGY_DIRTY_GEN`)**: Clone lifecycle mutations, live `THREAD_UPDATE` / `CHANNEL_UPDATE` renames, and `batonbird reload` bump `TOPOLOGY_DIRTY_GEN` to push Reverse-WSS `TopologySync` updates in under 1 second.
 - **Outbound Reverse-WSS (`tunnel_url: "wss://..."`)**: Spoke nodes with **zero inbound ports** dial `wss://<hub>/v1/federation/tunnel` (with optional Cloudflare Access service tokens via Keychain/Credential Manager or env). The Hub multiplexes signed RPC frames down the persistent socket with jittered reconnect backoff.
 - **Control-plane RPC endpoints (`same_owner` only; rejected on `cross_owner_peer`)**:
   - `POST /v1/federation/control/status_all` — node topology, online counts, and active clone summaries.
   - `POST /v1/federation/control/quota` — remote quota pools with optional `"force": true` live refresh.
   - `POST /v1/federation/control/jobs` — sanitized scheduled-job entries (omitting `last_log` bodies) for the Hub `/jobs` switcher.
   - `POST /v1/federation/control/jobs_dispatch` — one-click Hub → Spoke dispatch for failing jobs after `trust_domain` re-validation.
+  - `POST /v1/federation/control/ingress/forward` (`PATH_CONTROL_INGRESS_FORWARD`) — single-hop (`hop: 1`) `same_owner` voice/text ingress forwarding with two-state idempotency reservation and spoke-only media retention (zero audio retained on Hub for remote turns).
   - `POST /v1/federation/control/slash`, `/component`, `/autocomplete` — exact `channel_id` / `thread_id` proxying for `/status` (hiding local-only `Spawn Clone` on remote nodes), `/model`, `/stop`, `/compact`, and `/cmd`.
   - `POST /v1/federation/control/teleport/{preflight,chunk,stage,verify,cutover,rollback,commit}` — Phase 1 headless Clone Thread Teleport (`same_owner` + matching `trust_domain` only; `cross_owner_peer` returns `403`). Only `/teleport/chunk` allows a `512 KiB` HTTP body ceiling to carry `256 KiB` base64-encoded `.bbtp` chunks (`100 MiB` total cap). See [`docs/recipes/teleport-and-ir.md`](recipes/teleport-and-ir.md).
 - **Disk observability**: `/v1/federation/health` includes read-only `disk_free_bytes` (`statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows).

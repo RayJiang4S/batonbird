@@ -202,7 +202,6 @@ pub(crate) struct IngressServerState {
     pub(crate) limiter: IngressLimiter,
     pub(crate) idempotency: IdempotencyCache,
     pub(crate) auth_burst: AuthBurstTracker,
-    pub(crate) channel_names: Arc<std::sync::RwLock<BTreeMap<u64, String>>>,
     pub(crate) active_conns: Arc<AtomicUsize>,
     pub(crate) next_req_id: AtomicU64,
     pub(crate) placeholder_delay: Duration,
@@ -222,7 +221,6 @@ impl IngressServerState {
             limiter,
             idempotency: IdempotencyCache::default(),
             auth_burst: AuthBurstTracker::new(),
-            channel_names: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             active_conns: Arc::new(AtomicUsize::new(0)),
             next_req_id: AtomicU64::new(1),
             placeholder_delay: dispatch::VOICE_PLACEHOLDER_DELAY,
@@ -230,16 +228,7 @@ impl IngressServerState {
     }
 
     pub(crate) fn channel_names_snapshot(&self) -> BTreeMap<u64, String> {
-        let mut names = self
-            .channel_names
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        names.extend(self.ctx.daemon.ingress_channel_names_snapshot());
-        if let Some(fed) = self.ctx.federation.as_deref() {
-            names.extend(fed.local_channel_names_snapshot());
-        }
-        names
+        self.ctx.merged_channel_names_snapshot()
     }
 
     fn alloc_request_id(&self) -> String {
@@ -279,6 +268,7 @@ fn reason_phrase(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        409 => "Conflict",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         429 => "Too Many Requests",
@@ -643,13 +633,27 @@ fn dispatch_with_optional_wait(
     if let Some((target, route_source, in_target_channel)) = immediate_known {
         let resp =
             build_accepted_response(&req_id, &target, route_source, in_target_channel, guild_id);
+        let fallback_audio_path = job.audio.as_ref().map(|a| a.temp_path.clone());
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name(format!("ingress-worker-{req_id}"))
             .spawn(move || {
                 process_ingress_job(&ctx_bg, &echo_bg, job, |_, _, _| {});
-            });
+            })
+            .is_err()
+        {
+            if let Some(path) = fallback_audio_path {
+                let _guard = dispatch::TempAudioCleanupGuard::new(path);
+            }
+            return build_accepted_response(
+                &req_id,
+                &target,
+                "spawn_failed",
+                in_target_channel,
+                guild_id,
+            );
+        }
         return resp;
     }
 
@@ -661,13 +665,27 @@ fn dispatch_with_optional_wait(
             fallback_in_target_channel,
             guild_id,
         );
+        let fallback_audio_path = job.audio.as_ref().map(|a| a.temp_path.clone());
         let ctx_bg = Arc::clone(&state.ctx);
         let echo_bg = Arc::clone(&state.echo_store);
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name(format!("ingress-worker-{req_id}"))
             .spawn(move || {
                 process_ingress_job(&ctx_bg, &echo_bg, job, |_, _, _| {});
-            });
+            })
+            .is_err()
+        {
+            if let Some(path) = fallback_audio_path {
+                let _guard = dispatch::TempAudioCleanupGuard::new(path);
+            }
+            return build_accepted_response(
+                &req_id,
+                &fallback_target,
+                "spawn_failed",
+                fallback_in_target_channel,
+                guild_id,
+            );
+        }
         return resp;
     }
 
@@ -676,9 +694,10 @@ fn dispatch_with_optional_wait(
         Condvar::new(),
     ));
     let pair_bg = Arc::clone(&pair);
+    let fallback_audio_path = job.audio.as_ref().map(|a| a.temp_path.clone());
     let ctx_bg = Arc::clone(&state.ctx);
     let echo_bg = Arc::clone(&state.echo_store);
-    let _ = thread::Builder::new()
+    if thread::Builder::new()
         .name(format!("ingress-worker-{req_id}"))
         .spawn(move || {
             process_ingress_job(&ctx_bg, &echo_bg, job, move |resolved, src, in_target| {
@@ -688,7 +707,20 @@ fn dispatch_with_optional_wait(
                     cvar.notify_one();
                 }
             });
-        });
+        })
+        .is_err()
+    {
+        if let Some(path) = fallback_audio_path {
+            let _guard = dispatch::TempAudioCleanupGuard::new(path);
+        }
+        return build_accepted_response(
+            &req_id,
+            &fallback_target,
+            "spawn_failed",
+            fallback_in_target_channel,
+            guild_id,
+        );
+    }
 
     let (lock, cvar) = &*pair;
     let deadline = Instant::now() + Duration::from_millis(wait_route_ms);
@@ -963,12 +995,39 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or(hdr_idem);
-        if let Some(ref key) = idem_key
-            && let Some(cached) = state.idempotency.get(&token.id, key, Instant::now())
-        {
-            write_json_response(&mut stream, 202, None, &cached);
-            return;
-        }
+        let wait_ms = payload["wait_route_ms"]
+            .as_u64()
+            .or(hdr_wait)
+            .unwrap_or(default_wait)
+            .min(crate::daemon_config::MAX_INGRESS_WAIT_ROUTE_MS);
+        let idem_guard = if let Some(ref key) = idem_key {
+            match state.idempotency.claim_or_get(
+                &token.id,
+                key,
+                Instant::now(),
+                Duration::from_millis(wait_ms.max(2_000)).min(Duration::from_secs(25)),
+            ) {
+                auth::IdempotencyClaim::Hit(cached) => {
+                    write_json_response(&mut stream, 202, None, &cached);
+                    return;
+                }
+                auth::IdempotencyClaim::InFlightTimeout => {
+                    reject_json_response(
+                        &mut stream,
+                        409,
+                        Some(("Retry-After", "2")),
+                        "idempotency_in_progress",
+                        Some(&path),
+                        req_ct,
+                        body_len,
+                    );
+                    return;
+                }
+                auth::IdempotencyClaim::Acquired(guard) => Some(guard),
+            }
+        } else {
+            None
+        };
         let explicit_target = payload["target"]
             .as_str()
             .map(str::trim)
@@ -983,11 +1042,6 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
                     .as_str()
                     .and_then(router::sanitize_screen_header)
             });
-        let wait_ms = payload["wait_route_ms"]
-            .as_u64()
-            .or(hdr_wait)
-            .unwrap_or(default_wait)
-            .min(crate::daemon_config::MAX_INGRESS_WAIT_ROUTE_MS);
 
         let remote_nodes = state
             .ctx
@@ -1082,10 +1136,8 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         };
         let resp =
             dispatch_with_optional_wait(Arc::clone(&state), job, wait_ms, fallback_target, false);
-        if let Some(ref key) = idem_key {
-            state
-                .idempotency
-                .insert(&token.id, key, resp.clone(), Instant::now());
+        if let Some(guard) = idem_guard {
+            guard.complete(resp.clone(), Instant::now());
         }
         write_json_response(&mut stream, 202, None, &resp);
         return;
@@ -1190,12 +1242,34 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         );
         return;
     };
-    if let Some(ref key) = idem_key
-        && let Some(cached) = state.idempotency.get(&token.id, key, Instant::now())
-    {
-        write_json_response(&mut stream, 202, None, &cached);
-        return;
-    }
+    let idem_guard = if let Some(ref key) = idem_key {
+        match state.idempotency.claim_or_get(
+            &token.id,
+            key,
+            Instant::now(),
+            Duration::from_millis(wait_ms.max(2_000)).min(Duration::from_secs(25)),
+        ) {
+            auth::IdempotencyClaim::Hit(cached) => {
+                write_json_response(&mut stream, 202, None, &cached);
+                return;
+            }
+            auth::IdempotencyClaim::InFlightTimeout => {
+                reject_json_response(
+                    &mut stream,
+                    409,
+                    Some(("Retry-After", "2")),
+                    "idempotency_in_progress",
+                    Some(&path),
+                    req_ct,
+                    Some(audio_bytes.len() as u64),
+                );
+                return;
+            }
+            auth::IdempotencyClaim::Acquired(guard) => Some(guard),
+        }
+    } else {
+        None
+    };
 
     // Strategy Y: pre-resolve only `explicit_target` before STT. When `screen_header` matches
     // without an explicit target, keep `pre_resolved = None` so `dispatch_with_optional_wait`
@@ -1351,10 +1425,8 @@ pub(crate) fn handle_connection(mut stream: TcpStream, state: Arc<IngressServerS
         voice_fallback_target,
         voice_fallback_in_target,
     );
-    if let Some(ref key) = idem_key {
-        state
-            .idempotency
-            .insert(&token.id, key, resp.clone(), Instant::now());
+    if let Some(guard) = idem_guard {
+        guard.complete(resp.clone(), Instant::now());
     }
     write_json_response(&mut stream, 202, None, &resp);
 }
@@ -1387,7 +1459,6 @@ pub(crate) fn spawn_ingress_server(
     }));
     // Best-effort non-blocking discovery of Discord channel display names for `screen_header`.
     let names_ctx = Arc::clone(&state.ctx);
-    let names_map = Arc::clone(&state.channel_names);
     let _ = thread::Builder::new()
         .name("ingress-chan-names".to_owned())
         .spawn(move || {
@@ -1409,12 +1480,7 @@ pub(crate) fn spawn_ingress_server(
                 }
             }
             if !fetched.is_empty() {
-                names_ctx
-                    .daemon
-                    .update_ingress_channel_names(fetched.clone());
-                if let Ok(mut g) = names_map.write() {
-                    g.extend(fetched);
-                }
+                names_ctx.daemon.update_ingress_channel_names(fetched);
             }
         });
     let stop_bg = Arc::clone(&stopping);

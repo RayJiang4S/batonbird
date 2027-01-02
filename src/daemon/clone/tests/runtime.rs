@@ -34,8 +34,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroU64 as Id;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
 use std::thread;
 use std::time::Duration;
 #[cfg(unix)]

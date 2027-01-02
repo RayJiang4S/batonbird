@@ -2,6 +2,7 @@ use super::super::super::desktop_ipc::DesktopIpcContext;
 use super::super::super::engines::ActiveEngine;
 use super::super::super::overrides::RuntimeOverridesStore;
 use super::super::super::turn::ConversationLocks;
+#[cfg(unix)]
 use super::super::CLONES_FILE;
 use super::super::DEFAULT_THREAD_AUTO_ARCHIVE_MINS;
 use super::super::ThreadSyncDecision;

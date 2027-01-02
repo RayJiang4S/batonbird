@@ -50,12 +50,24 @@ use std::{
     path::Path,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 use ureq::Agent;
+
+static TOPOLOGY_DIRTY_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Signal connected Reverse-WSS `SameOwner` tunnels to push a `TopologySync` snapshot
+/// on the next short poll tick instead of waiting for the 5-second periodic check.
+pub(crate) fn notify_topology_dirty() {
+    TOPOLOGY_DIRTY_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(crate) fn topology_dirty_gen() -> u64 {
+    TOPOLOGY_DIRTY_GEN.load(Ordering::Acquire)
+}
 
 pub const PATH_DISPATCH: &str = "/v1/federation/dispatch";
 pub const PATH_REPLY: &str = "/v1/federation/reply";
@@ -261,9 +273,35 @@ impl FederationManager {
     }
 
     pub(crate) fn update_local_channel_names(&self, names: BTreeMap<u64, String>) {
-        if let Ok(mut g) = self.local_channel_names.write() {
-            g.extend(names);
+        if names.is_empty() {
+            return;
         }
+        let mut changed = false;
+        if let Ok(mut g) = self.local_channel_names.write() {
+            for (ch, name) in names {
+                if g.get(&ch).map(String::as_str) != Some(name.as_str()) {
+                    g.insert(ch, name);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            notify_topology_dirty();
+        }
+    }
+
+    pub(crate) fn update_local_channel_name(&self, channel_id: u64, name: String) -> bool {
+        let mut changed = false;
+        if let Ok(mut g) = self.local_channel_names.write()
+            && g.get(&channel_id).map(String::as_str) != Some(name.as_str())
+        {
+            g.insert(channel_id, name);
+            changed = true;
+        }
+        if changed {
+            notify_topology_dirty();
+        }
+        changed
     }
 
     pub(crate) fn local_channel_names_snapshot(&self) -> BTreeMap<u64, String> {

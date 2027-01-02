@@ -318,6 +318,74 @@ pub fn clone_native_unlock_notice(locale: Locale, name: &str, clone_id: &str) ->
     }
 }
 
+pub(crate) fn clone_live_rename_warning_subtext(
+    locale: Locale,
+    warnings: &[crate::daemon::ingress::lint::NamingWarning],
+) -> String {
+    let mut reasons: Vec<&str> = Vec::new();
+    for w in warnings {
+        let label = match (locale, w.code.as_str()) {
+            (Locale::ZhCn, "too_short_for_ocr") => "有效字数过短（<4 字）",
+            (Locale::En, "too_short_for_ocr") => "too short (<4 normalized chars)",
+            (Locale::ZhCn, "leading_emoji_or_symbol") => "开头含 Emoji 或符号",
+            (Locale::En, "leading_emoji_or_symbol") => "starts with an emoji or symbol",
+            (Locale::ZhCn, "duplicate_active_clone_name") => "与活跃分身重名",
+            (Locale::En, "duplicate_active_clone_name") => "duplicates an active clone",
+            (Locale::ZhCn, "truncated_prefix_collision") => "前 11 字前缀与同频道分身冲突",
+            (Locale::En, "truncated_prefix_collision") => {
+                "truncated prefix collides with another clone in this channel"
+            }
+            (Locale::ZhCn, "solo_or_alias_collision") => "与本尊频道或别名冲突",
+            (Locale::En, "solo_or_alias_collision") => "collides with a solo route or alias",
+            (_, other) => other,
+        };
+        if !reasons.contains(&label) {
+            reasons.push(label);
+        }
+    }
+    match locale {
+        Locale::ZhCn => format!(
+            "-# ⚠️ 分身新名称已同步，但可能影响语音 OCR 识别（{}）；建议纯文字开头、≥4 字、差异词前置且不重名。",
+            reasons.join("、")
+        ),
+        Locale::En => format!(
+            "-# ⚠️ Clone title synced, but may degrade voice OCR routing ({}); prefer plain-text start, >=4 chars, distinctive prefix first, and no duplicates.",
+            reasons.join("; ")
+        ),
+    }
+}
+
+pub(crate) fn channel_live_rename_warning_subtext(
+    locale: Locale,
+    warnings: &[crate::daemon::ingress::lint::NamingWarning],
+) -> String {
+    let mut reasons: Vec<&str> = Vec::new();
+    for w in warnings {
+        let label = match (locale, w.code.as_str()) {
+            (Locale::ZhCn, "solo_channel_too_short") => "归一化有效字符不足 2 字",
+            (Locale::En, "solo_channel_too_short") => "fewer than 2 normalized characters",
+            (Locale::ZhCn, "solo_channel_collision") => "与另一活跃频道或别名重名冲突",
+            (Locale::En, "solo_channel_collision") => {
+                "collides with another active solo channel or alias"
+            }
+            (_, other) => other,
+        };
+        if !reasons.contains(&label) {
+            reasons.push(label);
+        }
+    }
+    match locale {
+        Locale::ZhCn => format!(
+            "-# ⚠️ 频道新名称已同步，但存在严重路由冲突（{}）；建议保留 ≥2 字可区分名称（可保留 `#emoji·名字` 风格）。",
+            reasons.join("、")
+        ),
+        Locale::En => format!(
+            "-# ⚠️ Channel title synced, but has a severe routing conflict ({}); use a distinctive >=2-char name (single leading `#emoji·name` is fine).",
+            reasons.join("; ")
+        ),
+    }
+}
+
 pub fn watchdog_desktop_recovered(locale: Locale, label: &str, bot: &str) -> String {
     match locale {
         Locale::En => {
@@ -1309,6 +1377,57 @@ mod tests {
         assert!(
             clone_native_unlock_notice(Locale::ZhCn, "API", "clone-1").contains("自动复活分身")
         );
+        let cw = vec![
+            crate::daemon::ingress::lint::NamingWarning {
+                code: "too_short_for_ocr".to_owned(),
+                scope: "clone".to_owned(),
+                target: "c1".to_owned(),
+                name: Some("🚀短".to_owned()),
+                conflict_with: None,
+                message: String::new(),
+            },
+            crate::daemon::ingress::lint::NamingWarning {
+                code: "leading_emoji_or_symbol".to_owned(),
+                scope: "clone".to_owned(),
+                target: "c1".to_owned(),
+                name: Some("🚀短".to_owned()),
+                conflict_with: None,
+                message: String::new(),
+            },
+            crate::daemon::ingress::lint::NamingWarning {
+                code: "too_short_for_ocr".to_owned(),
+                scope: "clone".to_owned(),
+                target: "c1".to_owned(),
+                name: Some("🚀短".to_owned()),
+                conflict_with: None,
+                message: String::new(),
+            },
+        ];
+        let cw_zh = clone_live_rename_warning_subtext(Locale::ZhCn, &cw);
+        assert!(cw_zh.starts_with("-# ⚠️ "));
+        assert_eq!(cw_zh.matches("有效字数过短").count(), 1);
+        assert!(cw_zh.contains("开头含 Emoji 或符号"));
+        let cw_en = clone_live_rename_warning_subtext(Locale::En, &cw);
+        assert!(cw_en.starts_with("-# ⚠️ "));
+        assert_eq!(cw_en.matches("too short").count(), 1);
+        assert!(cw_en.contains("starts with an emoji or symbol"));
+
+        let chw = vec![crate::daemon::ingress::lint::NamingWarning {
+            code: "solo_channel_collision".to_owned(),
+            scope: "channel".to_owned(),
+            target: "alpha".to_owned(),
+            name: Some("🔧·工匠".to_owned()),
+            conflict_with: Some("beta".to_owned()),
+            message: String::new(),
+        }];
+        let chw_zh = channel_live_rename_warning_subtext(Locale::ZhCn, &chw);
+        assert!(chw_zh.starts_with("-# ⚠️ "));
+        assert!(chw_zh.contains("重名冲突"));
+        assert!(chw_zh.contains("#emoji·名字"));
+        let chw_en = channel_live_rename_warning_subtext(Locale::En, &chw);
+        assert!(chw_en.starts_with("-# ⚠️ "));
+        assert!(chw_en.contains("routing conflict"));
+        assert!(chw_en.contains("#emoji·name"));
         assert_eq!(
             waiting_subagent_single(Locale::En, Some("Browser")),
             "⏳ Waiting for subagent (Browser)…"

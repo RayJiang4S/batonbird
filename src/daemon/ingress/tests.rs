@@ -5830,3 +5830,654 @@ fn ingress_test_header_ipc_and_non_blocking_name_warnings_across_rename_reload_a
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn channel_update_syncs_cache_stays_silent_for_solo_emoji_and_warns_on_severe_conflicts() {
+    use crate::daemon::federation::FederationManager;
+    use crate::daemon::ingress::lint::{
+        ChannelSyncDecision, ChannelUpdateEvent, handle_channel_update_sync,
+        hydrate_guild_channel_names,
+    };
+    use crate::daemon_config::FederationConfig;
+    use crate::discord_projection::FLAG_SUPPRESS_NOTIFICATIONS;
+
+    struct CaptureMw(Arc<Mutex<Vec<(String, String, Value)>>>);
+    impl ureq::middleware::Middleware for CaptureMw {
+        fn handle(
+            &self,
+            req: ureq::http::Request<ureq::SendBody>,
+            _: ureq::middleware::MiddlewareNext,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let method = req.method().as_str().to_owned();
+            let path = req.uri().path().to_owned();
+            let mut raw = Vec::new();
+            let _ = req.into_body().into_reader().read_to_end(&mut raw);
+            let val: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+            let body = if method == "GET" && path == "/api/v10/users/@me" {
+                r#"{"id":"10","bot":true}"#
+            } else {
+                self.0.lock().unwrap().push((method, path, val));
+                r#"{"id":"555001"}"#
+            };
+            Ok(ureq::http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(ureq::Body::builder().data(body))
+                .unwrap())
+        }
+    }
+
+    let dir = unique_dir("v0244-channel-update");
+    let state_dir = dir.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let cfg_path = dir.join("daemon.json");
+    let doc = json!({
+        "version": 1,
+        "locale": "zh-CN",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": state_dir,
+        "desktop_socket": dir.join("desktop.sock"),
+        "bots": [
+            {"actor_key": "coordinator", "bot": 10, "display_name": "👑 领航员", "keychain_service": "s", "keychain_account": "a"},
+            {"actor_key": "builder", "bot": 20, "display_name": "🔧 工匠", "keychain_service": "s", "keychain_account": "b"}
+        ],
+        "routes": [
+            {
+                "lane_key": "coordinator-solo",
+                "channel": 100,
+                "bot_actor": "coordinator",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-c"), "conversation": "11111111-2222-3333-4444-555555555555"}
+            },
+            {
+                "lane_key": "builder-solo",
+                "channel": 200,
+                "bot_actor": "builder",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("q-b"), "conversation": "22222222-2222-3333-4444-555555555555"}
+            }
+        ],
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18510",
+            "aliases": {
+                "coordinator": ["领航主"],
+                "builder": ["工坊主"]
+            },
+            "tokens": [
+                {
+                    "id": "phone-full",
+                    "token_env": "BATONBIRD_TEST_V0244_FULL",
+                    "default_target": "coordinator",
+                    "allowed_trust_domains": ["personal"],
+                    "allow_clones": true
+                }
+            ]
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600));
+    }
+    let daemon = Arc::new(crate::daemon::check::load_and_compile(&cfg_path).unwrap());
+    let clones = Arc::new(CloneRegistry::open(&state_dir).unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let api = Arc::new(
+        DiscordPreview::connect(
+            PreviewHttp::fixture(CaptureMw(Arc::clone(&calls))),
+            Id::new(10).unwrap(),
+            |_| false,
+        )
+        .unwrap(),
+    );
+    let fed = Arc::new(
+        FederationManager::open_with_config(
+            FederationConfig {
+                enabled: true,
+                node_id: "node-hub".to_owned(),
+                display_name: None,
+                listen_addr: "127.0.0.1:0".to_owned(),
+                keychain_service: None,
+                max_clock_skew_secs: 60,
+                default_reply_ttl_secs: 3600,
+                max_body_bytes: 131_072,
+                nodes: Vec::new(),
+            },
+            &state_dir,
+            BTreeMap::new(),
+        )
+        .unwrap(),
+    );
+    let ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&daemon),
+        hub: None,
+        telemetry: Arc::new(crate::daemon::telemetry::DaemonTelemetry::new(&daemon)),
+        socket_path: dir.join("d.sock"),
+        clients: BTreeMap::from([
+            ("coordinator".to_owned(), Arc::clone(&api)),
+            ("builder".to_owned(), Arc::clone(&api)),
+        ]),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones,
+        conv_locks: Arc::new(crate::daemon::turn::ConversationLocks::default()),
+        overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+            &state_dir,
+        )),
+        model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        explicit_handbacks: Arc::new(crate::daemon::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(crate::daemon::ask::AskStore::open(&state_dir).unwrap()),
+        session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(crate::daemon::wake::WakeStore::new_in_memory()),
+        image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
+        federation: Some(Arc::clone(&fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::new(AtomicBool::new(false)),
+    });
+    let tok_cfg = daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+    let ingress_state = IngressServerState::new(
+        Arc::clone(&ctx),
+        Arc::new(TranscriptEchoStore::new()),
+        IngressTokenRegistry::from_fixtures(vec![(
+            tok_cfg,
+            b"0123456789abcdef0123456789abcdef".to_vec(),
+        )]),
+    )
+    .unwrap();
+
+    // 1. GUILD_CREATE hydrates channel cache silently (0 messages).
+    hydrate_guild_channel_names(
+        &ctx,
+        "coordinator",
+        &[
+            (100, "👑·Alpha".to_owned()),
+            (200, "wrong-owner".to_owned()),
+        ],
+    );
+    assert_eq!(
+        daemon
+            .ingress_channel_names_snapshot()
+            .get(&100)
+            .map(String::as_str),
+        Some("👑·Alpha")
+    );
+    assert!(!daemon.ingress_channel_names_snapshot().contains_key(&200));
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 2. Unchanged title (e.g. topic edit) does not notify topology or post warnings.
+    let gen0 = crate::daemon::federation::topology_dirty_gen();
+    let ev_same = ChannelUpdateEvent {
+        guild_id: 3,
+        channel_id: 100,
+        name: "👑·Alpha".to_owned(),
+    };
+    assert_eq!(
+        handle_channel_update_sync(&ctx, "coordinator", &ev_same),
+        ChannelSyncDecision::IgnoredUnchanged
+    );
+    assert_eq!(crate::daemon::federation::topology_dirty_gen(), gen0);
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 3. Wrong owner bot is ignored.
+    let ev_wrong = ChannelUpdateEvent {
+        guild_id: 3,
+        channel_id: 100,
+        name: "👑·领航员".to_owned(),
+    };
+    assert_eq!(
+        handle_channel_update_sync(&ctx, "builder", &ev_wrong),
+        ChannelSyncDecision::IgnoredWrongOwner
+    );
+
+    // 4. Single leading emoji (`👑·领航员`) syncs everywhere with ZERO warnings.
+    assert_eq!(
+        handle_channel_update_sync(&ctx, "coordinator", &ev_wrong),
+        ChannelSyncDecision::SyncedRename
+    );
+    assert!(crate::daemon::federation::topology_dirty_gen() > gen0);
+    assert_eq!(
+        daemon
+            .ingress_channel_names_snapshot()
+            .get(&100)
+            .map(String::as_str),
+        Some("👑·领航员")
+    );
+    assert_eq!(fed.local_channel_name(100).as_deref(), Some("👑·领航员"));
+    assert_eq!(
+        ingress_state
+            .channel_names_snapshot()
+            .get(&100)
+            .map(String::as_str),
+        Some("👑·领航员")
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 5. Renaming to own alias stays silent.
+    let ev_own_alias = ChannelUpdateEvent {
+        guild_id: 3,
+        channel_id: 100,
+        name: "领航主".to_owned(),
+    };
+    assert_eq!(
+        handle_channel_update_sync(&ctx, "coordinator", &ev_own_alias),
+        ChannelSyncDecision::SyncedRename
+    );
+    assert!(calls.lock().unwrap().is_empty());
+
+    // 6. Severe: normalized `<2` chars emits 1 silent L3 `-# ⚠️ ` subtext.
+    let ev_short = ChannelUpdateEvent {
+        guild_id: 3,
+        channel_id: 100,
+        name: "🔧·x".to_owned(),
+    };
+    assert_eq!(
+        handle_channel_update_sync(&ctx, "coordinator", &ev_short),
+        ChannelSyncDecision::SyncedRename
+    );
+    {
+        let posts: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/v10/channels/100/messages")
+            .cloned()
+            .collect();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].2["flags"], json!(FLAG_SUPPRESS_NOTIFICATIONS));
+        assert!(
+            posts[0].2["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("-# ⚠️ ")
+        );
+    }
+
+    // 7. Severe: colliding with another active solo channel/alias emits 1 silent L3 subtext.
+    calls.lock().unwrap().clear();
+    let ev_col = ChannelUpdateEvent {
+        guild_id: 3,
+        channel_id: 100,
+        name: "🔧·工匠".to_owned(),
+    };
+    assert_eq!(
+        handle_channel_update_sync(&ctx, "coordinator", &ev_col),
+        ChannelSyncDecision::SyncedRename
+    );
+    let col_posts: Vec<_> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/api/v10/channels/100/messages")
+        .cloned()
+        .collect();
+    assert_eq!(col_posts.len(), 1);
+    assert_eq!(col_posts[0].2["flags"], json!(FLAG_SUPPRESS_NOTIFICATIONS));
+    assert!(
+        col_posts[0].2["content"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("-# ⚠️ ")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn federated_live_rename_syncs_over_reverse_wss_under_one_second() {
+    use crate::daemon::clone::{ThreadSyncDecision, ThreadUpdateEvent, handle_thread_update_sync};
+    use crate::daemon::federation::FederationManager;
+    use crate::daemon::federation::reverse_tunnel::PATH_TUNNEL;
+    use crate::daemon::federation::spawn_federation_server;
+    use crate::daemon::ingress::lint::{
+        ChannelSyncDecision, ChannelUpdateEvent, handle_channel_update_sync,
+    };
+    use crate::daemon_config::{FederationConfig, FederationNodeConfig, NodeTrustTier};
+
+    struct OkMw;
+    impl ureq::middleware::Middleware for OkMw {
+        fn handle(
+            &self,
+            req: ureq::http::Request<ureq::SendBody>,
+            _: ureq::middleware::MiddlewareNext,
+        ) -> std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+            let method = req.method().as_str().to_owned();
+            let path = req.uri().path().to_owned();
+            let mut _buf = Vec::new();
+            let _ = req.into_body().into_reader().read_to_end(&mut _buf);
+            let body = if method == "GET" && path == "/api/v10/users/@me" {
+                r#"{"id":"30","bot":true}"#
+            } else {
+                r#"{"id":"555002"}"#
+            };
+            Ok(ureq::http::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(ureq::Body::builder().data(body))
+                .unwrap())
+        }
+    }
+
+    let dir = unique_dir("v0244-fed-live-rename");
+    let hub_state = dir.join("hub-state");
+    let spoke_state = dir.join("spoke-state");
+    fs::create_dir_all(&hub_state).unwrap();
+    fs::create_dir_all(&spoke_state).unwrap();
+    let secret = b"0123456789abcdef0123456789abcdef01234567".to_vec();
+
+    // --- Hub ---
+    let hub_doc = json!({
+        "version": 1,
+        "locale": "zh-CN",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": hub_state,
+        "desktop_socket": dir.join("hub.sock"),
+        "bots": [
+            {"actor_key": "coordinator", "bot": 10, "display_name": "👑 领航员", "keychain_service": "s", "keychain_account": "a"}
+        ],
+        "routes": [
+            {
+                "lane_key": "coordinator-solo",
+                "channel": 100,
+                "bot_actor": "coordinator",
+                "trust_domain": "personal",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("hub-q"), "conversation": "11111111-2222-3333-4444-555555555555"}
+            }
+        ],
+        "ingress": {
+            "enabled": true,
+            "listen_addr": "127.0.0.1:18511",
+            "tokens": [
+                {
+                    "id": "phone-full",
+                    "token_env": "BATONBIRD_TEST_V0244_FED_TOK",
+                    "default_target": "coordinator",
+                    "allowed_trust_domains": ["personal", "company"],
+                    "allow_clones": true
+                }
+            ]
+        }
+    });
+    let hub_daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&hub_doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let hub_clones = Arc::new(CloneRegistry::open(&hub_state).unwrap());
+    let spoke_peer_for_hub = FederationNodeConfig {
+        node_id: "spoke-work".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["company".to_owned()],
+        secret_env: Some("TEST_V0244_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let hub_fed = Arc::new(
+        FederationManager::open_with_config(
+            FederationConfig {
+                enabled: true,
+                node_id: "hub-main".to_owned(),
+                display_name: None,
+                listen_addr: "127.0.0.1:0".to_owned(),
+                keychain_service: None,
+                max_clock_skew_secs: 60,
+                default_reply_ttl_secs: 3600,
+                max_body_bytes: 131_072,
+                nodes: vec![spoke_peer_for_hub],
+            },
+            &hub_state,
+            BTreeMap::from([("spoke-work".to_owned(), secret.clone())]),
+        )
+        .unwrap(),
+    );
+    let hub_stopping = Arc::new(AtomicBool::new(false));
+    let hub_ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&hub_daemon),
+        hub: None,
+        telemetry: Arc::new(crate::daemon::telemetry::DaemonTelemetry::new(&hub_daemon)),
+        socket_path: dir.join("hub.sock"),
+        clients: BTreeMap::new(),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::clone(&hub_clones),
+        conv_locks: Arc::new(crate::daemon::turn::ConversationLocks::default()),
+        overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+            &hub_state,
+        )),
+        model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        explicit_handbacks: Arc::new(crate::daemon::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(crate::daemon::ask::AskStore::open(&hub_state).unwrap()),
+        session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(crate::daemon::wake::WakeStore::new_in_memory()),
+        image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
+        federation: Some(Arc::clone(&hub_fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::clone(&hub_stopping),
+    });
+    let hub_srv = spawn_federation_server(Arc::clone(&hub_ctx), Arc::clone(&hub_stopping))
+        .unwrap()
+        .unwrap();
+    let hub_addr = hub_srv.local_addr.unwrap();
+
+    // --- Spoke ---
+    let spoke_doc = json!({
+        "version": 1,
+        "locale": "zh-CN",
+        "guild": 3,
+        "owner": 1,
+        "state_dir": spoke_state,
+        "desktop_socket": dir.join("spoke.sock"),
+        "bots": [
+            {"actor_key": "workdesk", "bot": 30, "display_name": "🏢 远端工位", "keychain_service": "s", "keychain_account": "c"}
+        ],
+        "routes": [
+            {
+                "lane_key": "workdesk-solo",
+                "channel": 500,
+                "bot_actor": "workdesk",
+                "trust_domain": "company",
+                "surface": {"kind": "private_solo"},
+                "runtime": {"kind": "desktop_pull", "queue_dir": dir.join("spoke-q"), "conversation": "33333333-2222-3333-4444-555555555555"}
+            }
+        ]
+    });
+    let spoke_daemon = Arc::new(
+        ValidatedDaemon::compile(
+            DaemonConfig::from_json_bytes(&serde_json::to_vec(&spoke_doc).unwrap()).unwrap(),
+        )
+        .unwrap(),
+    );
+    let spoke_clones = Arc::new(CloneRegistry::open(&spoke_state).unwrap());
+    spoke_clones
+        .insert(mk_headless_clone(
+            "clone-work-1",
+            "workdesk",
+            500,
+            9501,
+            "旧工单排查",
+            "company",
+            dir.join("spoke-cwd"),
+        ))
+        .unwrap();
+    let spoke_api = Arc::new(
+        DiscordPreview::connect(PreviewHttp::fixture(OkMw), Id::new(30).unwrap(), |_| false)
+            .unwrap(),
+    );
+    let hub_peer_for_spoke = FederationNodeConfig {
+        node_id: "hub-main".to_owned(),
+        trust_tier: NodeTrustTier::SameOwner,
+        allowed_trust_domains: vec!["company".to_owned()],
+        tunnel_url: Some(format!("ws://{hub_addr}{PATH_TUNNEL}")),
+        secret_env: Some("TEST_V0244_FED_SECRET".to_owned()),
+        ..Default::default()
+    };
+    let spoke_fed = Arc::new(
+        FederationManager::open_with_config(
+            FederationConfig {
+                enabled: true,
+                node_id: "spoke-work".to_owned(),
+                display_name: None,
+                listen_addr: String::new(),
+                keychain_service: None,
+                max_clock_skew_secs: 60,
+                default_reply_ttl_secs: 3600,
+                max_body_bytes: 131_072,
+                nodes: vec![hub_peer_for_spoke],
+            },
+            &spoke_state,
+            BTreeMap::from([("hub-main".to_owned(), secret)]),
+        )
+        .unwrap(),
+    );
+    let spoke_stopping = Arc::new(AtomicBool::new(false));
+    let spoke_ctx = Arc::new(DesktopIpcContext {
+        daemon: Arc::clone(&spoke_daemon),
+        hub: None,
+        telemetry: Arc::new(crate::daemon::telemetry::DaemonTelemetry::new(
+            &spoke_daemon,
+        )),
+        socket_path: dir.join("spoke.sock"),
+        clients: BTreeMap::from([("workdesk".to_owned(), spoke_api)]),
+        homes: BTreeMap::new(),
+        lane_contexts: BTreeMap::new(),
+        collab_ledger: None,
+        clones: Arc::clone(&spoke_clones),
+        conv_locks: Arc::new(crate::daemon::turn::ConversationLocks::default()),
+        overrides: Arc::new(crate::daemon::overrides::RuntimeOverridesStore::open(
+            &spoke_state,
+        )),
+        model_catalog: Arc::new(crate::daemon::model_catalog::ModelCatalogStore::new(
+            Duration::from_secs(60),
+            None,
+        )),
+        explicit_handbacks: Arc::new(crate::daemon::peer_bus::ExplicitHandbackTracker::default()),
+        ask_store: Arc::new(crate::daemon::ask::AskStore::open(&spoke_state).unwrap()),
+        session_pool: Arc::new(crate::daemon::session_pool::EngineSessionPool::new()),
+        lifecycle_runner: Arc::new(crate::daemon::lifecycle_hooks::LifecycleHookRunner::new()),
+        wakes: Arc::new(crate::daemon::wake::WakeStore::new_in_memory()),
+        image_guard: Arc::new(crate::daemon::image_guard::ImageGuardStore::in_memory()),
+        federation: Some(Arc::clone(&spoke_fed)),
+        live: Arc::new(AtomicBool::new(true)),
+        stopping: Arc::clone(&spoke_stopping),
+    });
+    let spoke_srv = spawn_federation_server(Arc::clone(&spoke_ctx), Arc::clone(&spoke_stopping))
+        .unwrap()
+        .unwrap();
+
+    // Wait for initial Reverse-WSS TopologySync.
+    let init_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < init_deadline && hub_fed.topology.resolve_channel_owner(9501).is_none() {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(hub_fed.tunnels.has_session("spoke-work"));
+
+    // Fire manual THREAD_UPDATE clone rename & CHANNEL_UPDATE solo rename on Spoke.
+    let rename_started = Instant::now();
+    assert_eq!(
+        handle_thread_update_sync(
+            &spoke_ctx,
+            "workdesk",
+            &ThreadUpdateEvent {
+                guild_id: 3,
+                thread_id: 9501,
+                name: Some("新工单联调验收".to_owned()),
+                archived: false,
+                locked: false,
+            },
+            Instant::now(),
+        ),
+        ThreadSyncDecision::SyncedRename
+    );
+    assert_eq!(
+        handle_channel_update_sync(
+            &spoke_ctx,
+            "workdesk",
+            &ChannelUpdateEvent {
+                guild_id: 3,
+                channel_id: 500,
+                name: "🏢·新工位频道".to_owned(),
+            },
+        ),
+        ChannelSyncDecision::SyncedRename
+    );
+
+    // Must propagate to Hub well under 1.5s (vs 5s periodic check interval).
+    let sync_deadline = rename_started + Duration::from_millis(1500);
+    let mut synced = false;
+    while Instant::now() < sync_deadline {
+        let snaps = hub_fed.topology.same_owner_snapshots();
+        if let Some(proj) = snaps.iter().find(|p| p.node_id == "spoke-work") {
+            let clone_ok = proj
+                .snapshot
+                .clones
+                .iter()
+                .any(|c| c.clone_id == "clone-work-1" && c.name == "新工单联调验收");
+            let ch_ok =
+                proj.snapshot.routes.iter().any(|r| {
+                    r.channel_id == 500 && r.channel_name.as_deref() == Some("🏢·新工位频道")
+                });
+            if clone_ok && ch_ok {
+                synced = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        synced,
+        "spoke renames failed to propagate to hub within 1500ms: {:?}",
+        hub_fed.topology.same_owner_snapshots()
+    );
+
+    // Verify Hub OCR resolver immediately hits both new remote clone & new remote channel names.
+    let remote_nodes = hub_fed.topology.same_owner_snapshots();
+    let tok = hub_daemon.config.ingress.as_ref().unwrap().tokens[0].clone();
+    let (clone_hit, _) = router::resolve_screen_header_with_remotes_diag(
+        &hub_daemon,
+        &hub_clones,
+        &remote_nodes,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &tok,
+        "新工单联调验收\n#🏢·新工位频道",
+    );
+    assert_eq!(
+        clone_hit.unwrap().target_id_for_response(),
+        "spoke-work:clone-work-1"
+    );
+    let (solo_hit, _) = router::resolve_screen_header_with_remotes_diag(
+        &hub_daemon,
+        &hub_clones,
+        &remote_nodes,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &tok,
+        "#🏢·新工位频道",
+    );
+    assert_eq!(
+        solo_hit.unwrap().target_id_for_response(),
+        "spoke-work:workdesk"
+    );
+
+    spoke_stopping.store(true, Ordering::Release);
+    hub_stopping.store(true, Ordering::Release);
+    spoke_srv.wake_and_join();
+    hub_srv.wake_and_join();
+    let _ = fs::remove_dir_all(&dir);
+}

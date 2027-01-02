@@ -6,7 +6,7 @@
 
 <p>
   <a href="https://github.com/RayJiang4S/batonbird/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/RayJiang4S/batonbird/ci.yml?style=flat-square&label=CI" alt="CI Status"></a>
-  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.24.3-2563EB?style=flat-square" alt="Version v0.24.3"></a>
+  <a href="https://github.com/RayJiang4S/batonbird/releases/latest"><img src="https://img.shields.io/badge/version-v0.24.4-2563EB?style=flat-square" alt="Version v0.24.4"></a>
   <img src="https://img.shields.io/badge/Rust-2024%20edition-DEA584?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20x64-111827?style=flat-square" alt="macOS and Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-10B981?style=flat-square" alt="MIT License"></a>
@@ -59,15 +59,15 @@ AI 会先执行 `batonbird init --check-env --json` 探测本机 CLI，引导你
 ```sh
 # 1a. 快速安装（Apple Silicon macOS）：直接下载预编译包
 mkdir -p ~/.local/share/batonbird/bin ~/.local/bin
-curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.24.3-macos-arm64.tar.gz \
+curl -fsSL https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.24.4-macos-arm64.tar.gz \
   | tar -xz -C /tmp
-install -m 755 /tmp/batonbird-v0.24.3-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
-install -m 755 /tmp/batonbird-v0.24.3-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
-rm -rf /tmp/batonbird-v0.24.3-macos-arm64
+install -m 755 /tmp/batonbird-v0.24.4-macos-arm64/batonbird-daemon ~/.local/share/batonbird/bin/batonbird-daemon
+install -m 755 /tmp/batonbird-v0.24.4-macos-arm64/batonbird-shim   ~/.local/share/batonbird/bin/batonbird-shim
+rm -rf /tmp/batonbird-v0.24.4-macos-arm64
 ln -sf ~/.local/share/batonbird/bin/batonbird-daemon ~/.local/bin/batonbird
 
 # 1b. Windows x64（PowerShell）：直接下载预编译压缩包
-# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.24.3-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
+# Invoke-WebRequest -Uri "https://github.com/RayJiang4S/batonbird/releases/latest/download/batonbird-v0.24.4-windows-x86_64.zip" -OutFile "$env:TEMP\batonbird.zip"
 # Expand-Archive -Path "$env:TEMP\batonbird.zip" -DestinationPath "$env:LOCALAPPDATA\BatonBird\bin" -Force
 # Remove-Item "$env:TEMP\batonbird.zip"
 
@@ -95,7 +95,7 @@ batonbird --serve ~/.config/batonbird/daemon.json
 
 ## 为什么选择 BatonBird
 
-| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.24.3`) |
+| 维度 | 纯终端 CLI | 常见聊天机器人套壳 | BatonBird (`v0.24.4`) |
 | :--- | :--- | :--- | :--- |
 | **运行体积** | 终端窗口常驻 | Node.js / Python + 大量依赖 | **单个约 9.8 MB Rust 二进制**（7 个直接依赖 + `libc`） |
 | **忙时中途 `Steer`** | 手动 Ctrl-C 或干等 | 直接中断重跑 | **原生 `turn/steer`**（`codex app-server`、`agy acp`） |
@@ -192,14 +192,14 @@ batonbird ir search <target_clone_id> --query "<keyword>"
 - **轻量可观测、长回复与容错体验（`v0.8.5` / `v0.10.5`）**：`--serve` 模式事件带毫秒时间戳，暴露 12 项无锁 `runtime_stats` 计数器与 16 MiB `stdout.log` 原地轮转；Codex `thread/resume` 启用 `excludeTurns: true` 与 `4 MiB` RPC 行上限；只读权限校验遇瞬断 3 次退避重试并显式提醒主人；正文默认 `12,000` 字以内无损分段直出（`delivery.max_inline_chars` 可配，单个长代码块单独抽附件不连坐正文），超限时自动附 0-Token 章节目录。
 - **分身直连本尊策略（`v0.10.5`）**：支持可选 `peer_bus.clone_to_root_policy`（默认 `owner_only` / `allowlist` + `allow_clone_to_roots` / `same_domain`），同域分身可 1 跳直连公共本尊；异本尊分身互连仍需显式 `clone link`，`family_restricted` / `shared_room` 永久硬锁。
 
-### 6. Windows 原生 PAL、Reverse-WSS 与外部语音对讲（`v0.16`–`v0.24.3`）
+### 6. Windows 原生 PAL、Reverse-WSS 与外部语音对讲（`v0.16`–`v0.24.4`）
 - **Windows 原生 PAL（`v0.17.0`–`v0.20.5`）**：`src/platform/` 统一封装命名管道、Job Object、凭据管理器、`statvfs`/`GetDiskFreeSpaceExW` `disk_free_bytes`、`BATONBIRD_HOME` 隔离与 `sidecar install` `--socket` 固化。
 - **同主人多节点 Reverse-WSS（`v0.18.0`–`v0.23.5`）**：模块化 `src/daemon/federation/` 支持零入站端口节点主动外连 Hub，内置热重载节点 `display_name`（`#运行中枢` 与 `/jobs` 复用），精确路由跨机 `/status`、`/model`、`/quota`、`/stop`、`/compact`、`/cmd`、`/jobs`（含脱敏条目与跨机派单）与单中枢 Live Cockpit 统一视图，严格隔离 `cross_owner_peer`，并在 `403` 跨域拒绝时回显非敏感 `source_trust_domain` / `target_trust_domain`。
 - **可信人类协管人（`v0.19.0`）**：可选 `trusted_delegates`（上限 `4`，显式 `@Bot` 触发、身份头归因、`acting_user` + `resource_owner` JSONL 审计，绝不绕过审批与钩子边界）。
 - **入站语音 STT、图片轻元数据与图片积压哨兵（`v0.20.0`–`v0.23.6`）**：可选 `media.audio` 有序回退（`gemini_interactions` / `openai_compatible` / 无 Shell `cli`）配可展开 L3 转写小字；常驻 0-Token `WxH` 与 `[heavy_image]` 标注；热重载 `media.image_guard`（`256 KiB` 逆向分块扫描 AGY `transcript.jsonl` 累计图片，100 张单次轻提醒、桌面 200 张每轮强提醒、无头 AGY 五道安全门空闲自动 `/compact` 配 60 分钟熔断冷却与 L3 静默回执）。
 - **受控成员查询与多人 `--mention`（`v0.21.0`）**：`batonbird members` 免特权 `GUILD_MEMBERS` Intent 精确查成员；`--mention <owner|uid[,uid...]>` 保持 L1 推送并与静默 `--mention-bot` 解耦。
 - **平滑升级与稳态加固（`v0.20.2`–`v0.23.1`）**：跨 `setsid()` 子进程树 / Job Object 活性采样、入站回读/交互回调/CDN 附件重试、两阶段 `drain --headless-only`、跨平台协作停机 IPC `batonbird shutdown [--grace <secs>]`（对齐 macOS `SIGTERM` 告别 `TerminateProcess` 硬杀），以及覆盖个人直聊与本机 `peer_bus` `dispatch`/`followup` 的 `[SYSTEM_RECOVERY]` 自动续跑。
-- **外部语音对讲入口与可选本地媒体留存（`v0.24.0`–`v0.24.3`）**：可选纯回环 `POST /v1/ingress/voice|text` 适配 iPhone Action Button / Raycast / Tasker（魔数嗅探、持久化日预算 50% 软提醒 + 100% `429` 熔断、4 级 0-Token 别名/OCR 抗噪 `screen_header` 与移动端无 `#` 子区隔离、最长 `25s` 等待上限回传 `matched_by`/`in_target_channel`/`deep_link`/`open_url`、`0ms` 输入提示 + `0.8s` L3 Webhook 占位原地 `PATCH`/干净 `DELETE`、4 次 STT 退避重试 + `Retry-After` 上限 + 本地 `-# ` 小灰字直传原声 Fail-Open、远端严格 Fail-Closed 零落盘、非阻塞 `name_warnings` 命名自检、`batonbird ingress test-header` 只读干跑 CLI、L3 静默回显带 `<= 9.5 MiB` `.m4a` 原声与 L1 手机推送、临时目录零残留清理，以及 `same_owner` Reverse-WSS 联邦语音转发），配合可选旁路 `media.retain_media` / `media.retain_dir`（同盘硬链接优先、macOS `/Volumes/*` 未挂载 fail-closed、零云盘耦合）。
+- **外部语音对讲入口与可选本地媒体留存（`v0.24.0`–`v0.24.4`）**：可选纯回环 `POST /v1/ingress/voice|text` 适配 iPhone Action Button / Raycast / Tasker（魔数嗅探、持久化日预算 50% 软提醒 + 100% `429` 熔断、4 级 0-Token 别名/OCR 抗噪 `screen_header` 与移动端无 `#` 子区隔离、最长 `25s` 等待上限回传 `matched_by`/`in_target_channel`/`deep_link`/`open_url`、`0ms` 输入提示 + `0.8s` L3 Webhook 占位原地 `PATCH`/干净 `DELETE`、4 次 STT 退避重试 + `Retry-After` 上限 + 本地 `-# ` 小灰字直传原声 Fail-Open、远端严格 Fail-Closed 零落盘、非阻塞 `name_warnings` 命名自检、`batonbird ingress test-header` 只读干跑 CLI、`THREAD_UPDATE` / `CHANNEL_UPDATE` 实时改名同步（`<1s` 跨机 `TopologySync` + 静默 L3 `-# ⚠️` 预警）、L3 静默回显带 `<= 9.5 MiB` `.m4a` 原声与 L1 手机推送、临时目录零残留清理，以及 `same_owner` Reverse-WSS 联邦语音转发），配合可选旁路 `media.retain_media` / `media.retain_dir`（同盘硬链接优先、macOS `/Volumes/*` 未挂载 fail-closed、零云盘耦合）。
 
 ## 按需扩展配方（Optional Recipes）
 

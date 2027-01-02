@@ -2,6 +2,15 @@
 
 All notable changes to BatonBird are documented here by version tag.
 
+## `v0.24.4`
+
+- **Event-driven Gateway rename sync & 0-token live warnings (`src/daemon/clone.rs`, `src/daemon/ingress/lint.rs`, `src/daemon/gateway_loop.rs`, `src/i18n.rs`, `src/daemon_config.rs`, `src/daemon/ingress/mod.rs`)**:
+  - Synchronize manual Discord Clone Thread renames directly from `THREAD_UPDATE` into `clones.json` (and desktop conversation annotations when applicable), run the `v0.24.3` naming lint immediately, stay silent when clean, and post one silent L3 `-# ` subtext (`flags: 4096`) when risks exist (short normalized length, leading emoji/symbol, duplicate active name, truncated prefix collision, or solo/alias collision).
+  - Add a dedicated `rename_sync_guards` expected-value echo suppression map armed before CLI `handle_clone_rename` PATCH calls so CLI renames (which already return JSON `name_warnings[]`) never trigger duplicate L3 subtexts while manual renames to a different title and Lock/Unlock events remain unaffected.
+  - Hydrate active unrestricted `PrivateSolo` channel display names silently from `GUILD_CREATE` and sync live renames via `CHANNEL_UPDATE` (reusing existing `GUILDS` intent with zero privileged intents), overlaying live names inside `IngressServerState::channel_names_snapshot` and alerting strictly on severe routing conflicts (`solo_channel_too_short` `< 2` normalized chars or `solo_channel_collision`). Single leading `#emoji·name` titles are never warned.
+- **Sub-second `SameOwner` federation `TopologySync` wakeup (`src/daemon/federation/mod.rs`, `src/daemon/federation/control.rs`, `src/daemon/federation/reverse_tunnel.rs`)**:
+  - Add a coalesced atomic `TOPOLOGY_DIRTY_GEN` signal bumped on clone rename/archive/revive and solo channel name updates so connected Reverse-WSS tunnels push `TopologySync` within `<200ms` (instead of waiting for the 5-second periodic digest check), keeping Hub OCR routing immediately aligned after manual remote renames with zero wire-format breakage.
+
 ## `v0.24.3`
 
 - **Non-blocking 0-token naming fitness lint (`src/daemon/ingress/lint.rs`, `src/daemon/clone.rs`, `src/daemon/check.rs`, `src/daemon/desktop_ipc.rs`, `src/daemon/cli.rs`)**:

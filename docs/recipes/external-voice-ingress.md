@@ -167,13 +167,16 @@ Key boundaries:
 - **Bounded audio & strict retention isolation**: The Hub terminates auth, rate limits, and STT, capping forwarded audio at `4 MiB` (`6 MiB` RPC body limit). Oversized payloads downgrade to text-only (`audio_dropped: true`) before entering the tunnel so active WebSocket sessions never disconnect. Audio targeted at a remote node is **never** written into the Hub's personal `media.retain_dir` (even on STT disabled/failed); only the spoke archives received audio locally when its own `media.retain_media` / `media.retain_dir` is enabled.
 - **Offline alerts**: If the target remote node is offline or unreachable, the Hub returns `matched_by: "remote_offline"` (without queueing blind retries) and emits an L1 alert to the owner in the token's default channel.
 
-## 8. Naming Fitness Lint & Dry-Run Header Probing (`v0.24.3`)
+## 8. Naming Fitness Lint, Live Rename Sync & Dry-Run Header Probing (`v0.24.3`–`v0.24.4`)
 
 Naming convention: **Solo bots keep `#emoji·name` and are never warned for a single leading emoji.** Clone Threads prefer plain-text start, `>=4` normalized chars, distinctive prefix first, and no duplicates.
 
 - **Non-blocking `name_warnings[]`**: returned on `batonbird clone spawn`, `batonbird clone rename`, `batonbird reload`, `--offline-check`, and `--check` (omitted when empty; never blocks operator actions).
   - Clone Thread codes: `duplicate_active_clone_name`, `too_short_for_ocr`, `leading_emoji_or_symbol`, `truncated_prefix_collision` (first ~22 display columns / ~11 fullwidth chars on the same parent channel), `solo_or_alias_collision`.
   - Alias-only codes: `alias_empty_or_too_short` (`<2` normalized chars), `duplicate_ingress_alias` (cross-target conflict).
+- **Event-driven live rename sync & 0-token L3 alerts (`v0.24.4`, zero privileged intents)**:
+  - **`THREAD_UPDATE` (Clone Threads)**: manual renames in Discord Desktop/Mobile atomically update `clones.json` (plus desktop conversation annotations when bound), push `TopologySync` to connected `SameOwner` federation peers within `<1s`, and stay completely silent when clean. When naming risks exist, one silent L3 `-# ⚠️` subtext (`flags: 4096`) is posted in the thread. CLI `batonbird clone rename` arms an expected-value echo guard so it never posts duplicate L3 subtexts (manual renames to a different title remain active).
+  - **`GUILD_CREATE` / `CHANNEL_UPDATE` (Solo channels)**: silently hydrates active unrestricted `PrivateSolo` channel display names on startup (`GUILD_CREATE`), updates `ingress_channel_names` + `local_channel_names` + `IngressServerState` live on rename (`CHANNEL_UPDATE`), triggers `<1s` `TopologySync`, and posts one silent L3 `-# ⚠️` subtext strictly on severe conflicts (`solo_channel_too_short` `<2` normalized chars or `solo_channel_collision` against another active solo channel/alias). Single leading `#emoji·name` titles are never warned.
 - **Single-source-of-truth dry-run CLI**:
   ```sh
   batonbird ingress test-header "CloneTitle"$'\n'"#parent-channel" --json

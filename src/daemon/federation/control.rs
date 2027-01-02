@@ -609,7 +609,11 @@ pub(crate) fn collect_local_topology_snapshot(
             started_epoch,
             stage_note,
             badge_label,
-            channel_name: fed.local_channel_name(r.spec.channel.get()),
+            channel_name: fed.local_channel_name(r.spec.channel.get()).or_else(|| {
+                ctx.daemon
+                    .ingress_channel_names_snapshot()
+                    .remove(&r.spec.channel.get())
+            }),
             ingress_routable: r.spec.mode == crate::daemon_config::LaneMode::Active
                 && matches!(
                     r.spec.surface,

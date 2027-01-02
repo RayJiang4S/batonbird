@@ -8,15 +8,19 @@ use super::router::{
     collect_all_routable_solo_targets, normalize_match_key, solo_target_candidates,
 };
 use crate::{
+    collab::is_restricted_shared_domain,
     daemon::{
         clone::{CloneRecord, CloneStatus},
+        desktop_ipc::DesktopIpcContext,
         federation::control::SameOwnerNodeProjection,
     },
-    daemon_config::ValidatedDaemon,
+    daemon_config::{LaneMode, RouteSurfaceSpec, ValidatedDaemon},
+    discord_projection::FLAG_SUPPRESS_NOTIFICATIONS,
     live_trace::{char_display_width, display_width},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, num::NonZeroU64 as Id, sync::Arc};
 
 /// Approximate mobile Discord Thread header visible column budget (~11 fullwidth CJK chars).
 pub(crate) const MOBILE_TRUNCATION_COLS: usize = 22;
@@ -295,6 +299,286 @@ fn sort_and_dedupe_warnings(mut warnings: Vec<NamingWarning>) -> Vec<NamingWarni
     });
     warnings.dedup();
     warnings
+}
+
+/// Lint a live `PrivateSolo` channel rename strictly for severe routing failures:
+/// - Normalized effective length `< 2` (`solo_channel_too_short`)
+/// - Exact normalized collision with another active solo channel or alias (`solo_channel_collision`)
+///
+/// Single leading emojis/symbols (e.g. `#<emoji>·name`), short 2–3 char names, and mobile
+/// truncation are intentionally NEVER warned for solo channels.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lint_solo_channel_name(
+    daemon: &ValidatedDaemon,
+    channel_id: u64,
+    actor_key: &str,
+    new_name: &str,
+    local_node_id: Option<&str>,
+    remote_nodes: &[SameOwnerNodeProjection],
+    aliases: &BTreeMap<String, Vec<String>>,
+    channel_names: &BTreeMap<u64, String>,
+) -> Vec<NamingWarning> {
+    let mut warnings = Vec::new();
+    let trimmed = new_name.trim();
+    let norm = normalize_match_key(trimmed);
+    if norm.chars().count() < 2 {
+        warnings.push(NamingWarning {
+            code: "solo_channel_too_short".to_owned(),
+            scope: "channel".to_owned(),
+            target: actor_key.to_owned(),
+            name: Some(trimmed.to_owned()),
+            conflict_with: None,
+            message: "Solo channel name normalizes to fewer than 2 alphanumeric characters."
+                .to_owned(),
+        });
+        return sort_and_dedupe_warnings(warnings);
+    }
+
+    let (all_solo, local_actors) = collect_all_routable_solo_targets(daemon, remote_nodes);
+    for other in &all_solo {
+        if other.channel_id() == channel_id
+            || (other.remote_node_id().is_none() && other.actor_or_clone_id() == actor_key)
+        {
+            continue;
+        }
+        let hit = solo_target_candidates(other, &local_actors, aliases, channel_names)
+            .into_iter()
+            .any(|cand| {
+                let cn = normalize_match_key(&cand);
+                cn.chars().count() >= 2 && cn == norm
+            });
+        if hit {
+            let oid = other.target_id_for_response();
+            warnings.push(NamingWarning {
+                code: "solo_channel_collision".to_owned(),
+                scope: "channel".to_owned(),
+                target: actor_key.to_owned(),
+                name: Some(trimmed.to_owned()),
+                conflict_with: Some(oid.clone()),
+                message: format!(
+                    "Normalized solo channel name collides with active solo route or alias `{oid}`."
+                ),
+            });
+        }
+    }
+
+    let qualified_self = local_node_id.map(|nid| format!("{nid}:{actor_key}"));
+    for (alias_target, list) in aliases {
+        if alias_target == actor_key || qualified_self.as_deref() == Some(alias_target.as_str()) {
+            continue;
+        }
+        if list.iter().any(|raw| {
+            let an = normalize_match_key(raw);
+            an.chars().count() >= 2 && an == norm
+        }) {
+            warnings.push(NamingWarning {
+                code: "solo_channel_collision".to_owned(),
+                scope: "channel".to_owned(),
+                target: actor_key.to_owned(),
+                name: Some(trimmed.to_owned()),
+                conflict_with: Some(alias_target.clone()),
+                message: format!(
+                    "Normalized solo channel name collides with configured alias for `{alias_target}`."
+                ),
+            });
+        }
+    }
+
+    sort_and_dedupe_warnings(warnings)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelUpdateEvent {
+    pub guild_id: u64,
+    pub channel_id: u64,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelSyncDecision {
+    IgnoredNotManaged,
+    IgnoredWrongOwner,
+    IgnoredUnchanged,
+    SyncedRename,
+}
+
+fn sanitize_gateway_channel_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 100 || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+pub fn parse_channel_update_event(frame: &Value, expected_guild: Id) -> Option<ChannelUpdateEvent> {
+    if frame["t"].as_str() != Some("CHANNEL_UPDATE") {
+        return None;
+    }
+    let d = frame.get("d")?;
+    let guild_id = d["guild_id"].as_str()?.parse::<u64>().ok()?;
+    if guild_id != expected_guild.get() {
+        return None;
+    }
+    let channel_id = d["id"].as_str()?.parse::<u64>().ok().filter(|id| *id > 0)?;
+    let name = sanitize_gateway_channel_name(d["name"].as_str()?)?;
+    Some(ChannelUpdateEvent {
+        guild_id,
+        channel_id,
+        name,
+    })
+}
+
+pub fn parse_guild_create_channel_names(
+    frame: &Value,
+    expected_guild: Id,
+) -> Option<Vec<(u64, String)>> {
+    if frame["t"].as_str() != Some("GUILD_CREATE") {
+        return None;
+    }
+    let d = frame.get("d")?;
+    let guild_id = d["id"].as_str()?.parse::<u64>().ok()?;
+    if guild_id != expected_guild.get() {
+        return None;
+    }
+    let arr = d["channels"].as_array()?;
+    let mut out = Vec::new();
+    for ch in arr {
+        let Some(cid) = ch["id"].as_str().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if cid == 0 {
+            continue;
+        }
+        if let Some(name) = ch["name"].as_str().and_then(sanitize_gateway_channel_name) {
+            out.push((cid, name));
+        }
+    }
+    Some(out)
+}
+
+/// Silently hydrate live solo channel display names from `GUILD_CREATE` without emitting warnings.
+pub(crate) fn hydrate_guild_channel_names(
+    ctx: &Arc<DesktopIpcContext>,
+    bot_actor_key: &str,
+    channels: &[(u64, String)],
+) {
+    let mut changed = false;
+    for (channel_id, name) in channels {
+        let owned = ctx.daemon.routes.iter().any(|r| {
+            r.spec.mode == LaneMode::Active
+                && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+                && !is_restricted_shared_domain(&r.spec.trust_domain)
+                && r.spec.channel.get() == *channel_id
+                && r.bot.actor_key == bot_actor_key
+        });
+        if !owned {
+            continue;
+        }
+        changed |= ctx
+            .daemon
+            .set_ingress_channel_name(*channel_id, name.clone());
+        if let Some(fed) = ctx.federation.as_deref() {
+            changed |= fed.update_local_channel_name(*channel_id, name.clone());
+        }
+    }
+    if changed {
+        crate::daemon::federation::notify_topology_dirty();
+    }
+}
+
+fn post_channel_rename_warning(
+    ctx: &Arc<DesktopIpcContext>,
+    bot_actor_key: &str,
+    channel_id: u64,
+    notice: &str,
+) {
+    if let Some(api) = ctx.clients.get(bot_actor_key)
+        && let Some(ch) = Id::new(channel_id)
+    {
+        let _ = api.send_standalone_segment(ch, notice, FLAG_SUPPRESS_NOTIFICATIONS, None, &[]);
+    }
+}
+
+/// Synchronize a `CHANNEL_UPDATE` rename for an active unrestricted `PrivateSolo` channel,
+/// notify connected `SameOwner` federation peers, and emit one silent L3 subtext ONLY on
+/// severe conflicts (`solo_channel_too_short` / `solo_channel_collision`).
+pub(crate) fn handle_channel_update_sync(
+    ctx: &Arc<DesktopIpcContext>,
+    bot_actor_key: &str,
+    ev: &ChannelUpdateEvent,
+) -> ChannelSyncDecision {
+    let Some(route) = ctx.daemon.routes.iter().find(|r| {
+        r.spec.mode == LaneMode::Active
+            && matches!(r.spec.surface, RouteSurfaceSpec::PrivateSolo)
+            && !is_restricted_shared_domain(&r.spec.trust_domain)
+            && r.spec.channel.get() == ev.channel_id
+    }) else {
+        return ChannelSyncDecision::IgnoredNotManaged;
+    };
+    if route.bot.actor_key != bot_actor_key {
+        return ChannelSyncDecision::IgnoredWrongOwner;
+    }
+
+    let mut changed = ctx
+        .daemon
+        .set_ingress_channel_name(ev.channel_id, ev.name.clone());
+    if let Some(fed) = ctx.federation.as_deref() {
+        changed |= fed.update_local_channel_name(ev.channel_id, ev.name.clone());
+    }
+    if !changed {
+        return ChannelSyncDecision::IgnoredUnchanged;
+    }
+    crate::daemon::federation::notify_topology_dirty();
+
+    let remote_nodes = ctx
+        .federation
+        .as_deref()
+        .map(|f| f.topology.same_owner_snapshots())
+        .unwrap_or_default();
+    let local_node_id = ctx.federation.as_deref().map(|f| f.config.node_id.as_str());
+    let aliases = ctx.daemon.hot_ingress_aliases();
+    let mut channel_names = ctx.daemon.ingress_channel_names_snapshot();
+    if let Some(fed) = ctx.federation.as_deref() {
+        channel_names.extend(fed.local_channel_names_snapshot());
+    }
+    let warnings = lint_solo_channel_name(
+        &ctx.daemon,
+        ev.channel_id,
+        &route.bot.actor_key,
+        &ev.name,
+        local_node_id,
+        &remote_nodes,
+        &aliases,
+        &channel_names,
+    );
+    let warning_codes: Vec<String> = warnings.iter().map(|w| w.code.clone()).collect();
+    if !warnings.is_empty() {
+        let notice =
+            crate::i18n::channel_live_rename_warning_subtext(ctx.daemon.default_locale, &warnings);
+        #[cfg(test)]
+        {
+            post_channel_rename_warning(ctx, bot_actor_key, ev.channel_id, &notice);
+        }
+        #[cfg(not(test))]
+        {
+            let ctx_bg = Arc::clone(ctx);
+            let bot_bg = bot_actor_key.to_owned();
+            let ch_id = ev.channel_id;
+            let _ = std::thread::Builder::new()
+                .name(format!("channel-rename-lint-{bot_bg}"))
+                .spawn(move || {
+                    post_channel_rename_warning(&ctx_bg, &bot_bg, ch_id, &notice);
+                });
+        }
+    }
+    let _ = crate::daemon::emit(json!({
+        "channel_renamed_sync": ev.channel_id,
+        "bot": bot_actor_key,
+        "warnings_count": warnings.len(),
+        "warning_codes": warning_codes,
+    }));
+    ChannelSyncDecision::SyncedRename
 }
 
 #[cfg(test)]
@@ -578,5 +862,127 @@ mod tests {
             &channel_names,
         );
         assert!(w_distinct.is_empty(), "{w_distinct:?}");
+    }
+
+    #[test]
+    fn parse_channel_update_and_guild_create_validate_guild_and_names() {
+        let guild = Id::new(3).unwrap();
+        let ch_ok = json!({
+            "t": "CHANNEL_UPDATE",
+            "d": {"guild_id": "3", "id": "100", "name": "👑·领航员"}
+        });
+        let ev = parse_channel_update_event(&ch_ok, guild).unwrap();
+        assert_eq!(ev.channel_id, 100);
+        assert_eq!(ev.name, "👑·领航员");
+        assert!(parse_channel_update_event(&ch_ok, Id::new(9).unwrap()).is_none());
+
+        let ch_bad = json!({
+            "t": "CHANNEL_UPDATE",
+            "d": {"guild_id": "3", "id": "100", "name": "bad\nname"}
+        });
+        assert!(parse_channel_update_event(&ch_bad, guild).is_none());
+
+        let gc = json!({
+            "t": "GUILD_CREATE",
+            "d": {
+                "id": "3",
+                "channels": [
+                    {"id": "100", "name": "👑·Alpha"},
+                    {"id": "200", "name": "🔧·工匠"},
+                    {"id": "0", "name": "skip-zero"},
+                    {"id": "300", "name": "   "}
+                ]
+            }
+        });
+        let parsed = parse_guild_create_channel_names(&gc, guild).unwrap();
+        assert_eq!(
+            parsed,
+            vec![(100, "👑·Alpha".to_owned()), (200, "🔧·工匠".to_owned())]
+        );
+        assert!(parse_guild_create_channel_names(&gc, Id::new(9).unwrap()).is_none());
+    }
+
+    #[test]
+    fn lint_solo_channel_name_allows_single_emoji_and_flags_only_severe_conflicts() {
+        let daemon = mk_daemon();
+        let aliases = BTreeMap::from([
+            ("alpha".to_owned(), vec!["领航员".to_owned()]),
+            ("beta".to_owned(), vec!["工坊主".to_owned()]),
+        ]);
+        let ch_names = BTreeMap::from([(200u64, "🔧·工匠".to_owned())]);
+
+        // Single leading emoji & short 2-char name & own alias are never warned.
+        assert!(
+            lint_solo_channel_name(
+                &daemon,
+                100,
+                "alpha",
+                "👑·领航员",
+                None,
+                &[],
+                &aliases,
+                &ch_names,
+            )
+            .is_empty()
+        );
+        assert!(
+            lint_solo_channel_name(
+                &daemon,
+                100,
+                "alpha",
+                "👑·艾a",
+                None,
+                &[],
+                &aliases,
+                &ch_names,
+            )
+            .is_empty()
+        );
+
+        // Severe: < 2 normalized chars.
+        let too_short = lint_solo_channel_name(
+            &daemon,
+            100,
+            "alpha",
+            "👑·x",
+            None,
+            &[],
+            &aliases,
+            &ch_names,
+        );
+        assert_eq!(too_short.len(), 1);
+        assert_eq!(too_short[0].code, "solo_channel_too_short");
+
+        // Severe: collides with another active solo channel or alias.
+        let col_ch = lint_solo_channel_name(
+            &daemon,
+            100,
+            "alpha",
+            "🔧·工匠",
+            None,
+            &[],
+            &aliases,
+            &ch_names,
+        );
+        assert!(
+            col_ch.iter().any(|w| w.code == "solo_channel_collision"
+                && w.conflict_with.as_deref() == Some("beta")),
+            "{col_ch:?}"
+        );
+        let col_al = lint_solo_channel_name(
+            &daemon,
+            100,
+            "alpha",
+            "👑·工坊主",
+            None,
+            &[],
+            &aliases,
+            &ch_names,
+        );
+        assert!(
+            col_al.iter().any(|w| w.code == "solo_channel_collision"
+                && w.conflict_with.as_deref() == Some("beta")),
+            "{col_al:?}"
+        );
     }
 }

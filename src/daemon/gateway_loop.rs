@@ -1449,6 +1449,7 @@ fn run_bot_gateway(
                     decision,
                     super::clone::ThreadSyncDecision::SyncedArchive
                         | super::clone::ThreadSyncDecision::SyncedRevive
+                        | super::clone::ThreadSyncDecision::SyncedRename
                 ) {
                     let _ = super::emit(json!({
                         "thread_sync": format!("{decision:?}"),
@@ -1456,6 +1457,36 @@ fn run_bot_gateway(
                         "bot": spec.bot.actor_key,
                         "archived": ev.archived,
                         "locked": ev.locked,
+                    }));
+                }
+                return;
+            }
+            if let Some(ch_names) =
+                super::ingress::lint::parse_guild_create_channel_names(frame, daemon.config.guild)
+            {
+                super::ingress::lint::hydrate_guild_channel_names(
+                    &spec.ipc_ctx,
+                    &spec.bot.actor_key,
+                    &ch_names,
+                );
+                return;
+            }
+            if let Some(ev) =
+                super::ingress::lint::parse_channel_update_event(frame, daemon.config.guild)
+            {
+                let decision = super::ingress::lint::handle_channel_update_sync(
+                    &spec.ipc_ctx,
+                    &spec.bot.actor_key,
+                    &ev,
+                );
+                if matches!(
+                    decision,
+                    super::ingress::lint::ChannelSyncDecision::SyncedRename
+                ) {
+                    let _ = super::emit(json!({
+                        "channel_sync": format!("{decision:?}"),
+                        "channel_id": ev.channel_id,
+                        "bot": spec.bot.actor_key,
                     }));
                 }
                 return;

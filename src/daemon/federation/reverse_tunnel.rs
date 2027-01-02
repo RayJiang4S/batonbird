@@ -429,6 +429,7 @@ fn run_tunnel_loop<S: Read + Write>(
     let mut last_topo_push = Instant::now();
     let mut last_topo_check = Instant::now();
     let mut last_topo_digest = String::new();
+    let mut last_topo_gen = super::topology_dirty_gen();
     let peer_cfg_opt = fed.node_config(&peer_node_id).cloned();
     let is_same_owner = peer_cfg_opt
         .as_ref()
@@ -484,19 +485,25 @@ fn run_tunnel_loop<S: Read + Write>(
         if is_client
             && is_same_owner
             && let Some(ref peer_cfg) = peer_cfg_opt
-            && (last_topo_push.elapsed() >= TUNNEL_TOPOLOGY_SYNC_INTERVAL
-                || last_topo_check.elapsed() >= TUNNEL_TOPOLOGY_CHECK_INTERVAL)
         {
-            let snap = collect_local_topology_snapshot(&ctx, &fed, peer_cfg);
-            let digest = compute_topology_digest(&snap);
-            last_topo_check = Instant::now();
-            if digest != last_topo_digest
+            let cur_topo_gen = super::topology_dirty_gen();
+            let topo_dirty = cur_topo_gen != last_topo_gen;
+            if topo_dirty
                 || last_topo_push.elapsed() >= TUNNEL_TOPOLOGY_SYNC_INTERVAL
+                || last_topo_check.elapsed() >= TUNNEL_TOPOLOGY_CHECK_INTERVAL
             {
-                last_topo_digest = digest;
-                last_topo_push = Instant::now();
-                if send_frame(&mut ws, &TunnelFrame::TopologySync { snapshot: snap }).is_err() {
-                    break;
+                last_topo_gen = cur_topo_gen;
+                let snap = collect_local_topology_snapshot(&ctx, &fed, peer_cfg);
+                let digest = compute_topology_digest(&snap);
+                last_topo_check = Instant::now();
+                if digest != last_topo_digest
+                    || last_topo_push.elapsed() >= TUNNEL_TOPOLOGY_SYNC_INTERVAL
+                {
+                    last_topo_digest = digest;
+                    last_topo_push = Instant::now();
+                    if send_frame(&mut ws, &TunnelFrame::TopologySync { snapshot: snap }).is_err() {
+                        break;
+                    }
                 }
             }
         }

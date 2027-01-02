@@ -2934,6 +2934,17 @@ impl ValidatedDaemon {
         }
     }
 
+    pub(crate) fn set_ingress_channel_name(&self, channel_id: u64, name: String) -> bool {
+        let Ok(mut h) = self.hot.write() else {
+            return false;
+        };
+        if h.ingress_channel_names.get(&channel_id).map(String::as_str) == Some(name.as_str()) {
+            return false;
+        }
+        h.ingress_channel_names.insert(channel_id, name);
+        true
+    }
+
     pub(crate) fn ingress_channel_names_snapshot(&self) -> BTreeMap<u64, String> {
         self.hot
             .read()

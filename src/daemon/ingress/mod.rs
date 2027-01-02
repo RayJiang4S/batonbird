@@ -230,10 +230,16 @@ impl IngressServerState {
     }
 
     pub(crate) fn channel_names_snapshot(&self) -> BTreeMap<u64, String> {
-        self.channel_names
+        let mut names = self
+            .channel_names
             .read()
             .map(|g| g.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        names.extend(self.ctx.daemon.ingress_channel_names_snapshot());
+        if let Some(fed) = self.ctx.federation.as_deref() {
+            names.extend(fed.local_channel_names_snapshot());
+        }
+        names
     }
 
     fn alloc_request_id(&self) -> String {

@@ -89,6 +89,11 @@ struct ThreadSyncGuard {
     until: Instant,
 }
 
+struct RenameSyncGuard {
+    expected_name: String,
+    until: Instant,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadUpdateEvent {
     pub guild_id: u64,
@@ -107,6 +112,7 @@ pub enum ThreadSyncDecision {
     IgnoredAlreadyInState,
     SyncedArchive,
     SyncedRevive,
+    SyncedRename,
 }
 
 pub fn parse_thread_update_event(frame: &Value, expected_guild: Id) -> Option<ThreadUpdateEvent> {
@@ -278,6 +284,7 @@ pub struct CloneRegistry {
     in_flight: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     in_flight_started: Mutex<BTreeMap<String, Arc<std::sync::atomic::AtomicI64>>>,
     thread_sync_guards: Mutex<BTreeMap<u64, ThreadSyncGuard>>,
+    rename_sync_guards: Mutex<BTreeMap<u64, RenameSyncGuard>>,
 }
 
 pub(crate) struct FlagGuard(pub(crate) Arc<AtomicBool>);
@@ -346,6 +353,7 @@ impl CloneRegistry {
             in_flight: Mutex::new(BTreeMap::new()),
             in_flight_started: Mutex::new(BTreeMap::new()),
             thread_sync_guards: Mutex::new(BTreeMap::new()),
+            rename_sync_guards: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -1032,6 +1040,53 @@ impl CloneRegistry {
         g.expected_locked == Some(incoming_locked)
     }
 
+    pub fn begin_rename_sync(&self, thread_id: u64, expected_name: &str, now: Instant) {
+        if let Ok(mut guards) = self.rename_sync_guards.lock() {
+            guards.retain(|_, g| now < g.until);
+            guards.insert(
+                thread_id,
+                RenameSyncGuard {
+                    expected_name: expected_name.trim().to_owned(),
+                    until: now + Duration::from_secs(15),
+                },
+            );
+        }
+    }
+
+    pub fn finish_rename_sync(&self, thread_id: u64, expected_name: &str, now: Instant) {
+        if let Ok(mut guards) = self.rename_sync_guards.lock() {
+            guards.retain(|_, g| now < g.until);
+            guards.insert(
+                thread_id,
+                RenameSyncGuard {
+                    expected_name: expected_name.trim().to_owned(),
+                    until: now + Duration::from_secs(8),
+                },
+            );
+        }
+    }
+
+    pub fn clear_rename_sync(&self, thread_id: u64) {
+        if let Ok(mut guards) = self.rename_sync_guards.lock() {
+            guards.remove(&thread_id);
+        }
+    }
+
+    pub fn should_suppress_rename_event(
+        &self,
+        thread_id: u64,
+        incoming_name: &str,
+        now: Instant,
+    ) -> bool {
+        let Ok(guards) = self.rename_sync_guards.lock() else {
+            return false;
+        };
+        let Some(g) = guards.get(&thread_id) else {
+            return false;
+        };
+        now < g.until && g.expected_name == incoming_name.trim()
+    }
+
     pub fn rename(&self, clone_id: &str, new_name: &str) -> Result<(String, CloneRecord)> {
         let trimmed = new_name.trim();
         if trimmed.is_empty()
@@ -1050,6 +1105,9 @@ impl CloneRegistry {
         let old_name = std::mem::replace(&mut rec.name, trimmed.to_owned());
         let out = rec.clone();
         self.persist_locked(&state)?;
+        drop(state);
+        super::cockpit::notify_cockpit_dirty();
+        super::federation::notify_topology_dirty();
         Ok((old_name, out))
     }
 
@@ -4020,9 +4078,25 @@ fn cleanup_archived_clone_desktop_queue(ctx: &DesktopIpcContext, actor: &str) {
     }
 }
 
-/// Synchronize native Discord Thread state changes (`Lock` / `Unlock` / `Close`)
-/// with `CloneRegistry`. Cold sleep (`archived: true, locked: false` on an Active
-/// clone) leaves `clones.json` untouched so replying wakes it seamlessly.
+fn post_clone_rename_warning(
+    ctx: &Arc<DesktopIpcContext>,
+    owner_bot: &str,
+    thread_id: u64,
+    clone_id: &str,
+    notice: &str,
+) {
+    if let Some(api) = ctx.clients.get(owner_bot)
+        && let Some(tid) = Id::new(thread_id)
+        && let Some(mid) =
+            api.send_standalone_segment(tid, notice, FLAG_SUPPRESS_NOTIFICATIONS, None, &[])
+    {
+        ctx.clones.update_watermark(clone_id, mid.get());
+    }
+}
+
+/// Synchronize native Discord Thread state changes (`Lock` / `Unlock` / `Close` / manual rename)
+/// with `CloneRegistry`. Cold sleep (`archived: true, locked: false` on an Active clone with an
+/// unchanged title) leaves `clones.json` untouched so replying wakes it seamlessly.
 pub(crate) fn handle_thread_update_sync(
     ctx: &Arc<DesktopIpcContext>,
     bot_actor_key: &str,
@@ -4079,6 +4153,7 @@ pub(crate) fn handle_thread_update_sync(
                 cleanup_archived_clone_desktop_queue(ctx, actor);
             }
             let _ = super::cockpit::mark_channel_seen(archived_rec.thread_id);
+            super::federation::notify_topology_dirty();
             ctx.clones.begin_thread_sync(ev.thread_id, now);
             #[cfg(test)]
             {
@@ -4095,12 +4170,83 @@ pub(crate) fn handle_thread_update_sync(
             }
             ThreadSyncDecision::SyncedArchive
         }
-        (CloneStatus::Active, true, false) => ThreadSyncDecision::IgnoredColdSleep,
-        (CloneStatus::Active, false, false) => ThreadSyncDecision::IgnoredAlreadyInState,
+        (CloneStatus::Active, archived, false) => {
+            let new_name = ev
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| {
+                    !n.is_empty() && n.chars().count() <= 100 && !n.chars().any(char::is_control)
+                })
+                .filter(|n| *n != rec.name);
+            if let Some(new_name) = new_name {
+                if ctx
+                    .clones
+                    .should_suppress_rename_event(ev.thread_id, new_name, now)
+                {
+                    return ThreadSyncDecision::IgnoredSuppressed;
+                }
+                let Ok((_old_name, updated)) = ctx.clones.rename(&rec.clone_id, new_name) else {
+                    return ThreadSyncDecision::IgnoredAlreadyInState;
+                };
+                sync_desktop_conversation_annotations_async(
+                    ctx,
+                    &updated,
+                    Some(updated.name.clone()),
+                    None,
+                );
+                let warnings = clone_name_warnings_for(ctx, &updated);
+                let warning_codes: Vec<String> = warnings.iter().map(|w| w.code.clone()).collect();
+                if !warnings.is_empty() {
+                    let notice = crate::i18n::clone_live_rename_warning_subtext(
+                        ctx.daemon.default_locale,
+                        &warnings,
+                    );
+                    #[cfg(test)]
+                    {
+                        post_clone_rename_warning(
+                            ctx,
+                            &updated.owner_bot,
+                            updated.thread_id,
+                            &updated.clone_id,
+                            &notice,
+                        );
+                    }
+                    #[cfg(not(test))]
+                    {
+                        let ctx_bg = Arc::clone(ctx);
+                        let owner_bg = updated.owner_bot.clone();
+                        let cid_bg = updated.clone_id.clone();
+                        let tid_bg = updated.thread_id;
+                        let _ = thread::Builder::new()
+                            .name(format!("thread-rename-lint-{cid_bg}"))
+                            .spawn(move || {
+                                post_clone_rename_warning(
+                                    &ctx_bg, &owner_bg, tid_bg, &cid_bg, &notice,
+                                );
+                            });
+                    }
+                }
+                let _ = super::emit(json!({
+                    "clone_thread_renamed_sync": updated.clone_id,
+                    "thread_id": updated.thread_id,
+                    "owner_bot": updated.owner_bot,
+                    "warnings_count": warnings.len(),
+                    "warning_codes": warning_codes,
+                }));
+                return ThreadSyncDecision::SyncedRename;
+            }
+            if archived {
+                ThreadSyncDecision::IgnoredColdSleep
+            } else {
+                ThreadSyncDecision::IgnoredAlreadyInState
+            }
+        }
         (CloneStatus::Archived, _, false) => {
             let Ok(Some(revived_rec)) = ctx.clones.revive_if_archived(&rec.clone_id) else {
                 return ThreadSyncDecision::IgnoredAlreadyInState;
             };
+            super::federation::notify_topology_dirty();
             if let Some(ref actor) = revived_rec.desktop_actor {
                 if let Some(hub) = ctx.hub.as_ref()
                     && let Some((q_dir, _, _)) =
@@ -4326,10 +4472,23 @@ pub(crate) fn handle_clone_rename(
             .get(&rec.owner_bot)
             .ok_or("clone_owner_offline")?;
         let tid = Id::new(rec.thread_id).ok_or("clone_thread_invalid")?;
+        ctx.clones
+            .begin_rename_sync(rec.thread_id, &trimmed, Instant::now());
         if !api.rename_thread(tid, &trimmed) {
+            ctx.clones.clear_rename_sync(rec.thread_id);
             return Err("discord_thread_rename_failed");
         }
-        let (old_name, updated) = ctx.clones.rename(cid, &trimmed)?;
+        let (old_name, updated) = match ctx.clones.rename(cid, &trimmed) {
+            Ok(pair) => {
+                ctx.clones
+                    .finish_rename_sync(rec.thread_id, &trimmed, Instant::now());
+                pair
+            }
+            Err(e) => {
+                ctx.clones.clear_rename_sync(rec.thread_id);
+                return Err(e);
+            }
+        };
         sync_desktop_conversation_annotations_async(
             ctx,
             &updated,
@@ -6434,6 +6593,166 @@ mod tests {
             .unwrap();
         assert!(unarch_pos < restore_pos);
         assert_eq!(unlock_calls[restore_pos].2["name"], "缺陷复盘");
+
+        // Live THREAD_UPDATE manual rename sync + 0-token L3 subtext lint + CLI anti-duplicate.
+        let t_rename = Instant::now() + Duration::from_secs(10);
+        calls.lock().unwrap().clear();
+        let topo_before = crate::daemon::federation::topology_dirty_gen();
+        let ev_ren_ok = ThreadUpdateEvent {
+            guild_id: 3,
+            thread_id: 7777,
+            name: Some("支付链路压测复盘".to_owned()),
+            archived: false,
+            locked: false,
+        };
+        assert_eq!(
+            handle_thread_update_sync(&ctx_arch, "lead-work", &ev_ren_ok, t_rename),
+            ThreadSyncDecision::SyncedRename
+        );
+        assert_eq!(clones.get("demo-project").unwrap().name, "支付链路压测复盘");
+        let persisted: Value = serde_json::from_slice(&fs::read(&clones.path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["clones"]["demo-project"]["name"],
+            "支付链路压测复盘"
+        );
+        assert!(crate::daemon::federation::topology_dirty_gen() > topo_before);
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p == "/api/v10/channels/7777/messages")
+        );
+        // Replaying the same synced title is a no-op.
+        assert_eq!(
+            handle_thread_update_sync(&ctx_arch, "lead-work", &ev_ren_ok, t_rename),
+            ThreadSyncDecision::IgnoredAlreadyInState
+        );
+
+        // Non-compliant manual rename emits exactly 1 silent L3 `-# ⚠️ ` subtext.
+        let topo_before_bad = crate::daemon::federation::topology_dirty_gen();
+        let ev_ren_bad = ThreadUpdateEvent {
+            guild_id: 3,
+            thread_id: 7777,
+            name: Some("🚀短".to_owned()),
+            archived: false,
+            locked: false,
+        };
+        assert_eq!(
+            handle_thread_update_sync(&ctx_arch, "lead-work", &ev_ren_bad, t_rename),
+            ThreadSyncDecision::SyncedRename
+        );
+        assert_eq!(clones.get("demo-project").unwrap().name, "🚀短");
+        assert!(crate::daemon::federation::topology_dirty_gen() > topo_before_bad);
+        let warn_posts: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/v10/channels/7777/messages")
+            .cloned()
+            .collect();
+        assert_eq!(warn_posts.len(), 1);
+        assert_eq!(warn_posts[0].2["flags"], json!(FLAG_SUPPRESS_NOTIFICATIONS));
+        assert!(
+            warn_posts[0].2["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("-# ⚠️ ")
+        );
+
+        // Anti-duplicate: mid-PATCH echo with expected name is suppressed (0 L3 posts).
+        calls.lock().unwrap().clear();
+        clones.thread_sync_guards.lock().unwrap().clear();
+        clones.begin_rename_sync(7777, "🔧短", t_rename);
+        let ev_mid_echo = ThreadUpdateEvent {
+            guild_id: 3,
+            thread_id: 7777,
+            name: Some("🔧短".to_owned()),
+            archived: false,
+            locked: false,
+        };
+        assert_eq!(
+            handle_thread_update_sync(
+                &ctx_arch,
+                "lead-work",
+                &ev_mid_echo,
+                t_rename + Duration::from_secs(1)
+            ),
+            ThreadSyncDecision::IgnoredSuppressed
+        );
+        clones.clear_rename_sync(7777);
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p == "/api/v10/channels/7777/messages")
+        );
+
+        // CLI `handle_clone_rename` returns JSON `name_warnings` and suppresses its own echo.
+        let rn_warn = handle_clone_rename(&ctx_arch, "demo-project", "🎯短");
+        assert_eq!(rn_warn["ok"], true);
+        assert!(
+            rn_warn["name_warnings"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        );
+        let ev_cli_echo = ThreadUpdateEvent {
+            guild_id: 3,
+            thread_id: 7777,
+            name: Some("🎯短".to_owned()),
+            archived: false,
+            locked: false,
+        };
+        assert!(matches!(
+            handle_thread_update_sync(
+                &ctx_arch,
+                "lead-work",
+                &ev_cli_echo,
+                Instant::now() + Duration::from_secs(1)
+            ),
+            ThreadSyncDecision::IgnoredAlreadyInState | ThreadSyncDecision::IgnoredSuppressed
+        ));
+        assert!(
+            !calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p, _)| m == "POST" && p == "/api/v10/channels/7777/messages")
+        );
+
+        // Manual rename within 8s to a DIFFERENT risky title is NOT suppressed.
+        let ev_diff_bad = ThreadUpdateEvent {
+            guild_id: 3,
+            thread_id: 7777,
+            name: Some("🔥旧".to_owned()),
+            archived: false,
+            locked: false,
+        };
+        assert_eq!(
+            handle_thread_update_sync(
+                &ctx_arch,
+                "lead-work",
+                &ev_diff_bad,
+                Instant::now() + Duration::from_secs(2)
+            ),
+            ThreadSyncDecision::SyncedRename
+        );
+        let diff_posts: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/v10/channels/7777/messages")
+            .cloned()
+            .collect();
+        assert_eq!(diff_posts.len(), 1);
+        assert_eq!(diff_posts[0].2["flags"], json!(FLAG_SUPPRESS_NOTIFICATIONS));
+        assert!(
+            diff_posts[0].2["content"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("-# ⚠️ ")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
